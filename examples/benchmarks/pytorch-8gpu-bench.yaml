@@ -1,0 +1,186 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pytorch-8gpu-bench
+  labels:
+    hibernaut.gke.io/enabled: "true"
+spec:
+  podReplacementPolicy: Failed
+  backoffLimit: 6
+  completions: 1
+  parallelism: 1
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+    spec:
+      restartPolicy: Never
+      # Targets the turnkey hibernaut-spot-l4 ComputeClass; auto-provisioned GPU nodes
+      # scale down to zero automatically via GKE cluster autoscaler several minutes after Pods terminate.
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        env:
+        - name: VRAM_GB_PER_GPU
+          value: "16.0"
+        - name: EXTRA_RAM_GB_PER_RANK
+          value: "3.0"
+        command:
+        - /bin/bash
+        - -c
+        - |
+          cat << 'EOF' > /tmp/bench_8gpu.py
+          import os, time, torch
+          import torch.nn as nn
+          import torch.distributed as dist
+          from torch.nn.parallel import DistributedDataParallel as DDP
+
+          def get_rss_mb():
+              with open("/proc/self/status") as f:
+                  for line in f:
+                      if line.startswith("VmRSS:"):
+                          return int(line.split()[1]) / 1024.0
+              return 0.0
+
+          def main():
+              dist.init_process_group(backend="nccl")
+              rank = dist.get_rank()
+              local_rank = int(os.environ.get("LOCAL_RANK", 0))
+              world_size = dist.get_world_size()
+              device = torch.device(f"cuda:{local_rank}")
+              torch.cuda.set_device(device)
+
+              vram_gb = float(os.environ.get("VRAM_GB_PER_GPU", "4.0"))
+              extra_ram_gb = float(os.environ.get("EXTRA_RAM_GB_PER_RANK", "0.0"))
+
+              torch.manual_seed(42 + rank)
+              model = nn.Sequential(
+                  nn.Linear(2048, 2048),
+                  nn.ReLU(),
+                  nn.Linear(2048, 2048),
+              ).to(device)
+              ddp_model = DDP(model, device_ids=[local_rank])
+              optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=1e-4)
+
+              # Allocate dirty non-zero GPU VRAM buffer up to target vram_gb per GPU
+              current_vram_gb = torch.cuda.memory_allocated(device) / (1024**3)
+              rem_vram_gb = max(0.0, vram_gb - current_vram_gb)
+              gpu_buffers = []
+              chunk_elems = 128 * 1024 * 1024 // 4  # 128 MiB float32 chunks
+              num_gpu_chunks = int(round(rem_vram_gb * 8))
+              for i in range(num_gpu_chunks):
+                  buf = torch.randn(chunk_elems, dtype=torch.float32, device=device)
+                  gpu_buffers.append(buf)
+
+              # Allocate dirty non-zero CPU RAM buffer if requested
+              cpu_buffers = []
+              num_cpu_chunks = int(round(extra_ram_gb * 8))
+              for i in range(num_cpu_chunks):
+                  cbuf = torch.randint(1, 255, (128 * 1024 * 1024,), dtype=torch.uint8, device="cpu")
+                  cpu_buffers.append(cbuf)
+
+              torch.cuda.synchronize(device)
+              alloc_vram_mb = torch.cuda.memory_allocated(device) / (1024**2)
+              rss_mb = get_rss_mb()
+
+              metrics = torch.tensor([alloc_vram_mb, rss_mb], dtype=torch.float64, device=device)
+              dist.all_reduce(metrics, op=dist.ReduceOp.SUM)
+              total_vram_gib = metrics[0].item() / 1024.0
+              total_rss_gib = metrics[1].item() / 1024.0
+
+              if rank == 0:
+                  print(
+                      f"[Init 8-GPU Bench] world_size={world_size} "
+                      f"target_vram_per_gpu={vram_gb:.1f}GiB total_vram_allocated={total_vram_gib:.2f}GiB "
+                      f"extra_ram_per_rank={extra_ram_gb:.1f}GiB total_cpu_rss={total_rss_gib:.2f}GiB",
+                      flush=True,
+                  )
+
+              x = torch.randn(64, 2048, device=device)
+              target = torch.zeros(64, 2048, device=device)
+
+              def local_vram_signature():
+                  sig = 0
+                  for idx, b in enumerate(gpu_buffers):
+                      sig = (sig + int(b[::65536].view(torch.int32).to(torch.int64).sum().item()) * (idx + 1)) & 0xFFFFFFFF
+                  return sig
+
+              init_sig = local_vram_signature()
+              total_steps = 120
+
+              for step in range(1, total_steps + 1):
+                  optimizer.zero_grad()
+                  out = ddp_model(x)
+                  loss = nn.functional.mse_loss(out, target)
+                  loss.backward()
+                  optimizer.step()
+                  dist.all_reduce(loss, op=dist.ReduceOp.AVG)
+
+                  with torch.no_grad():
+                      param_sq = torch.zeros(1, dtype=torch.float64, device=device)
+                      for p in model.parameters():
+                          pf = p.detach().to(torch.float64)
+                          param_sq += (pf * pf).sum()
+                      min_sq = param_sq.clone()
+                      max_sq = param_sq.clone()
+                      dist.all_reduce(min_sq, op=dist.ReduceOp.MIN)
+                      dist.all_reduce(max_sq, op=dist.ReduceOp.MAX)
+                      cur_sig = local_vram_signature()
+                      sig_mismatch = 0 if cur_sig == init_sig else 1
+                      sig_vec = torch.tensor([cur_sig, sig_mismatch], dtype=torch.int64, device=device)
+                      dist.all_reduce(sig_vec, op=dist.ReduceOp.SUM)
+
+                  torch.cuda.synchronize(device)
+                  rank_drift = abs(max_sq.item() - min_sq.item())
+                  if sig_vec[1].item() != 0 or rank_drift > 1e-4:
+                      raise RuntimeError(
+                          f"Integrity check failed at step {step}: vram_mismatches={sig_vec[1].item()} rank_drift={rank_drift:.3e}"
+                      )
+                  if rank == 0:
+                      with open("/proc/sys/kernel/random/boot_id") as bf:
+                          boot_id = bf.read().strip()[:12]
+                      param_l2 = param_sq.item() ** 0.5
+                      fleet_csum = int(sig_vec[0].item()) & 0xFFFFFFFF
+                      print(
+                          f"[Step {step:03d}/{total_steps}] loss={loss.item():.6f} "
+                          f"param_l2={param_l2:.6f} checksum=0x{fleet_csum:08x} "
+                          f"total_vram={total_vram_gib:.2f}GiB total_rss={total_rss_gib:.2f}GiB "
+                          f"host_boot={boot_id}",
+                          flush=True,
+                      )
+                  time.sleep(2.0)
+
+              if rank == 0:
+                  print("[Done] 8-GPU DDP benchmark completed!", flush=True)
+              dist.destroy_process_group()
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          exec torchrun --standalone --nproc_per_node=8 /tmp/bench_8gpu.py
+        resources:
+          requests:
+            cpu: "32"
+            memory: "120Gi"
+            nvidia.com/gpu: "8"
+          limits:
+            cpu: "90"
+            memory: "350Gi"
+            nvidia.com/gpu: "8"

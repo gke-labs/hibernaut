@@ -1,0 +1,301 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Kueue Priority Preemption + GKE Hibernaut Warm-Restore Example
+#
+# Demonstrates zero-code GPU checkpointing on Kueue priority eviction without
+# cordoning the Spot GPU node, followed by immediate warm restore once the
+# higher-priority workload finishes and releases ClusterQueue quota.
+#
+# Prerequisites (Kueue v1beta2, configured once by a cluster administrator; kept
+# in comments here so cluster-scoped WorkloadPriorityClass / ClusterQueue objects
+# never fail `kubectl apply -n "${TESTER_NS}"` for namespace-scoped testers. If
+# Kueue `waitForPodsReady` is enabled globally in `kueue-manager-config`, ensure
+# `waitForPodsReady.timeout` >= `30m` so cold Spot GPU node provisioning + warm
+# restore downloads never hit premature Kueue `PodsReadyTimeout` eviction):
+#
+#   apiVersion: kueue.x-k8s.io/v1beta2
+#   kind: WorkloadPriorityClass
+#   metadata:
+#     name: hibernaut-low-priority
+#   value: 100
+#   description: "Preemptible low-priority GPU training jobs"
+#   ---
+#   apiVersion: kueue.x-k8s.io/v1beta2
+#   kind: WorkloadPriorityClass
+#   metadata:
+#     name: hibernaut-high-priority
+#   value: 1000
+#   description: "Urgent high-priority GPU jobs that preempt low-priority quota"
+#   ---
+#   apiVersion: kueue.x-k8s.io/v1beta2
+#   kind: ResourceFlavor
+#   metadata:
+#     name: hibernaut-spot-l4-rf
+#   spec:
+#     nodeLabels:
+#       cloud.google.com/compute-class: hibernaut-spot-l4
+#   ---
+#   apiVersion: kueue.x-k8s.io/v1beta2
+#   kind: ClusterQueue
+#   metadata:
+#     name: cq-hibernaut
+#   spec:
+#     namespaceSelector: {}
+#     preemption:
+#       withinClusterQueue: LowerPriority
+#     resourceGroups:
+#     - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
+#       flavors:
+#       - name: hibernaut-spot-l4-rf
+#         resources:
+#         - name: "cpu"
+#           nominalQuota: 64
+#         - name: "memory"
+#           nominalQuota: 256Gi
+#         - name: "nvidia.com/gpu"
+#           nominalQuota: 2
+#   ---
+#   apiVersion: kueue.x-k8s.io/v1beta2
+#   kind: LocalQueue
+#   metadata:
+#     name: lq-hibernaut
+#     namespace: "${TESTER_NS}"
+#   spec:
+#     clusterQueue: cq-hibernaut
+#
+# Staged Execution (run in an isolated namespace with PSA baseline enforce-version=v1.33):
+#   1. Submit only the low-priority Job first:
+#        sed '/^---$/,$d' ./examples/workloads/kueue-priority-preemption.yaml \
+#          | kubectl apply -n "${TESTER_NS}" -f -
+#   2. Wait until `kubectl logs -n "${TESTER_NS}" -l job-name=hibernaut-kueue-low-prio`
+#      prints several training steps (e.g. `[Step 005/090]`).
+#   3. Submit the high-priority Job to preempt `lq-hibernaut` GPU quota:
+#        sed -n '/^---$/,$p' ./examples/workloads/kueue-priority-preemption.yaml \
+#          | kubectl apply -n "${TESTER_NS}" -f -
+#   4. Watch `kubectl get hibernauts,pods -n "${TESTER_NS}" -w`:
+#      - `hibernaut-kueue-low-prio` checkpoints to GCS and enters `PHASE: Suspended`
+#        without cordoning the GPU node.
+#      - `hibernaut-kueue-high-prio` runs immediately on the same warm L4 GPU node.
+#      - Once `hibernaut-kueue-high-prio` completes its 20-step burst, Kueue
+#        re-admits `hibernaut-kueue-low-prio`, which warm-restores (`PHASE: Resumed`)
+#        from the exact post-checkpoint step with `coldRestartCount: 0`.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hibernaut-kueue-low-prio
+  labels:
+    hibernaut.gke.io/enabled: "true"
+    kueue.x-k8s.io/queue-name: lq-hibernaut
+    kueue.x-k8s.io/priority-class: hibernaut-low-priority
+spec:
+  suspend: true
+  completions: 1
+  parallelism: 1
+  backoffLimit: 6
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 180
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        command:
+        - /bin/bash
+        - -c
+        - |
+          cat << 'EOF' > /tmp/train_kueue_ddp.py
+          import os
+          import time
+          import torch
+          import torch.nn as nn
+          import torch.distributed as dist
+          from torch.nn.parallel import DistributedDataParallel as DDP
+
+          def main():
+              dist.init_process_group(backend="nccl")
+              local_rank = int(os.environ["LOCAL_RANK"])
+              world_size = dist.get_world_size()
+              torch.cuda.set_device(local_rank)
+              device = torch.device(f"cuda:{local_rank}")
+
+              torch.manual_seed(42)
+              base_model = nn.Sequential(
+                  nn.Linear(4096, 4096),
+                  nn.GELU(),
+                  nn.Linear(4096, 4096),
+                  nn.GELU(),
+                  nn.Linear(4096, 1024),
+              ).to(device)
+
+              model = DDP(base_model, device_ids=[local_rank])
+              optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+              criterion = nn.MSELoss()
+
+              # Synthetic tensors only; never use customer data or PII.
+              torch.manual_seed(100 + local_rank)
+              x = torch.randn(256, 4096, device=device)
+              target = torch.zeros(256, 1024, device=device)
+
+              total_steps = 90
+              for step in range(1, total_steps + 1):
+                  optimizer.zero_grad()
+                  out = model(x)
+                  loss = criterion(out, target)
+                  loss.backward()
+                  optimizer.step()
+
+                  loss_reduced = loss.detach().clone()
+                  dist.all_reduce(loss_reduced, op=dist.ReduceOp.AVG)
+                  torch.cuda.synchronize()
+
+                  if local_rank == 0:
+                      first_state = next(iter(optimizer.state.values()))
+                      mom_norm = first_state["exp_avg"].norm().item()
+                      print(
+                          f"[Low-Prio Step {step:03d}/{total_steps}] "
+                          f"ddp_gpus={world_size} | "
+                          f"loss={loss_reduced.item():.6f} | "
+                          f"momentum_norm={mom_norm:.4f}",
+                          flush=True,
+                      )
+                  time.sleep(2.0)
+
+              dist.destroy_process_group()
+              if local_rank == 0:
+                  print("[Complete] Low-priority Kueue DDP Job finished all steps!", flush=True)
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          exec torchrun --standalone --nproc_per_node=2 /tmp/train_kueue_ddp.py
+        resources:
+          limits:
+            nvidia.com/gpu: "2"
+            memory: "24Gi"
+          requests:
+            nvidia.com/gpu: "2"
+            cpu: "4"
+            memory: "12Gi"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hibernaut-kueue-high-prio
+  labels:
+    hibernaut.gke.io/enabled: "true"
+    kueue.x-k8s.io/queue-name: lq-hibernaut
+    kueue.x-k8s.io/priority-class: hibernaut-high-priority
+spec:
+  suspend: true
+  completions: 1
+  parallelism: 1
+  backoffLimit: 6
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 180
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        command:
+        - /bin/bash
+        - -c
+        - |
+          cat << 'EOF' > /tmp/train_kueue_high_ddp.py
+          import os
+          import time
+          import torch
+          import torch.nn as nn
+          import torch.distributed as dist
+          from torch.nn.parallel import DistributedDataParallel as DDP
+
+          def main():
+              dist.init_process_group(backend="nccl")
+              local_rank = int(os.environ["LOCAL_RANK"])
+              world_size = dist.get_world_size()
+              torch.cuda.set_device(local_rank)
+              device = torch.device(f"cuda:{local_rank}")
+
+              torch.manual_seed(7)
+              base_model = nn.Sequential(
+                  nn.Linear(2048, 2048),
+                  nn.GELU(),
+                  nn.Linear(2048, 1024),
+              ).to(device)
+
+              model = DDP(base_model, device_ids=[local_rank])
+              optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+              criterion = nn.MSELoss()
+
+              # Synthetic tensors only; short 20-step high-priority burst (~40s).
+              torch.manual_seed(200 + local_rank)
+              x = torch.randn(256, 2048, device=device)
+              target = torch.zeros(256, 1024, device=device)
+
+              total_steps = 20
+              for step in range(1, total_steps + 1):
+                  optimizer.zero_grad()
+                  out = model(x)
+                  loss = criterion(out, target)
+                  loss.backward()
+                  optimizer.step()
+
+                  loss_reduced = loss.detach().clone()
+                  dist.all_reduce(loss_reduced, op=dist.ReduceOp.AVG)
+                  torch.cuda.synchronize()
+
+                  if local_rank == 0:
+                      print(
+                          f"[High-Prio Step {step:02d}/{total_steps}] "
+                          f"ddp_gpus={world_size} | "
+                          f"loss={loss_reduced.item():.6f}",
+                          flush=True,
+                      )
+                  time.sleep(2.0)
+
+              dist.destroy_process_group()
+              if local_rank == 0:
+                  print("[Complete] High-priority Kueue burst finished; releasing quota!", flush=True)
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          exec torchrun --standalone --nproc_per_node=2 /tmp/train_kueue_high_ddp.py
+        resources:
+          limits:
+            nvidia.com/gpu: "2"
+            memory: "24Gi"
+          requests:
+            nvidia.com/gpu: "2"
+            cpu: "4"
+            memory: "12Gi"

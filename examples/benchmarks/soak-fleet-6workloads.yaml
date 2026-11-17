@@ -1,0 +1,968 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: spot-soak-fleet-trainer-script
+data:
+  soak_train.py: |
+    import json
+    import math
+    import os
+    import time
+    import urllib.request
+    import torch
+    import torch.nn as nn
+    import torch.distributed as dist
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    def get_rss_mb():
+        try:
+            with open("/proc/self/status") as f:
+                for line in f:
+                    if line.startswith("VmRSS:"):
+                        return int(line.split()[1]) / 1024.0
+        except Exception:
+            pass
+        return 0.0
+
+    def get_boot_id():
+        try:
+            with open("/proc/sys/kernel/random/boot_id") as f:
+                return f.read().strip()[:12]
+        except Exception:
+            return "unknown"
+
+    def read_pod_info():
+        info = {
+            "pod_name": os.environ.get("HOSTNAME", "unknown"),
+            "node_name": os.environ.get("INITIAL_NODE_NAME", "unknown"),
+            "restored_from": "",
+            "restore_duration": "",
+        }
+        try:
+            if os.path.exists("/snapshot-control/pod-info.json"):
+                with open("/snapshot-control/pod-info.json") as f:
+                    data = json.load(f)
+                    for k in ("pod_name", "node_name", "restored_from", "restore_duration"):
+                        if data.get(k):
+                            info[k] = data[k]
+        except Exception:
+            pass
+        return info
+
+    def fetch_gcp_token():
+        req = urllib.request.Request(
+            "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",
+            headers={"Metadata-Flavor": "Google"},
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+            return payload["access_token"]
+
+    def upload_gcs_bytes(bucket, object_name, raw_bytes, content_type="application/json"):
+        try:
+            token = fetch_gcp_token()
+            quoted = urllib.parse.quote(object_name, safe="")
+            url = f"https://storage.googleapis.com/upload/storage/v1/b/{bucket}/o?uploadType=media&name={quoted}"
+            req = urllib.request.Request(
+                url,
+                data=raw_bytes,
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": content_type,
+                    "Connection": "close",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                _ = resp.read()
+            return True
+        except Exception as e:
+            print(f"[GCS-WARN] Failed to upload {object_name}: {e}", flush=True)
+            return False
+
+    def verify_vram_blocks(gpu_buffers, expected_checksums, indices=None):
+        errors = 0
+        max_rel_err = 0.0
+        check_indices = range(len(gpu_buffers)) if indices is None else indices
+        for idx in check_indices:
+            actual = float(gpu_buffers[idx].sum(dtype=torch.float64).item())
+            expected = expected_checksums[idx]
+            denom = max(1.0, abs(expected))
+            rel_err = abs(actual - expected) / denom
+            if rel_err > max_rel_err:
+                max_rel_err = rel_err
+            if math.isnan(actual) or math.isinf(actual) or rel_err > 1e-5:
+                errors += 1
+        return errors, max_rel_err
+
+    def compute_param_norm(ddp_model):
+        sq_sum = torch.zeros(1, dtype=torch.float64, device=next(ddp_model.parameters()).device)
+        for p in ddp_model.parameters():
+            sq_sum += p.detach().to(torch.float64).pow(2).sum()
+        return float(sq_sum.sqrt().item())
+
+    def main():
+        dist.init_process_group(backend="nccl")
+        rank = dist.get_rank()
+        local_rank = int(os.environ.get("LOCAL_RANK", 0))
+        world_size = dist.get_world_size()
+        device = torch.device(f"cuda:{local_rank}")
+        torch.cuda.set_device(device)
+
+        workload_name = os.environ.get("WORKLOAD_NAME", "spot-fleet")
+        machine_family = os.environ.get("MACHINE_FAMILY", "unknown")
+        target_vram_fraction = float(os.environ.get("TARGET_VRAM_FRACTION", "0.70"))
+        extra_ram_gb = float(os.environ.get("EXTRA_RAM_GB_PER_RANK", "2.5"))
+        target_net_hours = float(os.environ.get("TARGET_NET_HOURS", "26.0"))
+        step_duration_sec = float(os.environ.get("STEP_DURATION_SEC", "2.0"))
+        gcs_bucket = os.environ.get("GCS_BUCKET", "<YOUR_GCS_SNAPSHOT_BUCKET>")
+        gcs_prefix = os.environ.get("GCS_SOAK_PREFIX", "soak-fleet")
+
+        target_net_sec = target_net_hours * 3600.0
+        total_steps = int(round(target_net_sec / step_duration_sec))
+
+        # 1. Build DDP model and run 1 warmup step so PyTorch/NCCL/AdamW buffers are initialized first
+        torch.manual_seed(1337)
+        model = nn.Sequential(
+            nn.Linear(4096, 4096),
+            nn.GELU(),
+            nn.Linear(4096, 4096),
+            nn.GELU(),
+            nn.Linear(4096, 4096),
+        ).to(device)
+        ddp_model = DDP(model, device_ids=[local_rank])
+        optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=1e-4, weight_decay=1e-2)
+
+        warm_x = torch.randn(64, 4096, device=device)
+        warm_y = torch.zeros(64, 4096, device=device)
+        optimizer.zero_grad()
+        warm_loss = nn.functional.mse_loss(ddp_model(warm_x), warm_y)
+        warm_loss.backward()
+        optimizer.step()
+        torch.cuda.synchronize(device)
+
+        # 2. Allocate high-entropy non-compressible GPU Philox PRNG blocks up to TARGET_VRAM_FRACTION (70%)
+        props = torch.cuda.get_device_properties(device)
+        phys_vram_bytes = props.total_memory
+        target_vram_bytes = int(phys_vram_bytes * target_vram_fraction)
+        current_alloc_bytes = torch.cuda.memory_allocated(device)
+        rem_vram_bytes = max(0, target_vram_bytes - current_alloc_bytes)
+
+        chunk_bytes = 128 * 1024 * 1024  # 128 MiB per block
+        chunk_elems = chunk_bytes // 4   # float32
+        num_gpu_chunks = rem_vram_bytes // chunk_bytes
+
+        gpu_buffers = []
+        expected_checksums = []
+        gen = torch.Generator(device=device)
+        for i in range(num_gpu_chunks):
+            seed = (0x9E3779B97F4A7C15 ^ ((rank + 1) * 1000003) ^ ((i + 1) * 65537)) & 0x7FFFFFFFFFFFFFFF
+            gen.manual_seed(seed)
+            buf = torch.randn(chunk_elems, dtype=torch.float32, device=device, generator=gen)
+            chk = float(buf.sum(dtype=torch.float64).item())
+            gpu_buffers.append(buf)
+            expected_checksums.append(chk)
+
+        # 3. Allocate high-entropy non-zero CPU RAM buffers
+        cpu_buffers = []
+        num_cpu_chunks = int(round(extra_ram_gb * 8))
+        cpu_gen = torch.Generator(device="cpu")
+        for i in range(num_cpu_chunks):
+            cpu_gen.manual_seed(0x517CC1B727220A95 ^ ((rank + 1) * 99991) ^ (i + 1))
+            cbuf = torch.randint(1, 255, (128 * 1024 * 1024,), dtype=torch.uint8, device="cpu", generator=cpu_gen)
+            cpu_buffers.append(cbuf)
+
+        torch.cuda.synchronize(device)
+        alloc_vram_mb = torch.cuda.memory_allocated(device) / (1024**2)
+        reserved_vram_mb = torch.cuda.memory_reserved(device) / (1024**2)
+        phys_vram_mb = phys_vram_bytes / (1024**2)
+        rss_mb = get_rss_mb()
+
+        init_metrics = torch.tensor([alloc_vram_mb, reserved_vram_mb, phys_vram_mb, rss_mb], dtype=torch.float64, device=device)
+        dist.all_reduce(init_metrics, op=dist.ReduceOp.SUM)
+        total_alloc_vram_gib = init_metrics[0].item() / 1024.0
+        total_reserved_vram_gib = init_metrics[1].item() / 1024.0
+        total_phys_vram_gib = init_metrics[2].item() / 1024.0
+        total_rss_gib = init_metrics[3].item() / 1024.0
+        actual_vram_fraction = total_alloc_vram_gib / max(1e-6, total_phys_vram_gib)
+
+        current_boot_id = get_boot_id()
+        pod_info = read_pod_info()
+        current_node = pod_info["node_name"]
+        current_pod = pod_info["pod_name"]
+        last_restored_from = pod_info["restored_from"]
+
+        job_start_epoch = time.time()
+        net_training_sec = 0.0
+        total_migration_gap_sec = 0.0
+        restore_count = 0
+        restore_history = []
+        cumulative_checksum_errors = 0
+        cumulative_sync_failures = 0
+
+        ledger_lines = []
+        os.makedirs("/snapshot-control", exist_ok=True)
+        if not os.path.exists("/snapshot-control/restore-complete"):
+            try:
+                with open("/snapshot-control/restore-complete", "w") as f:
+                    f.write("initial\n")
+            except Exception:
+                pass
+
+        if rank == 0:
+            init_event = {
+                "event": "SOAK_INIT",
+                "workload": workload_name,
+                "machine_family": machine_family,
+                "world_size": world_size,
+                "gpu_name": props.name,
+                "num_gpu_chunks_per_rank": num_gpu_chunks,
+                "total_alloc_vram_gib": round(total_alloc_vram_gib, 2),
+                "total_reserved_vram_gib": round(total_reserved_vram_gib, 2),
+                "total_phys_vram_gib": round(total_phys_vram_gib, 2),
+                "actual_vram_fraction": round(actual_vram_fraction, 4),
+                "total_cpu_rss_gib": round(total_rss_gib, 2),
+                "target_net_hours": target_net_hours,
+                "total_steps_planned": total_steps,
+                "initial_node": current_node,
+                "initial_pod": current_pod,
+                "initial_boot_id": current_boot_id,
+                "started_at_epoch": round(job_start_epoch, 3),
+                "started_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(job_start_epoch)),
+            }
+            line = json.dumps(init_event)
+            print(f"[SOAK-INIT] {line}", flush=True)
+            ledger_lines.append(line)
+            upload_gcs_bytes(gcs_bucket, f"{gcs_prefix}/{workload_name}-status.json", json.dumps(init_event, indent=2).encode("utf-8"))
+            upload_gcs_bytes(gcs_bucket, f"{gcs_prefix}/{workload_name}-ledger.jsonl", ("\n".join(ledger_lines) + "\n").encode("utf-8"), content_type="text/plain")
+
+        dist.barrier()
+        torch.cuda.synchronize(device)
+
+        step = 0
+        restored_on_prev_step = False
+        while net_training_sec < target_net_sec:
+            step += 1
+            step_wall_start = time.time()
+
+            # Deterministic synthetic batch per (step, rank)
+            step_gen = torch.Generator(device=device)
+            step_gen.manual_seed((step * 104729 + rank * 7919) & 0x7FFFFFFFFFFFFFFF)
+            x = torch.randn(64, 4096, device=device, generator=step_gen)
+            target = torch.sin(x) * 0.5
+
+            optimizer.zero_grad()
+            out = ddp_model(x)
+            loss = nn.functional.mse_loss(out, target)
+            loss.backward()
+            optimizer.step()
+
+            # Mutate 1 block in-place and verify 4 rotating blocks on each GPU
+            if num_gpu_chunks > 0:
+                b_mut = step % num_gpu_chunks
+                gpu_buffers[b_mut].mul_(0.999999).add_(1e-7)
+                expected_checksums[b_mut] = float(gpu_buffers[b_mut].sum(dtype=torch.float64).item())
+                rot_indices = [(step * 4 + k) % num_gpu_chunks for k in range(min(4, num_gpu_chunks))]
+                step_chk_errors, step_max_rel_err = verify_vram_blocks(gpu_buffers, expected_checksums, rot_indices)
+            else:
+                step_chk_errors, step_max_rel_err = 0, 0.0
+
+            param_norm = compute_param_norm(ddp_model)
+            torch.cuda.synchronize(device)
+
+            # First all_gather: verify sync and compute metrics across all GPUs
+            local_vec = torch.tensor(
+                [float(step), param_norm, float(loss.item()), float(step_chk_errors)],
+                dtype=torch.float64,
+                device=device,
+            )
+            gathered = [torch.zeros_like(local_vec) for _ in range(world_size)]
+            dist.all_gather(gathered, local_vec)
+            torch.cuda.synchronize(device)
+
+            steps_across_ranks = [int(round(g[0].item())) for g in gathered]
+            norms_across_ranks = [g[1].item() for g in gathered]
+            losses_across_ranks = [g[2].item() for g in gathered]
+            chk_errs_across_ranks = [int(round(g[3].item())) for g in gathered]
+
+            max_norm_diff = max(norms_across_ranks) - min(norms_across_ranks)
+            step_all_in_sync = (len(set(steps_across_ranks)) == 1) and (max_norm_diff < 1e-4)
+            step_total_chk_errs = sum(chk_errs_across_ranks)
+
+            if not step_all_in_sync:
+                cumulative_sync_failures += 1
+            cumulative_checksum_errors += step_total_chk_errs
+
+            # Emit heartbeat BEFORE the post-barrier sleep so that:
+            # 1) All HTTP sockets are closed before the sleep window begins, and
+            # 2) All ranks synchronize at the barrier right after Rank 0's upload,
+            #    eliminating any rank-0 timing skew when entering clock_nanosleep!
+            if step % 15 == 0 or restored_on_prev_step or step == 1:
+                if rank == 0:
+                    gross_wall_sec = time.time() - job_start_epoch
+                    avg_loss = sum(losses_across_ranks) / len(losses_across_ranks)
+                    est_net_sec = net_training_sec + step_duration_sec
+                    status_payload = {
+                        "event": "SOAK_HEARTBEAT",
+                        "workload": workload_name,
+                        "machine_family": machine_family,
+                        "world_size": world_size,
+                        "step": step,
+                        "total_steps_planned": total_steps,
+                        "progress_pct": round(100.0 * est_net_sec / max(1.0, target_net_sec), 2),
+                        "net_training_sec": round(est_net_sec, 2),
+                        "net_training_hours": round(est_net_sec / 3600.0, 4),
+                        "gross_wall_sec": round(gross_wall_sec, 2),
+                        "gross_wall_hours": round(gross_wall_sec / 3600.0, 4),
+                        "total_migration_gap_sec": round(total_migration_gap_sec, 2),
+                        "accounted_wall_sec": round(est_net_sec + total_migration_gap_sec, 2),
+                        "restore_count": restore_count,
+                        "restore_history": restore_history,
+                        "all_gpus_in_sync": (cumulative_sync_failures == 0 and step_all_in_sync),
+                        "all_8_gpus_in_sync": (cumulative_sync_failures == 0 and step_all_in_sync),
+                        "cumulative_sync_failures": cumulative_sync_failures,
+                        "cumulative_vram_checksum_errors": cumulative_checksum_errors,
+                        "max_param_norm_diff": max_norm_diff,
+                        "param_norm": round(param_norm, 6),
+                        "loss": round(avg_loss, 6),
+                        "total_alloc_vram_gib": round(total_alloc_vram_gib, 2),
+                        "total_phys_vram_gib": round(total_phys_vram_gib, 2),
+                        "actual_vram_fraction": round(actual_vram_fraction, 4),
+                        "total_cpu_rss_gib": round(total_rss_gib, 2),
+                        "current_node": current_node,
+                        "current_pod": current_pod,
+                        "current_boot_id": current_boot_id,
+                        "last_restored_from": last_restored_from,
+                        "updated_at_epoch": round(time.time(), 3),
+                        "updated_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    }
+                    hline = json.dumps(status_payload)
+                    print(
+                        f"[SOAK-HEARTBEAT] workload={workload_name} gpus={world_size} step={step}/{total_steps} "
+                        f"net_hrs={status_payload['net_training_hours']:.3f}h "
+                        f"gross_hrs={status_payload['gross_wall_hours']:.3f}h "
+                        f"restores={restore_count} sync_ok={status_payload['all_gpus_in_sync']} "
+                        f"vram_chk_errs={cumulative_checksum_errors} loss={avg_loss:.6f} "
+                        f"vram={total_alloc_vram_gib:.2f}GiB ({actual_vram_fraction*100:.1f}%) "
+                        f"node={current_node} boot={current_boot_id}",
+                        flush=True,
+                    )
+                    try:
+                        with open("/snapshot-control/soak-status.json", "w") as sf:
+                            json.dump(status_payload, sf, indent=2)
+                        with open("/snapshot-control/soak-ledger.jsonl", "a") as lf:
+                            lf.write(hline + "\n")
+                    except Exception:
+                        pass
+                    upload_gcs_bytes(
+                        gcs_bucket,
+                        f"{gcs_prefix}/{workload_name}-status.json",
+                        json.dumps(status_payload, indent=2).encode("utf-8"),
+                    )
+                    if step % 60 == 0 or restored_on_prev_step or step == 1:
+                        ledger_lines.append(hline)
+                        if len(ledger_lines) > 2000:
+                            ledger_lines = ledger_lines[-2000:]
+                        upload_gcs_bytes(
+                            gcs_bucket,
+                            f"{gcs_prefix}/{workload_name}-ledger.jsonl",
+                            ("\n".join(ledger_lines) + "\n").encode("utf-8"),
+                            content_type="text/plain",
+                        )
+                # Synchronize all ranks after Rank 0 finishes GCS telemetry upload
+                # so all ranks enter clock_nanosleep at the exact same instant!
+                dist.barrier()
+                torch.cuda.synchronize(device)
+
+            # Compute identical sleep duration across all ranks and enter a single
+            # uninterrupted clock_nanosleep syscall (zero in-flight CUDA/NCCL kernels).
+            elapsed_compute = time.time() - step_wall_start
+            sleep_tensor = torch.tensor([max(0.10, step_duration_sec - elapsed_compute)], dtype=torch.float64, device=device)
+            dist.broadcast(sleep_tensor, src=0)
+            torch.cuda.synchronize(device)
+            shared_sleep_sec = float(sleep_tensor[0].item())
+
+            time.sleep(shared_sleep_sec)
+
+            # If hibernaut-agent removed /snapshot-control/restore-complete for checkpointing,
+            # stay parked in clock_nanosleep until restore-complete reappears after RestoreCuInterpose.
+            while os.path.exists("/snapshot-control") and not os.path.exists("/snapshot-control/restore-complete"):
+                time.sleep(0.2)
+
+            step_wall_dt = max(0.0, time.time() - step_wall_start)
+
+            # Check if a CRIU snapshot/restore migration occurred during this step
+            new_boot_id = get_boot_id()
+            new_pod_info = read_pod_info()
+            new_restored_from = new_pod_info["restored_from"]
+
+            restored_now = (new_boot_id != current_boot_id) or (
+                new_restored_from != "" and new_restored_from != last_restored_from
+            )
+            restored_on_prev_step = restored_now
+
+            if restored_now:
+                migration_gap = max(0.0, step_wall_dt - step_duration_sec)
+                total_migration_gap_sec += migration_gap
+                net_training_sec += step_duration_sec
+                restore_count += 1
+
+                # Perform full 100% VRAM checksum verification across ALL blocks on all GPUs!
+                dist.barrier()
+                full_errs, full_max_rel_err = verify_vram_blocks(gpu_buffers, expected_checksums, None)
+                post_norm = compute_param_norm(ddp_model)
+                verify_vec = torch.tensor(
+                    [float(full_errs), full_max_rel_err, post_norm, float(len(gpu_buffers))],
+                    dtype=torch.float64,
+                    device=device,
+                )
+                verify_gathered = [torch.zeros_like(verify_vec) for _ in range(world_size)]
+                dist.all_gather(verify_gathered, verify_vec)
+                torch.cuda.synchronize(device)
+
+                total_full_errs = int(round(sum(g[0].item() for g in verify_gathered)))
+                worst_rel_err = max(g[1].item() for g in verify_gathered)
+                post_norms = [g[2].item() for g in verify_gathered]
+                post_norm_diff = max(post_norms) - min(post_norms)
+                total_blocks_verified = int(round(sum(g[3].item() for g in verify_gathered)))
+                post_sync_ok = (post_norm_diff < 1e-4) and (total_full_errs == 0)
+
+                cumulative_checksum_errors += total_full_errs
+                if not post_sync_ok:
+                    cumulative_sync_failures += 1
+
+                restore_record = {
+                    "event": "SOAK_RESTORE_VERIFIED",
+                    "workload": workload_name,
+                    "world_size": world_size,
+                    "restore_index": restore_count,
+                    "step": step,
+                    "old_node": current_node,
+                    "new_node": new_pod_info["node_name"],
+                    "old_pod": current_pod,
+                    "new_pod": new_pod_info["pod_name"],
+                    "old_boot_id": current_boot_id,
+                    "new_boot_id": new_boot_id,
+                    "restored_from_snapshot": new_restored_from,
+                    "agent_restore_duration": new_pod_info["restore_duration"],
+                    "migration_gap_sec": round(migration_gap, 2),
+                    "total_migration_gap_sec": round(total_migration_gap_sec, 2),
+                    "net_training_sec": round(net_training_sec, 2),
+                    "gross_wall_sec": round(time.time() - job_start_epoch, 2),
+                    "full_vram_blocks_verified": total_blocks_verified,
+                    "full_vram_verified_gib": round(total_alloc_vram_gib, 2),
+                    "vram_checksum_errors": total_full_errs,
+                    "max_checksum_rel_err": worst_rel_err,
+                    "all_gpus_in_sync": post_sync_ok,
+                    "all_8_gpus_in_sync": post_sync_ok,
+                    "max_param_norm_diff": post_norm_diff,
+                    "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+
+                current_boot_id = new_boot_id
+                current_node = new_pod_info["node_name"]
+                current_pod = new_pod_info["pod_name"]
+                last_restored_from = new_restored_from
+                restore_history.append(restore_record)
+
+                if rank == 0:
+                    rline = json.dumps(restore_record)
+                    print(f"[SOAK-RESTORE-VERIFIED] {rline}", flush=True)
+                    ledger_lines.append(rline)
+                    try:
+                        with open("/snapshot-control/soak-ledger.jsonl", "a") as lf:
+                            lf.write(rline + "\n")
+                    except Exception:
+                        pass
+                    upload_gcs_bytes(
+                        gcs_bucket,
+                        f"{gcs_prefix}/{workload_name}-ledger.jsonl",
+                        ("\n".join(ledger_lines) + "\n").encode("utf-8"),
+                        content_type="text/plain",
+                    )
+                dist.barrier()
+                torch.cuda.synchronize(device)
+            else:
+                if step_wall_dt > 15.0:
+                    gap = step_wall_dt - step_duration_sec
+                    total_migration_gap_sec += gap
+                    net_training_sec += step_duration_sec
+                else:
+                    net_training_sec += step_wall_dt
+
+        if rank == 0:
+            done_payload = {
+                "event": "SOAK_COMPLETED",
+                "workload": workload_name,
+                "world_size": world_size,
+                "step": step,
+                "net_training_hours": round(net_training_sec / 3600.0, 4),
+                "gross_wall_hours": round((time.time() - job_start_epoch) / 3600.0, 4),
+                "restore_count": restore_count,
+                "cumulative_sync_failures": cumulative_sync_failures,
+                "cumulative_vram_checksum_errors": cumulative_checksum_errors,
+                "completed_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            print(f"[SOAK-COMPLETED] {json.dumps(done_payload)}", flush=True)
+            upload_gcs_bytes(
+                gcs_bucket,
+                f"{gcs_prefix}/{workload_name}-completed.json",
+                json.dumps(done_payload, indent=2).encode("utf-8"),
+            )
+        dist.destroy_process_group()
+
+    if __name__ == "__main__":
+        main()
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: spot-fleet-g2-8gpu
+  labels:
+    hibernaut.gke.io/enabled: "true"
+spec:
+  podReplacementPolicy: Failed
+  backoffLimit: 100
+  completions: 1
+  parallelism: 1
+  activeDeadlineSeconds: 108000
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+    spec:
+      restartPolicy: Never
+      # Targets the turnkey hibernaut-spot-l4 ComputeClass; auto-provisioned GPU nodes
+      # scale down to zero automatically via GKE cluster autoscaler several minutes after Pods terminate.
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        env:
+        - name: WORKLOAD_NAME
+          value: "spot-fleet-g2-8gpu"
+        - name: MACHINE_FAMILY
+          value: "g2-standard-96 (8x NVIDIA L4 24GB)"
+        - name: TARGET_VRAM_FRACTION
+          value: "0.70"
+        - name: EXTRA_RAM_GB_PER_RANK
+          value: "2.5"
+        - name: TARGET_NET_HOURS
+          value: "26.0"
+        - name: STEP_DURATION_SEC
+          value: "2.0"
+        - name: GCS_BUCKET
+          value: "<YOUR_GCS_SNAPSHOT_BUCKET>"
+        - name: GCS_SOAK_PREFIX
+          value: "soak-fleet"
+        - name: INITIAL_NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        command:
+        - /bin/bash
+        - -c
+        - |
+          cp /soak-scripts/soak_train.py /tmp/soak_train.py
+          exec torchrun --standalone --nproc_per_node=8 /tmp/soak_train.py
+        volumeMounts:
+        - name: soak-scripts
+          mountPath: /soak-scripts
+          readOnly: true
+        resources:
+          requests:
+            cpu: "32"
+            memory: "120Gi"
+            nvidia.com/gpu: "8"
+          limits:
+            cpu: "90"
+            memory: "350Gi"
+            nvidia.com/gpu: "8"
+      volumes:
+      - name: soak-scripts
+        configMap:
+          name: spot-soak-fleet-trainer-script
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: spot-fleet-a2-2gpu-a
+  labels:
+    hibernaut.gke.io/enabled: "true"
+spec:
+  podReplacementPolicy: Failed
+  backoffLimit: 100
+  completions: 1
+  parallelism: 1
+  activeDeadlineSeconds: 108000
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+    spec:
+      restartPolicy: Never
+      # Targets the turnkey hibernaut-spot-a100 ComputeClass; auto-provisioned GPU nodes
+      # scale down to zero automatically via GKE cluster autoscaler several minutes after Pods terminate.
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-a100
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        env:
+        - name: WORKLOAD_NAME
+          value: "spot-fleet-a2-2gpu-a"
+        - name: MACHINE_FAMILY
+          value: "a2-highgpu-2g (2x NVIDIA A100 40GB)"
+        - name: TARGET_VRAM_FRACTION
+          value: "0.70"
+        - name: EXTRA_RAM_GB_PER_RANK
+          value: "2.5"
+        - name: TARGET_NET_HOURS
+          value: "26.0"
+        - name: STEP_DURATION_SEC
+          value: "2.0"
+        - name: GCS_BUCKET
+          value: "<YOUR_GCS_SNAPSHOT_BUCKET>"
+        - name: GCS_SOAK_PREFIX
+          value: "soak-fleet"
+        - name: INITIAL_NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        command:
+        - /bin/bash
+        - -c
+        - |
+          cp /soak-scripts/soak_train.py /tmp/soak_train.py
+          exec torchrun --standalone --nproc_per_node=2 /tmp/soak_train.py
+        volumeMounts:
+        - name: soak-scripts
+          mountPath: /soak-scripts
+          readOnly: true
+        resources:
+          requests:
+            cpu: "8"
+            memory: "40Gi"
+            nvidia.com/gpu: "2"
+          limits:
+            cpu: "22"
+            memory: "150Gi"
+            nvidia.com/gpu: "2"
+      volumes:
+      - name: soak-scripts
+        configMap:
+          name: spot-soak-fleet-trainer-script
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: spot-fleet-a2-2gpu-b
+  labels:
+    hibernaut.gke.io/enabled: "true"
+spec:
+  podReplacementPolicy: Failed
+  backoffLimit: 100
+  completions: 1
+  parallelism: 1
+  activeDeadlineSeconds: 108000
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+    spec:
+      restartPolicy: Never
+      # Targets the turnkey hibernaut-spot-a100 ComputeClass; auto-provisioned GPU nodes
+      # scale down to zero automatically via GKE cluster autoscaler several minutes after Pods terminate.
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-a100
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        env:
+        - name: WORKLOAD_NAME
+          value: "spot-fleet-a2-2gpu-b"
+        - name: MACHINE_FAMILY
+          value: "a2-highgpu-2g (2x NVIDIA A100 40GB)"
+        - name: TARGET_VRAM_FRACTION
+          value: "0.70"
+        - name: EXTRA_RAM_GB_PER_RANK
+          value: "2.5"
+        - name: TARGET_NET_HOURS
+          value: "26.0"
+        - name: STEP_DURATION_SEC
+          value: "2.0"
+        - name: GCS_BUCKET
+          value: "<YOUR_GCS_SNAPSHOT_BUCKET>"
+        - name: GCS_SOAK_PREFIX
+          value: "soak-fleet"
+        - name: INITIAL_NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        command:
+        - /bin/bash
+        - -c
+        - |
+          cp /soak-scripts/soak_train.py /tmp/soak_train.py
+          exec torchrun --standalone --nproc_per_node=2 /tmp/soak_train.py
+        volumeMounts:
+        - name: soak-scripts
+          mountPath: /soak-scripts
+          readOnly: true
+        resources:
+          requests:
+            cpu: "8"
+            memory: "40Gi"
+            nvidia.com/gpu: "2"
+          limits:
+            cpu: "22"
+            memory: "150Gi"
+            nvidia.com/gpu: "2"
+      volumes:
+      - name: soak-scripts
+        configMap:
+          name: spot-soak-fleet-trainer-script
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: spot-fleet-a2-4gpu-a
+  labels:
+    hibernaut.gke.io/enabled: "true"
+spec:
+  podReplacementPolicy: Failed
+  backoffLimit: 100
+  completions: 1
+  parallelism: 1
+  activeDeadlineSeconds: 108000
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+    spec:
+      restartPolicy: Never
+      # Targets the turnkey hibernaut-spot-a100 ComputeClass; auto-provisioned GPU nodes
+      # scale down to zero automatically via GKE cluster autoscaler several minutes after Pods terminate.
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-a100
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        env:
+        - name: WORKLOAD_NAME
+          value: "spot-fleet-a2-4gpu-a"
+        - name: MACHINE_FAMILY
+          value: "a2-highgpu-4g (4x NVIDIA A100 40GB)"
+        - name: TARGET_VRAM_FRACTION
+          value: "0.70"
+        - name: EXTRA_RAM_GB_PER_RANK
+          value: "2.5"
+        - name: TARGET_NET_HOURS
+          value: "26.0"
+        - name: STEP_DURATION_SEC
+          value: "2.0"
+        - name: GCS_BUCKET
+          value: "<YOUR_GCS_SNAPSHOT_BUCKET>"
+        - name: GCS_SOAK_PREFIX
+          value: "soak-fleet"
+        - name: INITIAL_NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        command:
+        - /bin/bash
+        - -c
+        - |
+          cp /soak-scripts/soak_train.py /tmp/soak_train.py
+          exec torchrun --standalone --nproc_per_node=4 /tmp/soak_train.py
+        volumeMounts:
+        - name: soak-scripts
+          mountPath: /soak-scripts
+          readOnly: true
+        resources:
+          requests:
+            cpu: "16"
+            memory: "80Gi"
+            nvidia.com/gpu: "4"
+          limits:
+            cpu: "44"
+            memory: "300Gi"
+            nvidia.com/gpu: "4"
+      volumes:
+      - name: soak-scripts
+        configMap:
+          name: spot-soak-fleet-trainer-script
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: spot-fleet-a2-4gpu-b
+  labels:
+    hibernaut.gke.io/enabled: "true"
+spec:
+  podReplacementPolicy: Failed
+  backoffLimit: 100
+  completions: 1
+  parallelism: 1
+  activeDeadlineSeconds: 108000
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+    spec:
+      restartPolicy: Never
+      # Targets the turnkey hibernaut-spot-a100 ComputeClass; auto-provisioned GPU nodes
+      # scale down to zero automatically via GKE cluster autoscaler several minutes after Pods terminate.
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-a100
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        env:
+        - name: WORKLOAD_NAME
+          value: "spot-fleet-a2-4gpu-b"
+        - name: MACHINE_FAMILY
+          value: "a2-highgpu-4g (4x NVIDIA A100 40GB)"
+        - name: TARGET_VRAM_FRACTION
+          value: "0.70"
+        - name: EXTRA_RAM_GB_PER_RANK
+          value: "2.5"
+        - name: TARGET_NET_HOURS
+          value: "26.0"
+        - name: STEP_DURATION_SEC
+          value: "2.0"
+        - name: GCS_BUCKET
+          value: "<YOUR_GCS_SNAPSHOT_BUCKET>"
+        - name: GCS_SOAK_PREFIX
+          value: "soak-fleet"
+        - name: INITIAL_NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        command:
+        - /bin/bash
+        - -c
+        - |
+          cp /soak-scripts/soak_train.py /tmp/soak_train.py
+          exec torchrun --standalone --nproc_per_node=4 /tmp/soak_train.py
+        volumeMounts:
+        - name: soak-scripts
+          mountPath: /soak-scripts
+          readOnly: true
+        resources:
+          requests:
+            cpu: "16"
+            memory: "80Gi"
+            nvidia.com/gpu: "4"
+          limits:
+            cpu: "44"
+            memory: "300Gi"
+            nvidia.com/gpu: "4"
+      volumes:
+      - name: soak-scripts
+        configMap:
+          name: spot-soak-fleet-trainer-script
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: spot-fleet-a3-mega-8gpu
+  labels:
+    hibernaut.gke.io/enabled: "true"
+spec:
+  podReplacementPolicy: Failed
+  backoffLimit: 100
+  completions: 1
+  parallelism: 1
+  activeDeadlineSeconds: 108000
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+    spec:
+      restartPolicy: Never
+      # Targets the turnkey hibernaut-spot-h100-mega ComputeClass; auto-provisioned GPU nodes
+      # scale down to zero automatically via GKE cluster autoscaler several minutes after Pods terminate.
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-h100-mega
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        env:
+        - name: WORKLOAD_NAME
+          value: "spot-fleet-a3-mega-8gpu"
+        - name: MACHINE_FAMILY
+          value: "a3-megagpu-8g (8x NVIDIA H100 80GB)"
+        - name: TARGET_VRAM_FRACTION
+          value: "0.70"
+        - name: EXTRA_RAM_GB_PER_RANK
+          value: "2.5"
+        - name: TARGET_NET_HOURS
+          value: "26.0"
+        - name: STEP_DURATION_SEC
+          value: "2.0"
+        - name: GCS_BUCKET
+          value: "<YOUR_GCS_SNAPSHOT_BUCKET>"
+        - name: GCS_SOAK_PREFIX
+          value: "soak-fleet"
+        - name: NCCL_NVLS_ENABLE
+          value: "0"
+        - name: INITIAL_NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        command:
+        - /bin/bash
+        - -c
+        - |
+          cp /soak-scripts/soak_train.py /tmp/soak_train.py
+          exec torchrun --standalone --nproc_per_node=8 /tmp/soak_train.py
+        volumeMounts:
+        - name: soak-scripts
+          mountPath: /soak-scripts
+          readOnly: true
+        resources:
+          requests:
+            cpu: "64"
+            memory: "400Gi"
+            nvidia.com/gpu: "8"
+          limits:
+            cpu: "200"
+            memory: "1600Gi"
+            nvidia.com/gpu: "8"
+      volumes:
+      - name: soak-scripts
+        configMap:
+          name: spot-soak-fleet-trainer-script

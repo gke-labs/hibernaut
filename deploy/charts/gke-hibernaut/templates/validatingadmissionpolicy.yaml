@@ -1,0 +1,331 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+{{- $enableStatusVAP := true -}}
+{{- if and (hasKey .Values "rbac") (kindIs "map" .Values.rbac) (hasKey .Values.rbac "statusValidatingAdmissionPolicy") (kindIs "map" .Values.rbac.statusValidatingAdmissionPolicy) (hasKey .Values.rbac.statusValidatingAdmissionPolicy "enabled") -}}
+{{- $enableStatusVAP = .Values.rbac.statusValidatingAdmissionPolicy.enabled -}}
+{{- end -}}
+{{- $enableSpecVAP := true -}}
+{{- if and (hasKey .Values "rbac") (kindIs "map" .Values.rbac) (hasKey .Values.rbac "specValidatingAdmissionPolicy") (kindIs "map" .Values.rbac.specValidatingAdmissionPolicy) (hasKey .Values.rbac.specValidatingAdmissionPolicy "enabled") -}}
+{{- $enableSpecVAP = .Values.rbac.specValidatingAdmissionPolicy.enabled -}}
+{{- end -}}
+{{- $enablePodVAP := true -}}
+{{- if and (hasKey .Values "rbac") (kindIs "map" .Values.rbac) (hasKey .Values.rbac "podValidatingAdmissionPolicy") (kindIs "map" .Values.rbac.podValidatingAdmissionPolicy) (hasKey .Values.rbac.podValidatingAdmissionPolicy "enabled") -}}
+{{- $enablePodVAP = .Values.rbac.podValidatingAdmissionPolicy.enabled -}}
+{{- end -}}
+{{- if $enableStatusVAP }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hibernaut-agent-node-scope-status
+  labels:
+    {{- include "gke-hibernaut.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["hibernaut.gke.io"]
+      apiVersions: ["v1alpha1"]
+      operations: ["UPDATE"]
+      resources: ["hibernauts/status"]
+  validations:
+  - expression: >-
+      request.userInfo.username != {{ printf "system:serviceaccount:%s:hibernaut-agent-sa" .Release.Namespace | quote }} || (
+        "authentication.kubernetes.io/node-name" in request.userInfo.extra &&
+        has(oldObject.status) && (
+          (has(oldObject.status.currentNode) && oldObject.status.currentNode != "" &&
+            oldObject.status.currentNode in request.userInfo.extra["authentication.kubernetes.io/node-name"]) ||
+          (has(oldObject.status.targetNode) && oldObject.status.targetNode != "" &&
+            oldObject.status.targetNode in request.userInfo.extra["authentication.kubernetes.io/node-name"])
+        ) && (
+          !has(object.status) || (
+            (
+              !has(object.status.currentNode) ||
+              object.status.currentNode == "" ||
+              (has(oldObject.status.currentNode) && object.status.currentNode == oldObject.status.currentNode) ||
+              object.status.currentNode in request.userInfo.extra["authentication.kubernetes.io/node-name"]
+            ) && (
+              !has(object.status.targetNode) ||
+              object.status.targetNode == "" ||
+              (has(oldObject.status.targetNode) && object.status.targetNode == oldObject.status.targetNode) ||
+              object.status.targetNode in request.userInfo.extra["authentication.kubernetes.io/node-name"]
+            )
+          )
+        )
+      )
+    message: "hibernaut-agent-sa may only update hibernauts/status for workloads running on or claimed onto its bound node."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hibernaut-agent-node-scope-status-binding
+  labels:
+    {{- include "gke-hibernaut.labels" . | nindent 4 }}
+spec:
+  policyName: hibernaut-agent-node-scope-status
+  validationActions:
+  - Deny
+{{- end }}
+{{- if $enableSpecVAP }}
+{{- if $enableStatusVAP }}
+---
+{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hibernaut-spec-guard
+  labels:
+    {{- include "gke-hibernaut.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["hibernaut.gke.io"]
+      apiVersions: ["v1alpha1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["hibernauts"]
+  validations:
+  - expression: >-
+      request.userInfo.username == {{ printf "system:serviceaccount:%s:hibernaut-controller-sa" .Release.Namespace | quote }} || (
+        request.operation == "UPDATE" &&
+        oldObject != null &&
+        has(oldObject.spec) &&
+        has(object.spec) &&
+        object.spec == oldObject.spec
+      )
+    message: "Only hibernaut-controller-sa may create Hibernaut resources or modify Hibernaut.spec."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hibernaut-spec-guard-binding
+  labels:
+    {{- include "gke-hibernaut.labels" . | nindent 4 }}
+spec:
+  policyName: hibernaut-spec-guard
+  validationActions:
+  - Deny
+{{- end }}
+{{- if $enablePodVAP }}
+{{- if or $enableStatusVAP $enableSpecVAP }}
+---
+{{- end }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hibernaut-pod-annotation-guard
+  labels:
+    {{- include "gke-hibernaut.labels" . | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  matchConditions:
+  - name: touches-hibernaut-or-snapshot-metadata
+    expression: >-
+      (has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith("hibernaut.gke.io/"))) ||
+      (has(object.metadata.annotations) && object.metadata.annotations.exists(k,
+        k.startsWith("hibernaut.gke.io/") ||
+        k.startsWith("nvidia.com/snapshot-") ||
+        k.startsWith("nvidia.com/restore-") ||
+        k == "nvidia.com/enable-cuinterpose"
+      )) ||
+      (request.operation == "UPDATE" && oldObject != null && (
+        (has(oldObject.metadata.labels) && oldObject.metadata.labels.exists(k, k.startsWith("hibernaut.gke.io/"))) ||
+        (has(oldObject.metadata.annotations) && oldObject.metadata.annotations.exists(k,
+          k.startsWith("hibernaut.gke.io/") ||
+          k.startsWith("nvidia.com/snapshot-") ||
+          k.startsWith("nvidia.com/restore-") ||
+          k == "nvidia.com/enable-cuinterpose"
+        ))
+      ))
+  validations:
+  - expression: >-
+      request.operation != "CREATE" ||
+      !(request.namespace in ["kube-system", {{ .Release.Namespace | quote }}]) ||
+      !has(object.metadata.labels) ||
+      !("hibernaut.gke.io/enabled" in object.metadata.labels) ||
+      object.metadata.labels["hibernaut.gke.io/enabled"] != "true"
+    message: "hibernaut.gke.io/enabled=true Pods may not be created in kube-system or the Hibernaut system namespace."
+  - expression: >-
+      request.operation != "CREATE" ||
+      request.userInfo.username == {{ printf "system:serviceaccount:%s:hibernaut-controller-sa" .Release.Namespace | quote }} ||
+      (
+        !(request.namespace in ["kube-system", {{ .Release.Namespace | quote }}]) &&
+        has(object.metadata.labels) &&
+        "hibernaut.gke.io/enabled" in object.metadata.labels &&
+        object.metadata.labels["hibernaut.gke.io/enabled"] == "true" &&
+        has(object.metadata.annotations) &&
+        "hibernaut.gke.io/injected" in object.metadata.annotations &&
+        object.metadata.annotations["hibernaut.gke.io/injected"] == "true" &&
+        !("hibernaut.gke.io/bypassed" in object.metadata.annotations) &&
+        object.metadata.labels.all(k,
+          !k.startsWith("hibernaut.gke.io/") ||
+          k in [
+            "hibernaut.gke.io/enabled",
+            "hibernaut.gke.io/migration",
+            "hibernaut.gke.io/allow-statefulset",
+            "hibernaut.gke.io/workload-key",
+            "hibernaut.gke.io/cross-cluster"
+          ]
+        ) &&
+        object.metadata.annotations.all(k,
+          (
+            !k.startsWith("nvidia.com/snapshot-") ||
+            (k == "nvidia.com/snapshot-multi-gpu" && object.metadata.annotations[k] in ["enabled", "disabled"])
+          ) &&
+          !k.startsWith("nvidia.com/restore-") &&
+          (
+            !k.startsWith("hibernaut.gke.io/") ||
+            k in [
+              "hibernaut.gke.io/injected",
+              "hibernaut.gke.io/migration-name",
+              "hibernaut.gke.io/restore-from",
+              "hibernaut.gke.io/entrypoint-container",
+              "hibernaut.gke.io/memory-limit-advisory",
+              "hibernaut.gke.io/prestop-nonce",
+              "hibernaut.gke.io/prestop-auth",
+              "hibernaut.gke.io/snapshot-bucket",
+              "hibernaut.gke.io/independent-tasks",
+              "hibernaut.gke.io/fallback-policy",
+              "hibernaut.gke.io/workload-key",
+              "hibernaut.gke.io/purge-on-delete",
+              "hibernaut.gke.io/cross-cluster",
+              "hibernaut.gke.io/stockout-evict-after",
+              "hibernaut.gke.io/relax-memcg-on-evacuate",
+              "hibernaut.gke.io/allow-statefulset",
+              "hibernaut.gke.io/use-local-bucket",
+              "hibernaut.gke.io/prestage-on-schedule",
+              "hibernaut.gke.io/live-chunk-tailing",
+              "hibernaut.gke.io/criu-auto-dedup",
+              "hibernaut.gke.io/cuinterpose-carriers-for-all"
+            ]
+          )
+        )
+      ) ||
+      (
+        (
+          !has(object.metadata.labels) ||
+          object.metadata.labels.all(k,
+            !k.startsWith("hibernaut.gke.io/") ||
+            (
+              k == "hibernaut.gke.io/enabled" &&
+              (
+                object.metadata.labels[k] != "true" ||
+                !(request.namespace in ["kube-system", {{ .Release.Namespace | quote }}])
+              )
+            ) ||
+            k in [
+              "hibernaut.gke.io/allow-statefulset",
+              "hibernaut.gke.io/workload-key",
+              "hibernaut.gke.io/cross-cluster"
+            ]
+          )
+        ) &&
+        (
+          !has(object.metadata.annotations) ||
+          object.metadata.annotations.all(k,
+            !k.startsWith("nvidia.com/snapshot-") &&
+            !k.startsWith("nvidia.com/restore-") &&
+            k != "nvidia.com/enable-cuinterpose" &&
+            (
+              !k.startsWith("hibernaut.gke.io/") ||
+              (
+                k == "hibernaut.gke.io/bypassed" &&
+                object.metadata.annotations[k] == "true" &&
+                has(object.metadata.labels) &&
+                "hibernaut.gke.io/enabled" in object.metadata.labels &&
+                object.metadata.labels["hibernaut.gke.io/enabled"] == "true" &&
+                !(request.namespace in ["kube-system", {{ .Release.Namespace | quote }}])
+              ) ||
+              k in [
+                "hibernaut.gke.io/snapshot-bucket",
+                "hibernaut.gke.io/independent-tasks",
+                "hibernaut.gke.io/fallback-policy",
+                "hibernaut.gke.io/workload-key",
+                "hibernaut.gke.io/purge-on-delete",
+                "hibernaut.gke.io/cross-cluster",
+                "hibernaut.gke.io/stockout-evict-after",
+                "hibernaut.gke.io/relax-memcg-on-evacuate",
+                "hibernaut.gke.io/allow-statefulset",
+                "hibernaut.gke.io/use-local-bucket",
+                "hibernaut.gke.io/prestage-on-schedule",
+                "hibernaut.gke.io/live-chunk-tailing",
+                "hibernaut.gke.io/criu-auto-dedup",
+                "hibernaut.gke.io/cuinterpose-carriers-for-all"
+              ]
+            )
+          )
+        )
+      )
+    message: "Privileged hibernaut.gke.io/* and nvidia.com/* snapshot runtime metadata may only be stamped by hibernaut-webhook during Pod admission."
+  - expression: >-
+      request.operation != "UPDATE" ||
+      request.userInfo.username == {{ printf "system:serviceaccount:%s:hibernaut-controller-sa" .Release.Namespace | quote }} ||
+      (
+        (
+          !has(object.metadata.labels) ||
+          object.metadata.labels.all(k,
+            !k.startsWith("hibernaut.gke.io/") ||
+            (has(oldObject.metadata.labels) && k in oldObject.metadata.labels && object.metadata.labels[k] == oldObject.metadata.labels[k])
+          )
+        ) &&
+        (
+          !has(oldObject.metadata.labels) ||
+          oldObject.metadata.labels.all(k,
+            !k.startsWith("hibernaut.gke.io/") ||
+            (has(object.metadata.labels) && k in object.metadata.labels && oldObject.metadata.labels[k] == object.metadata.labels[k])
+          )
+        ) &&
+        (
+          !has(object.metadata.annotations) ||
+          object.metadata.annotations.all(k,
+            (
+              !k.startsWith("hibernaut.gke.io/") &&
+              !k.startsWith("nvidia.com/snapshot-") &&
+              !k.startsWith("nvidia.com/restore-") &&
+              k != "nvidia.com/enable-cuinterpose"
+            ) ||
+            (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations && object.metadata.annotations[k] == oldObject.metadata.annotations[k])
+          )
+        ) &&
+        (
+          !has(oldObject.metadata.annotations) ||
+          oldObject.metadata.annotations.all(k,
+            (
+              !k.startsWith("hibernaut.gke.io/") &&
+              !k.startsWith("nvidia.com/snapshot-") &&
+              !k.startsWith("nvidia.com/restore-") &&
+              k != "nvidia.com/enable-cuinterpose"
+            ) ||
+            (has(object.metadata.annotations) && k in object.metadata.annotations && oldObject.metadata.annotations[k] == object.metadata.annotations[k])
+          )
+        )
+      )
+    message: "Only hibernaut-controller-sa may modify hibernaut.gke.io/* or nvidia.com/* snapshot Pod labels or annotations after Pod creation."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hibernaut-pod-annotation-guard-binding
+  labels:
+    {{- include "gke-hibernaut.labels" . | nindent 4 }}
+spec:
+  policyName: hibernaut-pod-annotation-guard
+  validationActions:
+  - Deny
+{{- end }}

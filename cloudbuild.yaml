@@ -1,0 +1,130 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Auditable Google Cloud Build pipeline for GKE Hibernaut with verified SLSA
+# build provenance and SPDX + CycloneDX SBOM generation. Supports building both
+# from a Git checkout and from the .git-free Customer PoC archive (using the
+# stamped SOURCE_COMMIT file). Pass _VERSION without a leading "v" (for example
+# _VERSION=0.1.0, matching the VERSION file).
+#
+# Example invocation:
+#   gcloud builds submit --config=cloudbuild.yaml \
+#     --substitutions=_IMAGE_REPO=us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut
+
+substitutions:
+  _IMAGE_REPO: us-central1-docker.pkg.dev/${PROJECT_ID}/gke-hibernaut/gke-hibernaut
+  _VERSION: "0.1.0"
+  _GIT_COMMIT: ""
+  _SBOM_GCS_URI: ""
+
+options:
+  machineType: E2_HIGHCPU_32
+  logging: CLOUD_LOGGING_ONLY
+  dynamicSubstitutions: true
+  requestedVerifyOption: VERIFIED
+
+timeout: 2400s
+
+steps:
+  - name: gcr.io/cloud-builders/docker
+    id: build-runtime-image
+    env:
+      - DOCKER_BUILDKIT=1
+    entrypoint: bash
+    args:
+      - -euo
+      - pipefail
+      - -c
+      - |
+        VER="${_VERSION}"
+        if [ -z "$${VER}" ]; then
+          echo "ERROR: _VERSION substitution must not be empty (pass SemVer without leading 'v', matching VERSION)." >&2
+          exit 1
+        fi
+        case "$${VER}" in
+          v*)
+            echo "ERROR: _VERSION='$${VER}' must omit a leading 'v' (for example '0.1.0') because images: prepends 'v'." >&2
+            exit 1
+            ;;
+        esac
+        COMMIT="${_GIT_COMMIT}"
+        if [ -z "$${COMMIT}" ]; then
+          COMMIT="${SHORT_SHA}"
+        fi
+        if [ -z "$${COMMIT}" ] && [ -f SOURCE_COMMIT ]; then
+          COMMIT="$$(tr -d '[:space:]' < SOURCE_COMMIT)"
+        fi
+        if [ -z "$${COMMIT}" ] && command -v git >/dev/null 2>&1 && [ -d .git ]; then
+          COMMIT="$$(git rev-parse --short=12 HEAD 2>/dev/null || true)"
+        fi
+        if [ -z "$${COMMIT}" ]; then
+          COMMIT="unknown"
+        fi
+        if [ "$${COMMIT}" = "unknown" ] && [ "$${VER}" != "dev" ]; then
+          echo "ERROR: refusing non-dev image build (VERSION=$${VER}) with GIT_COMMIT=unknown; pass --substitutions=_GIT_COMMIT=<12-char-sha> or ensure SOURCE_COMMIT is present." >&2
+          exit 1
+        fi
+        TAG="v$${VER}"
+        docker build \
+          --target runtime \
+          --build-arg "VERSION=$${VER}" \
+          --build-arg "GIT_COMMIT=$${COMMIT}" \
+          -t "${_IMAGE_REPO}:$${TAG}" \
+          .
+        docker save "${_IMAGE_REPO}:$${TAG}" -o /workspace/.hibernaut-runtime-image.tar
+
+  - name: anchore/syft:v1.21.0@sha256:eaf0517f7dcd9a29915eabb2c007dbc65b2f3f31f6e17906717e506d1d37a1c0
+    id: generate-sbom
+    args:
+      - docker-archive:/workspace/.hibernaut-runtime-image.tar
+      - -o
+      - spdx-json=/workspace/gke-hibernaut-v${_VERSION}.spdx.json
+      - -o
+      - cyclonedx-json=/workspace/gke-hibernaut-v${_VERSION}.cdx.json
+
+  - name: gcr.io/cloud-builders/gcloud
+    id: verify-and-archive-sbom
+    entrypoint: bash
+    args:
+      - -euo
+      - pipefail
+      - -c
+      - |
+        rm -f /workspace/.hibernaut-runtime-image.tar
+        SPDX_FILE="/workspace/gke-hibernaut-v${_VERSION}.spdx.json"
+        CDX_FILE="/workspace/gke-hibernaut-v${_VERSION}.cdx.json"
+        test -s "$${SPDX_FILE}"
+        test -s "$${CDX_FILE}"
+        sha256sum "$${SPDX_FILE}" "$${CDX_FILE}"
+        python3 - "$${SPDX_FILE}" "$${CDX_FILE}" <<'PY'
+        import json, sys
+        spdx = json.load(open(sys.argv[1], encoding="utf-8"))
+        cdx = json.load(open(sys.argv[2], encoding="utf-8"))
+        pkgs = len(spdx.get("packages", []))
+        comps = len(cdx.get("components", []))
+        if pkgs == 0 or comps == 0:
+            raise SystemExit(f"ERROR: empty SBOM output (spdx_packages={pkgs}, cyclonedx_components={comps})")
+        print(f"Verified SBOMs: spdx_packages={pkgs} cyclonedx_components={comps}")
+        PY
+        SBOM_DEST="${_SBOM_GCS_URI}"
+        if [ -n "$${SBOM_DEST}" ]; then
+          BUILD_SUBDIR="${BUILD_ID}"
+          if [ -z "$${BUILD_SUBDIR}" ]; then
+            BUILD_SUBDIR="local"
+          fi
+          gcloud storage cp "$${SPDX_FILE}" "$${CDX_FILE}" "$${SBOM_DEST%/}/$${BUILD_SUBDIR}/"
+        fi
+
+images:
+  - "${_IMAGE_REPO}:v${_VERSION}"

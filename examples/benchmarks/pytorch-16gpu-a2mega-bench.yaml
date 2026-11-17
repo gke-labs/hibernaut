@@ -1,0 +1,219 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# 16-GPU PyTorch DDP Multi-Hop Benchmark for a2-megagpu-16g (16x NVIDIA A100 40GB).
+# Sized within the GCE Spot VRAM-Max envelope (~34 GiB VRAM + ~2 GiB extra host RAM per rank,
+# ~603 GiB stored snapshot, ~85.8s save time inside the ~107s GCE Spot capture budget).
+# Runs 600 steps (~30 minutes at 3.0s/step) with automatic /proc/sys/kernel/random/boot_id
+# Spot VM hop detection and cross-rank parameter L2 norm + VRAM checksum verification.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pytorch-16gpu-a2mega-bench
+  labels:
+    hibernaut.gke.io/enabled: "true"
+spec:
+  podReplacementPolicy: Failed
+  backoffLimit: 6
+  completions: 1
+  parallelism: 1
+  activeDeadlineSeconds: 7200
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 180
+      # Targets the turnkey hibernaut-spot-a100-mega ComputeClass; auto-provisioned GPU nodes
+      # scale down to zero automatically via GKE cluster autoscaler several minutes after Pods terminate.
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-a100-mega
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        env:
+        - name: VRAM_GB_PER_GPU
+          value: "34.0"
+        - name: EXTRA_RAM_GB_PER_RANK
+          value: "2.0"
+        - name: TOTAL_STEPS
+          value: "600"
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -euo pipefail
+          cat << 'EOF' > /tmp/bench_16gpu_a2mega.py
+          import os
+          import time
+          import torch
+          import torch.nn as nn
+          import torch.distributed as dist
+          from torch.nn.parallel import DistributedDataParallel as DDP
+
+          def get_rss_mb():
+              with open("/proc/self/status", encoding="utf-8") as f:
+                  for line in f:
+                      if line.startswith("VmRSS:"):
+                          return int(line.split()[1]) / 1024.0
+              return 0.0
+
+          def read_boot_id():
+              try:
+                  with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as bf:
+                      return bf.read().strip()[:12]
+              except Exception:
+                  return "unknown"
+
+          def main():
+              dist.init_process_group(backend="nccl")
+              rank = dist.get_rank()
+              local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+              world_size = dist.get_world_size()
+              device = torch.device(f"cuda:{local_rank}")
+              torch.cuda.set_device(device)
+
+              vram_gb = float(os.environ.get("VRAM_GB_PER_GPU", "34.0"))
+              extra_ram_gb = float(os.environ.get("EXTRA_RAM_GB_PER_RANK", "2.0"))
+              total_steps = int(os.environ.get("TOTAL_STEPS", "600"))
+
+              torch.manual_seed(42 + rank)
+              model = nn.Sequential(
+                  nn.Linear(4096, 4096),
+                  nn.ReLU(),
+                  nn.Linear(4096, 4096),
+              ).to(device)
+              ddp_model = DDP(model, device_ids=[local_rank])
+              optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=1e-4)
+
+              current_vram_gb = torch.cuda.memory_allocated(device) / (1024 ** 3)
+              rem_vram_gb = max(0.0, vram_gb - current_vram_gb)
+              gpu_buffers = []
+              chunk_elems = 128 * 1024 * 1024 // 4
+              num_gpu_chunks = int(round(rem_vram_gb * 8))
+              for _ in range(num_gpu_chunks):
+                  gpu_buffers.append(torch.randn(chunk_elems, dtype=torch.float32, device=device))
+
+              cpu_buffers = []
+              num_cpu_chunks = int(round(extra_ram_gb * 8))
+              for _ in range(num_cpu_chunks):
+                  cpu_buffers.append(torch.randint(1, 255, (128 * 1024 * 1024,), dtype=torch.uint8, device="cpu"))
+
+              torch.cuda.synchronize(device)
+              alloc_vram_mb = torch.cuda.memory_allocated(device) / (1024 ** 2)
+              rss_mb = get_rss_mb()
+
+              metrics = torch.tensor([alloc_vram_mb, rss_mb], dtype=torch.float64, device=device)
+              dist.all_reduce(metrics, op=dist.ReduceOp.SUM)
+              total_vram_gib = metrics[0].item() / 1024.0
+              total_rss_gib = metrics[1].item() / 1024.0
+
+              prev_boot_id = read_boot_id()
+              hop_count = 0
+              distinct_boots = [prev_boot_id]
+
+              if rank == 0:
+                  print(
+                      f"[Init a2-megagpu-16g] world_size={world_size} total_steps={total_steps} "
+                      f"total_vram_allocated={total_vram_gib:.2f}GiB total_cpu_rss={total_rss_gib:.2f}GiB "
+                      f"host_boot={prev_boot_id}",
+                      flush=True,
+                  )
+
+              x = torch.randn(64, 4096, device=device)
+              target = torch.zeros(64, 4096, device=device)
+
+              def local_vram_signature():
+                  sig = 0
+                  for idx, b in enumerate(gpu_buffers):
+                      sig = (sig + int(b[::65536].view(torch.int32).to(torch.int64).sum().item()) * (idx + 1)) & 0xFFFFFFFF
+                  return sig
+
+              init_sig = local_vram_signature()
+
+              for step in range(1, total_steps + 1):
+                  optimizer.zero_grad()
+                  out = ddp_model(x)
+                  loss = nn.functional.mse_loss(out, target)
+                  loss.backward()
+                  optimizer.step()
+                  dist.all_reduce(loss, op=dist.ReduceOp.AVG)
+
+                  with torch.no_grad():
+                      param_sq = torch.zeros(1, dtype=torch.float64, device=device)
+                      for p in model.parameters():
+                          pf = p.detach().to(torch.float64)
+                          param_sq += (pf * pf).sum()
+                      min_sq = param_sq.clone()
+                      max_sq = param_sq.clone()
+                      dist.all_reduce(min_sq, op=dist.ReduceOp.MIN)
+                      dist.all_reduce(max_sq, op=dist.ReduceOp.MAX)
+                      cur_sig = local_vram_signature()
+                      sig_mismatch = 0 if cur_sig == init_sig else 1
+                      sig_vec = torch.tensor([cur_sig, sig_mismatch], dtype=torch.int64, device=device)
+                      dist.all_reduce(sig_vec, op=dist.ReduceOp.SUM)
+
+                  torch.cuda.synchronize(device)
+                  rank_drift = abs(max_sq.item() - min_sq.item())
+                  if sig_vec[1].item() != 0 or rank_drift > 1e-4:
+                      raise RuntimeError(
+                          f"Integrity check failed at step {step}: vram_mismatches={sig_vec[1].item()} rank_drift={rank_drift:.3e}"
+                      )
+
+                  if rank == 0:
+                      boot_id = read_boot_id()
+                      if boot_id != prev_boot_id:
+                          hop_count += 1
+                          if boot_id not in distinct_boots:
+                              distinct_boots.append(boot_id)
+                          print(
+                              f"[Hop Detected] hop={hop_count} step={step:03d}/{total_steps} "
+                              f"prev_host_boot={prev_boot_id} -> new_host_boot={boot_id}",
+                              flush=True,
+                          )
+                          prev_boot_id = boot_id
+                      param_l2 = param_sq.item() ** 0.5
+                      fleet_csum = int(sig_vec[0].item()) & 0xFFFFFFFF
+                      print(
+                          f"[Step {step:03d}/{total_steps}] loss={loss.item():.6f} "
+                          f"param_l2={param_l2:.6f} checksum=0x{fleet_csum:08x} "
+                          f"total_vram={total_vram_gib:.2f}GiB total_rss={total_rss_gib:.2f}GiB "
+                          f"hop={hop_count} host_boot={boot_id}",
+                          flush=True,
+                      )
+                  time.sleep(3.0)
+
+              if rank == 0:
+                  print(
+                      f"[Done] 16-GPU a2-megagpu-16g DDP benchmark completed {total_steps} steps "
+                      f"across {hop_count} hop(s) (distinct_hosts={len(distinct_boots)}, boots={distinct_boots})!",
+                      flush=True,
+                  )
+              dist.destroy_process_group()
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          exec torchrun --standalone --nproc_per_node=16 /tmp/bench_16gpu_a2mega.py
+        resources:
+          requests:
+            cpu: "64"
+            memory: "320Gi"
+            nvidia.com/gpu: "16"
+          limits:
+            cpu: "92"
+            memory: "1100Gi"
+            nvidia.com/gpu: "16"

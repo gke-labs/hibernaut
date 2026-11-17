@@ -1,0 +1,372 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+{{- $explicitBucket := (.Values.gcs.bucket | default "" | trim) -}}
+{{- $localBucket := (.Values.gcs.localBucket | default "" | trim) -}}
+{{- $effectiveBucket := required "Either gcs.bucket or gcs.localBucket is required (for example: --set gcs.bucket=my-hibernaut-checkpoints)" (coalesce $explicitBucket $localBucket) }}
+{{- $deferKill := "commit" -}}
+{{- if not (kindIs "invalid" .Values.agent.deferSourceKill) -}}
+{{- $deferKillRaw := (.Values.agent.deferSourceKill | toString | trim) -}}
+{{- if ne $deferKillRaw "" -}}
+{{- $deferKill = $deferKillRaw -}}
+{{- end -}}
+{{- end -}}
+{{- $pauseNvml := "auto" -}}
+{{- if kindIs "bool" .Values.agent.pauseNvmlCollectors -}}
+{{- $pauseNvml = (ternary "always" "off" .Values.agent.pauseNvmlCollectors) -}}
+{{- else if not (kindIs "invalid" .Values.agent.pauseNvmlCollectors) -}}
+{{- $pauseNvmlRaw := (.Values.agent.pauseNvmlCollectors | toString | trim) -}}
+{{- if ne $pauseNvmlRaw "" -}}
+{{- $pauseNvml = $pauseNvmlRaw -}}
+{{- end -}}
+{{- end -}}
+{{- include "gke-hibernaut.validateExtraEnv" (dict "scope" "agent" "extraEnv" .Values.agent.extraEnv) }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: hibernaut-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: hibernaut-agent
+    {{- include "gke-hibernaut.labels" . | nindent 4 }}
+spec:
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: "50%"
+  selector:
+    matchLabels:
+      app: hibernaut-agent
+  template:
+    metadata:
+      labels:
+        app: hibernaut-agent
+        {{- include "gke-hibernaut.labels" . | nindent 8 }}
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+    spec:
+      serviceAccountName: hibernaut-agent-sa
+      priorityClassName: system-node-critical
+      hostPID: true
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- if .Values.agent.nodeSelector }}
+      nodeSelector:
+        {{- range $k, $v := .Values.agent.nodeSelector }}
+        {{ $k }}: {{ $v | toString | quote }}
+        {{- end }}
+      {{- end }}
+      {{- if .Values.agent.gpuNodesOnly }}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: cloud.google.com/gke-accelerator
+                operator: Exists
+      {{- end }}
+      tolerations:
+      - operator: Exists
+      containers:
+      - name: hibernaut-agent
+        image: {{ include "gke-hibernaut.image" . }}
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        command: ["/usr/local/bin/hibernaut-agent-entrypoint.sh"]
+        securityContext:
+          privileged: true
+          readOnlyRootFilesystem: true
+        env:
+        {{- with .Values.agent.extraEnv }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
+        - name: CONTROLLER_SERVICE_URL
+          value: {{ printf "https://hibernaut-controller.%s.svc:443" .Release.Namespace | quote }}
+        - name: RUNTIME_TYPE
+          value: containerd
+        - name: RUNTIME_SOCKET
+          value: /run/containerd/containerd.sock
+        - name: GCS_BUCKET
+          value: {{ $effectiveBucket | quote }}
+        {{- if $localBucket }}
+        - name: GCS_LOCAL_BUCKET
+          value: {{ $localBucket | quote }}
+        {{- end }}
+        {{- if .Values.gcs.allowedBuckets }}
+        - name: GCS_ALLOWED_BUCKETS
+          value: {{ join "," .Values.gcs.allowedBuckets | quote }}
+        {{- end }}
+        - name: GCS_PREFIX
+          value: {{ .Values.gcs.prefix | quote }}
+        - name: GCS_NAMESPACE_ISOLATION
+          value: {{ ternary "true" "false" .Values.gcs.namespaceIsolation | quote }}
+        - name: GCS_REQUIRE_SIGNED_MANIFESTS
+          value: {{ ternary "true" "false" .Values.gcs.requireSignedManifests | quote }}
+        {{- if .Values.gcs.manifestHmacSecretRef.name }}
+        - name: HIBERNAUT_MANIFEST_HMAC_SECRET_NAME
+          value: {{ .Values.gcs.manifestHmacSecretRef.name | quote }}
+        - name: HIBERNAUT_MANIFEST_HMAC_SECRET_KEY
+          value: {{ .Values.gcs.manifestHmacSecretRef.key | default "manifest-hmac-key" | quote }}
+        - name: HIBERNAUT_MANIFEST_HMAC_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.gcs.manifestHmacSecretRef.name | quote }}
+              key: {{ .Values.gcs.manifestHmacSecretRef.key | default "manifest-hmac-key" | quote }}
+        {{- if .Values.gcs.manifestHmacSecretRef.previousKey }}
+        - name: HIBERNAUT_MANIFEST_HMAC_PREVIOUS_KEY
+          value: {{ .Values.gcs.manifestHmacSecretRef.previousKey | quote }}
+        - name: HIBERNAUT_PREVIOUS_MANIFEST_HMAC_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.gcs.manifestHmacSecretRef.name | quote }}
+              key: {{ .Values.gcs.manifestHmacSecretRef.previousKey | quote }}
+              optional: true
+        {{- end }}
+        {{- end }}
+        {{- $chunkSizeMiB := 64 -}}
+        {{- if and (hasKey .Values.gcs "chunkSizeMiB") (not (kindIs "invalid" .Values.gcs.chunkSizeMiB)) -}}
+        {{- $chunkSizeMiB = int .Values.gcs.chunkSizeMiB -}}
+        {{- end }}
+        - name: GCS_CHUNK_SIZE_MIB
+          value: {{ $chunkSizeMiB | quote }}
+        {{- if gt (int (.Values.gcs.httpTransports | default 0)) 0 }}
+        - name: GCS_HTTP_TRANSPORTS
+          value: {{ int .Values.gcs.httpTransports | quote }}
+        {{- end }}
+        - name: GCS_TCP_BUFFER_MIB
+          value: {{ .Values.gcs.tcpBufferMiB | quote }}
+        {{- if gt (int (.Values.gcs.uploadConcurrency | default 0)) 0 }}
+        - name: GCS_UPLOAD_CONCURRENCY
+          value: {{ int .Values.gcs.uploadConcurrency | quote }}
+        {{- end }}
+        {{- if gt (int (.Values.gcs.downloadConcurrency | default 0)) 0 }}
+        - name: GCS_DOWNLOAD_CONCURRENCY
+          value: {{ int .Values.gcs.downloadConcurrency | quote }}
+        {{- end }}
+        {{- if gt (int (.Values.gcs.maxCompressedInflightMiB | default 0)) 0 }}
+        - name: GCS_MAX_COMPRESSED_INFLIGHT_MIB
+          value: {{ int .Values.gcs.maxCompressedInflightMiB | quote }}
+        {{- end }}
+        - name: HIBERNAUT_LIVE_CHUNK_TAILING
+          value: {{ ternary "true" "false" .Values.gcs.liveChunkTailing | quote }}
+        - name: HIBERNAUT_PRESTAGE_ON_SCHEDULE
+          value: {{ ternary "true" "false" .Values.agent.prestageOnSchedule | quote }}
+        - name: HIBERNAUT_CRIU_AUTO_DEDUP
+          value: {{ ternary "true" "false" .Values.agent.criuAutoDedup | quote }}
+        - name: HIBERNAUT_RELAX_MEMCG_ON_EVACUATE
+          value: {{ if hasKey .Values.agent "relaxMemcgOnEvacuate" }}{{ ternary "true" "false" .Values.agent.relaxMemcgOnEvacuate | quote }}{{ else }}"true"{{ end }}
+        - name: HIBERNAUT_MIN_HOST_AVAILABLE_MIB
+          value: {{ .Values.agent.minHostAvailableMiB | default 4096 | quote }}
+        - name: HIBERNAUT_MAX_RESTORE_ATTEMPTS_PER_SNAPSHOT
+          value: {{ .Values.agent.maxRestoreAttemptsPerSnapshot | default 2 | quote }}
+        - name: HIBERNAUT_SPOT_CAPTURE_TIMEOUT_SECONDS
+          value: {{ .Values.agent.spotCaptureTimeoutSeconds | default 110 | quote }}
+        - name: HIBERNAUT_RESTORE_TIMEOUT_SECONDS
+          value: {{ .Values.agent.restoreTimeoutSeconds | default 300 | quote }}
+        - name: HIBERNAUT_RESTORE_TIMEOUT_STRICT
+          value: {{ ternary "true" "false" (.Values.agent.restoreTimeoutStrict | default false) | quote }}
+        - name: HIBERNAUT_DEFER_SOURCE_KILL
+          value: {{ $deferKill | quote }}
+        - name: HIBERNAUT_PAUSE_NVML_COLLECTORS
+          value: {{ $pauseNvml | quote }}
+        {{- if gt (int (.Values.agent.cudaCheckpointConcurrency | default 0)) 0 }}
+        - name: HIBERNAUT_CUDA_CHECKPOINT_CONCURRENCY
+          value: {{ int .Values.agent.cudaCheckpointConcurrency | quote }}
+        {{- end }}
+        {{- if gt (int (.Values.agent.goMemLimitMiB | default 0)) 0 }}
+        - name: HIBERNAUT_GO_MEMLIMIT_MIB
+          value: {{ int .Values.agent.goMemLimitMiB | quote }}
+        {{- end }}
+        {{- if gt (int (.Values.agent.nodeMemoryBudgetMiB | default 0)) 0 }}
+        - name: HIBERNAUT_NODE_MEMORY_BUDGET_MIB
+          value: {{ int .Values.agent.nodeMemoryBudgetMiB | quote }}
+        {{- end }}
+        - name: HIBERNAUT_AUTO_PATCH_KUBELET
+          value: {{ ternary "true" "false" .Values.agent.autoPatchKubelet | quote }}
+        - name: HIBERNAUT_TMPFS_HUGEPAGES
+          value: {{ ternary "true" "false" .Values.agent.tmpfsHugepages | quote }}
+        - name: TMPFS_HUGE_MODE
+          value: {{ .Values.agent.tmpfsHugeMode | default "always" | quote }}
+        - name: TMPFS_SIZE_PERCENT
+          value: {{ .Values.agent.tmpfsSizePercent | quote }}
+        {{- if .Values.agent.ephemeralStaging.enabled }}
+        - name: HIBERNAUT_EPHEMERAL_STAGING_DIR
+          value: {{ .Values.agent.ephemeralStaging.mountPath | default "/ephemeral-staging" | quote }}
+        {{- end }}
+        {{- if .Values.metrics.enabled }}
+        - name: METRICS_ADDR
+          value: {{ if or .Values.metrics.bindAllInterfaces .Values.metrics.podMonitoring.enabled }}{{ printf ":%d" (int .Values.metrics.agentPort) | quote }}{{ else }}{{ printf "127.0.0.1:%d" (int .Values.metrics.agentPort) | quote }}{{ end }}
+        {{- end }}
+        - name: GCP_REQUIRE_WORKLOAD_IDENTITY
+          value: {{ ternary "true" "false" .Values.workloadIdentity.requireWorkloadIdentity | quote }}
+        {{- if .Values.workloadIdentity.gcpServiceAccount }}
+        - name: GCP_SERVICE_ACCOUNT
+          value: {{ .Values.workloadIdentity.gcpServiceAccount | quote }}
+        {{- end }}
+        {{- if .Values.workloadIdentity.workloadIdentityPool }}
+        - name: GCP_WORKLOAD_IDENTITY_POOL
+          value: {{ .Values.workloadIdentity.workloadIdentityPool | quote }}
+        - name: GCP_KSA_TOKEN_FILE
+          value: "/run/secrets/hibernaut.gke.io/wi/token"
+        {{- end }}
+        {{- if .Values.workloadIdentity.workloadIdentityProvider }}
+        - name: GCP_WORKLOAD_IDENTITY_PROVIDER
+          value: {{ .Values.workloadIdentity.workloadIdentityProvider | quote }}
+        {{- end }}
+        - name: LD_LIBRARY_PATH
+          value: /usr/local/nvidia/lib64
+        - name: PATH
+          value: /usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        {{- if .Values.metrics.enabled }}
+        ports:
+        - name: metrics
+          containerPort: {{ .Values.metrics.agentPort }}
+        {{- end }}
+        readinessProbe:
+          httpGet:
+            scheme: HTTP
+            host: 127.0.0.1
+            port: 18443
+            path: /readyz
+          initialDelaySeconds: 2
+          periodSeconds: 10
+          timeoutSeconds: 3
+        livenessProbe:
+          httpGet:
+            scheme: HTTP
+            host: 127.0.0.1
+            port: 18443
+            path: /healthz
+          initialDelaySeconds: 15
+          periodSeconds: 20
+          timeoutSeconds: 5
+        resources:
+          {{- toYaml .Values.agent.resources | nindent 10 }}
+        volumeMounts:
+        - name: agent-run
+          mountPath: /run
+        - name: checkpoints
+          mountPath: /checkpoints
+          mountPropagation: HostToContainer
+        - name: nvidia-install-dir-host
+          mountPath: /usr/local/nvidia
+          mountPropagation: HostToContainer
+          readOnly: true
+        - name: host-proc
+          mountPath: /host/proc
+          readOnly: true
+        - name: containerd-sock
+          mountPath: /run/containerd
+        - name: hibernaut-run
+          mountPath: /run/hibernaut
+        - name: runtime-storage
+          mountPath: /var/lib/containerd
+          readOnly: true
+        - name: kubelet-pods
+          mountPath: /var/lib/kubelet/pods
+          readOnly: true
+        - name: kubelet-pod-resources
+          mountPath: /var/lib/kubelet/pod-resources
+          readOnly: true
+        - name: securityfs
+          mountPath: /sys/kernel/security
+          readOnly: true
+        - name: host-cgroup
+          mountPath: /sys/fs/cgroup
+        - name: criu-work
+          mountPath: /var/criu-work
+        - name: tmp
+          mountPath: /tmp
+        {{- if .Values.agent.ephemeralStaging.enabled }}
+        - name: ephemeral-staging
+          mountPath: {{ .Values.agent.ephemeralStaging.mountPath | default "/ephemeral-staging" }}
+        {{- end }}
+        - name: dshm
+          mountPath: /dev/shm
+        {{- if .Values.workloadIdentity.workloadIdentityPool }}
+        - name: wi-ksa-token
+          mountPath: /run/secrets/hibernaut.gke.io/wi
+          readOnly: true
+        {{- end }}
+      volumes:
+      - name: agent-run
+        emptyDir:
+          medium: Memory
+      - name: checkpoints
+        hostPath:
+          path: /var/lib/hibernaut/checkpoints
+          type: DirectoryOrCreate
+      - name: nvidia-install-dir-host
+        hostPath:
+          path: /home/kubernetes/bin/nvidia
+      - name: host-proc
+        hostPath:
+          path: /proc
+      - name: containerd-sock
+        hostPath:
+          path: /run/containerd
+      - name: hibernaut-run
+        hostPath:
+          path: /run/hibernaut
+          type: DirectoryOrCreate
+      - name: runtime-storage
+        hostPath:
+          path: /var/lib/containerd
+      - name: kubelet-pods
+        hostPath:
+          path: /var/lib/kubelet/pods
+      - name: kubelet-pod-resources
+        hostPath:
+          path: /var/lib/kubelet/pod-resources
+      - name: securityfs
+        hostPath:
+          path: /sys/kernel/security
+      - name: host-cgroup
+        hostPath:
+          path: /sys/fs/cgroup
+      - name: criu-work
+        emptyDir: {}
+      - name: tmp
+        emptyDir: {}
+      {{- if .Values.agent.ephemeralStaging.enabled }}
+      - name: ephemeral-staging
+        {{- if .Values.agent.ephemeralStaging.sizeLimit }}
+        emptyDir:
+          sizeLimit: {{ .Values.agent.ephemeralStaging.sizeLimit | quote }}
+        {{- else }}
+        emptyDir: {}
+        {{- end }}
+      {{- end }}
+      - name: dshm
+        emptyDir:
+          medium: Memory
+      {{- if .Values.workloadIdentity.workloadIdentityPool }}
+      - name: wi-ksa-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: token
+              expirationSeconds: 3600
+              audience: {{ .Values.workloadIdentity.workloadIdentityPool | quote }}
+      {{- end }}

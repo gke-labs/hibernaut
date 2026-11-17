@@ -1,0 +1,1422 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Generated from deploy/charts/gke-hibernaut via `make render-manifests`. Do not edit by hand.
+# Standalone `kubectl apply` installation steps (or prefer installing with Helm below):
+#   1. Replace <YOUR_ARTIFACT_REGISTRY_REPO>, <YOUR_IMAGE_SHA256_DIGEST>, and
+#      <YOUR_GCS_SNAPSHOT_BUCKET> in this file before applying:
+#        kubectl apply -f deploy/manifests/install.yaml
+#   2. Apply turnkey Spot GPU ComputeClasses (hibernaut-spot-* with 120s/5s GracefulNodeShutdown):
+#        kubectl apply -f deploy/manifests/computeclasses.yaml
+# Recommended Helm installation (renders both control-plane resources and turnkey ComputeClasses):
+#   kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml
+#   helm upgrade --install gke-hibernaut ./deploy/charts/gke-hibernaut \
+#     --namespace hibernaut-system --create-namespace \
+#     --set image.repository=<YOUR_ARTIFACT_REGISTRY_REPO>/gke-hibernaut \
+#     --set image.digest=sha256:<64-CHAR-LOWERCASE-HEX-DIGEST> \
+#     --set gcs.bucket=<YOUR_GCS_SNAPSHOT_BUCKET>
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hibernaut-system
+  labels:
+    app.kubernetes.io/part-of: gke-hibernaut
+---
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: hibernauts.hibernaut.gke.io
+spec:
+  group: hibernaut.gke.io
+  names:
+    kind: Hibernaut
+    listKind: HibernautList
+    plural: hibernauts
+    singular: hibernaut
+    shortNames:
+    - hb
+    - hib
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    additionalPrinterColumns:
+    - name: Phase
+      type: string
+      jsonPath: .status.phase
+    - name: Preemptions
+      type: integer
+      jsonPath: .status.preemptionCount
+    - name: ColdRestarts
+      type: integer
+      jsonPath: .status.coldRestartCount
+      priority: 1
+    - name: SnapshotTime
+      type: string
+      jsonPath: .status.lastSnapshotDuration
+    - name: RestoreTime
+      type: string
+      jsonPath: .status.lastRestoreDuration
+    - name: Node
+      type: string
+      jsonPath: .status.currentNode
+    - name: Message
+      type: string
+      jsonPath: .status.message
+      priority: 1
+    - name: Age
+      type: date
+      jsonPath: .metadata.creationTimestamp
+    schema:
+      openAPIV3Schema:
+        type: object
+        required:
+        - spec
+        properties:
+          spec:
+            type: object
+            x-kubernetes-validations:
+            - rule: "has(self.logicalKey) == has(oldSelf.logicalKey) && (!has(self.logicalKey) || self.logicalKey == oldSelf.logicalKey)"
+              message: "spec.logicalKey is immutable"
+            - rule: "has(self.workloadKind) == has(oldSelf.workloadKind) && (!has(self.workloadKind) || self.workloadKind == oldSelf.workloadKind)"
+              message: "spec.workloadKind is immutable"
+            - rule: "has(self.workloadName) == has(oldSelf.workloadName) && (!has(self.workloadName) || self.workloadName == oldSelf.workloadName)"
+              message: "spec.workloadName is immutable"
+            - rule: "has(self.jobName) == has(oldSelf.jobName) && (!has(self.jobName) || self.jobName == oldSelf.jobName)"
+              message: "spec.jobName is immutable"
+            - rule: "has(self.storagePVC) == has(oldSelf.storagePVC) && (!has(self.storagePVC) || self.storagePVC == oldSelf.storagePVC)"
+              message: "spec.storagePVC is immutable"
+            - rule: "!has(oldSelf.specFingerprint) || oldSelf.specFingerprint == \"\" || (has(self.specFingerprint) && self.specFingerprint == oldSelf.specFingerprint)"
+              message: "spec.specFingerprint is immutable once set"
+            - rule: "!has(oldSelf.prebuiltWorkloadName) || oldSelf.prebuiltWorkloadName == \"\" || (has(self.prebuiltWorkloadName) && self.prebuiltWorkloadName == oldSelf.prebuiltWorkloadName)"
+              message: "spec.prebuiltWorkloadName is immutable once set"
+            - rule: "!has(oldSelf.explicitWorkloadKey) || (has(self.explicitWorkloadKey) && self.explicitWorkloadKey == oldSelf.explicitWorkloadKey)"
+              message: "spec.explicitWorkloadKey is immutable once set"
+            properties:
+              jobName:
+                type: string
+              workloadKind:
+                type: string
+              workloadName:
+                type: string
+              logicalKey:
+                type: string
+              storagePVC:
+                type: string
+              fallbackPolicy:
+                type: string
+                default: ColdRestart
+              prebuiltWorkloadName:
+                type: string
+              explicitWorkloadKey:
+                type: boolean
+              specFingerprint:
+                type: string
+              manifestHmacSecretRef:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  key:
+                    type: string
+                  previousKey:
+                    type: string
+                  namespace:
+                    type: string
+          status:
+            type: object
+            properties:
+              phase:
+                type: string
+              failureReason:
+                type: string
+              containerName:
+                type: string
+              kueueEvicted:
+                type: boolean
+              crossCluster:
+                type: boolean
+              abandonedSnapshots:
+                type: string
+              gcFirstFailedAt:
+                type: string
+              hydratedStateUID:
+                type: string
+              activePodUID:
+                type: string
+              preemptionCount:
+                type: integer
+              coldRestartCount:
+                type: integer
+              postRestoreCrashCount:
+                type: integer
+              lastColdRestartReason:
+                type: string
+              lastSnapshotID:
+                type: string
+              snapshotBucket:
+                type: string
+              previousSnapshotID:
+                type: string
+              previousSnapshotBucket:
+                type: string
+              inProgressSnapshotID:
+                type: string
+              inProgressSnapshotBucket:
+                type: string
+              restoreAttempts:
+                type: integer
+              restoreInterruptions:
+                type: integer
+              restoreTargetSnapshotID:
+                type: string
+              exhaustedSnapshotID:
+                type: string
+              lastRestoreFailureTime:
+                type: string
+              failedRestoreNodes:
+                type: array
+                items:
+                  type: string
+              incompatibleRestoreNodes:
+                type: array
+                items:
+                  type: string
+              incompatibleAccelerators:
+                type: array
+                items:
+                  type: string
+              targetAccelerator:
+                type: string
+              activeRestoreSnapshotID:
+                type: string
+              activeRestoreStartedAt:
+                type: string
+              lastSnapshotDuration:
+                type: string
+              lastRestoreDuration:
+                type: string
+              gcCleanedUp:
+                type: boolean
+              gcDeletedSnapshots:
+                type: integer
+              gcReclaimedBytes:
+                type: integer
+              activePod:
+                type: string
+              currentNode:
+                type: string
+              targetNode:
+                type: string
+              preemptedNode:
+                type: string
+              captureDeadline:
+                type: string
+              antiAffinityRelaxed:
+                type: boolean
+              pendingRecreatePodUID:
+                type: string
+              pendingRecreateReason:
+                type: string
+              message:
+                type: string
+              lastTransitionTime:
+                type: string
+---
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: hibernaut-critical-pods-quota
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  hard:
+    pods: "10000"
+  scopeSelector:
+    matchExpressions:
+    - operator: In
+      scopeName: PriorityClass
+      values:
+      - system-node-critical
+      - system-cluster-critical
+---
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: hibernaut-controller
+  namespace: hibernaut-system
+  labels:
+    app: hibernaut-controller
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: hibernaut-controller
+---
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: hibernaut-controller-sa
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: hibernaut-agent-sa
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+---
+# Least-privilege control-plane ClusterRole for hibernaut-controller-sa (S-01).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: hibernaut-controller-role
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch", "update", "patch", "delete"]
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+- apiGroups: [""]
+  resources: ["namespaces", "persistentvolumeclaims"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+- apiGroups: ["authentication.k8s.io"]
+  resources: ["tokenreviews"]
+  verbs: ["create"]
+- apiGroups: ["events.k8s.io"]
+  resources: ["events"]
+  verbs: ["get", "list", "watch", "create", "update", "patch"]
+- apiGroups: ["apps"]
+  resources: ["statefulsets", "statefulsets/status"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["batch"]
+  resources: ["jobs", "jobs/status"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+- apiGroups: ["jobset.x-k8s.io"]
+  resources: ["jobsets", "jobsets/status"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+- apiGroups: ["kubeflow.org"]
+  resources: ["pytorchjobs", "pytorchjobs/status"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+- apiGroups: ["kueue.x-k8s.io"]
+  resources: ["workloads", "workloads/status"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+- apiGroups: ["kueue.x-k8s.io"]
+  resources: ["localqueues"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["cloud.google.com"]
+  resources: ["computeclasses"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["hibernaut.gke.io"]
+  resources: ["hibernauts", "hibernauts/status"]
+  verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+- apiGroups: ["admissionregistration.k8s.io"]
+  resources: ["mutatingwebhookconfigurations"]
+  resourceNames: ["hibernaut-webhook"]
+  verbs: ["get", "update", "patch"]
+---
+# Least-privilege node-agent ClusterRole for hibernaut-agent-sa (S-01):
+# zero write permissions on Nodes, Pods, Workloads, or MutatingWebhookConfigurations.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: hibernaut-agent-role
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create", "patch", "update"]
+- apiGroups: ["events.k8s.io"]
+  resources: ["events"]
+  verbs: ["create", "patch", "update"]
+- apiGroups: ["apps"]
+  resources: ["statefulsets"]
+  verbs: ["get"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["get"]
+- apiGroups: ["jobset.x-k8s.io"]
+  resources: ["jobsets"]
+  verbs: ["get"]
+- apiGroups: ["kubeflow.org"]
+  resources: ["pytorchjobs"]
+  verbs: ["get"]
+- apiGroups: ["resource.k8s.io"]
+  resources: ["resourceclaims", "resourceslices"]
+  verbs: ["get", "list"]
+- apiGroups: ["hibernaut.gke.io"]
+  resources: ["hibernauts"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["hibernaut.gke.io"]
+  resources: ["hibernauts/status"]
+  verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: hibernaut-controller-binding
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: hibernaut-controller-role
+subjects:
+- kind: ServiceAccount
+  name: hibernaut-controller-sa
+  namespace: hibernaut-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: hibernaut-agent-binding
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: hibernaut-agent-role
+subjects:
+- kind: ServiceAccount
+  name: hibernaut-agent-sa
+  namespace: hibernaut-system
+---
+# Namespace-scoped Role for shared webhook TLS, internal HMAC auth secret, and HA Lease (S-03).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hibernaut-controller-ns-role
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["hibernaut-webhook-tls", "hibernaut-internal-auth"]
+  verbs: ["get", "update", "patch"]
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["create"]
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  resourceNames: ["hibernaut-controller-leader"]
+  verbs: ["get", "update", "patch"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["create"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["hibernaut-restore-slots"]
+  verbs: ["get", "update", "patch"]
+- apiGroups: [""]
+  resources: ["serviceaccounts/token"]
+  resourceNames: ["hibernaut-controller-sa", "hibernaut-agent-sa"]
+  verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hibernaut-agent-ns-role
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["hibernaut-internal-auth"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hibernaut-controller-ns-binding
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: hibernaut-controller-ns-role
+subjects:
+- kind: ServiceAccount
+  name: hibernaut-controller-sa
+  namespace: hibernaut-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hibernaut-agent-ns-binding
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: hibernaut-agent-ns-role
+subjects:
+- kind: ServiceAccount
+  name: hibernaut-agent-sa
+  namespace: hibernaut-system
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hibernaut-controller
+  namespace: hibernaut-system
+  labels:
+    app: hibernaut-controller
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  selector:
+    app: hibernaut-controller
+  ports:
+  - name: https
+    port: 443
+    targetPort: 8443
+  - name: metrics
+    port: 2112
+    targetPort: 2112
+---
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: hibernaut-agent
+  namespace: hibernaut-system
+  labels:
+    app: hibernaut-agent
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: "50%"
+  selector:
+    matchLabels:
+      app: hibernaut-agent
+  template:
+    metadata:
+      labels:
+        app: hibernaut-agent
+        helm.sh/chart: gke-hibernaut-0.1.0
+        app.kubernetes.io/part-of: gke-hibernaut
+        app.kubernetes.io/version: "v0.1.0"
+        app.kubernetes.io/managed-by: Helm
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+    spec:
+      serviceAccountName: hibernaut-agent-sa
+      priorityClassName: system-node-critical
+      hostPID: true
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: cloud.google.com/gke-accelerator
+                operator: Exists
+      tolerations:
+      - operator: Exists
+      containers:
+      - name: hibernaut-agent
+        image: <YOUR_ARTIFACT_REGISTRY_REPO>/gke-hibernaut:v0.1.0@sha256:<YOUR_IMAGE_SHA256_DIGEST>
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/hibernaut-agent-entrypoint.sh"]
+        securityContext:
+          privileged: true
+          readOnlyRootFilesystem: true
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
+        - name: CONTROLLER_SERVICE_URL
+          value: "https://hibernaut-controller.hibernaut-system.svc:443"
+        - name: RUNTIME_TYPE
+          value: containerd
+        - name: RUNTIME_SOCKET
+          value: /run/containerd/containerd.sock
+        - name: GCS_BUCKET
+          value: "<YOUR_GCS_SNAPSHOT_BUCKET>"
+        - name: GCS_PREFIX
+          value: "hibernaut"
+        - name: GCS_NAMESPACE_ISOLATION
+          value: "true"
+        - name: GCS_REQUIRE_SIGNED_MANIFESTS
+          value: "true"
+        - name: GCS_CHUNK_SIZE_MIB
+          value: "64"
+        - name: GCS_TCP_BUFFER_MIB
+          value: "0"
+        - name: HIBERNAUT_LIVE_CHUNK_TAILING
+          value: "true"
+        - name: HIBERNAUT_PRESTAGE_ON_SCHEDULE
+          value: "true"
+        - name: HIBERNAUT_CRIU_AUTO_DEDUP
+          value: "true"
+        - name: HIBERNAUT_RELAX_MEMCG_ON_EVACUATE
+          value: "true"
+        - name: HIBERNAUT_MIN_HOST_AVAILABLE_MIB
+          value: "4096"
+        - name: HIBERNAUT_MAX_RESTORE_ATTEMPTS_PER_SNAPSHOT
+          value: "2"
+        - name: HIBERNAUT_SPOT_CAPTURE_TIMEOUT_SECONDS
+          value: "110"
+        - name: HIBERNAUT_RESTORE_TIMEOUT_SECONDS
+          value: "300"
+        - name: HIBERNAUT_RESTORE_TIMEOUT_STRICT
+          value: "false"
+        - name: HIBERNAUT_DEFER_SOURCE_KILL
+          value: "commit"
+        - name: HIBERNAUT_PAUSE_NVML_COLLECTORS
+          value: "auto"
+        - name: HIBERNAUT_AUTO_PATCH_KUBELET
+          value: "false"
+        - name: HIBERNAUT_TMPFS_HUGEPAGES
+          value: "true"
+        - name: TMPFS_HUGE_MODE
+          value: "always"
+        - name: TMPFS_SIZE_PERCENT
+          value: "85"
+        - name: HIBERNAUT_EPHEMERAL_STAGING_DIR
+          value: "/ephemeral-staging"
+        - name: METRICS_ADDR
+          value: "127.0.0.1:2113"
+        - name: GCP_REQUIRE_WORKLOAD_IDENTITY
+          value: "true"
+        - name: LD_LIBRARY_PATH
+          value: /usr/local/nvidia/lib64
+        - name: PATH
+          value: /usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        ports:
+        - name: metrics
+          containerPort: 2113
+        readinessProbe:
+          httpGet:
+            scheme: HTTP
+            host: 127.0.0.1
+            port: 18443
+            path: /readyz
+          initialDelaySeconds: 2
+          periodSeconds: 10
+          timeoutSeconds: 3
+        livenessProbe:
+          httpGet:
+            scheme: HTTP
+            host: 127.0.0.1
+            port: 18443
+            path: /healthz
+          initialDelaySeconds: 15
+          periodSeconds: 20
+          timeoutSeconds: 5
+        resources:
+          requests:
+            cpu: 250m
+            memory: 1Gi
+        volumeMounts:
+        - name: agent-run
+          mountPath: /run
+        - name: checkpoints
+          mountPath: /checkpoints
+          mountPropagation: HostToContainer
+        - name: nvidia-install-dir-host
+          mountPath: /usr/local/nvidia
+          mountPropagation: HostToContainer
+          readOnly: true
+        - name: host-proc
+          mountPath: /host/proc
+          readOnly: true
+        - name: containerd-sock
+          mountPath: /run/containerd
+        - name: hibernaut-run
+          mountPath: /run/hibernaut
+        - name: runtime-storage
+          mountPath: /var/lib/containerd
+          readOnly: true
+        - name: kubelet-pods
+          mountPath: /var/lib/kubelet/pods
+          readOnly: true
+        - name: kubelet-pod-resources
+          mountPath: /var/lib/kubelet/pod-resources
+          readOnly: true
+        - name: securityfs
+          mountPath: /sys/kernel/security
+          readOnly: true
+        - name: host-cgroup
+          mountPath: /sys/fs/cgroup
+        - name: criu-work
+          mountPath: /var/criu-work
+        - name: tmp
+          mountPath: /tmp
+        - name: ephemeral-staging
+          mountPath: /ephemeral-staging
+        - name: dshm
+          mountPath: /dev/shm
+      volumes:
+      - name: agent-run
+        emptyDir:
+          medium: Memory
+      - name: checkpoints
+        hostPath:
+          path: /var/lib/hibernaut/checkpoints
+          type: DirectoryOrCreate
+      - name: nvidia-install-dir-host
+        hostPath:
+          path: /home/kubernetes/bin/nvidia
+      - name: host-proc
+        hostPath:
+          path: /proc
+      - name: containerd-sock
+        hostPath:
+          path: /run/containerd
+      - name: hibernaut-run
+        hostPath:
+          path: /run/hibernaut
+          type: DirectoryOrCreate
+      - name: runtime-storage
+        hostPath:
+          path: /var/lib/containerd
+      - name: kubelet-pods
+        hostPath:
+          path: /var/lib/kubelet/pods
+      - name: kubelet-pod-resources
+        hostPath:
+          path: /var/lib/kubelet/pod-resources
+      - name: securityfs
+        hostPath:
+          path: /sys/kernel/security
+      - name: host-cgroup
+        hostPath:
+          path: /sys/fs/cgroup
+      - name: criu-work
+        emptyDir: {}
+      - name: tmp
+        emptyDir: {}
+      - name: ephemeral-staging
+        emptyDir: {}
+      - name: dshm
+        emptyDir:
+          medium: Memory
+---
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hibernaut-controller
+  namespace: hibernaut-system
+  labels:
+    app: hibernaut-controller
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: hibernaut-controller
+  template:
+    metadata:
+      labels:
+        app: hibernaut-controller
+        helm.sh/chart: gke-hibernaut-0.1.0
+        app.kubernetes.io/part-of: gke-hibernaut
+        app.kubernetes.io/version: "v0.1.0"
+        app.kubernetes.io/managed-by: Helm
+    spec:
+      serviceAccountName: hibernaut-controller-sa
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+              - key: cloud.google.com/gke-spot
+                operator: DoesNotExist
+              - key: cloud.google.com/gke-provisioning
+                operator: NotIn
+                values: ["spot"]
+          - weight: 80
+            preference:
+              matchExpressions:
+              - key: cloud.google.com/gke-accelerator
+                operator: DoesNotExist
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app: hibernaut-controller
+              topologyKey: kubernetes.io/hostname
+      containers:
+      - name: hibernaut-controller
+        image: <YOUR_ARTIFACT_REGISTRY_REPO>/gke-hibernaut:v0.1.0@sha256:<YOUR_IMAGE_SHA256_DIGEST>
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/hibernaut-controller"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
+        - name: HIBERNAUT_INIT_IMAGE
+          value: "<YOUR_ARTIFACT_REGISTRY_REPO>/gke-hibernaut:v0.1.0@sha256:<YOUR_IMAGE_SHA256_DIGEST>"
+        - name: HIBERNAUT_AGENT_SA
+          value: "hibernaut-agent-sa"
+        - name: HIBERNAUT_ORPHAN_SWEEP_GRACE
+          value: "1800"
+        - name: HIBERNAUT_FAILED_SNAPSHOT_TTL_HOURS
+          value: "24"
+        - name: HIBERNAUT_REGIONAL_EGRESS_BUDGET_GBPS
+          value: "200"
+        - name: HIBERNAUT_ESTIMATED_NODE_RESTORE_GBPS
+          value: "80"
+        - name: HIBERNAUT_DEFAULT_CROSS_CLUSTER_STOCKOUT_EVICT_AFTER
+          value: "10m"
+        - name: WEBHOOK_NAME
+          value: "hibernaut-webhook"
+        - name: WEBHOOK_SERVICE_NAME
+          value: "hibernaut-controller"
+        - name: GCS_BUCKET
+          value: "<YOUR_GCS_SNAPSHOT_BUCKET>"
+        - name: GCS_STATE_BUCKET_EXPLICIT
+          value: "true"
+        - name: GCS_PREFIX
+          value: "hibernaut"
+        - name: GCS_NAMESPACE_ISOLATION
+          value: "true"
+        - name: GCS_REQUIRE_SIGNED_MANIFESTS
+          value: "true"
+        - name: GCS_TCP_BUFFER_MIB
+          value: "0"
+        - name: HIBERNAUT_CUINTERPOSE_CARRIERS_FOR_ALL
+          value: "true"
+        - name: ENABLE_CAPACITY_ADVISOR
+          value: "true"
+        - name: METRICS_ADDR
+          value: ":2112"
+        - name: GCP_REQUIRE_WORKLOAD_IDENTITY
+          value: "true"
+        ports:
+        - name: https
+          containerPort: 8443
+        - name: metrics
+          containerPort: 2112
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8443
+            scheme: HTTPS
+          initialDelaySeconds: 2
+          periodSeconds: 5
+          timeoutSeconds: 4
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8443
+            scheme: HTTPS
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        resources:
+          limits:
+            cpu: "1"
+            memory: 2Gi
+          requests:
+            cpu: 100m
+            memory: 512Mi
+      volumes:
+      - name: tmp
+        emptyDir: {}
+---
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+---
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+---
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+---
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: hibernaut-webhook
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+webhooks:
+- name: mutate.hibernaut.gke.io
+  admissionReviewVersions: ["v1"]
+  sideEffects: NoneOnDryRun
+  failurePolicy: Fail
+  timeoutSeconds: 29
+  reinvocationPolicy: IfNeeded
+  objectSelector:
+    matchLabels:
+      hibernaut.gke.io/enabled: "true"
+  rules:
+  - apiGroups: [""]
+    apiVersions: ["v1"]
+    operations: ["CREATE"]
+    resources: ["pods"]
+    scope: "Namespaced"
+  clientConfig:
+    service:
+      name: hibernaut-controller
+      namespace: hibernaut-system
+      path: /mutate-pods
+      port: 443
+---
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hibernaut-agent-node-scope-status
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["hibernaut.gke.io"]
+      apiVersions: ["v1alpha1"]
+      operations: ["UPDATE"]
+      resources: ["hibernauts/status"]
+  validations:
+  - expression: >-
+      request.userInfo.username != "system:serviceaccount:hibernaut-system:hibernaut-agent-sa" || (
+        "authentication.kubernetes.io/node-name" in request.userInfo.extra &&
+        has(oldObject.status) && (
+          (has(oldObject.status.currentNode) && oldObject.status.currentNode != "" &&
+            oldObject.status.currentNode in request.userInfo.extra["authentication.kubernetes.io/node-name"]) ||
+          (has(oldObject.status.targetNode) && oldObject.status.targetNode != "" &&
+            oldObject.status.targetNode in request.userInfo.extra["authentication.kubernetes.io/node-name"])
+        ) && (
+          !has(object.status) || (
+            (
+              !has(object.status.currentNode) ||
+              object.status.currentNode == "" ||
+              (has(oldObject.status.currentNode) && object.status.currentNode == oldObject.status.currentNode) ||
+              object.status.currentNode in request.userInfo.extra["authentication.kubernetes.io/node-name"]
+            ) && (
+              !has(object.status.targetNode) ||
+              object.status.targetNode == "" ||
+              (has(oldObject.status.targetNode) && object.status.targetNode == oldObject.status.targetNode) ||
+              object.status.targetNode in request.userInfo.extra["authentication.kubernetes.io/node-name"]
+            )
+          )
+        )
+      )
+    message: "hibernaut-agent-sa may only update hibernauts/status for workloads running on or claimed onto its bound node."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hibernaut-spec-guard
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: ["hibernaut.gke.io"]
+      apiVersions: ["v1alpha1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["hibernauts"]
+  validations:
+  - expression: >-
+      request.userInfo.username == "system:serviceaccount:hibernaut-system:hibernaut-controller-sa" || (
+        request.operation == "UPDATE" &&
+        oldObject != null &&
+        has(oldObject.spec) &&
+        has(object.spec) &&
+        object.spec == oldObject.spec
+      )
+    message: "Only hibernaut-controller-sa may create Hibernaut resources or modify Hibernaut.spec."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: hibernaut-pod-annotation-guard
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  matchConditions:
+  - name: touches-hibernaut-or-snapshot-metadata
+    expression: >-
+      (has(object.metadata.labels) && object.metadata.labels.exists(k, k.startsWith("hibernaut.gke.io/"))) ||
+      (has(object.metadata.annotations) && object.metadata.annotations.exists(k,
+        k.startsWith("hibernaut.gke.io/") ||
+        k.startsWith("nvidia.com/snapshot-") ||
+        k.startsWith("nvidia.com/restore-") ||
+        k == "nvidia.com/enable-cuinterpose"
+      )) ||
+      (request.operation == "UPDATE" && oldObject != null && (
+        (has(oldObject.metadata.labels) && oldObject.metadata.labels.exists(k, k.startsWith("hibernaut.gke.io/"))) ||
+        (has(oldObject.metadata.annotations) && oldObject.metadata.annotations.exists(k,
+          k.startsWith("hibernaut.gke.io/") ||
+          k.startsWith("nvidia.com/snapshot-") ||
+          k.startsWith("nvidia.com/restore-") ||
+          k == "nvidia.com/enable-cuinterpose"
+        ))
+      ))
+  validations:
+  - expression: >-
+      request.operation != "CREATE" ||
+      !(request.namespace in ["kube-system", "hibernaut-system"]) ||
+      !has(object.metadata.labels) ||
+      !("hibernaut.gke.io/enabled" in object.metadata.labels) ||
+      object.metadata.labels["hibernaut.gke.io/enabled"] != "true"
+    message: "hibernaut.gke.io/enabled=true Pods may not be created in kube-system or the Hibernaut system namespace."
+  - expression: >-
+      request.operation != "CREATE" ||
+      request.userInfo.username == "system:serviceaccount:hibernaut-system:hibernaut-controller-sa" ||
+      (
+        !(request.namespace in ["kube-system", "hibernaut-system"]) &&
+        has(object.metadata.labels) &&
+        "hibernaut.gke.io/enabled" in object.metadata.labels &&
+        object.metadata.labels["hibernaut.gke.io/enabled"] == "true" &&
+        has(object.metadata.annotations) &&
+        "hibernaut.gke.io/injected" in object.metadata.annotations &&
+        object.metadata.annotations["hibernaut.gke.io/injected"] == "true" &&
+        !("hibernaut.gke.io/bypassed" in object.metadata.annotations) &&
+        object.metadata.labels.all(k,
+          !k.startsWith("hibernaut.gke.io/") ||
+          k in [
+            "hibernaut.gke.io/enabled",
+            "hibernaut.gke.io/migration",
+            "hibernaut.gke.io/allow-statefulset",
+            "hibernaut.gke.io/workload-key",
+            "hibernaut.gke.io/cross-cluster"
+          ]
+        ) &&
+        object.metadata.annotations.all(k,
+          (
+            !k.startsWith("nvidia.com/snapshot-") ||
+            (k == "nvidia.com/snapshot-multi-gpu" && object.metadata.annotations[k] in ["enabled", "disabled"])
+          ) &&
+          !k.startsWith("nvidia.com/restore-") &&
+          (
+            !k.startsWith("hibernaut.gke.io/") ||
+            k in [
+              "hibernaut.gke.io/injected",
+              "hibernaut.gke.io/migration-name",
+              "hibernaut.gke.io/restore-from",
+              "hibernaut.gke.io/entrypoint-container",
+              "hibernaut.gke.io/memory-limit-advisory",
+              "hibernaut.gke.io/prestop-nonce",
+              "hibernaut.gke.io/prestop-auth",
+              "hibernaut.gke.io/snapshot-bucket",
+              "hibernaut.gke.io/independent-tasks",
+              "hibernaut.gke.io/fallback-policy",
+              "hibernaut.gke.io/workload-key",
+              "hibernaut.gke.io/purge-on-delete",
+              "hibernaut.gke.io/cross-cluster",
+              "hibernaut.gke.io/stockout-evict-after",
+              "hibernaut.gke.io/relax-memcg-on-evacuate",
+              "hibernaut.gke.io/allow-statefulset",
+              "hibernaut.gke.io/use-local-bucket",
+              "hibernaut.gke.io/prestage-on-schedule",
+              "hibernaut.gke.io/live-chunk-tailing",
+              "hibernaut.gke.io/criu-auto-dedup",
+              "hibernaut.gke.io/cuinterpose-carriers-for-all"
+            ]
+          )
+        )
+      ) ||
+      (
+        (
+          !has(object.metadata.labels) ||
+          object.metadata.labels.all(k,
+            !k.startsWith("hibernaut.gke.io/") ||
+            (
+              k == "hibernaut.gke.io/enabled" &&
+              (
+                object.metadata.labels[k] != "true" ||
+                !(request.namespace in ["kube-system", "hibernaut-system"])
+              )
+            ) ||
+            k in [
+              "hibernaut.gke.io/allow-statefulset",
+              "hibernaut.gke.io/workload-key",
+              "hibernaut.gke.io/cross-cluster"
+            ]
+          )
+        ) &&
+        (
+          !has(object.metadata.annotations) ||
+          object.metadata.annotations.all(k,
+            !k.startsWith("nvidia.com/snapshot-") &&
+            !k.startsWith("nvidia.com/restore-") &&
+            k != "nvidia.com/enable-cuinterpose" &&
+            (
+              !k.startsWith("hibernaut.gke.io/") ||
+              (
+                k == "hibernaut.gke.io/bypassed" &&
+                object.metadata.annotations[k] == "true" &&
+                has(object.metadata.labels) &&
+                "hibernaut.gke.io/enabled" in object.metadata.labels &&
+                object.metadata.labels["hibernaut.gke.io/enabled"] == "true" &&
+                !(request.namespace in ["kube-system", "hibernaut-system"])
+              ) ||
+              k in [
+                "hibernaut.gke.io/snapshot-bucket",
+                "hibernaut.gke.io/independent-tasks",
+                "hibernaut.gke.io/fallback-policy",
+                "hibernaut.gke.io/workload-key",
+                "hibernaut.gke.io/purge-on-delete",
+                "hibernaut.gke.io/cross-cluster",
+                "hibernaut.gke.io/stockout-evict-after",
+                "hibernaut.gke.io/relax-memcg-on-evacuate",
+                "hibernaut.gke.io/allow-statefulset",
+                "hibernaut.gke.io/use-local-bucket",
+                "hibernaut.gke.io/prestage-on-schedule",
+                "hibernaut.gke.io/live-chunk-tailing",
+                "hibernaut.gke.io/criu-auto-dedup",
+                "hibernaut.gke.io/cuinterpose-carriers-for-all"
+              ]
+            )
+          )
+        )
+      )
+    message: "Privileged hibernaut.gke.io/* and nvidia.com/* snapshot runtime metadata may only be stamped by hibernaut-webhook during Pod admission."
+  - expression: >-
+      request.operation != "UPDATE" ||
+      request.userInfo.username == "system:serviceaccount:hibernaut-system:hibernaut-controller-sa" ||
+      (
+        (
+          !has(object.metadata.labels) ||
+          object.metadata.labels.all(k,
+            !k.startsWith("hibernaut.gke.io/") ||
+            (has(oldObject.metadata.labels) && k in oldObject.metadata.labels && object.metadata.labels[k] == oldObject.metadata.labels[k])
+          )
+        ) &&
+        (
+          !has(oldObject.metadata.labels) ||
+          oldObject.metadata.labels.all(k,
+            !k.startsWith("hibernaut.gke.io/") ||
+            (has(object.metadata.labels) && k in object.metadata.labels && oldObject.metadata.labels[k] == object.metadata.labels[k])
+          )
+        ) &&
+        (
+          !has(object.metadata.annotations) ||
+          object.metadata.annotations.all(k,
+            (
+              !k.startsWith("hibernaut.gke.io/") &&
+              !k.startsWith("nvidia.com/snapshot-") &&
+              !k.startsWith("nvidia.com/restore-") &&
+              k != "nvidia.com/enable-cuinterpose"
+            ) ||
+            (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations && object.metadata.annotations[k] == oldObject.metadata.annotations[k])
+          )
+        ) &&
+        (
+          !has(oldObject.metadata.annotations) ||
+          oldObject.metadata.annotations.all(k,
+            (
+              !k.startsWith("hibernaut.gke.io/") &&
+              !k.startsWith("nvidia.com/snapshot-") &&
+              !k.startsWith("nvidia.com/restore-") &&
+              k != "nvidia.com/enable-cuinterpose"
+            ) ||
+            (has(object.metadata.annotations) && k in object.metadata.annotations && oldObject.metadata.annotations[k] == object.metadata.annotations[k])
+          )
+        )
+      )
+    message: "Only hibernaut-controller-sa may modify hibernaut.gke.io/* or nvidia.com/* snapshot Pod labels or annotations after Pod creation."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hibernaut-agent-node-scope-status-binding
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  policyName: hibernaut-agent-node-scope-status
+  validationActions:
+  - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hibernaut-spec-guard-binding
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  policyName: hibernaut-spec-guard
+  validationActions:
+  - Deny
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: hibernaut-pod-annotation-guard-binding
+  labels:
+    helm.sh/chart: gke-hibernaut-0.1.0
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  policyName: hibernaut-pod-annotation-guard
+  validationActions:
+  - Deny

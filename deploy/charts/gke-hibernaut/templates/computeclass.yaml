@@ -1,0 +1,129 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+{{- if .Values.computeClasses.enabled }}
+{{- $graceTotal := int .Values.computeClasses.shutdownGracePeriodSeconds -}}
+{{- $graceCrit := int .Values.computeClasses.shutdownGracePeriodCriticalPodsSeconds -}}
+{{- $zones := .Values.computeClasses.zones -}}
+{{- $defaultDriverVersion := default "latest" .Values.computeClasses.driverVersion -}}
+{{- $defaultFlexStartFallback := false -}}
+{{- if hasKey .Values.computeClasses "flexStartFallback" -}}
+{{- $defaultFlexStartFallback = .Values.computeClasses.flexStartFallback -}}
+{{- end -}}
+{{- $enableFlexStartClasses := false -}}
+{{- if hasKey .Values.computeClasses "flexStartClasses" -}}
+{{- $enableFlexStartClasses = .Values.computeClasses.flexStartClasses -}}
+{{- end -}}
+{{- $classes := list
+  (dict "name" "hibernaut-spot-l4" "flexName" "hibernaut-flex-start-l4" "imageType" "ubuntu_containerd" "gpuType" "nvidia-l4" "diskType" "pd-balanced" "shapes" (list
+    (dict "machineType" "g2-standard-12" "count" 1 "localSSDCount" 1 "bundledLSSD" false)
+    (dict "machineType" "g2-standard-24" "count" 2 "localSSDCount" 2 "bundledLSSD" false)
+    (dict "machineType" "g2-standard-48" "count" 4 "localSSDCount" 4 "bundledLSSD" false)
+    (dict "machineType" "g2-standard-96" "count" 8 "localSSDCount" 8 "bundledLSSD" false)
+  ))
+  (dict "name" "hibernaut-spot-rtx-pro-6000" "flexName" "hibernaut-flex-start-rtx-pro-6000" "imageType" "ubuntu_containerd" "gpuType" "nvidia-rtx-pro-6000" "diskType" "hyperdisk-balanced" "shapes" (list
+    (dict "machineType" "g4-standard-48" "count" 1 "localSSDCount" 4 "bundledLSSD" false)
+    (dict "machineType" "g4-standard-96" "count" 2 "localSSDCount" 8 "bundledLSSD" false)
+    (dict "machineType" "g4-standard-192" "count" 4 "localSSDCount" 16 "bundledLSSD" false)
+    (dict "machineType" "g4-standard-384" "count" 8 "localSSDCount" 32 "bundledLSSD" false)
+  ))
+  (dict "name" "hibernaut-spot-a100" "flexName" "hibernaut-flex-start-a100" "imageType" "ubuntu_containerd" "gpuType" "nvidia-tesla-a100" "diskType" "pd-balanced" "shapes" (list
+    (dict "machineType" "a2-highgpu-1g" "count" 1 "localSSDCount" 1 "bundledLSSD" false)
+    (dict "machineType" "a2-highgpu-2g" "count" 2 "localSSDCount" 2 "bundledLSSD" false)
+    (dict "machineType" "a2-highgpu-4g" "count" 4 "localSSDCount" 4 "bundledLSSD" false)
+    (dict "machineType" "a2-highgpu-8g" "count" 8 "localSSDCount" 8 "bundledLSSD" false)
+  ))
+  (dict "name" "hibernaut-spot-a100-mega" "flexName" "hibernaut-flex-start-a100-mega" "imageType" "ubuntu_containerd" "gpuType" "nvidia-tesla-a100" "diskType" "pd-balanced" "shapes" (list
+    (dict "machineType" "a2-megagpu-16g" "count" 16 "localSSDCount" 16 "bundledLSSD" false)
+  ))
+  (dict "name" "hibernaut-spot-a100-80gb" "flexName" "hibernaut-flex-start-a100-80gb" "imageType" "ubuntu_containerd" "gpuType" "nvidia-a100-80gb" "diskType" "pd-balanced" "shapes" (list
+    (dict "machineType" "a2-ultragpu-1g" "count" 1 "localSSDCount" 1 "bundledLSSD" true)
+    (dict "machineType" "a2-ultragpu-2g" "count" 2 "localSSDCount" 2 "bundledLSSD" true)
+    (dict "machineType" "a2-ultragpu-4g" "count" 4 "localSSDCount" 4 "bundledLSSD" true)
+    (dict "machineType" "a2-ultragpu-8g" "count" 8 "localSSDCount" 8 "bundledLSSD" true)
+  ))
+  (dict "name" "hibernaut-spot-h100" "flexName" "hibernaut-flex-start-h100" "imageType" "ubuntu_containerd" "gpuType" "nvidia-h100-80gb" "diskType" "pd-ssd" "shapes" (list
+    (dict "machineType" "a3-highgpu-1g" "count" 1 "localSSDCount" 2 "bundledLSSD" true)
+    (dict "machineType" "a3-highgpu-2g" "count" 2 "localSSDCount" 4 "bundledLSSD" true)
+    (dict "machineType" "a3-highgpu-4g" "count" 4 "localSSDCount" 8 "bundledLSSD" true)
+    (dict "machineType" "a3-highgpu-8g" "count" 8 "localSSDCount" 16 "bundledLSSD" true)
+  ))
+  (dict "name" "hibernaut-spot-h100-mega" "flexName" "hibernaut-flex-start-h100-mega" "imageType" "ubuntu_containerd" "gpuType" "nvidia-h100-mega-80gb" "diskType" "hyperdisk-balanced" "shapes" (list
+    (dict "machineType" "a3-megagpu-8g" "count" 8 "localSSDCount" 16 "bundledLSSD" true)
+  ))
+  (dict "name" "hibernaut-spot-h200" "flexName" "hibernaut-flex-start-h200" "imageType" "cos_containerd" "gpuType" "nvidia-h200-141gb" "diskType" "hyperdisk-balanced" "shapes" (list
+    (dict "machineType" "a3-ultragpu-8g" "count" 8 "localSSDCount" 32 "bundledLSSD" true)
+  ))
+  (dict "name" "hibernaut-spot-b200" "flexName" "hibernaut-flex-start-b200" "imageType" "cos_containerd" "gpuType" "nvidia-b200" "diskType" "hyperdisk-balanced" "shapes" (list
+    (dict "machineType" "a4-highgpu-8g" "count" 8 "localSSDCount" 32 "bundledLSSD" true)
+  ))
+-}}
+{{- $autoSystemLabels := list "cloud.google.com/gke-spot" "cloud.google.com/gke-provisioning" "kubernetes.io/os" "kubernetes.io/arch" -}}
+{{- range $idx, $cc := $classes }}
+{{- $secondaryBootDisks := $.Values.computeClasses.secondaryBootDisks -}}
+{{- $driverVersion := $defaultDriverVersion -}}
+{{- $flexStartFallback := $defaultFlexStartFallback -}}
+{{- $enableGvnic := true -}}
+{{- if hasKey $.Values.computeClasses "gvnic" -}}{{- $enableGvnic = $.Values.computeClasses.gvnic -}}{{- end -}}
+{{- $enableBundledLSSD := true -}}
+{{- if hasKey $.Values.computeClasses "bundledLocalSSD" -}}{{- $enableBundledLSSD = $.Values.computeClasses.bundledLocalSSD -}}{{- end -}}
+{{- $enableOptionalLSSD := false -}}
+{{- if hasKey $.Values.computeClasses "optionalLocalSSD" -}}{{- $enableOptionalLSSD = $.Values.computeClasses.optionalLocalSSD -}}{{- end -}}
+{{- $nodeLabels := dict -}}
+{{- if and (hasKey $.Values "agent") (kindIs "map" $.Values.agent) (hasKey $.Values.agent "nodeSelector") (kindIs "map" $.Values.agent.nodeSelector) -}}
+{{- range $k, $v := $.Values.agent.nodeSelector -}}
+{{- if not (has $k $autoSystemLabels) -}}
+{{- if or (contains "gke.io" $k) (contains "kubernetes.io" $k) (contains "k8s.io" $k) (contains "cloud.google.com" $k) -}}
+{{- fail (printf "agent.nodeSelector key %q contains a GKE Warden reserved substring (gke.io, kubernetes.io, k8s.io, or cloud.google.com) disallowed in ComputeClass spec.nodePoolConfig.nodeLabels by custom-compute-class-limitation. Use a non-reserved node label key such as hibernaut-enabled=true (or set computeClasses.enabled=false for manual node pools only)." $k) -}}
+{{- end -}}
+{{- $_ := set $nodeLabels $k ($v | toString) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and (hasKey $.Values.computeClasses "nodeLabels") (kindIs "map" $.Values.computeClasses.nodeLabels) -}}
+{{- range $k, $v := $.Values.computeClasses.nodeLabels -}}{{- $_ := set $nodeLabels $k ($v | toString) -}}{{- end -}}
+{{- end -}}
+{{- if hasKey $cc "secondaryBootDisks" -}}{{- $secondaryBootDisks = $cc.secondaryBootDisks -}}{{- end -}}
+{{- range $ovSrc := list (index $.Values.computeClasses "overrides") (index $.Values.computeClasses "classOverrides") $.Values.computeClasses -}}
+{{- if and (kindIs "map" $ovSrc) (hasKey $ovSrc $cc.name) -}}
+{{- $ov := index $ovSrc $cc.name -}}
+{{- if kindIs "map" $ov -}}
+{{- if hasKey $ov "secondaryBootDisks" -}}{{- $secondaryBootDisks = $ov.secondaryBootDisks -}}{{- end -}}
+{{- if and (hasKey $ov "nodeLabels") (kindIs "map" $ov.nodeLabels) -}}
+{{- range $k, $v := $ov.nodeLabels -}}{{- $_ := set $nodeLabels $k ($v | toString) -}}{{- end -}}
+{{- end -}}
+{{- if hasKey $ov "gvnic" -}}{{- $enableGvnic = $ov.gvnic -}}{{- end -}}
+{{- if hasKey $ov "bundledLocalSSD" -}}{{- $enableBundledLSSD = $ov.bundledLocalSSD -}}{{- end -}}
+{{- if hasKey $ov "optionalLocalSSD" -}}{{- $enableOptionalLSSD = $ov.optionalLocalSSD -}}{{- end -}}
+{{- if hasKey $ov "driverVersion" -}}{{- $driverVersion = $ov.driverVersion -}}{{- end -}}
+{{- if hasKey $ov "flexStartFallback" -}}{{- $flexStartFallback = $ov.flexStartFallback -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and (eq $cc.imageType "ubuntu_containerd") (eq (lower $driverVersion) "latest") -}}{{- $driverVersion = "default" -}}{{- end -}}
+{{- range $k := (keys $nodeLabels | sortAlpha) -}}
+{{- if or (contains "gke.io" $k) (contains "kubernetes.io" $k) (contains "k8s.io" $k) (contains "cloud.google.com" $k) -}}
+{{- fail (printf "ComputeClass %s nodeLabels key %q contains a GKE Warden reserved substring (gke.io, kubernetes.io, k8s.io, or cloud.google.com) disallowed by custom-compute-class-limitation. Use a non-reserved node label key such as hibernaut-enabled=true." $cc.name $k) -}}
+{{- end -}}
+{{- end -}}
+{{- $enableImageStreaming := false -}}
+{{- if hasKey $.Values.computeClasses "imageStreaming" -}}{{- $enableImageStreaming = $.Values.computeClasses.imageStreaming -}}
+{{- else if $secondaryBootDisks -}}{{- $enableImageStreaming = true -}}{{- end -}}
+{{- $spotModes := list "spot" -}}
+{{- if $flexStartFallback -}}{{- $spotModes = append $spotModes "flex" -}}{{- end }}
+{{ include "gke-hibernaut.computeClassDoc" (dict "root" $ "docSep" (gt $idx 0) "name" $cc.name "cc" $cc "nodeLabels" $nodeLabels "enableGvnic" $enableGvnic "enableImageStreaming" $enableImageStreaming "graceTotal" $graceTotal "graceCrit" $graceCrit "zones" $zones "modes" $spotModes "secondaryBootDisks" $secondaryBootDisks "enableBundledLSSD" $enableBundledLSSD "enableOptionalLSSD" $enableOptionalLSSD "driverVersion" $driverVersion) -}}
+{{- if $enableFlexStartClasses }}
+{{ include "gke-hibernaut.computeClassDoc" (dict "root" $ "docSep" true "name" $cc.flexName "cc" $cc "nodeLabels" $nodeLabels "enableGvnic" $enableGvnic "enableImageStreaming" $enableImageStreaming "graceTotal" $graceTotal "graceCrit" $graceCrit "zones" $zones "modes" (list "flex") "secondaryBootDisks" $secondaryBootDisks "enableBundledLSSD" $enableBundledLSSD "enableOptionalLSSD" $enableOptionalLSSD "driverVersion" $driverVersion) -}}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,283 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Non-cooperative consistency stress workload: Busy Non-Cooperative 8-GPU State-Consistency Stress Job.
+# Exercises transparent preemption/eviction checkpoint and restore while:
+#   1. The workload is 100% non-cooperative (never polls any sentinel file).
+#   2. Multiple background Python threads per rank continuously enqueue async
+#      GPU matmul and elementwise kernels on secondary CUDA streams.
+#   3. Every rank verifies bit-exact int64 VRAM state checksums and 8-GPU NCCL
+#      all_reduce invariants against closed-form reference formulas at each step.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: busy-noncoop-consistency-8gpu
+  labels:
+    hibernaut.gke.io/enabled: "true"
+  annotations:
+    hibernaut.gke.io/fallback-policy: "Fail"
+spec:
+  podReplacementPolicy: Failed
+  backoffLimit: 6
+  completions: 1
+  parallelism: 1
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/fallback-policy: "Fail"
+    spec:
+      restartPolicy: Never
+      # Targets the turnkey hibernaut-spot-l4 ComputeClass; auto-provisioned GPU nodes
+      # scale down to zero automatically via GKE cluster autoscaler several minutes after Pods terminate.
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        env:
+        - name: VRAM_GB_PER_GPU
+          value: "8.0"
+        - name: TOTAL_STEPS
+          value: "120"
+        - name: STEP_INTERVAL_SEC
+          value: "1.0"
+        - name: BG_WORKER_THREADS
+          value: "3"
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -euo pipefail
+          cat << 'EOF' > /tmp/busy_noncoop_consistency.py
+          import os
+          import socket
+          import sys
+          import threading
+          import time
+          import traceback
+          import torch
+          import torch.distributed as dist
+
+          CHUNK_ELEMS = 16 * 1024 * 1024  # 128 MiB per int64 chunk (16M * 8 bytes)
+          BG_INV_ELEMS = 65536
+          ARITH_SUM_CHUNK = CHUNK_ELEMS * (CHUNK_ELEMS - 1) // 2
+          ARITH_SUM_BG = BG_INV_ELEMS * (BG_INV_ELEMS - 1) // 2
+
+          def read_boot_id() -> str:
+              try:
+                  with open("/proc/sys/kernel/random/boot_id", "r", encoding="utf-8") as f:
+                      return f.read().strip()[:12]
+              except OSError:
+                  return "unknown"
+
+          def expected_chunk_stats(rank: int, chunk_idx: int, step: int):
+              base_offset = rank * 1009 + chunk_idx * 37 + 17
+              cum_inc = step * (rank * 13 + chunk_idx * 7) + (step * (step + 1)) // 2
+              first_val = base_offset + cum_inc
+              last_val = (CHUNK_ELEMS - 1) + first_val
+              total_sum = CHUNK_ELEMS * first_val + ARITH_SUM_CHUNK
+              return first_val, last_val, total_sum
+
+          def bg_cuda_stress_worker(
+              rank: int,
+              local_rank: int,
+              worker_id: int,
+              stop_event: threading.Event,
+              op_counter: list,
+          ):
+              try:
+                  device = torch.device(f"cuda:{local_rank}")
+                  torch.cuda.set_device(device)
+                  stream = torch.cuda.Stream(device=device)
+                  gen = torch.Generator(device=device)
+                  gen.manual_seed(10000 + rank * 100 + worker_id)
+
+                  with torch.cuda.stream(stream):
+                      mat_a = torch.randn((1024, 1024), dtype=torch.float16, device=device, generator=gen)
+                      mat_b = torch.randn((1024, 1024), dtype=torch.float16, device=device, generator=gen)
+                      mat_c = torch.empty((1024, 1024), dtype=torch.float16, device=device)
+                      scratch = torch.zeros((1024, 1024), dtype=torch.float32, device=device)
+                      base_bg = rank * 97 + worker_id * 31
+                      inv = torch.arange(BG_INV_ELEMS, dtype=torch.int64, device=device) + base_bg
+                  stream.synchronize()
+
+                  it = 0
+                  inc = worker_id + 1
+                  while not stop_event.is_set():
+                      it += 1
+                      with torch.cuda.stream(stream):
+                          for _ in range(4):
+                              torch.mm(mat_a, mat_b, out=mat_c)
+                              scratch.add_(mat_c.float(), alpha=1e-4)
+                              scratch.clamp_(-100.0, 100.0)
+                          inv.add_(inc)
+                      op_counter[worker_id] = it
+                      if it % 32 == 0:
+                          stream.synchronize()
+                          got_sum = int(inv.sum().item())
+                          want_sum = BG_INV_ELEMS * (base_bg + it * inc) + ARITH_SUM_BG
+                          if got_sum != want_sum or bool(torch.isnan(scratch).any().item()):
+                              sys.stderr.write(
+                                  f"[FATAL BG-CONSISTENCY] rank={rank} worker={worker_id} iter={it} "
+                                  f"got_sum={got_sum} want_sum={want_sum}\n"
+                              )
+                              sys.stderr.flush()
+                              os._exit(2)
+                  stream.synchronize()
+              except BaseException:
+                  sys.stderr.write(
+                      f"[FATAL BG-EXCEPTION] rank={rank} worker={worker_id}:\n{traceback.format_exc()}\n"
+                  )
+                  sys.stderr.flush()
+                  os._exit(2)
+
+          def main():
+              dist.init_process_group(backend="nccl")
+              rank = dist.get_rank()
+              local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+              world_size = dist.get_world_size()
+              device = torch.device(f"cuda:{local_rank}")
+              torch.cuda.set_device(device)
+
+              vram_gb = float(os.environ.get("VRAM_GB_PER_GPU", "8.0"))
+              total_steps = int(os.environ.get("TOTAL_STEPS", "120"))
+              step_interval = float(os.environ.get("STEP_INTERVAL_SEC", "1.0"))
+              num_bg_workers = max(1, int(os.environ.get("BG_WORKER_THREADS", "3")))
+
+              num_chunks = max(2, int(round(vram_gb * 8.0)))
+              idx_template = torch.arange(CHUNK_ELEMS, dtype=torch.int64, device=device)
+              vram_chunks = []
+              for c in range(num_chunks):
+                  base_offset = rank * 1009 + c * 37 + 17
+                  vram_chunks.append(idx_template + base_offset)
+              del idx_template
+              torch.cuda.synchronize(device)
+
+              stop_event = threading.Event()
+              op_counter = [0 for _ in range(num_bg_workers)]
+              workers = []
+              for w in range(num_bg_workers):
+                  t_name = f"torch_bg_cuda_{w}" if (w % 2 == 0) else f"busy_worker_{w}"
+                  t = threading.Thread(
+                      target=bg_cuda_stress_worker,
+                      args=(rank, local_rank, w, stop_event, op_counter),
+                      name=t_name,
+                      daemon=True,
+                  )
+                  t.start()
+                  workers.append(t)
+
+              prev_boot = read_boot_id()
+              prev_host = socket.gethostname()
+              migrations_observed = 0
+
+              if rank == 0:
+                  alloc_gib = (torch.cuda.memory_allocated(device) * world_size) / (1024 ** 3)
+                  print(
+                      f"[Init NonCoop-8GPU] world_size={world_size} chunks_per_gpu={num_chunks} "
+                      f"total_vram_gib={alloc_gib:.2f} bg_threads_per_rank={num_bg_workers} "
+                      f"pod={prev_host} boot_id={prev_boot}",
+                      flush=True,
+                  )
+
+              comm_idx = torch.arange(1024, dtype=torch.int64, device=device)
+              w_tri = world_size * (world_size + 1) // 2
+              w_pair = world_size * (world_size - 1) // 2
+
+              for step in range(1, total_steps + 1):
+                  t0 = time.monotonic()
+
+                  for c, chunk in enumerate(vram_chunks):
+                      chunk.add_(rank * 13 + c * 7 + step)
+
+                  comm_buf = comm_idx * (rank + 1) + (step * 100 + rank)
+                  dist.all_reduce(comm_buf, op=dist.ReduceOp.SUM)
+                  expected_comm = comm_idx * w_tri + (world_size * step * 100 + w_pair)
+                  if not bool(torch.equal(comm_buf, expected_comm)):
+                      sys.stderr.write(
+                          f"[FATAL NCCL-CONSISTENCY] rank={rank} step={step} all_reduce mismatch\n"
+                      )
+                      sys.stderr.flush()
+                      os._exit(3)
+
+                  for c, chunk in enumerate(vram_chunks):
+                      want_min, want_max, want_sum = expected_chunk_stats(rank, c, step)
+                      got_min = int(chunk[0].item())
+                      got_max = int(chunk[-1].item())
+                      got_sum = int(chunk.sum().item())
+                      if got_min != want_min or got_max != want_max or got_sum != want_sum:
+                          sys.stderr.write(
+                              f"[FATAL VRAM-CONSISTENCY] rank={rank} step={step} chunk={c} "
+                              f"got=({got_min},{got_max},{got_sum}) "
+                              f"want=({want_min},{want_max},{want_sum})\n"
+                          )
+                          sys.stderr.flush()
+                          os._exit(4)
+
+                  cur_boot = read_boot_id()
+                  cur_host = socket.gethostname()
+                  if cur_boot != prev_boot or cur_host != prev_host:
+                      migrations_observed += 1
+                      if rank == 0:
+                          print(
+                              f"[Migration #{migrations_observed}] step={step} "
+                              f"from={prev_host}/{prev_boot} to={cur_host}/{cur_boot} "
+                              f"bit_exact_verified=true",
+                              flush=True,
+                          )
+                      prev_boot = cur_boot
+                      prev_host = cur_host
+
+                  if rank == 0:
+                      total_bg_iters = sum(op_counter)
+                      print(
+                          f"[Step {step:03d}/{total_steps:03d}] consistency=PASS "
+                          f"bg_stream_iters={total_bg_iters} migrations={migrations_observed} "
+                          f"pod={cur_host} boot_id={cur_boot}",
+                          flush=True,
+                      )
+
+                  rem = step_interval - (time.monotonic() - t0)
+                  if rem > 0:
+                      time.sleep(rem)
+
+              stop_event.set()
+              for t in workers:
+                  t.join(timeout=10.0)
+              dist.barrier()
+              if rank == 0:
+                  print(
+                      f"[PASS] Completed all {total_steps} non-cooperative busy-stream steps "
+                      f"with bit-exact GPU + NCCL consistency (migrations={migrations_observed})",
+                      flush=True,
+                  )
+              dist.destroy_process_group()
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          exec torchrun --standalone --nproc_per_node=8 /tmp/busy_noncoop_consistency.py
+        resources:
+          requests:
+            cpu: "32"
+            memory: "120Gi"
+            nvidia.com/gpu: "8"
+          limits:
+            cpu: "90"
+            memory: "350Gi"
+            nvidia.com/gpu: "8"

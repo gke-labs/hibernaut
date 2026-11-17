@@ -1,0 +1,290 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// Modifications Copyright 2026 Google LLC
+// SPDX-License-Identifier: Apache-2.0
+
+package podcontract
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+
+	"k8s.io/apimachinery/pkg/util/validation"
+)
+
+// Snapshot workload Pod annotations and control protocol.
+const (
+	// RestoreFromAnnotation names the PodSnapshot to restore in the Pod's
+	// namespace.
+	RestoreFromAnnotation = "nvidia.com/restore-from"
+
+	// RestoreContainerMapAnnotation optionally maps the single captured source
+	// container to one or more restore destinations. Its value is a
+	// comma-separated list of source=destination pairs. When absent, restore
+	// uses the captured container name as the destination.
+	RestoreContainerMapAnnotation = "nvidia.com/restore-container-map"
+
+	// SkipCompatCheckAnnotation disables compatibility checks for one restore.
+	SkipCompatCheckAnnotation = "nvidia.com/snapshot-skip-compat-check"
+
+	// CuInterposeAnnotation enables multi-GPU support, which runs checkpoint
+	// targets under the CUDA interposer.
+	CuInterposeAnnotation = "nvidia.com/snapshot-multi-gpu"
+
+	// DefaultSeccompLocalhostProfile is the kubelet-local profile installed by
+	// the Snapshot Helm chart to block io_uring for CRIU.
+	DefaultSeccompLocalhostProfile = "profiles/block-iouring.json"
+
+	// SnapshotControlVolumeName is the per-Pod emptyDir used to carry capture and
+	// restore lifecycle files between Snapshot and the workload.
+	SnapshotControlVolumeName = "snapshot-control"
+
+	// SnapshotControlMountPath is where the control volume is mounted inside a
+	// Snapshot-managed workload container.
+	SnapshotControlMountPath = "/snapshot-control"
+
+	// SnapshotControlDirEnv is the canonical environment variable exposing the
+	// control mount path to the workload.
+	SnapshotControlDirEnv = "SNAPSHOT_CONTROL_DIR"
+
+	// LegacySnapshotControlDirEnv is the deprecated environment variable
+	// exposing the control mount path to the workload.
+	//
+	// Deprecated: use SnapshotControlDirEnv instead.
+	LegacySnapshotControlDirEnv = "DYN_SNAPSHOT_CONTROL_DIR"
+
+	// ReadyForSnapshotFile is written by the workload when the model is loaded
+	// and the workload is ready for capture. The source Pod's kubelet readiness
+	// probe observes it through the control volume.
+	ReadyForSnapshotFile = "ready-for-snapshot"
+
+	// CUDAJobFileName is the stable name under which the
+	// cuda-checkpoint-helper launch-job wrapper persists the CUDA checkpoint job
+	// file inside the control volume.
+	CUDAJobFileName = "cuda-checkpoint-job"
+
+	// CUDAJobFilePath is the full stable path to the persisted CUDA checkpoint
+	// job file.
+	CUDAJobFilePath = SnapshotControlMountPath + "/" + CUDAJobFileName
+
+	// RestoreStandbyModeEnv asked standby-aware workload entrypoints to remain
+	// inert until Snapshot replaced them with restored processes. Snapshot
+	// published the name but never injected it.
+	//
+	// Deprecated: Snapshot now replaces a restore container's command with
+	// RestoreProxyPath, so the entrypoint never runs and nothing needs to stay
+	// inert. Restore Pods can keep the source's command.
+	RestoreStandbyModeEnv = "SNAPSHOT_RESTORE_STANDBY"
+
+	// LegacyRestoreStandbyModeEnv is the previous name of RestoreStandbyModeEnv,
+	// kept for existing workload integrations that still read it. Snapshot
+	// publishes the name but does not inject it.
+	//
+	// Deprecated: see RestoreStandbyModeEnv. This alias is removed in the next
+	// release.
+	LegacyRestoreStandbyModeEnv = "DYN_SNAPSHOT_RESTORE_STANDBY"
+
+	// RestoreCompleteFile is written by the Snapshot agent when restore has
+	// completed and the workload may resume. Its contents are key=value lines
+	// built by FormatRestoreComplete; workloads that only gate on the file's
+	// existence may ignore them.
+	RestoreCompleteFile = "restore-complete"
+
+	// RestoreFailedFile is written by the Snapshot agent before it kills a
+	// destination container whose restore failed. The failing container never
+	// acts on it; a later container in the same Pod reads it as proof that the
+	// Pod's one restore was already used.
+	RestoreFailedFile = "restore-failed"
+
+	// RestoreCompletePIDKey names the restored process's PID, relative to the
+	// destination container's PID namespace, in RestoreCompleteFile.
+	RestoreCompletePIDKey = "pid"
+
+	// RestoreProxyBinaryName is the PID 1 process Snapshot runs in restore
+	// destination containers. It waits for RestoreCompleteFile, then follows
+	// the restored process and exits with its status.
+	RestoreProxyBinaryName = "snapshot-restore-proxy"
+
+	// RestoreProxyPath is the proxy as the container sees it, in the control
+	// volume. It is the whole command of a restore destination container.
+	RestoreProxyPath = SnapshotControlMountPath + "/" + RestoreProxyBinaryName
+
+	// ColdRestartCommandEnv carries the JSON-encoded command slice (command + args)
+	// that snapshot-restore-proxy execs in-place as PID 1 when restore fails and
+	// fallbackPolicy is ColdRestart.
+	ColdRestartCommandEnv = "HIBERNAUT_COLD_RESTART_CMD_JSON"
+
+	// ColdRestartSentinelPrefix is written to RestoreFailedFile by hibernaut-agent when
+	// a restore fails or is refused by compatibility checks and fallbackPolicy is
+	// ColdRestart, instructing snapshot-restore-proxy to exec ColdRestartCommandEnv.
+	ColdRestartSentinelPrefix = "COLD_RESTART"
+
+	// PodCgroupSlicesFile persists historical Kubelet pod cgroup v2 slice paths
+	// inside SnapshotControlMountPath across multi-hop restores so workloads that
+	// cache the initial pod slice path retain mount aliases for all prior pod slices.
+	PodCgroupSlicesFile = "pod-cgroup-slices"
+
+	// CheckpointInProgressFile is written inside SnapshotControlMountPath before
+	// multi-hop quiesce/capture begins so snapshot-restore-proxy absorbs concurrent
+	// Kubelet SIGTERM signals while CRIU checkpoints the restored workload subtree.
+	CheckpointInProgressFile = "checkpoint-in-progress"
+
+	// RestoreHeartbeatFile is written and refreshed periodically inside
+	// SnapshotControlMountPath by hibernaut-agent while a Pod's restore (queue
+	// wait, download, extract, CRIU/CUDA restore) is actively progressing so
+	// snapshot-restore-proxy can extend its base wait timer up to a hard ceiling.
+	RestoreHeartbeatFile = ".restore-heartbeat"
+)
+
+// Exit codes reserved by the restore proxy. Every other code is the restored
+// workload's own, or 128 plus the signal number that killed it.
+const (
+	// RestoreNotRepeatableExitCode means this Pod's one restore is spent: the
+	// proxy found RestoreCompleteFile or RestoreFailedFile at start, left by an
+	// earlier container, or RestoreFailedFile appeared while it waited.
+	RestoreNotRepeatableExitCode = 112
+
+	// RestoreProxyErrorExitCode means the proxy could not follow the restored
+	// process, for example because RestoreCompleteFile was malformed or the
+	// restored PID was not its child.
+	RestoreProxyErrorExitCode = 113
+)
+
+// RestoreComplete is the content of RestoreCompleteFile.
+type RestoreComplete struct {
+	// PID is the restored process, relative to the destination container's
+	// PID namespace.
+	PID int
+}
+
+// FormatRestoreComplete renders the content of RestoreCompleteFile.
+func FormatRestoreComplete(rc RestoreComplete) []byte {
+	return []byte(RestoreCompletePIDKey + "=" + strconv.Itoa(rc.PID) + "\n")
+}
+
+// ParseRestoreComplete reads the content of RestoreCompleteFile. Unknown keys
+// are ignored so the agent can add fields without breaking older readers.
+func ParseRestoreComplete(data []byte) (RestoreComplete, error) {
+	var rc RestoreComplete
+	for line := range strings.Lines(string(data)) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			return RestoreComplete{}, fmt.Errorf("invalid %s line %q: expected key=value", RestoreCompleteFile, line)
+		}
+		if key != RestoreCompletePIDKey {
+			continue
+		}
+		if rc.PID != 0 {
+			return RestoreComplete{}, fmt.Errorf("duplicate %s key %q", RestoreCompleteFile, key)
+		}
+		pid, err := strconv.Atoi(value)
+		if err != nil || pid <= 0 {
+			return RestoreComplete{}, fmt.Errorf("invalid %s %s %q", RestoreCompleteFile, key, value)
+		}
+		rc.PID = pid
+	}
+	if rc.PID == 0 {
+		return RestoreComplete{}, fmt.Errorf("%s has no %s", RestoreCompleteFile, RestoreCompletePIDKey)
+	}
+	return rc, nil
+}
+
+// ContainerMapping maps the one captured source container to a restore
+// destination in the target Pod.
+type ContainerMapping struct {
+	Source      string
+	Destination string
+}
+
+// GetRestoreFromSnapshotName returns the same-namespace PodSnapshot named by
+// the restore-from annotation.
+func GetRestoreFromSnapshotName(annotations map[string]string) (string, error) {
+	return validateRestoreFromSnapshotName(annotations[RestoreFromAnnotation])
+}
+
+func validateRestoreFromSnapshotName(value string) (string, error) {
+	snapshotName := strings.TrimSpace(value)
+	if snapshotName == "" {
+		return "", fmt.Errorf("%s must name a PodSnapshot", RestoreFromAnnotation)
+	}
+	if errs := validation.IsDNS1123Subdomain(snapshotName); len(errs) != 0 {
+		return "", fmt.Errorf(
+			"%s value %q is not a valid PodSnapshot name: %s",
+			RestoreFromAnnotation,
+			snapshotName,
+			strings.Join(errs, "; "),
+		)
+	}
+	return snapshotName, nil
+}
+
+// ContainerMappingsFromAnnotations parses the optional flat restore mapping.
+// Absence keeps the existing same-name restore behavior.
+func ContainerMappingsFromAnnotations(
+	annotations map[string]string,
+	capturedSource string,
+) ([]ContainerMapping, error) {
+	raw, ok := annotations[RestoreContainerMapAnnotation]
+	if !ok {
+		capturedSource = strings.TrimSpace(capturedSource)
+		return []ContainerMapping{{Source: capturedSource, Destination: capturedSource}}, nil
+	}
+	parts := strings.Split(strings.TrimSpace(raw), ",")
+	mappings := make([]ContainerMapping, 0, len(parts))
+	for _, part := range parts {
+		pair := strings.Split(part, "=")
+		if len(pair) != 2 {
+			return nil, fmt.Errorf(
+				"invalid %s entry %q: expected source=destination",
+				RestoreContainerMapAnnotation,
+				strings.TrimSpace(part),
+			)
+		}
+		mappings = append(mappings, ContainerMapping{
+			Source:      strings.TrimSpace(pair[0]),
+			Destination: strings.TrimSpace(pair[1]),
+		})
+	}
+	return mappings, nil
+}
+
+// ValidateContainerMappings enforces the one-source-to-many-destinations
+// contract after parsing.
+func ValidateContainerMappings(mappings []ContainerMapping, capturedSource string) error {
+	capturedSource = strings.TrimSpace(capturedSource)
+	if errs := validation.IsDNS1123Label(capturedSource); len(errs) != 0 {
+		return fmt.Errorf("captured source container %q is invalid: %s", capturedSource, strings.Join(errs, "; "))
+	}
+	if len(mappings) == 0 {
+		return fmt.Errorf("restore container mapping must contain at least one destination")
+	}
+	destinations := make(map[string]struct{}, len(mappings))
+	for _, mapping := range mappings {
+		source := mapping.Source
+		destination := mapping.Destination
+		if errs := validation.IsDNS1123Label(source); len(errs) != 0 {
+			return fmt.Errorf("invalid restore source container %q: %s", source, strings.Join(errs, "; "))
+		}
+		if errs := validation.IsDNS1123Label(destination); len(errs) != 0 {
+			return fmt.Errorf("invalid restore destination container %q: %s", destination, strings.Join(errs, "; "))
+		}
+		if source != capturedSource {
+			return fmt.Errorf("restore source container %q does not match captured container %q", source, capturedSource)
+		}
+		if _, duplicate := destinations[destination]; duplicate {
+			return fmt.Errorf("duplicate restore destination container %q", destination)
+		}
+		destinations[destination] = struct{}{}
+	}
+	return nil
+}
+
+// SkipCompatCheckFromAnnotations reports whether compatibility checks are disabled.
+func SkipCompatCheckFromAnnotations(annotations map[string]string) bool {
+	skip, err := strconv.ParseBool(strings.TrimSpace(annotations[SkipCompatCheckAnnotation]))
+	return err == nil && skip
+}

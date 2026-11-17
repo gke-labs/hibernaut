@@ -1,0 +1,2519 @@
+{
+  "upstream_repo": "https://github.com/ai-dynamo/snapshot",
+  "upstream_commit": "e611b6a33542c6f1eac8ccc1e448756d1d9d4873",
+  "upstream_commit_date": "2026-10-25",
+  "files": {
+    ".agents/skills/snep/SKILL.md": {
+      "sha256": "e31d96796afc6337da0c4ee0377adafc701ea9e06b7813e766fdd1854e456acc",
+      "has_nvidia_copyright": true
+    },
+    ".ai/review-guidelines.md": {
+      "sha256": "66f92c7d8a4035c7898826e7b854b84b3250f271b1102815b3e0260ba71173bd",
+      "has_nvidia_copyright": true
+    },
+    ".coderabbit.yaml": {
+      "sha256": "7991f5d9684c1978855837637229a938b9d80eb40123a60b5ddb47e30567d74e",
+      "has_nvidia_copyright": true
+    },
+    ".github/CODEOWNERS": {
+      "sha256": "d6e5edce93d1bd62b5ef289c78f18e03c280d97c20ba99c1f6d5641e0aa6dfbf",
+      "has_nvidia_copyright": false
+    },
+    ".github/ISSUE_TEMPLATE/bug_report.yaml": {
+      "sha256": "b4225085a6f0004ca22af1f941580cb2881ed8a11c6303eddf9ffa12ecde72cb",
+      "has_nvidia_copyright": true
+    },
+    ".github/ISSUE_TEMPLATE/config.yml": {
+      "sha256": "6aa0bd9e8e59d204b84582027a2a039fadd6c4c91d96a294d1ed199b13daed85",
+      "has_nvidia_copyright": true
+    },
+    ".github/ISSUE_TEMPLATE/documentation_request.yaml": {
+      "sha256": "e19af35e589d4446bf67f6f8adf31c4de1ef82869ef039ff43c01c1bee764fa5",
+      "has_nvidia_copyright": true
+    },
+    ".github/ISSUE_TEMPLATE/feature_request.yaml": {
+      "sha256": "8d94263a9ceb07b98187b17384119263c953a71765efdf1ef6c1ec1ebe270848",
+      "has_nvidia_copyright": true
+    },
+    ".github/PULL_REQUEST_TEMPLATE.md": {
+      "sha256": "2950ecc3ababc4715d6b9966834dd75bebc7028f476c8e83f65ef364d276b87e",
+      "has_nvidia_copyright": true
+    },
+    ".github/actions/e2e-vcluster-down/action.yaml": {
+      "sha256": "a777d95e67611fb408dc2fe42ae4d16535bda8b8589659f4e36a7bc968cf61e9",
+      "has_nvidia_copyright": true
+    },
+    ".github/actions/e2e-vcluster-export/action.yaml": {
+      "sha256": "d8d8dea390d218bfc37d21ec850b9f120c520f5a577b02e6c2b732a88cb44db8",
+      "has_nvidia_copyright": true
+    },
+    ".github/actions/e2e-vcluster-up/action.yaml": {
+      "sha256": "7ec72d9b073dfa94edf15cb6f47b5fb5d83fcda4ef665626e47494e3adc7dadb",
+      "has_nvidia_copyright": true
+    },
+    ".github/actions/fetch-benchmark-history/action.yml": {
+      "sha256": "b621495b6d7ed5e2f6491c3fda6e1eebcd152346077bd50c05dcd23de24a8dab",
+      "has_nvidia_copyright": true
+    },
+    ".github/actions/install-vcluster-cli/action.yml": {
+      "sha256": "c23b1ee0df2d458b4796487d3239a627b1fe6256a04743bb816f8165c982dc03",
+      "has_nvidia_copyright": true
+    },
+    ".github/copy-pr-bot.yaml": {
+      "sha256": "cade5da8d4705c21454963911ef5444600dc94d3a0721838bfd73f6d1bedcc08",
+      "has_nvidia_copyright": true
+    },
+    ".github/dco.yml": {
+      "sha256": "030d6d3c2b07f289ae180544bd783246a9201a9318837bbdbf8352ef03f33a14",
+      "has_nvidia_copyright": true
+    },
+    ".github/dependabot.yml": {
+      "sha256": "73b7fd41151f09be448fdece69bd6b18776444fb7013a9dac3046c89d2e8a9fc",
+      "has_nvidia_copyright": true
+    },
+    ".github/workflows/ci.yml": {
+      "sha256": "66c77471f4525b54a389d4d0caec55ad647afdeddf8ee917bc7cf446a9b6f90a",
+      "has_nvidia_copyright": true
+    },
+    ".github/workflows/codeql.yml": {
+      "sha256": "25bc881d88c88e3ffffcbf868ee5eb31ca59241c04693413b4e7721d8a51f0e0",
+      "has_nvidia_copyright": true
+    },
+    ".github/workflows/cuinterpose-gpu.yaml": {
+      "sha256": "32b0ae1046fe23e5c0681a37671a2576d48c248b8a080e8327b18c201f766141",
+      "has_nvidia_copyright": true
+    },
+    ".github/workflows/e2e-benchmark-pages.yaml": {
+      "sha256": "7a3d25337e8813faad6e49d81649dd7238327f738bb462ae12d488f9c336b7f8",
+      "has_nvidia_copyright": true
+    },
+    ".github/workflows/e2e-cpu.yaml": {
+      "sha256": "b6c2561bffb71c0a93b79e4954f70401c144f2a06b6cd701f53134d92d63def0",
+      "has_nvidia_copyright": true
+    },
+    ".github/workflows/e2e-frameworks.yaml": {
+      "sha256": "df3afd58e4dd54423b4d295213fc9f6e8f25ca18828df83f056cba941ae66b19",
+      "has_nvidia_copyright": true
+    },
+    ".github/workflows/e2e-upgrade.yaml": {
+      "sha256": "679932cecf6cbc31131d0fdd4a1e1dfc96840280c1a54ebc3fc0d21c24d8e631",
+      "has_nvidia_copyright": true
+    },
+    ".github/workflows/e2e.yaml": {
+      "sha256": "eaf6e66f2c8ba94668d3361ac26a73aae22b224ea7a4bba74a566c28e88d3650",
+      "has_nvidia_copyright": true
+    },
+    ".github/workflows/prune-registry.yaml": {
+      "sha256": "b027c39759c38be320b294ffaa13835ebf2a6f90c56fe50e4f23a6410712e06d",
+      "has_nvidia_copyright": true
+    },
+    ".github/workflows/push-artifacts.yaml": {
+      "sha256": "a0e8e12d9f48a403745a1236b344f8eb74556148cc4f9736f7273c87b08d63fb",
+      "has_nvidia_copyright": true
+    },
+    ".github/workflows/release.yaml": {
+      "sha256": "ca094e39a6fa1c9891e410102de6f144aa06e79e9b093aa6f2bf5db726e1968f",
+      "has_nvidia_copyright": true
+    },
+    ".github/workflows/stale.yaml": {
+      "sha256": "1979c4201c7d3aecc6dd9c4f22eafcd334080063c51bd76e5236f1eee12a0f0a",
+      "has_nvidia_copyright": true
+    },
+    ".github/workflows/validate-issue-references.yaml": {
+      "sha256": "c18d03b14427a0c3e65dad665187c51dccea3e3473c9bf8f42d7a0708a10a9e6",
+      "has_nvidia_copyright": true
+    },
+    ".gitignore": {
+      "sha256": "82ea7d182809fb09f3de747ea50d04e9cb7ffba2f7ec558391c11a2c07fa555f",
+      "has_nvidia_copyright": false
+    },
+    "AGENTS.md": {
+      "sha256": "ec56d683bfad57418511519e0e00dcf12180f3f1fd9edb10545db36d6c93424f",
+      "has_nvidia_copyright": true
+    },
+    "CHANGELOG.md": {
+      "sha256": "27e61b85c1127195f944cfed7cd29f05f22a357a25ad6886172e29d2d5a9353c",
+      "has_nvidia_copyright": true
+    },
+    "CODE_OF_CONDUCT.md": {
+      "sha256": "26ca5fb07b80a0169f0cc4db4d1c66674b262e05cb1698ffed32afc1a5272548",
+      "has_nvidia_copyright": false
+    },
+    "CONTRIBUTING.md": {
+      "sha256": "756de66f57198619b0b260e3945ae59301ca0c16db71a634a7147d4e9209a242",
+      "has_nvidia_copyright": true
+    },
+    "GOVERNANCE.md": {
+      "sha256": "1f252641d2e05403f6192899281a37268aab0da6ac7c1f569b27f26442b982fb",
+      "has_nvidia_copyright": true
+    },
+    "LICENSE": {
+      "sha256": "456c2db254863c19678e59f725e8dab9a4876ae698be2348192ba80778141ad0",
+      "has_nvidia_copyright": true
+    },
+    "MAINTAINERS.md": {
+      "sha256": "dbf29fd92d0c5f8ffd1b46583e0022554788496ae608cec8ca69e84f63677571",
+      "has_nvidia_copyright": true
+    },
+    "Makefile": {
+      "sha256": "2f14ae8613ae6227eac48c5ae613068576c88a302df1beafb20ce1a71ed066b2",
+      "has_nvidia_copyright": true
+    },
+    "README.md": {
+      "sha256": "0d412ee8b46e6704f46591446e10864f8f9f07e3a94d71f514288c971ae07ede",
+      "has_nvidia_copyright": true
+    },
+    "RELEASE.md": {
+      "sha256": "2fac951f9a5bab240ab0a4942927471acc22bc4bb9587603ef0b1cc188f2acf4",
+      "has_nvidia_copyright": true
+    },
+    "SECURITY.md": {
+      "sha256": "7fb829aa6558e9fe82a07495d7e9309950e2ae5482b9015c8d30c3f3e5620385",
+      "has_nvidia_copyright": true
+    },
+    "agent/.dockerignore": {
+      "sha256": "1b0f38387af593c8e2452fe72425469b81a962630bdf8260c2283a228bbf3d89",
+      "has_nvidia_copyright": true
+    },
+    "agent/.golangci.yml": {
+      "sha256": "93b6b27649e8af599f05f40fe3e2aa05b3cf6bfefdf196e4facb475ee9426ec9",
+      "has_nvidia_copyright": true
+    },
+    "agent/Dockerfile": {
+      "sha256": "69db12d39ff4644ad62455501ca1b17b526a94845c58b85d3893d6883958d061",
+      "has_nvidia_copyright": true
+    },
+    "agent/Makefile": {
+      "sha256": "aa7635fc4a2af86b46b678dfd3e897dbbacd434e0ce1299802713c221976080f",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/agent/config.go": {
+      "sha256": "f979592d19f1dac0240a2ce3d52b56daae89e09715de0b0b7d4044a164e801f7",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/agent/main.go": {
+      "sha256": "129e07eb97f363615a483d0815b6d172bbf3d04390a87f9c55477612759951d2",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/agent/main_test.go": {
+      "sha256": "7cf7b3904c857b36498b9598a1ad3b132825777750dbdba1499573541816b034",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuda-checkpoint-helper/Makefile": {
+      "sha256": "739fef2c5ecd6baa50f509a2674ce88e3fc270a7dc0f9de8454ecfbcb310e4f4",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuda-checkpoint-helper/README.md": {
+      "sha256": "2ff0a42590ba2ac513bf3d9b24636e6c2d58041beb294721c78e1db8ac6bbbe7",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuda-checkpoint-helper/main.c": {
+      "sha256": "4edcd325027838aec3c1f44c4d15092a65eac611e16268671e3a7ecc0caf1d70",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/.gitignore": {
+      "sha256": "26f89b8985e8b6c571ff68bf4504a6cb12af58f074194ed6fc4caebda79a964f",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/Makefile": {
+      "sha256": "9a7e15ef9b853ff7810353b2bf6129d0c62e2557b6753d730f62187ce1015722",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/check-glibc.sh": {
+      "sha256": "3500b79ae5ba9768411a87c781b2522aad4a73a9327b01550af5ef0ab4784417",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/check-local-binding.sh": {
+      "sha256": "a29f15a83efff0c82d9e8c0dd0585a2e6117024cf348117d6f8eaf5ad8c492f5",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/frontend/frontend.c": {
+      "sha256": "74e8baea368a9ea53f902df50a3789cae5611bb8a008be492430c835899e26c5",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/frontend/libcuinterpose.ldscript": {
+      "sha256": "f4db96435a72464bfabfae64c713fc12efe406db2f27a164e363f0cda03c2a46",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/.gitignore": {
+      "sha256": "eb10d9c4ec33dd649aa98b8d02a720395d099444e302885d52cde6179ee02671",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/Cargo.lock": {
+      "sha256": "363cb5874911c038c712e48d22963e9a54c6c6bdeeb974a8c14c525381a1da8b",
+      "has_nvidia_copyright": false
+    },
+    "agent/cmd/cuinterpose/rust/Cargo.toml": {
+      "sha256": "71e304185690ed64e0b4aa0575d0a65d6c75580d373d4a93a7c94e360ed692b7",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/abi/Cargo.toml": {
+      "sha256": "d14d70bf9d50a20e786f751e7fb8d0a868736d8460185ffdd8f3fb32a7f2ca2a",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/abi/cbindgen.toml": {
+      "sha256": "aab7dba895b4096dbfcd7f2f9b4414b68e28070995a59391a1b1526038c7ca36",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/abi/src/lib.rs": {
+      "sha256": "68c794ecf3be1d506925723b1b5b2b18ad3672880b07aa3b8b4cb012f70fa175",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/coordinator/Cargo.toml": {
+      "sha256": "7bd1fd5022af7af4bab534bc805f589b3abd2153bec805760a284f1f5f0e2089",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/coordinator/src/main.rs": {
+      "sha256": "7ccb23ff06ab406dcd89b6b51a92ebdf7fc80363f6811d4db14dd29939f6d8d7",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/coordinator/src/state.rs": {
+      "sha256": "7f81995b8985add7a05347a798f7de8d34553131e7e52bee5c8cd85e729c390d",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/coordinator/src/test_records.rs": {
+      "sha256": "a4390be201f0486de27737fcf4b7ef639a2a797266a470dcd327ab35c7d15e3e",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/coordinator/src/topology.rs": {
+      "sha256": "85c72c469b78ae04779a37e9c3d2ca61e1419536bdebf56f2c9e26401c85d15b",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/coordinator/tests/participants.rs": {
+      "sha256": "77a1464ff1d295dcd9c5cb7f008b4c00831e773833428805009a7bf86663d350",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/Cargo.toml": {
+      "sha256": "148a73cc08398d34870061d305db5937c1f1272960bee5a23877779d290f4b97",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/build.rs": {
+      "sha256": "2ca55f02395d5b5970522be4cdf603ec77b54ee36b2ca708fe29c3e29f3d53ef",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/driver.rs": {
+      "sha256": "48296e6bcaad38dd028e3551312ff7912089c5423fede1a5cc4cc91255be7ef1",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/error.rs": {
+      "sha256": "3639805f6604a1787dcaa6a5f85a020102a7bca24af2cc4600db155e1165d910",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/handlers.rs": {
+      "sha256": "14ab3768a0cb193b1c4f695ca7fd963b1ab930f967ec4d3d72d7ff243f1bc09b",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/lib.rs": {
+      "sha256": "b1a7a99a88a38fec10c38f079befd49a52aaf7e550fd3522ac98861a82ec7cef",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/memory/checkpoint.rs": {
+      "sha256": "4f988f6dcea9bbcdf608df87c515fafe0388c662cc8fb299de3ed8c8c314ce2b",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/memory/context.rs": {
+      "sha256": "be1e119139d526409e227c341fc7600b662639096f3fe4a0f7dd3fb6f14155b9",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/memory/host_carrier.rs": {
+      "sha256": "86590a03da598eb6ffbb4e6301e6a4add5a893573e59653a522677879fb1b932",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/memory/ipc.rs": {
+      "sha256": "4ef4490931294903aac4e8b18fbbd73f797a4887ff387b135e31abdd175fc07f",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/memory/mod.rs": {
+      "sha256": "5f50e5a0fe044e4f32d246d6eee301688be79b0cd85b981b8dda3120d1d2bbd1",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/memory/multicast.rs": {
+      "sha256": "9e5e6a044e7f92b5e39e20c93183683c5a8314aa84882c27b189753045f2ef77",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/memory/sharing.rs": {
+      "sha256": "a815a7072f78ab34f11037ec0969312a43a7af55fb78720ebfad08f09949d55e",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/memory/vmm.rs": {
+      "sha256": "b87de86804c0dc112c9bebbdb57f523509e5ac80a55c4d8fc3110f62d3e0055f",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/runtime/control.rs": {
+      "sha256": "11a21a8c4322d5300e88c31f279eb64c86ba4f3d3c9b81419357e81850e2b559",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/core/src/runtime/mod.rs": {
+      "sha256": "c5e070859e2de7f0a63b5b551b05e1717be7e6c43e25859f9c0e6bec0a3f42c3",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/Cargo.toml": {
+      "sha256": "9210b5365220a6f723dccabaca2ed6f8fcd75e7c8e62bc9a941dd011da073fe5",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/README.md": {
+      "sha256": "b52f649a8bb6f795a4430f34be4e964a7e9c00ac351649f862f6554217f8365d",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/fixtures/cuinit_constructor.c": {
+      "sha256": "bf56b4cf1ef0f8e60c75545947ddac53d5024da79c570a428c1a06a8133d4e70",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/fixtures/direct.c": {
+      "sha256": "a5900ffe8046b534bed4e356c8b47f737eb913ac2688b4588208c3b83f87c0a7",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/fixtures/fail_grant.c": {
+      "sha256": "8ce5db14cbe24551687cc0c66a5c4d1a74a428ef6ebbd850e4c5451b23736ea8",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/fixtures/scope.c": {
+      "sha256": "4eaf186433b41df729ab5834ef141f26af04ec6a11b9db0dc3ec109e015ba56d",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/src/core_abi.rs": {
+      "sha256": "e051ad1c47b0b65268e5cf552b7d7b9ec47ec73db1d03e6da03f2d1e05e5abf7",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/src/cuda.rs": {
+      "sha256": "3debacdc73e395754dd099f6d7054971118bfe064ea81e55fde1f9112b18800b",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/src/fixtures.rs": {
+      "sha256": "7014dfc9ea3142292324205756e5aa89dd0e2f893a1297855ea3d8a5dce446d2",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/src/lib.rs": {
+      "sha256": "d3a41170979517ebf174edc765101cf061b36f0b129a2a0cd54dca96709a791d",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/src/loader.rs": {
+      "sha256": "345c67095138e62fdffb0dbb0e7fea92234df2b618478fa3a42d14573d678895",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/src/process.rs": {
+      "sha256": "81996e193e15454a92cab4f840a57df1ff5f450e4d42928fee75a1717e279ad2",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/src/shim.rs": {
+      "sha256": "89663870485c653a60093111a3f0e262559bca0af34f1f03757faa1ca2ba0b72",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/access_replay.rs": {
+      "sha256": "e22c0259782fd0a8ecd1a1c606ff8c766e84bb8435a18aa08f34cafa51529bff",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/allocation_tracking.rs": {
+      "sha256": "e203f6f5fa581de7d3e19ee07cb5d28541ee5335ea65159a8f97ed46a824e2ae",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/context_teardown.rs": {
+      "sha256": "2dcc7f6e8937e99b5bfa06b60676bdaaa484139e0e4ae3d7c451bf3c2ced6ba3",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/control_replies.rs": {
+      "sha256": "45ee90a0cbafffe827be02a82a35d6764fbaa57f41fe2e93ee1240b1284ba5a1",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/control_socket.rs": {
+      "sha256": "fbe4b0686694c8e21bc09d51b6e7f8fe3f62b981791dcb9e0d213c96b4892a1e",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/core_registration.rs": {
+      "sha256": "93ed9cc2c67d3cc2a3909d2336bee8604f7955554a0b63cf8fc33ae2ebb39626",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/creator_released_backing.rs": {
+      "sha256": "55e006415449528ddafc388587d18aad60df3a63dbe0d5c2dcf325b6242a3e50",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/foreign_imports.rs": {
+      "sha256": "e14ec335444dd4c54f9fe6c890d43dffe427eaca14d060d28696138e6ca946a6",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/host_numa_backing.rs": {
+      "sha256": "380c0c89f18159f4d85457e9854905943d2dea1caf1f363b6f46ecd85c4664a9",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/legacy_ipc.rs": {
+      "sha256": "53651cd68f09128d00ed9b8b3ee34c745546f9403ec77deb9ad36eb9ee115a18",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/main.rs": {
+      "sha256": "1f32fa2641740aabffb3b2be337c52845f36003e2f481753dba53b933fe54b90",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/malloc_peer_access.rs": {
+      "sha256": "52d0c331e9ec5fd3e675fe1732b30a52386ae2f86d06ede37135acff6b53da23",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/multicast_bind_ordering.rs": {
+      "sha256": "aff5c6ed1243a73fe58d692852c5d46eb30327e978b4deb9fa2a76b9ed3d1140",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/multicast_restore.rs": {
+      "sha256": "b5bb8a128df795a9d7b0e8a6b18626b9329132b3e475d155ab1fc62bba2e5c6c",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/multicast_sharing.rs": {
+      "sha256": "c61d8c147e764d2ef4e3d9385eb4fcf70c311ff1e5c0758e3b8d10e2777d2565",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/peer_carriers.rs": {
+      "sha256": "f0151b8d14d6c47ca3d40fb26cbb416f4b1056bc5755291d2477d6301a02fc98",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/gpu-tests/tests/gpu/symbol_resolution.rs": {
+      "sha256": "6dcd902e500f176e5e0815827f567248a039f984daf32944caaadecaefa844d6",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/launcher/Cargo.toml": {
+      "sha256": "ef0193ab1b625734278ad9ade8ded3c88f07bdd3a6b4dcf377cb67f90a33b151",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/launcher/build.rs": {
+      "sha256": "2325313561dfbc2e419d6a3f7eef0077da082345c68143eabeae75dcb3cf5aa5",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/launcher/src/main.rs": {
+      "sha256": "bf90eac22274c2ddeb131bfd54c687294e5d67b7025a1b68d03d7c7278fb0e3b",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/launcher/tests/launch.rs": {
+      "sha256": "9603764a6fdd171cb0b3f70af7d7aacadd59fc7d0514c60f1bdc1623b9cd43bc",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/protocol/Cargo.toml": {
+      "sha256": "73f6a05c50575be7459ef878655a501033cc7bcd2c86b99da0373654fbd05d14",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/protocol/src/identity.rs": {
+      "sha256": "6116c7ab28fce288f9b8ae6f42bb46db95328a2d557f7d543d184bd4366c4127",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/protocol/src/lib.rs": {
+      "sha256": "4ea0c82b94e0cd5b672119199bf036ea98568d01b0577d07e6b77cca71183730",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/protocol/src/record.rs": {
+      "sha256": "554b335ca8e3d1b935d47839b0528d795ded7816fffbf65c7ba6ce2fd3203bf4",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/protocol/src/transport.rs": {
+      "sha256": "73a4bf7fb940e90e93e6547d9b89a038c37b411a41fd776412237fdfdc234494",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/cuinterpose/rust/protocol/tests/messages.rs": {
+      "sha256": "3d2fe9b4c14c19e147c50c61fae4ccdee9e204557dcce1e5021361965f289845",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/ns-bind-mount/main.c": {
+      "sha256": "1e909aaa41463bde70f7f482a5786f039e77055850dbb9536e37bc5e9125c635",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/nsrestore/main.go": {
+      "sha256": "cf1dff6107f2162c3c881cb55e1a6d59a4a9541aa02b0e59635ee9f9c477d309",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/nsrestore/main_test.go": {
+      "sha256": "3c6faac6fd5369480f44e1027d3bb5cc2d161e4f2ae94b7cbaa0cdc090d20d31",
+      "has_nvidia_copyright": true
+    },
+    "agent/cmd/snapshot-restore-proxy/main.go": {
+      "sha256": "95225763fd60a7f4e2e892c1f90cd683c977b05c75594cd0b5b1f3eaea89d11d",
+      "has_nvidia_copyright": true
+    },
+    "agent/compliance/README.source.txt": {
+      "sha256": "abb84cd0bac2035b39fb34379fc50f9c0e9882d040bfafc51da9eecd8dbdc719",
+      "has_nvidia_copyright": true
+    },
+    "agent/compliance/base-packages-manifest.sh": {
+      "sha256": "2779f243f9adfc3c32c698a2a928c45c2c219089b249fbbd4a5ae81373441e90",
+      "has_nvidia_copyright": true
+    },
+    "agent/compliance/base-packages.arm64.tsv": {
+      "sha256": "fda0940d043415defe4963b9c40a980004920508e90adda6b1c9909f89f807b6",
+      "has_nvidia_copyright": false
+    },
+    "agent/compliance/base-packages.tsv": {
+      "sha256": "b3912cdd700b25267cb5483df2343516ca9b68dda76551c2eec59d76988583a3",
+      "has_nvidia_copyright": false
+    },
+    "agent/compliance/collect-sources.sh": {
+      "sha256": "58e16cd4d521349d87ce600236bb629c2cfbbb6fe5e14efcc294430b7d71839d",
+      "has_nvidia_copyright": true
+    },
+    "agent/compliance/gen-attribution.sh": {
+      "sha256": "97444473e23d69b0f84e4e279e12ed7c0f9e55962ded28c3a0f851c0758705fd",
+      "has_nvidia_copyright": true
+    },
+    "agent/compliance/rust_licenses.py": {
+      "sha256": "ad6e4a7ee0df9d7945621763f6d6f31c8b127d879373d1c7820526861f0e2286",
+      "has_nvidia_copyright": true
+    },
+    "agent/compliance/test_rust_licenses.py": {
+      "sha256": "8eae91511d3ebce0f80b566c1092ff923893474f920efe7fdaafa832310418a7",
+      "has_nvidia_copyright": true
+    },
+    "agent/go.mod": {
+      "sha256": "4a49eba241b33d44d9762b7c372d2c450766b4953abc4c71164063678c0230de",
+      "has_nvidia_copyright": false
+    },
+    "agent/go.sum": {
+      "sha256": "4768d16993790eeaba4d58818a26fecb22973e8b18c1c317298a3fc01dde0aa8",
+      "has_nvidia_copyright": false
+    },
+    "agent/internal/controller/attempt_test.go": {
+      "sha256": "a676436d8ff9cc30ab3ff51b4193e5be9269e875d12446023fa759aab270e932",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/checkpointsource.go": {
+      "sha256": "af9b8fc498da246eeef3ce65ba044fe6ba323bff22af4af04f71e6ee874c6c09",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/checkpointsource_test.go": {
+      "sha256": "323dc3ed9d0ec503e26b4cb353c996d5add64b30885ecf2175a2d3693cae68ef",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/compat.go": {
+      "sha256": "8a40b23365ccf9507f7469d47338fe31f9ef3be9116a0f6b98a2873576cde8a6",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/compat_harness_test.go": {
+      "sha256": "b3c1f92e31c6d034847035e5628ffbcebec1821edc741b22bbda2271801482df",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/compat_test.go": {
+      "sha256": "1f453d79aac8b4735f646a9e4094352c45c64acfdc34a9dcace05aaa7b468498",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/controller.go": {
+      "sha256": "b5f23a22b55d8b46a7e6fa12817d5007d997c654baeae2cb8241a208928aa055",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/controller_test.go": {
+      "sha256": "a61bf3a6d4df1399a1e4fbe6e40e1dc401d157452d66c7876eb83ebb2b81ff95",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/panic.go": {
+      "sha256": "c67385f71b6c96361c3b3f6971db97435eaf3613b73f8ac3c2d8c88131ba8b4e",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/panic_test.go": {
+      "sha256": "29134807e36a2ef3e64fbb3ce363de76246d343384cc1af60529f26569397584",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/podsnapshotcontent.go": {
+      "sha256": "ef4dc3e4076f0e96d99d5e4a3b6708e798b56830305cc6016876336b8e520fed",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/podsnapshotcontent_coverage_test.go": {
+      "sha256": "e82a2811ae4e1120e55f6c4253d233c2ed4c10ea316182253e923714d71517a4",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/podsnapshotcontent_test.go": {
+      "sha256": "72c9677a805d041118422cb9b5099c8fd9bc4d04f289163c4783b8d94d6cb9ad",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/storage_binding_test.go": {
+      "sha256": "d396d7f7ee5e15d6aecca7a168f99e21b1c9e1e4da8b690c20ccff5b2ce17a62",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/util.go": {
+      "sha256": "1d8aca5bcc082a8f0ae29d2e367b6fb35631765369abd3d61c5d2d4ee2114952",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/controller/util_test.go": {
+      "sha256": "9a40a1032836c6b60c88cc69738eb081a2a7ba7df2ace4aa3cce2f82db8b60cf",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/dump.go": {
+      "sha256": "9ea1e1487a86781bf38d2ce85d1331fe1e7bb52063664a46f70c23491d9aa722",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/inet_remap.go": {
+      "sha256": "974eeda8b41cdd0ce2e00d524d71860c2172fa4dbc3e2831d1c57c9175d37cff",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/inet_remap_test.go": {
+      "sha256": "6d7fe8b76e606a5b2755c578f28802f2152180c02ba498cb8fedac11ceb28daf",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/lsm.go": {
+      "sha256": "268581fe1b4800d9297e242ee3fa4ecdccdd4f37093e530b299e3c799ade9bf7",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/lsm_test.go": {
+      "sha256": "49d7b41a05ae3d09a11aa58a2bc02b647c16303d9c007f135141ac64b56c16a9",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/referenced_files.go": {
+      "sha256": "b770c366eed45e8eff31dda35669aafe4e253a9d4efdc78e39d36992e76616f1",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/referenced_files_test.go": {
+      "sha256": "c18879d10507912e940dc46404d3883dde939d4c4cf29b1fd988ec6f6394b703",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/restore.go": {
+      "sha256": "5d09e2ecce89349cc85ff4577ed4982e80e6ef216a4bd6f74d5869d46d0c9f47",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/restore_image_mount_linux.go": {
+      "sha256": "c8f05f073c9464ad6ded97304851dff67e0a369f066932bfbc4b9229e487c584",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/restore_image_mount_linux_test.go": {
+      "sha256": "23bf87ab9e21d0438d4a547a4b14ec0c1b5eebd2758d3b089c1413749aba0fa6",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/restore_images.go": {
+      "sha256": "6654408ad7ed3d51bf5866918a1901e3a5331d5cc07d75951cdabd633d7f4d82",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/restore_images_test.go": {
+      "sha256": "662dcf41a0e36cdbf0d84d135e8e243529df455b13561ed485fb26487bda80de",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/util.go": {
+      "sha256": "fbcecb687a40d72a9183659c788dcbe282c15b17bdd483abb7f955946b5f8db0",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/criu/util_test.go": {
+      "sha256": "9e3683a65dde1eac6e8aed98d05c7c0817180992b75565de4f11631a51216711",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/cuda.go": {
+      "sha256": "ed9f307b4bdc89466c9e93187fe3480360780e22a5f4649099b9e51861d554d8",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/cuda_test.go": {
+      "sha256": "730d4e318165926bb40f21920009cf1ddfd506a8406b329e95e077aa804a91af",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/cuinterpose.go": {
+      "sha256": "b88100b24ea6404c0617ef1113b4cae22bbf5db127ca28410238c31d88568d6b",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/cuinterpose_identity.go": {
+      "sha256": "bdd75a4af5c3ed7bbadec69f61404c2cea2111c3f2d47cd656ac4233ddacf098",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/cuinterpose_identity_test.go": {
+      "sha256": "4e51363ccc4182c7791ac5228b939f90fb247fd6a4a7501ae5f3b5375ff1369c",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/cuinterpose_test.go": {
+      "sha256": "8531e31f28a3535fd90d09177d97effce31646cc2e28a994fcddb3ce07c98d33",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/devices.go": {
+      "sha256": "f57e6d7a614adcad754ecb8f115ee6787d1eb3bd46974f171074300d77284d98",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/dra.go": {
+      "sha256": "f86ee768afd6c6e07f763230ad4879e7f7b6081fd541c9123f57eec0390f27ed",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/dra_test.go": {
+      "sha256": "750f84c6305ac60c5c1c374403c86ff595ac1df899c376a85934346e8280c60f",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/job.go": {
+      "sha256": "3cb689ac822a8b6ec3dd7c69a616f3fa1cb30b35716739878df840eb54f8e226",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/job_test.go": {
+      "sha256": "f960ff20361f117ff2da5378d0af89f838361ca55eea09cd626545267f0d716b",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/shim.go": {
+      "sha256": "fd1cf5b9bdd07e603b96c95dd824074a04e0c6cf484c72106c0d25f77c1482a0",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/shim_job_file.go": {
+      "sha256": "ed0f520a4db75f5961fd065b6fa51471e11ed677d389f03bc8b1881cbfdd99e2",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/shim_namespace_test.go": {
+      "sha256": "372d0ba46b0347181c4eaa3279ac12207faba90e39d222975c8850844a49feba",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/shim_restore_job_file_test.go": {
+      "sha256": "3806317176cdd30cd41d4e81dfac096558dc28b046f041b2bb4357f08d7cce53",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/cuda/shim_test.go": {
+      "sha256": "84bc63f8a918de471ca2bb0c4bc66bfb1497dd1a7072ad9f73a98caf65e22211",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/executor/checkpoint.go": {
+      "sha256": "c33ad1db62ff18797b1d9c6e11ccdcf2acdf5e26b40f330d0489814b3f776a1b",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/executor/checkpoint_overlay_test.go": {
+      "sha256": "f31a786b79b71cc6c94f047a3569e434e46601e14e711cea81ee70f8cda69035",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/executor/checkpoint_test.go": {
+      "sha256": "792f37765b225be7b6c2066c59dcd6dbf360a0952655c2953f0e2929cc40035b",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/executor/compat.go": {
+      "sha256": "24b8185ead34f3e2ca56f757e7405b5c0d7108818f0b87124fbd8ccfee1aace6",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/executor/compat_test.go": {
+      "sha256": "a67efd6d5845704a2f2e5819f53a4c994b90680587f5a7dbd8df549c7dfb8f95",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/executor/metadata.go": {
+      "sha256": "d1ea2f61ce500129aca078820a82533ce347ed9cefd761aba17c951f5c2a3111",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/executor/metadata_test.go": {
+      "sha256": "73d41004e65de020a517902a83c31ed85b63c51b90166cc11d39f9d8132a4738",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/executor/nsrestore.go": {
+      "sha256": "518ebbcef04edc4597d95fa836c1539203e1e462f08bc246af3f1f9167d92710",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/executor/nsrestore_output.go": {
+      "sha256": "8fba8f733aa979bac9c633e5711b3245106de2dec5cbcb5816d03c2eb35782d7",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/executor/nsrestore_output_test.go": {
+      "sha256": "ecc18ed32f41663a438d2c194cf8ed4dedc01bdae6ee9a1ab6a80d3a817ab4dd",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/executor/restore.go": {
+      "sha256": "b7054956e6bce6bfe0d81794ed9e6272fdcd95ccba34d36a9421ac820ad6e2a1",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/executor/restore_test.go": {
+      "sha256": "1208040ee666782cbdddb59c347c9eac2f93978bf1e81e296908aaf0fbc42414",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/executor/step.go": {
+      "sha256": "2939bfb1cd880b8a6b854cea79b82a8f46e0dca5eab7602330a0686db66565aa",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/logging/diagnostics.go": {
+      "sha256": "0c8a011e1a1aaa0f6acacbcb60317ca9c4f1c33f04d769a556807ae1b53527e8",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/logging/diagnostics_test.go": {
+      "sha256": "b59bec23e9cb3c8c30320718eb213cd041f0256ac6fc022780c7e274cc565418",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/logging/logging.go": {
+      "sha256": "d783dea1dcbce775c4321019b5500296acb69bc56aa9f2e5d92a889fdbcbcf9f",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/nri/plugin.go": {
+      "sha256": "7ff33fcbeea153c1c9f587c40a131df758fc1f96b44ac33d246f60321de70a98",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/nri/plugin_test.go": {
+      "sha256": "7a6edef5553f8ed5310b0cb25d111cc19029d10abbcb8086d0f629bc7e75a095",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/nsmount/artifact.go": {
+      "sha256": "211ba84002002e7cb33d5b3d30940f486fc4672c2385561f94a1bcd65b00b324",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/nsmount/artifact_linux_test.go": {
+      "sha256": "6722037e1739a71c8f39c2777c24e1b55718d170a91ed29c5186284b8fc598b8",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/nsmount/artifact_mount.go": {
+      "sha256": "c05da0aafdf6f970528a18221a8e2bd342a22466b9b1c5167902404bb6a312ef",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/nsmount/artifact_test.go": {
+      "sha256": "676b2f58a2e36f25b1d2c1e59e75ce3c08335481db9994a20109fdcc3ecb0b4c",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/nsmount/injector.go": {
+      "sha256": "92890add6a300fa76bb074f5d7da8c0b57dc3cc8230a30222b4c652d0c1ac61a",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/nsmount/injector_test.go": {
+      "sha256": "0114fee2863002f1fb3bc671bcd9615981b4596bf61cad9ea465c9880da3f055",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/nsmount/mount.go": {
+      "sha256": "adaadcabed90e6b7241e64e44c3617693e837b7f300650380d9a6d4ed3242f0c",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/nsmount/mount_test.go": {
+      "sha256": "15a2813a037cfa6f52488f8bc624bd890b8a387a066779fa3b10674b5a3847ef",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/pagebroker/artifact_client.go": {
+      "sha256": "6e697bc9e63f132b32cc4d349119c16a1855af9776234c74785b1267b96bf9bc",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/pagebroker/artifact_client_test.go": {
+      "sha256": "ea586bf8c314766399e7f06e06452b1d9044e5027f76192af255937395aca756",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/pagebroker/client.go": {
+      "sha256": "2f3b8665680260ca1daae0b5c70140c87a689e1dfc2dbe86250950f78c34cee0",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/pagebroker/client_test.go": {
+      "sha256": "fe42fa87e5e1e013c6cc49c5a01da14a9f450aa58d208f254cf2c5bfa6db5099",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/pagebroker/errors.go": {
+      "sha256": "1e74ce208ca7b0fc237c8f0aa5571e7dd61fd77d7e96c5441c8cda43eda34bcf",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/pagebroker/generate.go": {
+      "sha256": "967a2e75fe28e72d3daf2f0ed225c66df2b577897ddd1ee303019fd92219655b",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/pagebroker/gpu.go": {
+      "sha256": "03e9ef76e510d1d252685d549b76db0ee18fc4abccf160f871ebaa4a19d291de",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/pagebroker/gpu_test.go": {
+      "sha256": "94bdb985cf241683990f9897eb07c0fd0f16c902b4e00603a54e1c982a01414e",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/pagebroker/pagebroker.pb.go": {
+      "sha256": "54304a406046bb758e3fd6e6ef64c053418f4ba4439ae2fb4004c43e1f4fe925",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/pagebroker/protocol_test.go": {
+      "sha256": "9e88209c0e1f0d4fc8cf8db31aa67f86a579eb3331b649b593a83392bd622575",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/restoreproxy/proxy.go": {
+      "sha256": "75223b2a4546896320fde114fe23d32b2068ac67cd55afc9702639eb886cb8b6",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/restoreproxy/proxy_test.go": {
+      "sha256": "89e61fe497994fc71462fe10a9d2efa5d13bafc711d4d33113ce4fb134c88a24",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/cgroup.go": {
+      "sha256": "8f1f1096301d1473b34da8b54b2f9c4555972b37a5cdf3413514e5a3c13c1044",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/command.go": {
+      "sha256": "3414009b03584f1c2f18fc6ad7f98a689c1126a64ae3719e2cfbd82f013bdeaf",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/control.go": {
+      "sha256": "3826a689bb6db56f7912dbfd5d29c71d440ee83440aac6026948265e77e6ad5e",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/control_test.go": {
+      "sha256": "2133ff3f7f826e142ac50ed0fd928a96c1aa840cc3decc2a5652d293ccf386ae",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/image.go": {
+      "sha256": "8ae0cab4b1c25d3f5ccc7b0846174b24566494b93af42a14b9fd4c562fe9739e",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/image_test.go": {
+      "sha256": "61b6d0f54445febe1185ad77d5c8271997e0e1ebf5b3b63ac085bf5360dff21f",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/mounts.go": {
+      "sha256": "68c82ff9fbbd8513f095b057f331aa9dc4bcdb0942df02978c18990a6bfcd409",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/mounts_test.go": {
+      "sha256": "fe8c0aca449148f78468b569e88fc8a0d35f0ab0ade0329e7e23bb30d4477046",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/namespaces.go": {
+      "sha256": "e2838a7ddaf6316d4a647e12a4b6b37d23f9e380d4e5f2da041edf60a3cd72a2",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/namespaces_test.go": {
+      "sha256": "bd7105018e331fc01a52ee394e60fbd747f5a943d91859b5a515bf2a55a00573",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/oci_containerd.go": {
+      "sha256": "0867cb5ac4012b66f9e545edbd707d6a858aa8cf4db5a969e83daa9c6a78ff72",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/oci_crio.go": {
+      "sha256": "12a3c8f9341bd129d1e33b8b56ba368207265a5d23992b01a4995a14c4897474",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/oci_crio_test.go": {
+      "sha256": "19ec834c43ac2e354d012696d149c547c63bd371b7e9ef46a0f449864c2cfade",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/overlay.go": {
+      "sha256": "c0b4336e28437bfadeb9b7a2251430a658a6678fbd63345d8fb3a167d1fc9e18",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/overlay_test.go": {
+      "sha256": "9176982fdae40d85d52f1137a612208c10320904a94629d83d1aa1d03e716b1b",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/pod_uid.go": {
+      "sha256": "0fe7eb6a24e6c9c595b3efa73e7a0f1290823df385f40d9388f476ac0e061717",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/pod_uid_test.go": {
+      "sha256": "b7e5f9121a1b324a5a004c8aab351cac141270c112fddc52caffd6649581e35c",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/process.go": {
+      "sha256": "b835c00f24712aa0f648381f15cca41d9ccfd278eb26daf1a13d56237f9e1964",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/process_output.go": {
+      "sha256": "f7480f91108bf416e957510ae33b702bd0fd7e7d6aa88cb0e79e03df0f1cb9b8",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/process_output_test.go": {
+      "sha256": "fd9b4a4854d321376ec0429b3616e5e7f0efda248e622563f723ffbd01dbbb6f",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/process_test.go": {
+      "sha256": "ed547a1d4108bfd106831946aa221062966eac516e2115235752a4234c83d7c9",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/runtime.go": {
+      "sha256": "edb7ccdb990abc4336226e4fc750874f9e14e1b4d56036a0861216936c8c881c",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/termination_test.go": {
+      "sha256": "9b5fc94181c5f0056bd6a615e4f72eeeee61bd899f92ffd2c0f8e923c814e01a",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/runtime/testdata/crio_info.json": {
+      "sha256": "ff70bd9fef2dd08727626e42852755e1bc4bbd523034b1a6fed46bfa23551f9c",
+      "has_nvidia_copyright": false
+    },
+    "agent/internal/types/config.go": {
+      "sha256": "9a49b6576503e1a4629e19d2de0638133a977a14346cacba2aa0d9510eccbf8a",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/types/config_test.go": {
+      "sha256": "0bb8c942cd582bf2f235f3d748cfd0255f6f86265cc524cebf6d472da0d5ecc2",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/types/cuinterpose.go": {
+      "sha256": "98b85998db9067753c3f7775b13baeb2b9f08885d2c74b31e967aa96b7a02fc4",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/types/cuinterpose_test.go": {
+      "sha256": "4be9f712ceed4d844992d9275f06ae9d0cefa5df7e2c44ed62fb95b861cb03c7",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/types/inspect.go": {
+      "sha256": "763b394cce6e5d3a6b9a71c6fd372aeed0e86bd1d204ca4f4436cf391a71aa1d",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/types/manifest.go": {
+      "sha256": "37d93fe147d118df5dead330dfdf641e63914059f59806ee5707ff32dfe12577",
+      "has_nvidia_copyright": true
+    },
+    "agent/internal/types/manifest_test.go": {
+      "sha256": "b328858e67bb4c02b6aa727ae31d226a35b282b1398b8a3f9b71133d0028bad6",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/.dockerignore": {
+      "sha256": "097d80daf27e0fc78122e4a18108d64258c5f427ce38765a84d380343e67d09a",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/.gitignore": {
+      "sha256": "92ec1d55f5b8b50d01b48ab7b1768ac30de3419d12b89a9a2f45c320ccfe2128",
+      "has_nvidia_copyright": false
+    },
+    "agent/pagebroker/Dockerfile": {
+      "sha256": "8474ce86e7aab31abce216b196be2f1bfd3ef003631b5f0cc5e4638b5383cb94",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/Makefile": {
+      "sha256": "2da4c3e1266df3e7e04c66b131a1d90b7002e78c38da328f831a17f87d308d7a",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/broker.cpp": {
+      "sha256": "0c3105f02c3ee6627b2f427f08a12543a6f50fe4889577cbd4eb8326b6a788de",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/broker.hpp": {
+      "sha256": "9246c3726e21c488f10880cc64a6960f4bf6597b8bbdf63329493b8e6923d759",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/cancellation.hpp": {
+      "sha256": "5afa26a469819e2d4c48100f8b5f8582f890ea41f921c57378dc26525238bc05",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/checkpoint_transaction_descriptor.cpp": {
+      "sha256": "ded06f321ebb7acf8c8f22d738e0992bde9303282236c8e08c6518c41a11577b",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/checkpoint_transaction_descriptor.hpp": {
+      "sha256": "78e7df5d565654baa2f3bc6129fa92369a802dbd84d9f2b747a989ba56421aa7",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/compliance/README.source.txt": {
+      "sha256": "5b070b7760ae9ba9a841a8e26dad5875ef511dd4c5ea4b88e82bc31326d7ab8a",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/compliance/collect-sources.sh": {
+      "sha256": "bc5c750516bc9ccd76fb16369877120313e08e35c30891ee7b2739690bfa24ef",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/compliance/gen-attribution.sh": {
+      "sha256": "5abcbcbb52347728f16ba7bb5aac5ac25db3f05075af251e93fd60df3b7c4326",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/daemon.cpp": {
+      "sha256": "ba265b1d7262f93798d661a4b4963478011b7beb2013700a7ff3b4599e36ce2f",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/daemon.hpp": {
+      "sha256": "08c14769e0955e4e58feebb1f1c4c4832ec5b6fd1240e10fe18f8f1c1c1b448e",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/daemon_test.cpp": {
+      "sha256": "d547ca98433d6decb0bede5763b3602ed8133ce7627cc8ceecd6c8d8c4bcea40",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/errors.hpp": {
+      "sha256": "a2ba46675ae44144a21adbf36139134c146eae74aee15dfc66c3bde44adca455",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/fatal_cleanup.hpp": {
+      "sha256": "154615d4b93a9a1bb66b17191a3217e8ae431a0ef03b164c1cfc3d5efae47a14",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/file_descriptor.cpp": {
+      "sha256": "cd25e9f93e96dca012323cbf10276b2118fb9a30fc47b9ec8ec591b8098d2da4",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/file_descriptor.hpp": {
+      "sha256": "5b9280e9bbfcb2493bb7489468b5a7fb204acc3bed64221fe790cd953c6cc041",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/checkpoint.cpp": {
+      "sha256": "49a7b0fee8f70d4a96f9115f39520eaa59b24d3d5f3ad0be9203fd84aa4b9667",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/checkpoint.hpp": {
+      "sha256": "3b081e87b4a3500ec06d8e580dc92684b28693cd50ea1d95227a7d7e04291894",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/checkpoint_test.cpp": {
+      "sha256": "0228ca4a62ba5ad0f85c1648da4c8758b369d22c13e32b4a059fa858b4183255",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/cuda_driver.cpp": {
+      "sha256": "c061f6adc5baacddeb9f4d629cedcfaf9364f2f2808303fc48ccc5fc6454b876",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/engine.cpp": {
+      "sha256": "90f8eb47572450ab9a9760684b7f2e599fa25ccf8339ec7fba074a8edf206b50",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/engine.hpp": {
+      "sha256": "98f57ff56ad4f2e627b0a35ef86257b0bd96911f5b00d45117098e40e7da3ea7",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/engine_test.cpp": {
+      "sha256": "88748342665411f298a23994112297821bdacb6ed2c1bc5f1875d7ece9403891",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/errors.hpp": {
+      "sha256": "0985bb99306dafe7804bd8549701bd5287d20ef7bc64a97b2753417eeac05016",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/storage_manifest.cpp": {
+      "sha256": "9656ceb297ee061a1a32996b64e87306fd2aab25bde213f6c803ea22e4a155a5",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/storage_manifest.hpp": {
+      "sha256": "b58a6d08d257d379bd57a985881534277091e7478e071261cf588efd650e3d0a",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/storage_manifest_test.cpp": {
+      "sha256": "15277401b71d26d3aef0e9d7d974663c79b2ae14ffc4ae5bbfd77b626a89fbd7",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/transfer.cpp": {
+      "sha256": "2cfed346aaf200f230fefdf9c2466b5c72b0394cab7fd53b4d27a59715c57b35",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/transfer.hpp": {
+      "sha256": "f05ef567b008a1c78a3b2d77d2439b8373e5f6bad5ad1a43a797d7d5177a183e",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/gpu/transfer_test.cpp": {
+      "sha256": "c36061f9ffd58552f720ce148da45adb0825957847e32217cc375a4a18643ded",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/io_engine.cpp": {
+      "sha256": "c1621d4045996e31ecdef4c3b2a4f7f9ddd4a4db9f57bd9d15a3629ec85491ff",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/io_engine.hpp": {
+      "sha256": "a274603d011b9f28031910dd01046fbf2913f8558fdb346c1547ec205bcc192e",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/io_engine_test.cpp": {
+      "sha256": "dc49dcd056930862824d951424b49157b176aefba5d52f9e5ba9a529c0fb6388",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/main.cpp": {
+      "sha256": "030e7bd90ad9f20cfecee465c3a3bfd7d9e7c1c1cdea0851c0b4106ae7c232cc",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/pagebroker_types.hpp": {
+      "sha256": "77fdc4f2363fd758cb73c2c459f27c25e2ab496edfaf60a9f350fa7f7aae989c",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/posix_copy_engine.cpp": {
+      "sha256": "33490d25b78678d91886fd5d073ae6f08ca9524eb6aace04c99ea3fdc1dda36d",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/posix_copy_engine.hpp": {
+      "sha256": "c1a390e24b77811a6a36f6589b2d4b11e89288199647e61ed85634c24fb979b0",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/restore_transaction_descriptor.cpp": {
+      "sha256": "174b1dbaffbaed91bdee314add0340dd10af421624cad6fdf9baa20cd6a20784",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/restore_transaction_descriptor.hpp": {
+      "sha256": "1070b8d91ff3451726d3b24e566ebbaac732c207b1d0d53e088b9e3375ff56c4",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/storage_contract_test.cpp": {
+      "sha256": "c151fb2a6b111ec2ebd24c62cdb09026da5ca99033f993e30d8c1257af930800",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/testdata/storage-contract/wire.json": {
+      "sha256": "b95e0e2759efb86019303ec37eac2d880fad3a21d3f7978941e85001dc537dea",
+      "has_nvidia_copyright": false
+    },
+    "agent/pagebroker/testdata/storage-contract/wire.json.license": {
+      "sha256": "e0c96f89c20161b74081e8dcba21efd4fc94ce9cdc9a72e08835fd061b2ab0ff",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/transaction.cpp": {
+      "sha256": "e63df71b8f53278d62ff65328667d36f5c951d293314453b2d6e463d864a75e5",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/transaction.hpp": {
+      "sha256": "3656edb096556365a6da625c0b57590a0c714cc9501595f303088c6f85dde6a2",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/transfer_engine.cpp": {
+      "sha256": "d839191edf1a7fd28546fdb44813dd2fbfe001119721a2accf042b46e9da3ea2",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/transfer_engine.hpp": {
+      "sha256": "060bb4eb1d147c404e01ed1454f9529cf02de3dfb84a8d69131e5639386acb87",
+      "has_nvidia_copyright": true
+    },
+    "agent/pagebroker/v1/pagebroker.proto": {
+      "sha256": "17fba1feec8ce5651a790ef25e0ac141705ed0b14a3a2cd34046de2551b3fb1f",
+      "has_nvidia_copyright": true
+    },
+    "agent/pkg/artifact/artifact.go": {
+      "sha256": "26493484f3b74cda9877d9a8704e95c4ae0f16350f5b5dcfa381e5e5a783f27b",
+      "has_nvidia_copyright": true
+    },
+    "agent/pkg/artifact/artifact_test.go": {
+      "sha256": "4e59d14fc4aafb8513aee8db65639e55595482501ea1e1049c5bdabea6b8d93a",
+      "has_nvidia_copyright": true
+    },
+    "agent/plugins/inet-remap/snapshot_inet_remap.c": {
+      "sha256": "1062383f952ab83030bbbaffb5b0bb56751b8f08291a59169e6a24cf6c9e25b8",
+      "has_nvidia_copyright": true
+    },
+    "api/.golangci.yml": {
+      "sha256": "6e89676a8f75f187c6be5da43e1eb2edf9d9f9fad48f36ccbb0fe54711a13918",
+      "has_nvidia_copyright": true
+    },
+    "api/Makefile": {
+      "sha256": "1493ab36af7201ad6c6c0a04dadf9577408c5245d167e2722a69ba309131a3f8",
+      "has_nvidia_copyright": true
+    },
+    "api/compat/checks.go": {
+      "sha256": "add606180f4e6c511b303d37c7876850cd4c6407e9017cb560f58b6fd863486a",
+      "has_nvidia_copyright": true
+    },
+    "api/compat/checks_test.go": {
+      "sha256": "5470f2453872e046583200cfec17b20a5ebdc5b7f89a872efca62c1b8d19bcdd",
+      "has_nvidia_copyright": true
+    },
+    "api/compat/compat.go": {
+      "sha256": "2cc1ef49aa1ab107677c2c3ddb175eb6215cfbfbb96aa34ddc19697a40a37414",
+      "has_nvidia_copyright": true
+    },
+    "api/compat/compat_test.go": {
+      "sha256": "a6c7622724ae058146f7b876a07c70f04cf48cc13d3b81b5f3b945ce21e7644f",
+      "has_nvidia_copyright": true
+    },
+    "api/compat/reason.go": {
+      "sha256": "010f5ef5c6396e5ef203cc2aa55b9712a9ef6ae148e96346770f980f96c5bb04",
+      "has_nvidia_copyright": true
+    },
+    "api/compat/reason_test.go": {
+      "sha256": "7ffc8684e8d974fdc34850df27fdedee9828f714b36cda6fd7b8c4c77a66e550",
+      "has_nvidia_copyright": true
+    },
+    "api/go.mod": {
+      "sha256": "7db00202a8b4f5476f1f0ba9a4a97ebc3094302e9f59ef13b495204d4a2f3ca0",
+      "has_nvidia_copyright": false
+    },
+    "api/go.sum": {
+      "sha256": "b0bdb2c8b50d895409cdbc713130e709bc3471e336b2e54587e24c076125ad9a",
+      "has_nvidia_copyright": false
+    },
+    "api/podcontract/cuinterpose.go": {
+      "sha256": "851a9e0d2b9224a5d3e858675275de8745f2f47a7e91a87b8a792eaddd190bbd",
+      "has_nvidia_copyright": true
+    },
+    "api/podcontract/cuinterpose_test.go": {
+      "sha256": "a1510c538263816a4a1ab6130f14d2edae1281b8957c4a8351b7e7bb7129902e",
+      "has_nvidia_copyright": true
+    },
+    "api/podcontract/doc.go": {
+      "sha256": "e4442bc15a4a82911d70eec32e284318fa85b9639ea624c3d9310230d28b5e81",
+      "has_nvidia_copyright": true
+    },
+    "api/podcontract/non_target_artifacts.go": {
+      "sha256": "5010474e4414a7d7bed4dc872cceca9ded9e0b3da75eccc1969609b9f6c1babe",
+      "has_nvidia_copyright": true
+    },
+    "api/podcontract/non_target_artifacts_test.go": {
+      "sha256": "a7948cbcf27952d2b67b81a0781469ccd329c91e1084d5f6c26444f35b2a75bf",
+      "has_nvidia_copyright": true
+    },
+    "api/podcontract/protocol.go": {
+      "sha256": "7dbbf484bdd896d82d8ded987033d2a29d17db3579814736abd76bf226b115c7",
+      "has_nvidia_copyright": true
+    },
+    "api/podcontract/protocol_test.go": {
+      "sha256": "0dfa44f71ccdb276a7fd0faa2e8ea94e03d95c3ba550bb5376ed6c48090e2655",
+      "has_nvidia_copyright": true
+    },
+    "api/podcontract/restore_pod.go": {
+      "sha256": "fa86e2374568e25a6fef369275ba60a2e2fe73a59225dd0745574d73737cd692",
+      "has_nvidia_copyright": true
+    },
+    "api/podcontract/restore_pod_test.go": {
+      "sha256": "6d0a8aab2476dcef8473311a04682b420530cc9e4e08c39ea0e20c24cf99ac52",
+      "has_nvidia_copyright": true
+    },
+    "api/podcontract/restore_status.go": {
+      "sha256": "369e86ef7038efb33ae360faf22df91a52e25b0e15fcea5f468af920a36b87d5",
+      "has_nvidia_copyright": true
+    },
+    "api/podcontract/restore_status_test.go": {
+      "sha256": "97ae80f2a67f4b3a3fbbb60da297a0873804fe624016aef183b1093fd1854132",
+      "has_nvidia_copyright": true
+    },
+    "api/storage/config.go": {
+      "sha256": "fb1a2ceef50d1f99b17ec1f0af36fae57acd6162892aac03c74ccf8dd55c4345",
+      "has_nvidia_copyright": true
+    },
+    "api/storage/coordination/doc.go": {
+      "sha256": "af35b1f15c433f0bf39ec226db8f14340ce46f17d0fcdf9ffb2080fdad1d3c69",
+      "has_nvidia_copyright": true
+    },
+    "api/storage/coordination/identity.go": {
+      "sha256": "e351e51774f6d7c4ecedf7346f9592cfc739b743baca8444c63b37bf999c55b3",
+      "has_nvidia_copyright": true
+    },
+    "api/storage/coordination/identity_test.go": {
+      "sha256": "ec86581f7392a6d9124875d98b2fd432622ace223e0f2aad767afd3d5505e0cf",
+      "has_nvidia_copyright": true
+    },
+    "api/storage/coordination/lock.go": {
+      "sha256": "6a1b72911aa474bcba6f6c9e7d7e1596f021e04c9f5e5162d162472f1db1d32d",
+      "has_nvidia_copyright": true
+    },
+    "api/storage/coordination/lock_test.go": {
+      "sha256": "ee9aaf56b78b645f5b908b5249f3fc03b6adaab75960786b27d41db83462ecae",
+      "has_nvidia_copyright": true
+    },
+    "api/storage/identity.go": {
+      "sha256": "d7370febccf60f5527156e4bf00632e32b6bace1256a90ef5f8ba37933835eff",
+      "has_nvidia_copyright": true
+    },
+    "api/storage/identity_test.go": {
+      "sha256": "e333eba681367b2fdc9172c4fcd107206831e17f3d34d356d28f9096a6a05da3",
+      "has_nvidia_copyright": true
+    },
+    "api/storage/pvc.go": {
+      "sha256": "eaecbad7ae7603a086bf3a9fe3d7fe9d263febb99aedf41c79ee025cfd9bfc5f",
+      "has_nvidia_copyright": true
+    },
+    "api/storage/pvc_test.go": {
+      "sha256": "a13c2a97ec1411e3399432020fb5a0a75576f09f74b3a49b7bb90de9738576e7",
+      "has_nvidia_copyright": true
+    },
+    "api/storage/testdata/identity.json": {
+      "sha256": "11c71d35eda0be5a5b09e43fe31fb7215d7acc18e69f984f5bfb4918cfeb0a7a",
+      "has_nvidia_copyright": false
+    },
+    "api/storage/testdata/identity.json.license": {
+      "sha256": "e0c96f89c20161b74081e8dcba21efd4fc94ce9cdc9a72e08835fd061b2ab0ff",
+      "has_nvidia_copyright": true
+    },
+    "api/util/util.go": {
+      "sha256": "b19828cd2873da0376f13fec892f453d3a60dd2530b26bc7ca4a2fae818a2e72",
+      "has_nvidia_copyright": true
+    },
+    "api/util/util_test.go": {
+      "sha256": "fd74d1aaf157e8515c5f84bd53bd96def9582f2a45c8aee86f783bc0c7d7762b",
+      "has_nvidia_copyright": true
+    },
+    "api/v1alpha1/checkpoint_source_types.go": {
+      "sha256": "4bd56f7861c33e1e7581b55bdf73ecdc396125bd4f258baec79cbe4e15fcc48e",
+      "has_nvidia_copyright": true
+    },
+    "api/v1alpha1/constants.go": {
+      "sha256": "490d8616322716d1a2ecb23e7074861c048f7f5f9f80fd958cf8e1c86c430c57",
+      "has_nvidia_copyright": true
+    },
+    "api/v1alpha1/crds/embed.go": {
+      "sha256": "6ad7cfa236eda458e632aa87b30093eeb875ab74f9429569daf9cda8048da0a6",
+      "has_nvidia_copyright": true
+    },
+    "api/v1alpha1/crds/embed_test.go": {
+      "sha256": "9b63dfa89d899b2d73151fdee890337e9f2fb4f99b33eff4e78b275755daafb8",
+      "has_nvidia_copyright": true
+    },
+    "api/v1alpha1/crds/nvidia.com_podsnapshotcontents.yaml": {
+      "sha256": "e2bb4aacfac8db9ef4e8b8ae0e09f275eb71803e74a85af1c078f0df558e2cd3",
+      "has_nvidia_copyright": false
+    },
+    "api/v1alpha1/crds/nvidia.com_podsnapshots.yaml": {
+      "sha256": "9e5c11a07f207a16e3271f236e1e2047a42fb1787e925cd18af92626dcb05ef4",
+      "has_nvidia_copyright": false
+    },
+    "api/v1alpha1/crds/nvidia.com_snapshotjobs.yaml": {
+      "sha256": "02f7f668fdb34d5c5bb3aaab5b712f5246fd9f5bf49494389c44abad08fbfe91",
+      "has_nvidia_copyright": false
+    },
+    "api/v1alpha1/podsnapshot_types.go": {
+      "sha256": "d0d96684d9f94925a96f4e046a6aac7d515a33ba9312dd8de97a402c0f963428",
+      "has_nvidia_copyright": true
+    },
+    "api/v1alpha1/podsnapshot_types_test.go": {
+      "sha256": "a9bf96cd0c9adf1bf1e13ea18d1ae937d251c21a7fab908b7970faab719f7e51",
+      "has_nvidia_copyright": true
+    },
+    "api/v1alpha1/podsnapshotcontent_types.go": {
+      "sha256": "3834ed89c0d85818d72b420d2cd8d87c134e9cb7e4029d0fc9702cf5d69b5f95",
+      "has_nvidia_copyright": true
+    },
+    "api/v1alpha1/register.go": {
+      "sha256": "bf76667d1f0eb2d0c0e1d79ea1503e4071675125921bede07e800bced62bd26b",
+      "has_nvidia_copyright": true
+    },
+    "api/v1alpha1/snapshotjob_types.go": {
+      "sha256": "6cbaa9c10005a0bf008e76fb241e72cf9ea469cbf100e0ea4cd1801bf3875a7a",
+      "has_nvidia_copyright": true
+    },
+    "api/v1alpha1/snapshotjob_types_test.go": {
+      "sha256": "b7b2dcaa4615b1b13c3271bc7041e5eca6c70e99a6d9fa8465b5c44fe22fe782",
+      "has_nvidia_copyright": true
+    },
+    "api/v1alpha1/storage_types.go": {
+      "sha256": "cf70ef82660d8772e5767014f7b2e347002894f6c7325d5eea41a2cee183d0b0",
+      "has_nvidia_copyright": true
+    },
+    "api/v1alpha1/storage_types_test.go": {
+      "sha256": "74a61cae81c3c3f537cf6a548d6a02bcfd5661872d00a9cd7c2585b1081334b7",
+      "has_nvidia_copyright": true
+    },
+    "api/v1alpha1/zz_generated.deepcopy.go": {
+      "sha256": "85afa4f3381c8ab0ea12e1bd52acb12b210788c892d0c1fb7697b28c1e97565c",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/README.md": {
+      "sha256": "d03707298ea1caebdb98bea21251f5d591043f5854f1a6cdee9157f50f766b30",
+      "has_nvidia_copyright": false
+    },
+    "benchmarks/models.yaml": {
+      "sha256": "fa02e4dfc4f8b81b37c533ebe315fbb5b31048c8f89ccde39cea012cef36154d",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/pyproject.toml": {
+      "sha256": "f84c25fe3994f7591164a0b63b9abd393627be5189900bceb62f9fa8d7c4c74b",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/snapshot_benchmarks/__init__.py": {
+      "sha256": "12418954657a83cf7a56755e26a75c2310ae78e6cc5b2ab38e9271a4f47c616c",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/snapshot_benchmarks/__main__.py": {
+      "sha256": "c7b711df810d310ab15ef8fead3569879ae221e772aff352874fec0c10b6794a",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/snapshot_benchmarks/cli.py": {
+      "sha256": "6306dea5f0c443a86007f3643a736d8daca99da0c5f2f9f17909f373f7ecb134",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/snapshot_benchmarks/engines/__init__.py": {
+      "sha256": "201d37162f18c32a8a18e585c3acfaa59832fc7ab9e48de675128699ddeebd97",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/snapshot_benchmarks/engines/vllm.py": {
+      "sha256": "e1fda1aab122fa889f5faffc1022d86a6162b40e1b2722a0ad0ec14a32045a61",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/snapshot_benchmarks/logs.py": {
+      "sha256": "8354440fc750fa618e312839776eb5a3ecc40afb047df2654b93dfb2ae39e24f",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/snapshot_benchmarks/metadata.py": {
+      "sha256": "f93aa6a4e8ac23ef5deb110870143f483e962b3a87cda2b13363c872ab86d0f3",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/snapshot_benchmarks/report.py": {
+      "sha256": "22242b4c4a91724d436cbd8e47a26bd92f934f6ddd144c7f4de05068ef387f00",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/snapshot_benchmarks/results.py": {
+      "sha256": "b31a08a5fbf90d3ce947a50e168b0f26049dac37d925641f92a231dcbe9d17fd",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/snapshot_benchmarks/run.py": {
+      "sha256": "61af060e7b7fa5036038908fdfb187c24cb48567660b64b9452df7036efb1396",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/snapshot_benchmarks/schema.py": {
+      "sha256": "d65c3b04241e4086d1885547ab65ef1dd40c6023345ab34b6513951029dbbc32",
+      "has_nvidia_copyright": true
+    },
+    "benchmarks/uv.lock": {
+      "sha256": "fe2d5074ce1524df6454b167d0533000ee74fbc253dfaf64feb519f68e1be468",
+      "has_nvidia_copyright": false
+    },
+    "charts/snapshot/Chart.yaml": {
+      "sha256": "27fff492084e7dd31eb49a9700d70ce4c17c2ff713f882d42669e629886409e1",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/LICENSE": {
+      "sha256": "456c2db254863c19678e59f725e8dab9a4876ae698be2348192ba80778141ad0",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/README.md": {
+      "sha256": "47d01554c53dab952e8ba1f263b874d68e9a3aa6803d1c53d07a49013da329a7",
+      "has_nvidia_copyright": false
+    },
+    "charts/snapshot/crds/nvidia.com_podsnapshotcontents.yaml": {
+      "sha256": "e2bb4aacfac8db9ef4e8b8ae0e09f275eb71803e74a85af1c078f0df558e2cd3",
+      "has_nvidia_copyright": false
+    },
+    "charts/snapshot/crds/nvidia.com_podsnapshots.yaml": {
+      "sha256": "9e5c11a07f207a16e3271f236e1e2047a42fb1787e925cd18af92626dcb05ef4",
+      "has_nvidia_copyright": false
+    },
+    "charts/snapshot/crds/nvidia.com_snapshotjobs.yaml": {
+      "sha256": "02f7f668fdb34d5c5bb3aaab5b712f5246fd9f5bf49494389c44abad08fbfe91",
+      "has_nvidia_copyright": false
+    },
+    "charts/snapshot/templates/_helpers.tpl": {
+      "sha256": "b223132090b91a964e00a62afa989d3b5c2f3fc0c519ede6bb1d992bb37677be",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/templates/configmap.yaml": {
+      "sha256": "2801654323fdf18bc1748e975c3c233a6dcdc7d0d679dae72cc63a9971914fe3",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/templates/daemonset.yaml": {
+      "sha256": "acc6e35f885fdb4941e653b659c10961083acfe7ae2ac75bef936ecb5215edf6",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/templates/openshift/rbac-privileged.yaml": {
+      "sha256": "3795046e7dfde20c20d0cb523e53a721b6ae646c376f4a65e4aa09f64da2f1bd",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/templates/operator-deployment.yaml": {
+      "sha256": "2a0a3bdb8e99f745437709ec3c208213d327da3a2f4554db1960bee011528d2d",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/templates/operator-rbac.yaml": {
+      "sha256": "2159bb92055af520850e01c9042fda569b7fde2c90a29f9a8a93a2195dfe5c30",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/templates/pvc.yaml": {
+      "sha256": "3be108f279ce3c8b2c9221b9e328767a4aa4421c8fe0bc16be2b19f6d0db5877",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/templates/role.yaml": {
+      "sha256": "f93d999db70cc082d24716da681acf7d2912becb258bce791258f1ffbf2cf52d",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/templates/rolebinding.yaml": {
+      "sha256": "772e911621db97c6c4edd60c14448a0c9c5aa359bb7731d48e89205c6cf2da69",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/templates/seccomp-configmap.yaml": {
+      "sha256": "4fb2b5702d269aa5d645592f270c391f5ed098eacb4f67fd45268446d033decc",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/templates/serviceaccount.yaml": {
+      "sha256": "50a50ae521da42946778ff6dfc659a58b7c06aef45d7228485f98bcf76536264",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/tests/artifact_cleanup_test.yaml": {
+      "sha256": "98eae3bb8758dffb4703732127b89f34de4f164d5f156f01542ee01129899d4d",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/tests/config_test.yaml": {
+      "sha256": "0e951f1f2132aa957e85638b22ca95d274aa4b824b0c8d827fd0f31562f33ee6",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/tests/cuinterpose_test.yaml": {
+      "sha256": "91571fca81cd313944e9d445eae1b78f4f6b022fe010770cc3628de71840b2ab",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/tests/daemonset_arch_test.yaml": {
+      "sha256": "937b28d0725ab3e43f2f70f72efdd741ac6975fdf58829c5d1053e6536f5ab6f",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/tests/image_pull_secrets_test.yaml": {
+      "sha256": "eb2856a6056a2ada69c14928683e14769e6a91067fd3ad5f1d2be304f7849b79",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/tests/operator_scheduling_test.yaml": {
+      "sha256": "efc28493542d782be811a0330031780982411c488102a54709658c349e7a70f5",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/tests/pagebroker_test.yaml": {
+      "sha256": "cbe1860315b073eff04fd55459c57688aebf670fae6111a89ffbfd2040ee5135",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/tests/restore_proxy_test.yaml": {
+      "sha256": "aaed223143f7beca667934632a5ec9ceaa196b6046cee3c072d7ea0348f39efa",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/tests/role_test.yaml": {
+      "sha256": "6d5c11456a0c45b4a25bee195921bb076e3e4e30b78db0efb9fe6cf11785d5d8",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/tests/runtime_class_test.yaml": {
+      "sha256": "87a2c2eaf7928ee3c2a8c35fde88b450b429a2d55dad2ab66616c039f7eb8146",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/tests/runtime_storage_test.yaml": {
+      "sha256": "bde49488be48c5776454b622c0cdfd333bf66c52ba6b7e4da0acfada4f758a3a",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/tests/staging_headroom_test.yaml": {
+      "sha256": "9f0da7e57dad8958c3ba14f317dfb057846c26b03b55cc79d7f01d1505dc5114",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/tests/storage_test.yaml": {
+      "sha256": "1f36db09ef874e8fe3740ceeea9e3d2ff4287a7c44dd3a685d18a45b48636837",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/values.schema.json": {
+      "sha256": "103c29932c55fb035d6af9e7e9230ff8774d601c8c8a5cae8db88dd57108370d",
+      "has_nvidia_copyright": true
+    },
+    "charts/snapshot/values.yaml": {
+      "sha256": "fe55e7abbad593ef9ed060249f628954528bc3bd6fb6e7b1ed8abf0d8f63e40f",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/.nvmrc": {
+      "sha256": "68ca3fba3b7e864770cb61aeb306d4bd4354b68ab4dd38450860c5d823e42a53",
+      "has_nvidia_copyright": false
+    },
+    "dashboard/README.md": {
+      "sha256": "a54789e79cf5c181b40a0304e313c3cd46f869d567020671e8ae9f06e89e4c1c",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/THIRD_PARTY_NOTICES.md": {
+      "sha256": "716ffcdeb428e28b52687f857e30a6ac186150eb806ea47c38d68cc8eddb05db",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/index.html": {
+      "sha256": "6afa45f775af2334fd45d9568c4ef7024fd4d452044d321939b6bf9f65ea16b8",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/package-lock.json": {
+      "sha256": "79ec5343615a09125e51b18c97ac1f6905678326a8b571ea3ca123626ad14ec1",
+      "has_nvidia_copyright": false
+    },
+    "dashboard/package.json": {
+      "sha256": "ef288fb449895b97f62439518159386a2614e078e3191fd70390bdbd6d5992e8",
+      "has_nvidia_copyright": false
+    },
+    "dashboard/playwright.config.ts": {
+      "sha256": "50d16397a50b00138fa9bfb50c110ef7217b36f6f0767912365cac9cbd984bcb",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/public/index/manifest.json": {
+      "sha256": "79529537bb5a649b0071a9a8fac2630a50e9ff430506238ae4e71b8db3b06a23",
+      "has_nvidia_copyright": false
+    },
+    "dashboard/public/index/v1/2026-06.ndjson": {
+      "sha256": "40d62c8f1a4c4b330da7e6c1219a970a5ff3d6c831ae9404644435d8a894132c",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/public/index/v1/2026-08.ndjson": {
+      "sha256": "b1f0b21679b28b614dbbb77b1cb38313c79400c24013ee0b4bdb9a6c8db01382",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/public/index/v1/2026-09.ndjson": {
+      "sha256": "77dd6aadcb06ca8bd71558f1f04df706517d8aab58b4e6ddf2f78ded5a7b6ed0",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/public/preview.json": {
+      "sha256": "38e0b9de817f645c4bec37c0d4a3e58baecccb040f5718dc069a72c7385a0bed",
+      "has_nvidia_copyright": false
+    },
+    "dashboard/scripts/assemble-site.test.ts": {
+      "sha256": "e5569c5c3b4c5b1080abd5c6a6fb84e27dbef40276078df3c7b6f35a53d57086",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/scripts/assemble-site.ts": {
+      "sha256": "e400e63e90c22465f9c230395f9151a437c3a2308557bd9d22c4298501c7a36b",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/scripts/check-node.mjs": {
+      "sha256": "d2400eabc1d39197bb2a136630aa49b7eee96dd341ce99289385c42901fdcebb",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/scripts/validate-history.ts": {
+      "sha256": "bc5d46ce2ca877a44811be8bfac7357e80b92fb3ec5bd74b22f49a2a5389f232",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/src/colors.test.ts": {
+      "sha256": "14ab13d1244752efad6a94d19859ee65d95c485fee1beeb547976d52b81f8009",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/src/colors.ts": {
+      "sha256": "86caa47a83a340eb452453754a109b8291cd8b9319d8a70af0e15c4b46359a5b",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/src/data.test.ts": {
+      "sha256": "f5fc1df06d6d788130c6b576fd769c1585faf1ed6fda44cbebae63c0e2021a31",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/src/data.ts": {
+      "sha256": "4f66ee9dc9a7b0b62f64601dd0175cbf609a6f61dc47ce06f3c298e686e1b84a",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/src/main.ts": {
+      "sha256": "16abbd13a427b4107c9a6f6f30831fbc7633f0b033d4577ced02821afa65fb5c",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/src/preview.test.ts": {
+      "sha256": "bd5684834cacf286553420b0a25060efb24646138a037fa05be728c0af16b327",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/src/preview.ts": {
+      "sha256": "07482df5b12390add8c1f06d74bd833e9a51c175cc22884ab5f222796b748083",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/src/style.css": {
+      "sha256": "311ee81bdd2dbed54de19389b5977b6cf7d910778dbf532a55937d4000a2b8f6",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/src/vite-env.d.ts": {
+      "sha256": "44c42a2e47fb78aee2cc9943472e734aadaeff31aca6d1f6597ff32cfbdde678",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/tests/dashboard.spec.ts": {
+      "sha256": "19bc9af258b87f08091b572b3c822b02ef7ac1419438f612d7255eb55f2c577e",
+      "has_nvidia_copyright": true
+    },
+    "dashboard/tsconfig.json": {
+      "sha256": "f3448494503245d51e6d8aa606928c54adb57b00cb91eff44b9d8c9b314d0e79",
+      "has_nvidia_copyright": false
+    },
+    "dashboard/vite.config.ts": {
+      "sha256": "d69f663dd90081ae2e0289b3047b91b05c0dbdad6b271451bd6db9e7fc1b329e",
+      "has_nvidia_copyright": true
+    },
+    "docs/development/benchmarks-guide.md": {
+      "sha256": "a749e0000054873c941a5f19939960829dd04707d404ddeb3b0e49374664a8ce",
+      "has_nvidia_copyright": false
+    },
+    "docs/development/benchmarks.md": {
+      "sha256": "590e2b787510172dfc1bac0f1d37b71bd9c59fe69f6f150efe70603a7dd76bf1",
+      "has_nvidia_copyright": false
+    },
+    "docs/development/build-from-source.md": {
+      "sha256": "ef6dcbc1d32354a364ae62f9aaaa628e6d277d603bbebf465fec2cedf91b7124",
+      "has_nvidia_copyright": false
+    },
+    "docs/development/img/cold-start-vs-snapshot-dark.svg": {
+      "sha256": "8413a60d00c1e03edab99f3380a3e2deb6c566f50a14139a1c5b1079fa3a3290",
+      "has_nvidia_copyright": true
+    },
+    "docs/development/img/cold-start-vs-snapshot-light.svg": {
+      "sha256": "64abbfd52e701576adddb684d211352b525ad309cb982ea31909c6dbadde5141",
+      "has_nvidia_copyright": true
+    },
+    "docs/development/img/restore-stages-dark.svg": {
+      "sha256": "f7368a95cb972dc48e3746a41e66146c27a0600e93bbab64ae4448a186f37b16",
+      "has_nvidia_copyright": true
+    },
+    "docs/development/img/restore-stages-light.svg": {
+      "sha256": "43aa1eb7799a0eb0eb125fe1d1d796d17e62c121a8f4fe132b1b0a2b97f4f983",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/README.md": {
+      "sha256": "18421fa5f27a4fec77af453c97fcf1aa8f1a6bdbf2387aca98f4ace5330b65a3",
+      "has_nvidia_copyright": false
+    },
+    "docs/guides/checkpoint.md": {
+      "sha256": "f5111f951720efe8f39927d3698ec5664953c9f76de7dbadbfb3960fe42dd108",
+      "has_nvidia_copyright": false
+    },
+    "docs/guides/model-cache-pvc.yaml": {
+      "sha256": "c7cc839e141e49930b30446c080bdb5e84fd51ff3d3e7a00665e1f2add54cc43",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/restore.md": {
+      "sha256": "78008832584f6bd26c8ac3ab3691d2acca03506a5d22fa431bebf6d072a1efb8",
+      "has_nvidia_copyright": false
+    },
+    "docs/guides/sglang/app.py": {
+      "sha256": "65aa5698735e47767b97bbd79036fbde78c51e9742766752b5293f81e0118a23",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/sglang/capture/deepseek-v4.1-flash-snapshotjob.yaml": {
+      "sha256": "8bc8d52ca867646df04747cea824cd919bea1f21fd409cb65d96d69f353cb3a9",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/sglang/capture/deepseek-v4.1-flash.yaml": {
+      "sha256": "628a24fb6ab1ae774471709613582788514830081ce93d6946881f77f77cf47d",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/sglang/capture/glm-5.3-snapshotjob.yaml": {
+      "sha256": "5d35d742866a357c6059a1aec05e3583551c56d4fb2e9d09aa1cebcaa6ec6afe",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/sglang/capture/glm-5.3.yaml": {
+      "sha256": "90dcf1046b18522d743706a558c3bd96cbc9923613e5be6eba29d70cbafd7423",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/sglang/capture/qwen3-0.6b-snapshotjob.yaml": {
+      "sha256": "fbdbe86f4892b192e3625c183b177d0f7ceecb35746795a5a585a4b1a38b2817",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/sglang/capture/qwen3-0.6b.yaml": {
+      "sha256": "81a149472e3cd9d163fa05895a387a0d90295639f88fbba1cfcf2b2089b2d41a",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/sglang/restore/1-gpu.yaml": {
+      "sha256": "706c9e42a3e901b2030d2efcb1d89e48b978c71893e7b5fd7a04200f368a4673",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/sglang/restore/8-gpu.yaml": {
+      "sha256": "1dfad888630988764912c0ebe34adcea5eeedc1f59a1612da84785e737d6bb2c",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/sglang.md": {
+      "sha256": "73f36f40574adbe69969e875669387dd7d99f3ee01e5d076ee7e21dcbba2a9cc",
+      "has_nvidia_copyright": false
+    },
+    "docs/guides/tensorrt-llm/app.py": {
+      "sha256": "74bf006c9c4532b171d5a03faeb7c30ed5eb3d5207f398afb8f9b6a46b71b852",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/tensorrt-llm/capture/glm-5.3-snapshotjob.yaml": {
+      "sha256": "06938965f682cc2e1824a93178c3349986f6b946c0b1ed890f3ece6ba6140d23",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/tensorrt-llm/capture/glm-5.3.yaml": {
+      "sha256": "9ab3b51d898a0cef1cfbdbfbb21157e422de220e00130070b62aa6184d03491c",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/tensorrt-llm/capture/qwen3-0.6b-snapshotjob.yaml": {
+      "sha256": "405bd81e50fc3052607066a1f2be7b689c7f6fd3d5c39bc4bcc35c5cd89c314b",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/tensorrt-llm/capture/qwen3-0.6b.yaml": {
+      "sha256": "17842739b8b1ee7d69429d96dc3881147bc6f525ab8e0b5ec504ee9203c2967e",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/tensorrt-llm/restore/1-gpu.yaml": {
+      "sha256": "fef07705730772946db8d51b1da3175c5253cdb59f362b43b2b3ea0f6faddb5c",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/tensorrt-llm/restore/8-gpu.yaml": {
+      "sha256": "97f5ebc914ed58f9e38e14df5a1a81261869bef5c0e442af9bb1c63968bff040",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/tensorrt-llm.md": {
+      "sha256": "b99cc5d69f4f1f1f20b88799a0ee1856c6f9e6dc3e89fa761cfa8328af41f6bd",
+      "has_nvidia_copyright": false
+    },
+    "docs/guides/vllm/app.py": {
+      "sha256": "2e76d12df9f93e27fa21b3910e80718f5351c3bd228252aab3be6c091d93f272",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/vllm/capture/deepseek-v4.1-flash-snapshotjob.yaml": {
+      "sha256": "063d2fbe7e3c8022907cf697d1a32b6e6eef8dad589298d988c73f0652b2b4c5",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/vllm/capture/deepseek-v4.1-flash.yaml": {
+      "sha256": "cf4ba939e50518d69305bbd4be239e7eb849ee37ef50b8510c144b7e3c5d4aa1",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/vllm/capture/glm-5.3-snapshotjob.yaml": {
+      "sha256": "b6f764f7eccbed87005fe96bba6e4f24336928aff960b0d352b308b4252f465f",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/vllm/capture/glm-5.3.yaml": {
+      "sha256": "65808bea372fc06242b4c1b4ec6a24e6590369f2d30e3de481e90d750f355ddf",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/vllm/capture/qwen3-0.6b-snapshotjob.yaml": {
+      "sha256": "a8910c43a94676779fd12492aed28364c7b08f91afa8ce2e7be63840e392d244",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/vllm/capture/qwen3-0.6b.yaml": {
+      "sha256": "4197a445173fce27936f05c5aee0a621d2246880e78ed3e71793eaff6ca7e43e",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/vllm/restore/1-gpu.yaml": {
+      "sha256": "094d322bbda69a3229b07f191ebebbb377f7a98a006a19ef795f760f92ae54c7",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/vllm/restore/8-gpu.yaml": {
+      "sha256": "13270bd2780d1144aadaf874d8cadb1a52e4f3ebf0e857bf72b00b4f85b04219",
+      "has_nvidia_copyright": true
+    },
+    "docs/guides/vllm.md": {
+      "sha256": "256be9246f8242f23b42d5e3434f81a3159adff00447be3ae609bcaec58f6d01",
+      "has_nvidia_copyright": false
+    },
+    "docs/limitations.md": {
+      "sha256": "570f38eea553877868b43c4e98c61727a4acd49db48419586b72169b513745f4",
+      "has_nvidia_copyright": true
+    },
+    "docs/operations/install.md": {
+      "sha256": "9f98def6ea22a4a77f9637efd26574899b1d44e14a632e494adf0313bd715e8e",
+      "has_nvidia_copyright": false
+    },
+    "docs/operations/security.md": {
+      "sha256": "dd6e7e3c94a3e559a61dbf2f15bda47512b2fb6e5f3002a72decc3e6d6d3c658",
+      "has_nvidia_copyright": false
+    },
+    "docs/operations/storage.md": {
+      "sha256": "ccebccd9a43519ca1c4d4ec9ae3545e270e76e2a612c5241422c8c8cb59ac405",
+      "has_nvidia_copyright": false
+    },
+    "docs/operations/troubleshooting.md": {
+      "sha256": "59655822f92cef5f52ceecedd62dd6dd4a12e08a8b196fd1c85946712a166479",
+      "has_nvidia_copyright": false
+    },
+    "docs/proposals/237-s3-storage/README.md": {
+      "sha256": "62f0607cc8f29b160cddfda547c9ea386e4276454d4ebd5f5e126f235cb79690",
+      "has_nvidia_copyright": true
+    },
+    "docs/proposals/394-capture-retry/README.md": {
+      "sha256": "04a28a8be45c8ed23c4cf9c1a946361c109319d7363f1a21141dbacaf1a96095",
+      "has_nvidia_copyright": true
+    },
+    "docs/proposals/NNNN-template/README.md": {
+      "sha256": "0f14340109bb8688589dfa6ecae895e9c7529f0210d0d98704122399d9331006",
+      "has_nvidia_copyright": true
+    },
+    "docs/proposals/README.md": {
+      "sha256": "719cef3f1df565c272691800a687aec0a5f17d976e9a573e810d2d1748c04314",
+      "has_nvidia_copyright": true
+    },
+    "docs/reference/api.md": {
+      "sha256": "8dbc2ead112afa2bc43b33840fb03cb1dbdebdb7106a636740774ec930b3dfde",
+      "has_nvidia_copyright": false
+    },
+    "docs/reference/architecture/README.md": {
+      "sha256": "4904f44ba9d38c247f6831ea6289bdc8d87e26cd1d77a5af9a5d730bb6402fb2",
+      "has_nvidia_copyright": true
+    },
+    "docs/reference/architecture/multi-gpu.md": {
+      "sha256": "0f7f6cda9fd16a47391c123724a97e7ce1b64c7219db6b75f431c25b13b0ffca",
+      "has_nvidia_copyright": true
+    },
+    "docs/reference/cli.md": {
+      "sha256": "b28fa70623c50e60d494e22b70e0ee0e2539473eb0805d3f37421003088e6080",
+      "has_nvidia_copyright": false
+    },
+    "docs/reference/restore-pod-contract.md": {
+      "sha256": "dc4a203d312136ec93d3cd3d17c4358a61849a21c6d4417ec4f2f49807c013bd",
+      "has_nvidia_copyright": true
+    },
+    "docs/reference/workload-contract.md": {
+      "sha256": "0d1d08b71b0266bc2f11e4f9f74a1140427ff6401930c0541a4bf0076db3826f",
+      "has_nvidia_copyright": true
+    },
+    "e2e/README.md": {
+      "sha256": "bcd61a9ff3e10cb3b4fc3996a65ff0b87e222a7cacb9c43bcd5dfcdca9c3e348",
+      "has_nvidia_copyright": false
+    },
+    "e2e/pyproject.toml": {
+      "sha256": "eb75ae36917414f81e427aaf081ee32fea71eb07fe2c409ee68954db9791b427",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/__init__.py": {
+      "sha256": "3f774c817c0e1708a10cff1709ea2f091ade371d628f1aa24f6ee6a35a93f1c6",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/benchmark.py": {
+      "sha256": "7c68638f347249b947e86ef24512b5686b93298e98eb124fd0d537a9c947e150",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/benchmark_history.py": {
+      "sha256": "e8b0aef05906611eef20ac4724469afd965d4a42b2c2c3d24dc6d493aed1a2c0",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/benchmark_preview.py": {
+      "sha256": "7b0d5dfa67d19ff753e960d769f097bd017541b34031386981cdc392db95122d",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/framework_workloads.py": {
+      "sha256": "fa4ccdacc201214d338f741fc8e953de4e63f6eaa9a43188fdf7ac641bf37716",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/frameworks.py": {
+      "sha256": "4ed5f93befcab6a8a499c3ece540ab4f0e85b77edbcb00434882854c412f0655",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/inference.py": {
+      "sha256": "1ba8001ddb02056db5a32a660bd9d4811d6bb2e76ad5b8b0725fa14749dbb213",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/infra/__init__.py": {
+      "sha256": "b61a5c5d7f8a7a4ec5759fdba0ba25e50f6d1082d60c3ee4a9e0fe53b84f1b6b",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/infra/preflight.py": {
+      "sha256": "2cd58674a5336690f884d5e8b70d9c80466631519dd204bf871b1a44d9d2398e",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/infra/setup.py": {
+      "sha256": "f00641656c35d7d7fff16cc3ec8aadb0c029fd99b8d29bca183238eec11972c1",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/k8s.py": {
+      "sha256": "a2826df287eacd6f2272f491b5e58c6c9bae08c554f2ebec4ba4fe57b3d64158",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/lifecycle.py": {
+      "sha256": "9583d3607940a87d2f359fadfa91c9f0113e1dc0cf2d5d5135799f580b1ccb95",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/manifests/shared-model-cache-pv.yaml": {
+      "sha256": "b50c053f193806ee4d25f3ed94da9ab652571be6782992d24c6b08c7780a29ee",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/manifests/shared-model-cache-pvc.yaml": {
+      "sha256": "a2819e3b459f314b5d3af345bec453907bd55ff6043bd6c11cf24b44667debc1",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/restore_failure_qualification.py": {
+      "sha256": "ecea5e622e5b1c3f5ce9ded5cebca926ebe3dc87ea526383a48d96f30e9d7ea9",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/upgrade/__init__.py": {
+      "sha256": "5413191d8ceda26d19709a52d5a443ef70011e1bfb2360652bda2ec06432706d",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/upgrade/checks.py": {
+      "sha256": "f306246cd91484b91faf3698632b167b559ca9fa515178d02637425b8d415761",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/upgrade/configs.py": {
+      "sha256": "dd22179e19caf61cabaf2c82ef651877866b1f7a4292210f0606690aed5c1267",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/upgrade/context.py": {
+      "sha256": "6b456a0b2b7b5546803d1b10e3a562a087f6e8b33d51f98e064e8476a5535584",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/upgrade/scenarios.py": {
+      "sha256": "f5f37bbbc6e2718bb5835d7a6675853f9672066f5b8ca74e62d910c631e70378",
+      "has_nvidia_copyright": true
+    },
+    "e2e/snapshot_e2e/workloads.py": {
+      "sha256": "f2837c8404a2a3737cd1df03714d1ad39c5dc9b712761268c0abac4ec12e610c",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/conftest.py": {
+      "sha256": "ea13c5937537e921342071ab772d1c2d9ebbcb2811713c8d7564a395135f6c0d",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/data/benchmark-result-v1.json": {
+      "sha256": "1a2b2a72e0e7da60ebb17d60ab44836a089618126c9bdddf8f2fa34db32fa3b7",
+      "has_nvidia_copyright": false
+    },
+    "e2e/tests/data/comparison-key.json": {
+      "sha256": "ef31d056a073c68d60f9fd2ac47e376a228e3e6fdab18ac7dd133d40cd502bba",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_agent_container.py": {
+      "sha256": "1bb2e6e79b90ec852fc8d46265c24717204fdcf7ed8fc4c602f752a00274cb0d",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_benchmark.py": {
+      "sha256": "892cb3e307c4debebdfa051d75622bb8bf250d27447aa9eb256447b6f2412ccb",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_benchmark_history.py": {
+      "sha256": "d0e9794f6fc46246c27de5acf8f55bab6ceeab2356a50fec55ee9f566e0f9804",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_benchmark_outcomes.py": {
+      "sha256": "159e8783e54592706544704dd98e2e2c2f3869de118de6c9f634b8c629eddccd",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_benchmark_preview.py": {
+      "sha256": "4a488d5812d1f5d54524d843dd957fe7979018da5460b5f1d73cc20fe3e1b135",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_cpu_restore_failure_probe.py": {
+      "sha256": "000ee39430c78b4535cd89383aa759b434418146391f9359978ce197cd7eaa89",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_environment.py": {
+      "sha256": "aba54f7ec91ff6a246439a589bf1fd3c2784c3628591036232e6395a9db475a0",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_framework_manifests.py": {
+      "sha256": "561a35884dddfe0cde1e3c2133e43673fc01c322f5f08fb36f36ed50e9545189",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_frameworks.py": {
+      "sha256": "922df4e7007e35c531d71a1b0244ae04644033eea90291158fb2981f15529322",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_inference.py": {
+      "sha256": "681b142b676ac8f67ac896e0ffda3361cc2c14a6c806d97dcb4f665e7eec5a15",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_pod_status_writers.py": {
+      "sha256": "ee7da634f033ce25bcf80529bc783d5444883a4f2b7270940b67b4017cb4797c",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_prune_ghcr.py": {
+      "sha256": "575fb5dbbda756ed48a812874059923b34de131846394093c3b3cad55a166be7",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_required_tests.py": {
+      "sha256": "f0f482320ed52d637070743d06b1861da59254fceb031c028ddd0d4e74c3d3c0",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_resolve_snapshot_image_tag.py": {
+      "sha256": "c21a73f6433e08fa2153444134aa0f4f3f7c883458b528e4d58f1733519be5df",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_restored_state.py": {
+      "sha256": "29446e03532454f931d398f644e40d3e9240f755ed5489f610bed6ec9b6276a6",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_runtime_image_id.py": {
+      "sha256": "33106eed712e471bbcdb701ae46efab63455a5a64bf770abcaf91183234d4b83",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_setup_chart_command.py": {
+      "sha256": "6f0118e1d55f31972005dd8c09441314f7a7cda1b9ab6f06f7cd29bfb2287187",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_setup_helm_overrides.py": {
+      "sha256": "64446596702862e62583455767f7ee1c0efade92f238f6c6e3a95c8177eac0df",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_snapshot_lifecycle.py": {
+      "sha256": "327ee534f1de354884124d13ddf7cef836ff0ae71ee2a262218a8f8c505cd58b",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_snapshotjob.py": {
+      "sha256": "4a8efeb366534c597c666e76092506b01ec92ba434b2fcfdd3cdb34827de134c",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_upgrade.py": {
+      "sha256": "6b3740c8f7a2b3eb9a808cf79a245c226206a3f39208191a280f5b683691bc10",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_upgrade_e2e_gate.py": {
+      "sha256": "e4a3edf1fad9caef1ebe980f3a54a42a386f86d8d723284858da5dcfce97e63e",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_upgrade_harness.py": {
+      "sha256": "86783a2370d855b205dc45f2ddd03f46eeabfd5ae1d86de8d9993b4535546014",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_workload_node_targeting.py": {
+      "sha256": "e0c092f1887b7ab9e864dabced506350785b7aae1c1e6432f12c4a568ee0f4cc",
+      "has_nvidia_copyright": true
+    },
+    "e2e/tests/test_workload_scripts.py": {
+      "sha256": "091757e8fecb876b448a798359df03d05f9ccbad5c70919a4f9c88ce0640b671",
+      "has_nvidia_copyright": true
+    },
+    "e2e/uv.lock": {
+      "sha256": "f159a43716814c1dc5df789ffdb97b2553b9ecb5a99107d0eb0ffa85ecd4fccc",
+      "has_nvidia_copyright": false
+    },
+    "go.work": {
+      "sha256": "a03b2281afb9f5c5251de7661faf27a262b7e738ce22a55c80308133a049b8d9",
+      "has_nvidia_copyright": false
+    },
+    "go.work.sum": {
+      "sha256": "2f5c1c96e41a00f0d5f04275de26314ce7cd0d7909aae23b94ff1aca854d3759",
+      "has_nvidia_copyright": false
+    },
+    "hack/.notableofcontents": {
+      "sha256": "31f9e5e2e124ced0d92d4e5cff5008b67126eda8f6d31231a567e1935101b975",
+      "has_nvidia_copyright": false
+    },
+    "hack/boilerplate.addlicense.txt": {
+      "sha256": "e0c96f89c20161b74081e8dcba21efd4fc94ce9cdc9a72e08835fd061b2ab0ff",
+      "has_nvidia_copyright": true
+    },
+    "hack/boilerplate.go.txt": {
+      "sha256": "7f87f45148f54842f3ba702f135e6d2caf36dfb43c81c2f1a8bc71baf5e308f8",
+      "has_nvidia_copyright": true
+    },
+    "hack/capture-base-packages.sh": {
+      "sha256": "05c7dbdc78164cea97d288ae7e0e93515e6ccecddbff97fc9d195c8975b806cf",
+      "has_nvidia_copyright": true
+    },
+    "hack/ci-cache-flags.sh": {
+      "sha256": "d42793f14f01f0050f95c7ed1f6624c73b26a2bec5ac6e95038aadc1dc91a68c",
+      "has_nvidia_copyright": true
+    },
+    "hack/ci-phase-summary.sh": {
+      "sha256": "762a8b66157c3b68eb0e894924a86015cc38dd6480c4c23fcc026f618fd51432",
+      "has_nvidia_copyright": true
+    },
+    "hack/ci-phase.sh": {
+      "sha256": "586a81d51c5f228a856f75d02290a0178ecb9ceb291483e334b11ba0fb84acc6",
+      "has_nvidia_copyright": true
+    },
+    "hack/compliance/go-licenses.sh": {
+      "sha256": "492554f2ca689466f088d7f516903295d5822fca9e46040fba37feb6a3158326",
+      "has_nvidia_copyright": true
+    },
+    "hack/cpu-e2e.sh": {
+      "sha256": "9b392bcaca5ed0200067103159c3285782f49a53e019deb0a20e773aed084018",
+      "has_nvidia_copyright": true
+    },
+    "hack/datadog-gpu-monitoring.py": {
+      "sha256": "97e32e4e941de13dc9ee6ee98c6acdeb90c3dbe54e522c98fc461c5df9bf106b",
+      "has_nvidia_copyright": true
+    },
+    "hack/k3d-cpu-e2e.sh": {
+      "sha256": "cd1f341403f653cc3eba913633dc1249c5e633ab268849e7e7b5df831a9a1fb2",
+      "has_nvidia_copyright": true
+    },
+    "hack/prune-ghcr.py": {
+      "sha256": "05466846e1a25ebfe31ae5144eb4c32ca8735f06d3f9ef9c3b62d9020ccaf787",
+      "has_nvidia_copyright": true
+    },
+    "hack/resolve-snapshot-image-tag.py": {
+      "sha256": "970f54d04beb8b40340d4f2dfac64c60be6c4ccf81530b3b9e29678f45acab79",
+      "has_nvidia_copyright": true
+    },
+    "hack/tools.mk": {
+      "sha256": "3b2509c6c19939edb0893eb66ef13c3b963f52e7f6c72cc281298b432666b59e",
+      "has_nvidia_copyright": true
+    },
+    "hack/update-toc.sh": {
+      "sha256": "c163ddf585698798a37db0b25e302574b466fba146672b0a8947f2d50062a703",
+      "has_nvidia_copyright": true
+    },
+    "hack/upgrade-e2e-gate.py": {
+      "sha256": "cb1f7236c0eae7e63cfa32c47508d6278066e56a91ef165c7c8895ce276eca55",
+      "has_nvidia_copyright": true
+    },
+    "hack/verify-bundle-glibc.sh": {
+      "sha256": "4e8188f81ddf00f5284181b3fe1ef699935540802894c4e60a9d2b985b0ce692",
+      "has_nvidia_copyright": true
+    },
+    "hack/verify-spdx-format.sh": {
+      "sha256": "86a9b8f764b71aaf64581cc64be2dd92db35c9650e0dcef5faf77c519e02d36b",
+      "has_nvidia_copyright": true
+    },
+    "hack/verify-toc.sh": {
+      "sha256": "d2092265587f5010e23dd81ba96ac59769bb551161fceec662d72af8a3f8dc7b",
+      "has_nvidia_copyright": true
+    },
+    "hack/verify-troubleshooting-steps.sh": {
+      "sha256": "453cc953ba12c1cd7343e479e80f9a9cddfbf7d74f5452fbd597668962017556",
+      "has_nvidia_copyright": true
+    },
+    "operator/.golangci.yml": {
+      "sha256": "647624d878decf154a983d1a430ae7f1e907ca8179a8b2f423fee27d8f30992e",
+      "has_nvidia_copyright": true
+    },
+    "operator/Dockerfile": {
+      "sha256": "61db07b063b3d792b1ac9bce5eb73166b0c12dc049e5160b360f2c67da59373d",
+      "has_nvidia_copyright": true
+    },
+    "operator/Makefile": {
+      "sha256": "b384fd6f533fca47fcfa033a5e1f2ba38fd38870083667a3c8601c794abb01c0",
+      "has_nvidia_copyright": true
+    },
+    "operator/cmd/crdinstaller/main.go": {
+      "sha256": "2bd8a165ec95a73ac982ddb564ccb00e018b949b234be1f0b1f012d53e78905c",
+      "has_nvidia_copyright": true
+    },
+    "operator/cmd/manager/artifact_config.go": {
+      "sha256": "1ee45a706d6a68e00086e880afdd160c21fdf7941a6ea0826f72f43a6a7191cc",
+      "has_nvidia_copyright": true
+    },
+    "operator/cmd/manager/artifact_config_test.go": {
+      "sha256": "7931a54650e1db533e852dbd9dd91b1c9e8fbc11905f6a8cbf79acd47470a4d4",
+      "has_nvidia_copyright": true
+    },
+    "operator/cmd/manager/cuinterpose_config.go": {
+      "sha256": "44554252830d8d21865e742bec3fdfcebc29e872cb2e402957ddb4cd7f6f5593",
+      "has_nvidia_copyright": true
+    },
+    "operator/cmd/manager/main.go": {
+      "sha256": "fdcc33b7637c6bce1279ac5c0acea0cc27688e6c39a54227bb663dc5842f3507",
+      "has_nvidia_copyright": true
+    },
+    "operator/cmd/manager/storage_config.go": {
+      "sha256": "b78dce646b42be3f05e10028126e4cbbec26e14d6673f21daf04aaac263429e9",
+      "has_nvidia_copyright": true
+    },
+    "operator/cmd/manager/storage_config_test.go": {
+      "sha256": "239cde39d993a8c1b2476defebcc82fd9cfa49705db1c6c3efabdfafb96d6324",
+      "has_nvidia_copyright": true
+    },
+    "operator/cmd/snapshotctl/README.md": {
+      "sha256": "58a05bb67e9670afa9bd1b0890cfad0fdba0987968b4f1a746150fb75641ea85",
+      "has_nvidia_copyright": false
+    },
+    "operator/cmd/snapshotctl/checkpoint.go": {
+      "sha256": "af4c1b765f4e80af7c9eb53cfec5649722892cbd10435e57920916ca0f9c72a1",
+      "has_nvidia_copyright": true
+    },
+    "operator/cmd/snapshotctl/checkpoint_test.go": {
+      "sha256": "08721945ec73db125fb29e1afc73ab1528ea0760c0a2f63427eff8b68e27cacf",
+      "has_nvidia_copyright": true
+    },
+    "operator/cmd/snapshotctl/kube.go": {
+      "sha256": "6b93b8e23d317c699ddcf99e9a0435a6ec2b5a12e930e8e4308fb63a606d2b9e",
+      "has_nvidia_copyright": true
+    },
+    "operator/cmd/snapshotctl/main.go": {
+      "sha256": "cd5c8f29cc623b6b79bd3e3658485e32289d5302370fc1d89bb9afe439fc141a",
+      "has_nvidia_copyright": true
+    },
+    "operator/cmd/snapshotctl/restore.go": {
+      "sha256": "41844b51ca70dac9f4741ddf26224e318e2677e0d2e7b03c82a4526cebb1d44f",
+      "has_nvidia_copyright": true
+    },
+    "operator/compliance/README.source.txt": {
+      "sha256": "0f2c6b53bff729556b5d70429479f9f45de91e13e014073f42261dfbf2e0b00a",
+      "has_nvidia_copyright": true
+    },
+    "operator/compliance/gen-attribution.sh": {
+      "sha256": "9f21534d4b72dbe326f9db132ac6f4916b0b8d70e19a80a9fc46087d7cc8f208",
+      "has_nvidia_copyright": true
+    },
+    "operator/go.mod": {
+      "sha256": "1233213c67de88b1a74f57cd5ac4df388968055b1a423e7198d9aaf756bb7375",
+      "has_nvidia_copyright": false
+    },
+    "operator/go.sum": {
+      "sha256": "47bdba30fc4810a7dd86531f2bf102705a45a7c25d4ef64dd0a0257712bd0d68",
+      "has_nvidia_copyright": false
+    },
+    "operator/internal/controller/podsnapshot_reconciler.go": {
+      "sha256": "6e8e16c531245716fdabb6889b06bf7e6eb401249d88aa28ee6594e9ce4a6db1",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/controller/podsnapshot_reconciler_test.go": {
+      "sha256": "f0dd35f49b81f6581f63889a1f2306bd4231ad0de289e668cbf345b32c4a114e",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/controller/snapshotcontent_reconciler.go": {
+      "sha256": "7a76283df8c6762b749a61f2f254aafded044c5de1751ac3a97d7bf7fef8c2e6",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/controller/snapshotcontent_reconciler_test.go": {
+      "sha256": "16e6758ab5c55ccb215b02e497bf3d0fc1ecc712a90967d39c610e50f1374716",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/controller/snapshotjob_completion_test.go": {
+      "sha256": "7349bde72bf71dc815a357fb23cbf46a8bf5f1b8c1bbf4317aee42fe28b0170f",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/controller/snapshotjob_failure_policy_test.go": {
+      "sha256": "009e773e453748517a4f3ae41191505fd30a3ac3abea954293f0361e72976b0d",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/controller/snapshotjob_job.go": {
+      "sha256": "79ba5b12588099a1b8142279b08d37b3b9e754c871766b8df9ddac50aa122023",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/controller/snapshotjob_job_test.go": {
+      "sha256": "3cb362b7f7f30db99a1d701ee1d451c7e1ce036bcc85dc3a9a50385aef286cd4",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/controller/snapshotjob_podsnapshot.go": {
+      "sha256": "719e54dd000fee374f6049603a77fb4ac60078d33be26fea46936d7f1140d1e5",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/controller/snapshotjob_podsnapshot_test.go": {
+      "sha256": "1bf0e5a5978fae813ede1dc83db9a5bff84be94d97c218f6a5417f5ea7b2ea00",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/controller/snapshotjob_reconciler.go": {
+      "sha256": "1cba3e88178aca17c269d2f15dd7cc11e17682e50a0e6c3bb9ae75b27eccd390",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/controller/snapshotjob_reconciler_test.go": {
+      "sha256": "88ec4f6bb9478c9db75b119e499f2a55f613db6a0c86f75269fcc75c9c01b8e3",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/controller/snapshotjob_source_job.go": {
+      "sha256": "610e456e41493f4de87d2e7e28a8492d666f45b812bed2b04b8b6e499c97f73d",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/controller/snapshotjob_validation.go": {
+      "sha256": "bc9439258897b0700c539b22474821f7bd0e1b023a1809f865389f1577856237",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/crdinstaller/installer.go": {
+      "sha256": "3d4caf7f94dce647b2d436b5cad74922878affd17666b542bcd05fb23c901a03",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/crdinstaller/installer_test.go": {
+      "sha256": "c38612c54af2bbfb115ccc66f5efa9ad255bb02897eb7d9e6d9815e1035a4c01",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/crdinstaller/storage_admission_test.go": {
+      "sha256": "bf53160c00b4153dea303918a07f4646cd821d306b28078148a7ae35f8526706",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/logging/logging.go": {
+      "sha256": "e8fbc3564ebfe5e43707571542cb88f59983b4f1889e23c5156314c5da20ed88",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/backend.go": {
+      "sha256": "0d24eb22e9bdf85b01d47c8fe032695ec8bd85262256d6038f0188a1413424b0",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/backends/pvc.go": {
+      "sha256": "b2f25bf155d6f665cdc2640712d4559c3cdc17e2b0adb8c32f0c8bfad2daea13",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/backends/pvc_test.go": {
+      "sha256": "0a9c142a3a61f92c61c8cc696b26a5d980299a929d1ec3b99dac127086d73486",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/backends/s3.go": {
+      "sha256": "e12f9ed8b016a447ea19be66471c528850ad435140934f6dc531325d1cf1c545",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/backends/s3_test.go": {
+      "sha256": "6dbb5dc87b82501c70bec57f1a5a8db4abf1698866ddda929e51eed5baf709f4",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/non_target_artifacts.go": {
+      "sha256": "d8b6bec89e43ac1b2440a30b897395ee7e250c6dcdcaf4b02b986d8dc55d7420",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/non_target_artifacts_integration_test.go": {
+      "sha256": "59c2c3c6fe6f89fb5edd4d03e77689729c74fb353cbbf3424933735ae34b4095",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/non_target_artifacts_test.go": {
+      "sha256": "567067c4ad1de1156f741fcb7e2a3e4096c9dcb8636dec050dfd4dc949eafd94",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/process.go": {
+      "sha256": "a8e1118a6d64c5b6f088ed5bad79c6f0f63fe4b2a617dafc1265fe6bd95372ff",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/process_test.go": {
+      "sha256": "dad44f38fd86068ba5c72da1263c8ec50f7a4d31f464aa8890fcd2867797e055",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/queue.go": {
+      "sha256": "62861b25a725baa8c79e0f5cb655f67d01822f2e0a2013e366aa506bf8a88fd6",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/queue_test.go": {
+      "sha256": "22561b8580165c19f129dca3d73bc5d4e0eb3ba2d18b781eb60a8a16c8151bd6",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/scan.go": {
+      "sha256": "f64cc70b9b3fc8f1b0d493d654b3a28a5a6ca242c8ce5d3f4a890c96c11d344a",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/maintenance/workitem.go": {
+      "sha256": "2d432c95f760e3155f187c7060e122a98633d159c91463d5720dee821db1f2be",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/protocol/common.go": {
+      "sha256": "8ff8ff52ddcfa3681794c6f82bab38216f8c32e2c54681aa6ee26242065041d0",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/protocol/control_volume.go": {
+      "sha256": "e043a078bba954c23ffafed5dc0ff6b824185f15aff0d744455e4ed08f6cec31",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/protocol/control_volume_test.go": {
+      "sha256": "e947c5a8790860ec3b903476d253244a055723094272e5f9fb5f3381b336abac",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/protocol/cuinterpose.go": {
+      "sha256": "29f4d0a2d1075448e0d8c130f4105abb263c42ecdab305f6fd9cacfbcf307f3a",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/protocol/cuinterpose_image_test.go": {
+      "sha256": "15b6311894dae05a12e4a11a6efec39d9bef8789a79e26320693d072902aae3d",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/protocol/cuinterpose_test.go": {
+      "sha256": "4320266c1216ee11fc303048415c3890ededc82c5290f76674e1a07e9b7a7af6",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/protocol/source_job.go": {
+      "sha256": "79d1cf427bef0120f4f500e13bc32ee747b612d23e4f9f11d00f1fc25d6c3266",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/protocol/source_job_identity_test.go": {
+      "sha256": "e3537ebd19274aef9ad42fb930a64bf86b12e73dff4ead7ebebf097f663a7970",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/protocol/source_job_test.go": {
+      "sha256": "bbba304472c01d5c67708abafb99835461b9b3387ef26af1b2a1fd2f30e07d54",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/types/artifact_cleanup.go": {
+      "sha256": "a9e48bcfa63518d92310dcbdb796620030581392c91fa4cffc883540533543cc",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/types/artifact_cleanup_test.go": {
+      "sha256": "27a71d2d3ea41966869514083046f416f1adef5e1486ff3ec6d9eb4df6c79aca",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/types/cuinterpose.go": {
+      "sha256": "a3e20e30e9d2df0af4069c22ddba754b1ee98fdc013d8b3406e43fd57b31bbfb",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/types/cuinterpose_test.go": {
+      "sha256": "1dfba34fb33bfe9a3c516536500d1e299505a2ec8c7052262b734691906c3964",
+      "has_nvidia_copyright": true
+    },
+    "operator/internal/types/s3.go": {
+      "sha256": "a1b27fbc588569fa8d1815992cf9a29421c4b73339390c3efd832d62c02f99f3",
+      "has_nvidia_copyright": true
+    }
+  }
+}

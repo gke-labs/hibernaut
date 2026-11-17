@@ -1,0 +1,234 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+image:
+  # Required container image repository in your Artifact Registry (for example:
+  # "us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut").
+  repository: ""
+  tag: v0.1.0
+  # Required immutable image digest (for example: "sha256:abcdef..."). Renders <repo>:<tag>@<digest>.
+  # Set allowTagOnly=true only when intentionally deploying by mutable tag without a digest.
+  digest: ""
+  allowTagOnly: false
+  pullPolicy: IfNotPresent
+
+gcs:
+  # GCS bucket used for cross-cluster WorkloadState and checkpoints (falls back to gcs.localBucket
+  # for single-cluster installs; set a shared gcs.bucket across all MultiKueue peer clusters).
+  bucket: ""
+  # Optional single-region bucket co-located with this GKE cluster for maximum local
+  # upload/download throughput while sharing gcs.bucket for MultiKueue WorkloadState.
+  localBucket: ""
+  # Optional explicit bucket allowlist beyond gcs.bucket and gcs.localBucket (for example MultiKueue peer regional buckets).
+  allowedBuckets: []
+  prefix: "hibernaut"
+  # Isolate snapshot object paths by Kubernetes namespace (<prefix>/ns/<namespace>/<snapID>).
+  namespaceIsolation: true
+  # Require HMAC-SHA256 signature verification on SnapshotIndex (gcs-index.json).
+  # Single-cluster installs auto-provision a shared key in hibernaut-internal-auth; for MultiKueue
+  # multi-cluster installs, share the key across clusters via gcs.manifestHmacSecretRef below.
+  requireSignedManifests: true
+  manifestHmacSecretRef:
+    name: ""
+    key: "manifest-hmac-key"
+    # Optional previous Secret key accepted during zero-downtime HMAC key rotation while primary key signs.
+    previousKey: ""
+  # Target uncompressed GCS chunk size in MiB (default: 64 MiB). Set 0 to enable physical NIC
+  # link-speed chunk autotuning (32 MiB on <= 50 Gbps NICs, 64 MiB above 50 Gbps).
+  chunkSizeMiB: 64
+  # Optional override for GCS HTTP/1.1 connection pool shards (0 auto-scales by host RAM: 32 on >= 1 TiB hosts, 16 below 1 TiB).
+  httpTransports: 0
+  # 0 uses Linux kernel TCP socket buffer autotuning (up to 4-6 MiB via net.ipv4.tcp_rmem/tcp_wmem),
+  # avoiding SO_SNDBUF/SO_RCVBUF clamping to net.core.wmem_max (208 KiB on default GKE nodes).
+  tcpBufferMiB: 0
+  # Optional override for GCS upload worker concurrency (0 autotunes by NIC link speed, vCPU, and host RAM with a 64-worker floor on >= 10 Gbps VMs).
+  uploadConcurrency: 0
+  # Optional override for GCS download worker concurrency (0 autotunes by NIC link speed, vCPU, and host RAM with a 64-worker floor on >= 10 Gbps VMs).
+  downloadConcurrency: 0
+  # Optional cap on total in-flight zstd-compressed upload buffer MiB (0 uses built-in host cap).
+  maxCompressedInflightMiB: 0
+  liveChunkTailing: true
+
+workloadIdentity:
+  # Enforce GKE Workload Identity Federation and fail closed instead of falling back to the
+  # GKE node default Compute Engine service account when gcpServiceAccount is unset.
+  requireWorkloadIdentity: true
+  # Optional Google Cloud IAM Service Account email (<name>@<project>.iam.gserviceaccount.com)
+  # bound via GKE Workload Identity with roles/storage.objectAdmin on gcs.bucket.
+  # Leave empty when using direct IAM bindings on principal://iam.googleapis.com/projects/.../hibernaut-agent-sa,
+  # or set requireWorkloadIdentity=false in dev/test clusters that intentionally use node metadata tokens.
+  gcpServiceAccount: ""
+  # Optional separate IAM Service Account for hibernaut-controller (defaults to gcpServiceAccount when empty).
+  controllerGcpServiceAccount: ""
+  # Optional Workload Identity Pool (<project-id>.svc.id.goog). When empty, hibernaut-controller and
+  # hibernaut-agent auto-detect <project-id>.svc.id.goog from GCE metadata and mint audience-bound KSA tokens.
+  # Required if your cluster uses a cross-project Fleet Workload Identity pool (<fleet-host-project>.svc.id.goog);
+  # setting workloadIdentityPool explicitly also mounts a projected ServiceAccount token volume so agents do
+  # not depend on controller TokenRequest proxying during Spot preemption.
+  workloadIdentityPool: ""
+  # Optional Workload Identity Provider path for hostNetwork STS token exchange on hibernaut-agent.
+  workloadIdentityProvider: ""
+
+controller:
+  replicas: 2
+  pdb:
+    enabled: true
+    minAvailable: 1
+  webhookName: "hibernaut-webhook"
+  orphanSweepGraceSeconds: 1800
+  failedSnapshotTTLHours: 24
+  regionalEgressBudgetGbps: 200
+  estimatedNodeRestoreGbps: 80
+  # Default stockout-evict-after timeout automatically applied to MultiKueue / cross-cluster workloads
+  # when hibernaut.gke.io/stockout-evict-after is omitted ("0" disables automatic cross-cluster timeout).
+  defaultCrossClusterStockoutEvictAfter: "10m"
+  # Optional LocalQueue stopPolicy=Hold cooldown on MultiKueue worker stockout eviction to prevent
+  # sub-millisecond same-region re-admission ping-pong; off by default so zero LocalQueue write RBAC
+  # (update/patch) is granted unless enabled (read-only get/list/watch remains enabled).
+  multiKueueStockoutHold:
+    enabled: false
+    holdDuration: "45s"
+  cuInterposeCarriersForAll: true
+  capacityAdvisor:
+    enabled: true
+  # Optional additional environment variables appended to hibernaut-controller (for example:
+  # HIBERNAUT_ORPHAN_SWEEP_TIMEOUT, HIBERNAUT_INCOMPATIBLE_ACCEL_PENDING_TIMEOUT,
+  # HIBERNAUT_INCOMPATIBLE_ACCEL_RETRY_MAX_RUNNING_AGE, HIBERNAUT_ANTIAFFINITY_RELAX_AFTER,
+  # HIBERNAUT_GC_MAX_RETRY_AGE).
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 2Gi
+
+agent:
+  # Restrict hibernaut-agent DaemonSet scheduling to nodes with cloud.google.com/gke-accelerator.
+  # CPU-only workloads are unsupported in v0.1.0; keep gpuNodesOnly set to true.
+  gpuNodesOnly: true
+  # Optional nodeSelector scoping hibernaut-agent to dedicated Hibernaut GPU node pools on shared clusters
+  # (for example: {"hibernaut-enabled": "true"}). Propagates to ComputeClass spec.nodePoolConfig.nodeLabels
+  # and webhook-injected Pod nodeAffinity; avoid reserved gke.io / kubernetes.io / k8s.io / cloud.google.com
+  # substrings rejected by GKE Warden custom-compute-class-limitation on ComputeClass nodeLabels.
+  nodeSelector: {}
+  # DEPRECATED: Guest-only kubelet-config.yaml edits do not enable GCE's 120s hypervisor preemption
+  # notice window and are disabled by default. Configure 120s / 5s GracefulNodeShutdown declaratively
+  # via Hibernaut ComputeClasses or --system-config-from-file=deploy/cluster/system-config.yaml.
+  autoPatchKubelet: false
+  tmpfsSizePercent: 85
+  tmpfsHugepages: true
+  tmpfsHugeMode: "always"
+  # Automatic node-local ephemeral disk spillover when combined CPU RAM + VRAM exceeds free tmpfs headroom.
+  ephemeralStaging:
+    enabled: true
+    mountPath: /ephemeral-staging
+    sizeLimit: ""
+  prestageOnSchedule: true
+  criuAutoDedup: true
+  # Dynamically elevate Pod slice and container cgroup v2 memory.max during terminal GPU evacuation.
+  relaxMemcgOnEvacuate: true
+  minHostAvailableMiB: 4096
+  maxRestoreAttemptsPerSnapshot: 2
+  spotCaptureTimeoutSeconds: 110
+  restoreTimeoutSeconds: 300
+  # Disable automatic multi-TiB GCS restore timeout scaling and strictly enforce restoreTimeoutSeconds.
+  restoreTimeoutStrict: false
+  # Defer source process group SIGKILL on healthy Kueue/API evictions until GCS snapshot commit ("commit" or "workers_async").
+  deferSourceKill: "commit"
+  # Temporarily pause host/DaemonSet NVML telemetry collectors (such as DCGM) during cuda-checkpoint lock/restore ("auto", "always", or "off").
+  pauseNvmlCollectors: "auto"
+  # Optional cap on concurrent per-rank cuda-checkpoint --action checkpoint/restore calls (0 = all ranks in parallel).
+  cudaCheckpointConcurrency: 0
+  # In-process Go runtime soft memory cap (GOMEMLIMIT) and shared node-wide gcsstore
+  # raw/compressed transfer buffer budget. Setting 0 auto-scales
+  # by host RAM (50 GiB transfer budget = 30 GiB raw + 20 GiB comp / 62.5 GiB GOMEMLIMIT on
+  # >= 1 TiB GPU hosts so all 480 x 64 MiB page-server buffers remain active across 352 upload
+  # workers and 32 HTTP/1.1 shards; 9 GiB / 12 GiB on >= 256 GiB hosts; 5 GiB / 12 GiB otherwise)
+  # without setting a container cgroup memory.max limit (Linux cgroup v2 charges /checkpoints
+  # tmpfs shmem staging pages to the writer cgroup, which would otherwise OOM-kill hibernaut-agent
+  # on >16 GiB GPU restores or LiveTail).
+  goMemLimitMiB: 0
+  nodeMemoryBudgetMiB: 0
+  # Optional additional environment variables appended to hibernaut-agent (for example:
+  # HIBERNAUT_SPILLOVER_RESTORE_MIN_MBPS, HIBERNAUT_DOWNLOAD_MIN_MBPS).
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+
+metrics:
+  enabled: true
+  controllerPort: 2112
+  agentPort: 2113
+  # On hostNetwork hibernaut-agent pods, bind 127.0.0.1:<agentPort> by default unless
+  # bindAllInterfaces or podMonitoring.enabled is true.
+  bindAllInterfaces: false
+  podMonitoring:
+    enabled: false
+    interval: 30s
+
+networkPolicy:
+  # Optional ingress NetworkPolicy restricting hibernaut-controller traffic to webhook (8443) and metrics ports.
+  enabled: false
+
+rbac:
+  criticalPodsQuota:
+    enabled: true
+    # Supports large GPU clusters without blocking system-node-critical hibernaut-agent DaemonSet scheduling.
+    pods: 10000
+  statusValidatingAdmissionPolicy:
+    # Enforces node-scoped hibernauts/status updates via Kubernetes CEL ValidatingAdmissionPolicy (Kubernetes/GKE 1.30+).
+    enabled: true
+  specValidatingAdmissionPolicy:
+    # Restricts Hibernaut CR creation and Hibernaut.spec mutations to hibernaut-controller-sa while allowing user/tester annotation patches.
+    enabled: true
+  podValidatingAdmissionPolicy:
+    # Locks privileged hibernaut.gke.io/* Pod annotations against post-admission tampering or unmutated spoofing.
+    enabled: true
+
+computeClasses:
+  enabled: true
+  # Enable Google Virtual NIC (gVNIC) on auto-created Spot GPU node pools so G2/A2/G4 shapes unlock 32-100+ Gbps egress/ingress.
+  gvnic: true
+  # Mount bundled zero-extra-quota NVMe Local SSDs as kubelet ephemeral storage on A2 Ultra, A3, and A4 shapes.
+  bundledLocalSSD: true
+  # Mount optional NVMe Local SSDs on G2, G4, and A2 Standard/Mega shapes (disabled by default to avoid stalling scale-up when project LSSD quota is 0).
+  optionalLocalSSD: false
+  # GPU driverVersion requested on ComputeClass priorities ("latest" on cos_containerd classes;
+  # automatically normalized to "default" on ubuntu_containerd classes because GKE CreateNodePool
+  # rejects gpuDriverVersion=LATEST with UBUNTU_CONTAINERD).
+  driverVersion: "latest"
+  # Optional DWS Flex-Start fallback priorities appended after Spot priorities in hibernaut-spot-* ComputeClasses.
+  flexStartFallback: false
+  # Optional dedicated hibernaut-flex-start-* ComputeClasses for pure DWS Flex-Start workloads.
+  flexStartClasses: false
+  shutdownGracePeriodSeconds: 120
+  shutdownGracePeriodCriticalPodsSeconds: 5
+  # Optional explicit zone allowlist; when empty, GKE automatically considers all zones in the cluster region.
+  zones: []
+  # Optional additional nodeLabels applied to auto-created ComputeClass node pools.
+  # Merged with agent.nodeSelector (computeClasses.nodeLabels overrides on key collision).
+  nodeLabels: {}
+  # Optional GKE Secondary Boot Disks (for example mode: CONTAINER_IMAGE_CACHE) attached to
+  # auto-created ComputeClass nodes to accelerate cold-node container image pulls.
+  # Each item accepts {diskImageName, project (optional), mode (default: CONTAINER_IMAGE_CACHE)}.
+  secondaryBootDisks: []
+  # Optional per-ComputeClass overrides keyed by ComputeClass metadata.name
+  # (for example: classOverrides.hibernaut-spot-h200.secondaryBootDisks).
+  classOverrides: {}

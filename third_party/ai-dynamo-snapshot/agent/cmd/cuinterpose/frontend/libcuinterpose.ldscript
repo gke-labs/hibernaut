@@ -1,0 +1,60 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+ * Modifications Copyright 2026 Google LLC
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+{
+    global:
+        cuDeviceGetAttribute;
+        cuCtxEnablePeerAccess;
+        cuCtxDisablePeerAccess;
+        cuCtxDestroy;
+        cuCtxDestroy_v2;
+        cuDevicePrimaryCtxRelease;
+        cuDevicePrimaryCtxRelease_v2;
+        cuDevicePrimaryCtxReset;
+        cuDevicePrimaryCtxReset_v2;
+        cuGraphInstantiate;
+        cuGraphInstantiate_v2;
+        cuGraphInstantiateWithFlags;
+        cuGraphInstantiateWithParams;
+        cuGraphInstantiateWithParams_ptsz;
+        cuMemAlloc_v2;
+        cuMemFree_v2;
+        cuMemGetAddressRange_v2;
+        cuPointerGetAttribute;
+        cuIpcGetMemHandle;
+        cuIpcOpenMemHandle;
+        cuIpcOpenMemHandle_v2;
+        cuIpcCloseMemHandle;
+        dlsym;
+        ioctl;
+        cuInit;
+        cuGetProcAddress;
+        cuGetProcAddress_v2;
+        cuGetProcAddress_v2_ptsz;
+        cudaGetDriverEntryPoint;
+        cudaGetDriverEntryPoint_ptsz;
+        cudaGetDriverEntryPointByVersion;
+        cudaGetDriverEntryPointByVersion_ptsz;
+        cuMemCreate;
+        cuMemRelease;
+        cuMemRetainAllocationHandle;
+        cuMemMap;
+        cuMemUnmap;
+        cuMemSetAccess;
+        cuMemExportToShareableHandle;
+        cuMemImportFromShareableHandle;
+        cuMemGetAllocationPropertiesFromHandle;
+        cuMulticastCreate;
+        cuMulticastAddDevice;
+        cuMulticastBindMem;
+        cuMulticastBindMem_v2;
+        cuMulticastBindAddr;
+        cuMulticastBindAddr_v2;
+        cuMulticastUnbind;
+
+    local:
+        *;
+};

@@ -1,0 +1,31 @@
+# Compiled binaries and local build outputs
+/bin/
+/dist/
+/backups/
+/.tools/
+/.agent-bundle/
+__pycache__/
+*.py[cod]
+agent/bin/
+agent/cmd/cuda-checkpoint-helper/bin/
+agent/cmd/cuinterpose/build/
+agent/cmd/cuinterpose/rust/target/
+
+# Archives and temporary artifacts
+*.tar.gz
+*.tgz
+*.zip
+*.log
+*.out
+coverage.txt
+
+# Local environment, credentials, and IDE/agent state
+my-values.yaml
+.env
+.env.*
+kubeconfig*
+.vscode/
+.idea/
+.DS_Store
+*~
+*.swp

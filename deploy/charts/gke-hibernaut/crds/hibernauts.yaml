@@ -1,0 +1,216 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: hibernauts.hibernaut.gke.io
+spec:
+  group: hibernaut.gke.io
+  names:
+    kind: Hibernaut
+    listKind: HibernautList
+    plural: hibernauts
+    singular: hibernaut
+    shortNames:
+    - hb
+    - hib
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    subresources:
+      status: {}
+    additionalPrinterColumns:
+    - name: Phase
+      type: string
+      jsonPath: .status.phase
+    - name: Preemptions
+      type: integer
+      jsonPath: .status.preemptionCount
+    - name: ColdRestarts
+      type: integer
+      jsonPath: .status.coldRestartCount
+      priority: 1
+    - name: SnapshotTime
+      type: string
+      jsonPath: .status.lastSnapshotDuration
+    - name: RestoreTime
+      type: string
+      jsonPath: .status.lastRestoreDuration
+    - name: Node
+      type: string
+      jsonPath: .status.currentNode
+    - name: Message
+      type: string
+      jsonPath: .status.message
+      priority: 1
+    - name: Age
+      type: date
+      jsonPath: .metadata.creationTimestamp
+    schema:
+      openAPIV3Schema:
+        type: object
+        required:
+        - spec
+        properties:
+          spec:
+            type: object
+            x-kubernetes-validations:
+            - rule: "has(self.logicalKey) == has(oldSelf.logicalKey) && (!has(self.logicalKey) || self.logicalKey == oldSelf.logicalKey)"
+              message: "spec.logicalKey is immutable"
+            - rule: "has(self.workloadKind) == has(oldSelf.workloadKind) && (!has(self.workloadKind) || self.workloadKind == oldSelf.workloadKind)"
+              message: "spec.workloadKind is immutable"
+            - rule: "has(self.workloadName) == has(oldSelf.workloadName) && (!has(self.workloadName) || self.workloadName == oldSelf.workloadName)"
+              message: "spec.workloadName is immutable"
+            - rule: "has(self.jobName) == has(oldSelf.jobName) && (!has(self.jobName) || self.jobName == oldSelf.jobName)"
+              message: "spec.jobName is immutable"
+            - rule: "has(self.storagePVC) == has(oldSelf.storagePVC) && (!has(self.storagePVC) || self.storagePVC == oldSelf.storagePVC)"
+              message: "spec.storagePVC is immutable"
+            - rule: "!has(oldSelf.specFingerprint) || oldSelf.specFingerprint == \"\" || (has(self.specFingerprint) && self.specFingerprint == oldSelf.specFingerprint)"
+              message: "spec.specFingerprint is immutable once set"
+            - rule: "!has(oldSelf.prebuiltWorkloadName) || oldSelf.prebuiltWorkloadName == \"\" || (has(self.prebuiltWorkloadName) && self.prebuiltWorkloadName == oldSelf.prebuiltWorkloadName)"
+              message: "spec.prebuiltWorkloadName is immutable once set"
+            - rule: "!has(oldSelf.explicitWorkloadKey) || (has(self.explicitWorkloadKey) && self.explicitWorkloadKey == oldSelf.explicitWorkloadKey)"
+              message: "spec.explicitWorkloadKey is immutable once set"
+            properties:
+              jobName:
+                type: string
+              workloadKind:
+                type: string
+              workloadName:
+                type: string
+              logicalKey:
+                type: string
+              storagePVC:
+                type: string
+              fallbackPolicy:
+                type: string
+                default: ColdRestart
+              prebuiltWorkloadName:
+                type: string
+              explicitWorkloadKey:
+                type: boolean
+              specFingerprint:
+                type: string
+              manifestHmacSecretRef:
+                type: object
+                properties:
+                  name:
+                    type: string
+                  key:
+                    type: string
+                  previousKey:
+                    type: string
+                  namespace:
+                    type: string
+          status:
+            type: object
+            properties:
+              phase:
+                type: string
+              failureReason:
+                type: string
+              containerName:
+                type: string
+              kueueEvicted:
+                type: boolean
+              crossCluster:
+                type: boolean
+              abandonedSnapshots:
+                type: string
+              gcFirstFailedAt:
+                type: string
+              hydratedStateUID:
+                type: string
+              activePodUID:
+                type: string
+              preemptionCount:
+                type: integer
+              coldRestartCount:
+                type: integer
+              postRestoreCrashCount:
+                type: integer
+              lastColdRestartReason:
+                type: string
+              lastSnapshotID:
+                type: string
+              snapshotBucket:
+                type: string
+              previousSnapshotID:
+                type: string
+              previousSnapshotBucket:
+                type: string
+              inProgressSnapshotID:
+                type: string
+              inProgressSnapshotBucket:
+                type: string
+              restoreAttempts:
+                type: integer
+              restoreInterruptions:
+                type: integer
+              restoreTargetSnapshotID:
+                type: string
+              exhaustedSnapshotID:
+                type: string
+              lastRestoreFailureTime:
+                type: string
+              failedRestoreNodes:
+                type: array
+                items:
+                  type: string
+              incompatibleRestoreNodes:
+                type: array
+                items:
+                  type: string
+              incompatibleAccelerators:
+                type: array
+                items:
+                  type: string
+              targetAccelerator:
+                type: string
+              activeRestoreSnapshotID:
+                type: string
+              activeRestoreStartedAt:
+                type: string
+              lastSnapshotDuration:
+                type: string
+              lastRestoreDuration:
+                type: string
+              gcCleanedUp:
+                type: boolean
+              gcDeletedSnapshots:
+                type: integer
+              gcReclaimedBytes:
+                type: integer
+              activePod:
+                type: string
+              currentNode:
+                type: string
+              targetNode:
+                type: string
+              preemptedNode:
+                type: string
+              captureDeadline:
+                type: string
+              antiAffinityRelaxed:
+                type: boolean
+              pendingRecreatePodUID:
+                type: string
+              pendingRecreateReason:
+                type: string
+              message:
+                type: string
+              lastTransitionTime:
+                type: string

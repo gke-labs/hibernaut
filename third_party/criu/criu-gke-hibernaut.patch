@@ -1,0 +1,764 @@
+diff --git a/criu/cr-restore.c b/criu/cr-restore.c
+--- a/criu/cr-restore.c
++++ b/criu/cr-restore.c
+@@ -2509,19 +2509,157 @@
+ 	if (inherit_fd_move_to_fdstore())
+ 		goto err;
+ 
+-	if (crtools_prepare_shared() < 0)
+-		goto err;
++	{
++		int hibernaut_restore_mntns_fd_id = -1;
++		int orig_agent_mntns_fd_id = -1;
++		int orig_work_cwd_fd_id = -1;
++		const char *tmpfs_fd_env = getenv("HIBERNAUT_TMPFS_HELPER_FD");
++		const char *mntns_fd_env = getenv("HIBERNAUT_RESTORE_MNTNS_FD");
++
++		if (tmpfs_fd_env && tmpfs_fd_env[0] != '\0') {
++			char *end = NULL;
++			long hfd;
++			struct stat hst;
++
++			errno = 0;
++			hfd = strtol(tmpfs_fd_env, &end, 10);
++			if (errno != 0 || end == tmpfs_fd_env || *end != '\0' || hfd < 0 || hfd > INT_MAX) {
++				pr_err("Invalid HIBERNAUT_TMPFS_HELPER_FD=%s\n", tmpfs_fd_env);
++				goto err;
++			}
++			if (fstat((int)hfd, &hst) < 0 || !S_ISREG(hst.st_mode)) {
++				pr_perror("HIBERNAUT_TMPFS_HELPER_FD %ld is not a regular file", hfd);
++				close((int)hfd);
++				goto err;
++			}
++			hibernaut_tmpfs_helper_fd_id = fdstore_add((int)hfd);
++			close((int)hfd);
++			unsetenv("HIBERNAUT_TMPFS_HELPER_FD");
++			if (hibernaut_tmpfs_helper_fd_id < 0) {
++				pr_err("Failed to store HIBERNAUT_TMPFS_HELPER_FD in fdstore\n");
++				goto err;
++			}
++		}
++
++		if (mntns_fd_env && mntns_fd_env[0] != '\0') {
++			char *end = NULL;
++			long mfd;
++			struct stat mst;
++
++			if (opts.network_lock_method != NETWORK_LOCK_SKIP) {
++				pr_err("HIBERNAUT_RESTORE_MNTNS_FD requires network_lock_method == SKIP (got %d)\n",
++				       (int)opts.network_lock_method);
++				goto err;
++			}
++
++			errno = 0;
++			mfd = strtol(mntns_fd_env, &end, 10);
++			if (errno != 0 || end == mntns_fd_env || *end != '\0' || mfd < 0 || mfd > INT_MAX) {
++				pr_err("Invalid HIBERNAUT_RESTORE_MNTNS_FD=%s\n", mntns_fd_env);
++				goto err;
++			}
++			if (fstat((int)mfd, &mst) < 0) {
++				pr_perror("Invalid HIBERNAUT_RESTORE_MNTNS_FD=%ld", mfd);
++				goto err;
++			}
++			hibernaut_restore_mntns_fd_id = fdstore_add((int)mfd);
++			close((int)mfd);
++			unsetenv("HIBERNAUT_RESTORE_MNTNS_FD");
++			if (hibernaut_restore_mntns_fd_id < 0) {
++				pr_err("Failed to store HIBERNAUT_RESTORE_MNTNS_FD in fdstore\n");
++				goto err;
++			}
++			if (setenv("PATH", "/nonexistent", 1) < 0) {
++				pr_perror("Failed to scrub PATH before container mountns restore");
++				goto err;
++			}
++			unsetenv("LD_LIBRARY_PATH");
++		}
++
++		if (crtools_prepare_shared() < 0)
++			goto err;
++
++		if (prepare_cgroup())
++			goto clean_cgroup;
++
++		if (criu_signals_setup() < 0)
++			goto clean_cgroup;
++
++		if (prepare_lazy_pages_socket() < 0)
++			goto clean_cgroup;
+ 
+-	if (prepare_cgroup())
+-		goto clean_cgroup;
++		if (hibernaut_restore_mntns_fd_id >= 0) {
++			int orig_mnt_fd, orig_cwd_fd, target_mnt_fd;
+ 
+-	if (criu_signals_setup() < 0)
+-		goto clean_cgroup;
++			orig_mnt_fd = open("/proc/self/ns/mnt", O_RDONLY | O_CLOEXEC);
++			if (orig_mnt_fd < 0) {
++				pr_perror("Can't open agent /proc/self/ns/mnt before staging mountns switch");
++				goto clean_cgroup;
++			}
++			orig_agent_mntns_fd_id = fdstore_add(orig_mnt_fd);
++			close(orig_mnt_fd);
++			if (orig_agent_mntns_fd_id < 0) {
++				pr_err("Failed to store agent mountns fd in fdstore\n");
++				goto clean_cgroup;
++			}
+ 
+-	if (prepare_lazy_pages_socket() < 0)
+-		goto clean_cgroup;
++			orig_cwd_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
++			if (orig_cwd_fd < 0) {
++				pr_perror("Can't open agent work cwd before staging mountns switch");
++				goto clean_cgroup;
++			}
++			orig_work_cwd_fd_id = fdstore_add(orig_cwd_fd);
++			close(orig_cwd_fd);
++			if (orig_work_cwd_fd_id < 0) {
++				pr_err("Failed to store agent work cwd fd in fdstore\n");
++				goto clean_cgroup;
++			}
+ 
+-	ret = restore_root_task(root_item);
++			target_mnt_fd = fdstore_get(hibernaut_restore_mntns_fd_id);
++			if (target_mnt_fd < 0) {
++				pr_err("Failed to retrieve staging restore mountns fd from fdstore\n");
++				goto clean_cgroup;
++			}
++			if (setns(target_mnt_fd, CLONE_NEWNS) < 0) {
++				pr_perror("Can't switch into staging restore mountns fd %d", target_mnt_fd);
++				close(target_mnt_fd);
++				goto clean_cgroup;
++			}
++			close(target_mnt_fd);
++			hibernaut_in_container_mntns = true;
++
++			if (chdir("/") < 0) {
++				pr_perror("Can't chdir to / inside staging restore mountns");
++				ret = -1;
++				goto restore_agent_mntns;
++			}
++			pr_info("Switched CRIU restore into staging mount namespace right before restore_root_task (cwd=/)\n");
++		}
++
++		ret = restore_root_task(root_item);
++
++restore_agent_mntns:
++		if (hibernaut_in_container_mntns || orig_agent_mntns_fd_id >= 0) {
++			int orig_mnt_fd = (orig_agent_mntns_fd_id >= 0) ? fdstore_get(orig_agent_mntns_fd_id) : -1;
++			int orig_cwd_fd = (orig_work_cwd_fd_id >= 0) ? fdstore_get(orig_work_cwd_fd_id) : -1;
++
++			if (orig_mnt_fd < 0 || setns(orig_mnt_fd, CLONE_NEWNS) < 0) {
++				pr_perror("Can't switch back to agent mountns after restore_root_task");
++				ret = -1;
++			}
++			if (orig_mnt_fd >= 0)
++				close(orig_mnt_fd);
++
++			if (orig_cwd_fd < 0 || fchdir(orig_cwd_fd) < 0) {
++				pr_perror("Can't restore agent work cwd after restore_root_task");
++				ret = -1;
++			}
++			if (orig_cwd_fd >= 0)
++				close(orig_cwd_fd);
++
++			hibernaut_in_container_mntns = false;
++		}
++	}
+ clean_cgroup:
+ 	fini_cgroup();
+ err:
+@@ -2611,7 +2749,14 @@
+ 		args->mm_saved_auxv[i] = (auxv_t)mm->mm_saved_auxv[i];
+ 	}
+ 
+-	exe_fd = open_reg_by_id(mm->exe_file_id);
++	/*
++	 * prctl(PR_SET_MM_MAP / PR_SET_MM_EXE_FILE) requires a readable file
++	 * descriptor without O_PATH or write access (exe_file_deny_write_access).
++	 * Always open mm->exe_file_id with O_RDONLY even if the RegFileEntry
++	 * was shared with an O_PATH descriptor (e.g. Slurm 24.11+/26.05 slurmd
++	 * and slurmstepd holding O_PATH FDs to their own binaries).
++	 */
++	exe_fd = open_reg_by_id_flags(mm->exe_file_id, O_RDONLY);
+ 	if (exe_fd < 0)
+ 		goto out;
+ 
+diff --git a/criu/file-ids.c b/criu/file-ids.c
+--- a/criu/file-ids.c
++++ b/criu/file-ids.c
+@@ -108,7 +108,12 @@
+ 	if (!id)
+ 		return -ENOMEM;
+ 
+-	if (new_id)
++	/*
++	 * Do not cache O_PATH descriptors in fd_id_cache: special file lookups
++	 * (exe_file_id, cwd, root) expect a normal openable RegFileEntry rather
++	 * than inheriting O_PATH flags from an unrelated open FD to the same inode.
++	 */
++	if (new_id && p && !(p->flags & O_PATH))
+ 		fd_id_cache_one(id, p);
+ 
+ 	fe->id = id;
+diff --git a/criu/files-reg.c b/criu/files-reg.c
+--- a/criu/files-reg.c
++++ b/criu/files-reg.c
+@@ -1379,6 +1379,23 @@
+ 		 * also open.
+ 		 */
+ 		link_strip_deleted(link);
++		if (S_ISREG(ost->st_mode) && rpath[0] != '\0' &&
++		    (!strncmp(rpath + 1, "/tmp/snapshot-cuda/", sizeof("/tmp/snapshot-cuda/") - 1) ||
++		     !strncmp(rpath + 1, "/tmp/snapshot-binaries/", sizeof("/tmp/snapshot-binaries/") - 1) ||
++		     !strncmp(rpath + 1, "/usr/local/cuda", sizeof("/usr/local/cuda") - 1) ||
++		     !strncmp(rpath + 1, "/usr/lib/x86_64-linux-gnu/libcuda", sizeof("/usr/lib/x86_64-linux-gnu/libcuda") - 1) ||
++		     !strncmp(rpath + 1, "/usr/lib/x86_64-linux-gnu/libnvidia", sizeof("/usr/lib/x86_64-linux-gnu/libnvidia") - 1))) {
++			mntns_root = mntns_get_root_fd(nsid);
++			if (mntns_root >= 0 &&
++			    fstatat(mntns_root, rpath, &pst, 0) == 0 &&
++			    S_ISREG(pst.st_mode) &&
++			    pst.st_size == ost->st_size &&
++			    (pst.st_mode & 0777) == (ost->st_mode & 0777)) {
++				pr_info("Replaced injected file %s has matching size/mode (%lu bytes); using existing path instead of ghost remap\n",
++					rpath + 1, (unsigned long)ost->st_size);
++				return 0;
++			}
++		}
+ 		return dump_ghost_remap(rpath + 1, ost, lfd, id, nsid);
+ 	}
+ 
+@@ -1431,6 +1448,19 @@
+ 		if (opts.evasive_devices && (S_ISCHR(ost->st_mode) || S_ISBLK(ost->st_mode)) &&
+ 		    pst.st_rdev == ost->st_rdev)
+ 			return 0;
++		if (S_ISREG(ost->st_mode) && S_ISREG(pst.st_mode) &&
++		    rpath[0] != '\0' &&
++		    (!strncmp(rpath + 1, "/tmp/snapshot-cuda/", sizeof("/tmp/snapshot-cuda/") - 1) ||
++		     !strncmp(rpath + 1, "/tmp/snapshot-binaries/", sizeof("/tmp/snapshot-binaries/") - 1) ||
++		     !strncmp(rpath + 1, "/usr/local/cuda", sizeof("/usr/local/cuda") - 1) ||
++		     !strncmp(rpath + 1, "/usr/lib/x86_64-linux-gnu/libcuda", sizeof("/usr/lib/x86_64-linux-gnu/libcuda") - 1) ||
++		     !strncmp(rpath + 1, "/usr/lib/x86_64-linux-gnu/libnvidia", sizeof("/usr/lib/x86_64-linux-gnu/libnvidia") - 1)) &&
++		    pst.st_size == ost->st_size &&
++		    (pst.st_mode & 0777) == (ost->st_mode & 0777)) {
++			pr_info("Replaced injected file %s (%u:%u -> %u:%u) has matching size/mode; using existing path\n",
++				rpath + 1, (int)ost->st_dev, (int)ost->st_ino, (int)pst.st_dev, (int)pst.st_ino);
++			return 0;
++		}
+ 		/*
+ 		 * FIXME linked file, but the name we see it by is reused
+ 		 * by somebody else. We can dump it with linked remaps, but
+@@ -1662,7 +1692,8 @@
+ 	mapped_size = min_t(size_t, fd_status->st_size, BUILD_ID_MAP_SIZE);
+ 	start_addr = mmap(0, mapped_size, PROT_READ, MAP_PRIVATE | MAP_FILE, fd, 0);
+ 	if ((void*)start_addr == MAP_FAILED) {
+-		pr_warn("Couldn't mmap file with fd %d\n", fd);
++		if (errno != EBADF)
++			pr_warn("Couldn't mmap file with fd %d\n", fd);
+ 		return -1;
+ 	}
+ 
+@@ -2410,6 +2441,19 @@
+ 	return open_reg_fd(fd);
+ }
+ 
++int open_reg_by_id_flags(u32 id, u32 flags)
++{
++	struct file_desc *fd;
++
++	fd = find_file_desc_raw(FD_TYPES__REG, id);
++	if (fd == NULL) {
++		pr_err("Can't find regfile for %#x\n", id);
++		return -1;
++	}
++
++	return open_path(fd, do_open_reg_noseek_flags, &flags);
++}
++
+ struct filemap_ctx {
+ 	u32 flags;
+ 	struct file_desc *desc;
+diff --git a/criu/filesystems.c b/criu/filesystems.c
+--- a/criu/filesystems.c
++++ b/criu/filesystems.c
+@@ -2,7 +2,10 @@
+ #include <stdbool.h>
+ #include <string.h>
+ #include <fcntl.h>
++#include <unistd.h>
+ #include <sys/mount.h>
++#include <sys/stat.h>
++#include <sys/wait.h>
+ 
+ #include "common/config.h"
+ #include "int.h"
+@@ -17,6 +20,8 @@
+ #include "protobuf.h"
+ #include "autofs.h"
+ #include "util.h"
++#include "fdstore.h"
++#include "criu-log.h"
+ #include "fs-magic.h"
+ #include "tty.h"
+ 
+@@ -497,6 +502,117 @@
+ 	return ret;
+ }
+ 
++static int hibernaut_tmpfs_restore_confined(struct cr_img *img, struct mount_info *pm)
++{
++	sigset_t blockmask, oldmask;
++	int dir_fd = -1, helper_fd = -1, status = 0, ret = -1;
++	pid_t pid;
++
++	dir_fd = open(service_mountpoint(pm), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++	if (dir_fd < 0) {
++		pr_perror("Can't open tmpfs mountpoint %s", service_mountpoint(pm));
++		return -1;
++	}
++
++	helper_fd = fdstore_get(hibernaut_tmpfs_helper_fd_id);
++	if (helper_fd < 0) {
++		pr_err("Can't get pinned tmpfs helper fd from fdstore\n");
++		close(dir_fd);
++		return -1;
++	}
++
++	sigemptyset(&blockmask);
++	sigaddset(&blockmask, SIGCHLD);
++	if (sigprocmask(SIG_BLOCK, &blockmask, &oldmask) == -1) {
++		pr_perror("Cannot block SIGCHLD for tmpfs helper");
++		close(helper_fd);
++		close(dir_fd);
++		return -1;
++	}
++
++	pid = fork();
++	if (pid < 0) {
++		pr_perror("fork() failed for tmpfs helper");
++		goto out;
++	}
++	if (pid == 0) {
++		int high_in, high_log, high_dir, high_helper;
++		int log_fd = log_get_fd();
++		char *const helper_argv[] = { "nsrestore", "--extract-criu-tmpfs-fd=3", NULL };
++		char *const helper_envp[] = { NULL };
++
++		sigemptyset(&blockmask);
++		if (sigprocmask(SIG_SETMASK, &blockmask, NULL) == -1)
++			_exit(126);
++
++		high_in = fcntl(img_raw_fd(img), F_DUPFD_CLOEXEC, 5);
++		high_log = (log_fd >= 0) ? fcntl(log_fd, F_DUPFD_CLOEXEC, 5) : open("/dev/null", O_WRONLY | O_CLOEXEC);
++		high_dir = fcntl(dir_fd, F_DUPFD_CLOEXEC, 5);
++		high_helper = fcntl(helper_fd, F_DUPFD_CLOEXEC, 5);
++		if (high_in < 5 || high_log < 5 || high_dir < 5 || high_helper < 5)
++			_exit(126);
++
++		if (dup2(high_in, 0) < 0 ||
++		    dup2(high_log, 1) < 0 ||
++		    dup2(high_log, 2) < 0 ||
++		    dup2(high_dir, 3) < 0 ||
++		    dup2(high_helper, 4) < 0)
++			_exit(126);
++
++		if (fcntl(0, F_SETFD, 0) < 0 ||
++		    fcntl(1, F_SETFD, 0) < 0 ||
++		    fcntl(2, F_SETFD, 0) < 0 ||
++		    fcntl(3, F_SETFD, 0) < 0 ||
++		    fcntl(4, F_SETFD, FD_CLOEXEC) < 0)
++			_exit(126);
++
++		if (close_fds(5))
++			_exit(126);
++
++#ifdef __NR_execveat
++#ifndef AT_EMPTY_PATH
++#define AT_EMPTY_PATH 0x1000
++#endif
++		syscall(__NR_execveat, 4, "", helper_argv, helper_envp, AT_EMPTY_PATH);
++#endif
++		fexecve(4, helper_argv, helper_envp);
++		_exit(127);
++	}
++
++	close(helper_fd);
++	helper_fd = -1;
++	close(dir_fd);
++	dir_fd = -1;
++
++	while (1) {
++		pid_t w = waitpid(pid, &status, 0);
++		if (w < 0) {
++			if (errno == EINTR)
++				continue;
++			pr_perror("waitpid() failed for tmpfs helper");
++			goto out;
++		}
++		break;
++	}
++
++	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
++		pr_err("Pinned tmpfs helper exited abnormally (status=%#x)\n", status);
++		goto out;
++	}
++	ret = 0;
++
++out:
++	if (helper_fd >= 0)
++		close(helper_fd);
++	if (dir_fd >= 0)
++		close(dir_fd);
++	if (sigprocmask(SIG_SETMASK, &oldmask, NULL) == -1) {
++		pr_perror("Cannot restore signal mask after tmpfs helper");
++		BUG();
++	}
++	return ret;
++}
++
+ static int tmpfs_restore(struct mount_info *pm)
+ {
+ 	int ret;
+@@ -514,10 +630,14 @@
+ 		return -1;
+ 	}
+ 
+-	ret = cr_system(img_raw_fd(img), -1, -1, "tar",
+-			(char *[]){ "tar", "--extract", "--gzip", "--no-unquote", "--no-wildcards", "--directory",
+-				    service_mountpoint(pm), NULL },
+-			0);
++	if (hibernaut_tmpfs_helper_fd_id >= 0) {
++		ret = hibernaut_tmpfs_restore_confined(img, pm);
++	} else {
++		ret = cr_system(img_raw_fd(img), -1, -1, "tar",
++				(char *[]){ "tar", "--extract", "--gzip", "--no-unquote", "--no-wildcards", "--directory",
++					    service_mountpoint(pm), NULL },
++				0);
++	}
+ 	close_image(img);
+ 
+ 	if (ret) {
+diff --git a/criu/include/files-reg.h b/criu/include/files-reg.h
+--- a/criu/include/files-reg.h
++++ b/criu/include/files-reg.h
+@@ -28,6 +28,7 @@
+ };
+ 
+ extern int open_reg_by_id(u32 id);
++extern int open_reg_by_id_flags(u32 id, u32 flags);
+ extern int open_reg_fd(struct file_desc *);
+ extern int open_path(struct file_desc *, int (*open_cb)(int ns_root_fd, struct reg_file_info *, void *), void *arg);
+ 
+diff --git a/criu/include/page-xfer.h b/criu/include/page-xfer.h
+--- a/criu/include/page-xfer.h
++++ b/criu/include/page-xfer.h
+@@ -13,6 +13,17 @@
+ /* User buffer for read-mode pre-dump*/
+ #define PIPE_MAX_BUFFER_SIZE (PIPE_MAX_SIZE << PAGE_SHIFT)
+ 
++#define PE_DIRECT_PROC_VM (1 << 14)
++
++struct ps_page_run {
++	u64 vaddr;
++	u64 nr_pages;
++	u32 flags;
++};
++
++extern int page_server_submit_direct_dump(int real_pid, unsigned long vpid_id,
++					  struct ps_page_run *runs, size_t nr_runs);
++
+ /*
+  * page_xfer -- transfer pages into image file.
+  * Two images backends are implemented -- local image file
+diff --git a/criu/include/util.h b/criu/include/util.h
+--- a/criu/include/util.h
++++ b/criu/include/util.h
+@@ -170,6 +170,8 @@
+ 
+ extern int cr_system(int in, int out, int err, char *cmd, char *const argv[], unsigned flags);
+ extern int cr_system_userns(int in, int out, int err, char *cmd, char *const argv[], unsigned flags, int userns_pid);
++extern bool hibernaut_in_container_mntns;
++extern int hibernaut_tmpfs_helper_fd_id;
+ extern pid_t fork_and_ptrace_attach(int (*child_setup)(void));
+ extern int cr_daemon(int nochdir, int noclose, int close_fd);
+ extern int status_ready(void);
+diff --git a/criu/mem.c b/criu/mem.c
+--- a/criu/mem.c
++++ b/criu/mem.c
+@@ -552,6 +552,120 @@
+ 	return ret;
+ }
+ 
++static int direct_dump_pages_seized(struct pstree_item *item, struct vm_area_list *vma_area_list)
++{
++	pmc_t pmc = PMC_INIT;
++	struct vma_area *vma_area;
++	struct ps_page_run *runs = NULL;
++	size_t nr_runs = 0, cap_runs = 0;
++	unsigned long pmc_size;
++	unsigned long total_pages = 0;
++	int exit_code = -1;
++
++	pr_info("\n");
++	pr_info("Direct proc_vm dumping pages (pid: %d vpid: %d)\n", item->pid->real, vpid(item));
++	pr_info("----------------------------------------\n");
++
++	timing_start(TIME_MEMDUMP);
++
++	pmc_size = max(vma_area_list->nr_priv_pages_longest, vma_area_list->nr_shared_pages_longest);
++	if (pmc_init(&pmc, item->pid->real, &vma_area_list->h, pmc_size * PAGE_SIZE))
++		return -1;
++
++	cap_runs = 4096;
++	runs = xmalloc(cap_runs * sizeof(*runs));
++	if (!runs)
++		goto out_pmc;
++
++	list_for_each_entry(vma_area, &vma_area_list->h, list) {
++		bool dump_all;
++		u64 vaddr;
++		size_t vma_first_run;
++
++		if (vma_area_is(vma_area, VMA_AREA_GUARD))
++			continue;
++		if (!vma_area_is_private(vma_area, kdat.task_size) && !vma_area_is(vma_area, VMA_ANON_SHARED))
++			continue;
++		if (vma_entry_is(vma_area->e, VMA_AREA_VVAR))
++			continue;
++		if (vma_area->e->flags & MAP_DROPPABLE)
++			continue;
++
++		if (pmc_get_map(&pmc, vma_area))
++			goto out_runs;
++
++		if (vma_area_is(vma_area, VMA_ANON_SHARED)) {
++			if (add_shmem_area(item->pid->real, vma_area->e, &pmc))
++				goto out_runs;
++			continue;
++		}
++
++		dump_all = should_dump_entire_vma(vma_area->e);
++		vma_first_run = nr_runs;
++
++		for (vaddr = vma_area->e->start; vaddr < vma_area->e->end; vaddr += PAGE_SIZE) {
++			struct page_info page_info = {};
++			u32 rflags = PE_PRESENT;
++
++			cnt_add(CNT_PAGES_SCANNED, 1);
++			if (should_dump_page(&pmc, vma_area->e, vaddr, &page_info))
++				goto out_runs;
++
++			if (!dump_all && page_info.next != vaddr) {
++				vaddr = page_info.next - PAGE_SIZE;
++				continue;
++			}
++
++			if (vma_entry_can_be_lazy(vma_area->e) && !is_stack(item, vaddr))
++				rflags |= PE_LAZY;
++
++			if (nr_runs > vma_first_run &&
++			    runs[nr_runs - 1].vaddr + runs[nr_runs - 1].nr_pages * PAGE_SIZE == vaddr &&
++			    runs[nr_runs - 1].flags == rflags &&
++			    runs[nr_runs - 1].nr_pages < 8192) {
++				runs[nr_runs - 1].nr_pages++;
++			} else {
++				if (nr_runs == cap_runs) {
++					size_t new_cap = cap_runs * 2;
++					struct ps_page_run *new_runs = xrealloc(runs, new_cap * sizeof(*runs));
++					if (!new_runs)
++						goto out_runs;
++					runs = new_runs;
++					cap_runs = new_cap;
++				}
++				runs[nr_runs].vaddr = vaddr;
++				runs[nr_runs].nr_pages = 1;
++				runs[nr_runs].flags = rflags;
++				nr_runs++;
++			}
++			total_pages++;
++			cnt_add(CNT_PAGES_WRITTEN, 1);
++		}
++	}
++
++	pr_info("Direct proc_vm pagemap generated for pid %d: %lu pages across %zu runs\n",
++		item->pid->real, total_pages, nr_runs);
++
++	if (page_server_submit_direct_dump(item->pid->real, vpid(item), runs, nr_runs)) {
++		runs = NULL; /* freed by page_server_submit_direct_dump */
++		goto out_pmc;
++	}
++	runs = NULL;
++
++	timing_stop(TIME_MEMDUMP);
++
++	if (task_reset_dirty_track(item->pid->real))
++		goto out_pmc;
++
++	exit_code = 0;
++out_runs:
++	xfree(runs);
++out_pmc:
++	pmc_fini(&pmc);
++	pr_info("----------------------------------------\n");
++	return exit_code;
++}
++
+ static int __parasite_dump_pages_seized(struct pstree_item *item, struct parasite_dump_pages_args *args,
+ 					struct vm_area_list *vma_area_list, struct mem_dump_ctl *mdc,
+ 					struct parasite_ctl *ctl)
+@@ -567,6 +681,10 @@
+ 	bool has_parent;
+ 	int parent_predump_mode = -1;
+ 
++	if (opts.use_page_server && !mdc->pre_dump && !mdc->lazy && !opts.compress_mode && !opts.img_parent) {
++		return direct_dump_pages_seized(item, vma_area_list);
++	}
++
+ 	pr_info("\n");
+ 	pr_info("Dumping pages (type: %d pid: %d)\n", CR_FD_PAGES, item->pid->real);
+ 	pr_info("----------------------------------------\n");
+diff --git a/criu/mount.c b/criu/mount.c
+--- a/criu/mount.c
++++ b/criu/mount.c
+@@ -2951,16 +2951,30 @@
+ 	if (mnt_roots)
+ 		return 0;
+ 
+-	mnt_roots = xstrdup("/tmp/.criu.mntns.XXXXXX");
++	if (hibernaut_in_container_mntns) {
++		int tfd = openat(AT_FDCWD, "/tmp", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
++		if (tfd >= 0) {
++			close(tfd);
++			mnt_roots = xstrdup("/tmp/.criu.mntns.XXXXXX");
++		} else if (errno == ENOENT) {
++			mnt_roots = xstrdup("/.criu.mntns.XXXXXX");
++		} else {
++			pr_perror("Refusing unsafe /tmp inside container mount namespace");
++			goto out;
++		}
++	} else {
++		mnt_roots = xstrdup("/tmp/.criu.mntns.XXXXXX");
++	}
+ 	if (mnt_roots == NULL)
+ 		goto out;
+ 
+ 	if (mkdtemp(mnt_roots) == NULL) {
+ 		pr_perror("Unable to create a temporary directory");
++		xfree(mnt_roots);
+ 		mnt_roots = NULL;
+ 		goto out;
+ 	}
+-	chmod(mnt_roots, 0777);
++	chmod(mnt_roots, hibernaut_in_container_mntns ? 0700 : 0777);
+ 
+ 	exit_code = 0;
+ out:
+diff --git a/criu/page-xfer.c b/criu/page-xfer.c
+--- a/criu/page-xfer.c
++++ b/criu/page-xfer.c
+@@ -35,6 +35,7 @@
+ 
+ struct page_server_iov {
+ 	u32 cmd;
++	u32 pad;
+ 	u64 nr_pages;
+ 	u64 vaddr;
+ 	u64 dst_id;
+@@ -2343,6 +2344,45 @@
+ 	return connect_to_page_server();
+ }
+ 
++int page_server_submit_direct_dump(int real_pid, unsigned long vpid_id,
++				   struct ps_page_run *runs, size_t nr_runs)
++{
++	u64 dst_id = encode_pm(CR_FD_PAGEMAP, vpid_id);
++	struct page_server_iov pi = {
++		.cmd = PS_IOV_OPEN2,
++		.dst_id = dst_id,
++	};
++	char has_parent = 0;
++	size_t i;
++
++	if (send_psi(page_server_sk, &pi)) {
++		xfree(runs);
++		return -1;
++	}
++	tcp_nodelay(page_server_sk, true);
++	if (recv_full(page_server_sk, &has_parent, sizeof(has_parent), "page-server direct open2 response")) {
++		xfree(runs);
++		return -1;
++	}
++	for (i = 0; i < nr_runs; i++) {
++		struct page_server_iov add_pi = {
++			.cmd = encode_ps_cmd(PS_IOV_ADD_F, runs[i].flags | PE_DIRECT_PROC_VM),
++			.pad = (u32)real_pid,
++			.nr_pages = runs[i].nr_pages,
++			.vaddr = runs[i].vaddr,
++			.dst_id = dst_id,
++		};
++		if (send_psi(page_server_sk, &add_pi)) {
++			xfree(runs);
++			return -1;
++		}
++	}
++	tcp_nodelay(page_server_sk, true);
++	xfree(runs);
++	pr_info("Submitted %zu direct proc_vm pagemap runs for pid %d (vpid %lu)\n", nr_runs, real_pid, vpid_id);
++	return 0;
++}
++
+ int disconnect_from_page_server(void)
+ {
+ 	struct page_server_iov pi = {};
+diff --git a/criu/pie/parasite.c b/criu/pie/parasite.c
+--- a/criu/pie/parasite.c
++++ b/criu/pie/parasite.c
+@@ -651,11 +651,14 @@
+ 
+ 	ret = sys_mount("proc", proc_mountpoint, "proc", MS_MGC_VAL, NULL);
+ 	if (ret) {
++		sys_rmdir(proc_mountpoint);
++		if ((ret == -EACCES || ret == -EPERM) &&
++		    sys_readlinkat(AT_FDCWD, "/proc/self", buf, sizeof(buf) - 1) > 0)
++			return sys_open("/proc", O_RDONLY, 0);
+ 		if (ret == -EPERM)
+ 			pr_err("can't dump unprivileged task whose /proc doesn't belong to it\n");
+ 		else
+ 			pr_err("mount failed (%d)\n", ret);
+-		sys_rmdir(proc_mountpoint);
+ 		return -1;
+ 	}
+ 
+@@ -844,6 +847,8 @@
+ 	}
+ 
+ 	cgroup = sys_openat(proc, args->thread_cgrp, O_RDONLY, 0);
++	if (cgroup < 0)
++		cgroup = sys_openat(proc, "self/cgroup", O_RDONLY, 0);
+ 	sys_close(proc);
+ 	if (cgroup < 0) {
+ 		pr_err("can't get /proc/self/cgroup fd\n");
+diff --git a/criu/util.c b/criu/util.c
+--- a/criu/util.c
++++ b/criu/util.c
+@@ -566,12 +566,20 @@
+ 	return 0;
+ }
+ 
++bool hibernaut_in_container_mntns = false;
++int hibernaut_tmpfs_helper_fd_id = -1;
++
+ int cr_system_userns(int in, int out, int err, char *cmd, char *const argv[], unsigned flags, int userns_pid)
+ {
+ 	sigset_t blockmask, oldmask;
+ 	int ret = -1, status;
+ 	pid_t pid;
+ 
++	if (hibernaut_in_container_mntns) {
++		pr_err("Refusing unconfined cr_system(%s) inside container mount namespace\n", cmd);
++		return -1;
++	}
++
+ 	sigemptyset(&blockmask);
+ 	sigaddset(&blockmask, SIGCHLD);
+ 	if (sigprocmask(SIG_BLOCK, &blockmask, &oldmask) == -1) {

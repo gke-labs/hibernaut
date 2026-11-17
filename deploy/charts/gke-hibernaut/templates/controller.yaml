@@ -1,0 +1,274 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+{{- $explicitBucket := (.Values.gcs.bucket | default "" | trim) -}}
+{{- $localBucket := (.Values.gcs.localBucket | default "" | trim) -}}
+{{- $effectiveBucket := required "Either gcs.bucket or gcs.localBucket is required (for example: --set gcs.bucket=my-hibernaut-checkpoints)" (coalesce $explicitBucket $localBucket) -}}
+{{- $stateBucketExplicit := ternary "true" "false" (ne $explicitBucket "") -}}
+{{- $ctrlGSA := default .Values.workloadIdentity.gcpServiceAccount .Values.workloadIdentity.controllerGcpServiceAccount -}}
+{{- include "gke-hibernaut.validateExtraEnv" (dict "scope" "controller" "extraEnv" .Values.controller.extraEnv) }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hibernaut-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: hibernaut-controller
+    {{- include "gke-hibernaut.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.controller.replicas }}
+  selector:
+    matchLabels:
+      app: hibernaut-controller
+  template:
+    metadata:
+      labels:
+        app: hibernaut-controller
+        {{- include "gke-hibernaut.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: hibernaut-controller-sa
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+              - key: cloud.google.com/gke-spot
+                operator: DoesNotExist
+              - key: cloud.google.com/gke-provisioning
+                operator: NotIn
+                values: ["spot"]
+          - weight: 80
+            preference:
+              matchExpressions:
+              - key: cloud.google.com/gke-accelerator
+                operator: DoesNotExist
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app: hibernaut-controller
+              topologyKey: kubernetes.io/hostname
+      {{- with .Values.controller.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controller.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+      - name: hibernaut-controller
+        image: {{ include "gke-hibernaut.image" . }}
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        command: ["/usr/local/bin/hibernaut-controller"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          capabilities:
+            drop:
+            - ALL
+        env:
+        {{- with .Values.controller.extraEnv }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
+        - name: HIBERNAUT_INIT_IMAGE
+          value: {{ include "gke-hibernaut.image" . | quote }}
+        - name: HIBERNAUT_AGENT_SA
+          value: "hibernaut-agent-sa"
+        {{- if .Values.agent.nodeSelector }}
+        {{- $agentNodeSel := dict -}}
+        {{- range $k, $v := .Values.agent.nodeSelector -}}
+        {{- $_ := set $agentNodeSel $k ($v | toString) -}}
+        {{- end }}
+        - name: HIBERNAUT_AGENT_NODE_SELECTOR
+          value: {{ toJson $agentNodeSel | quote }}
+        {{- end }}
+        - name: HIBERNAUT_ORPHAN_SWEEP_GRACE
+          value: {{ .Values.controller.orphanSweepGraceSeconds | quote }}
+        - name: HIBERNAUT_FAILED_SNAPSHOT_TTL_HOURS
+          value: {{ .Values.controller.failedSnapshotTTLHours | default 24 | quote }}
+        - name: HIBERNAUT_REGIONAL_EGRESS_BUDGET_GBPS
+          value: {{ .Values.controller.regionalEgressBudgetGbps | default 200 | quote }}
+        - name: HIBERNAUT_ESTIMATED_NODE_RESTORE_GBPS
+          value: {{ .Values.controller.estimatedNodeRestoreGbps | default 80 | quote }}
+        - name: HIBERNAUT_DEFAULT_CROSS_CLUSTER_STOCKOUT_EVICT_AFTER
+          value: {{ .Values.controller.defaultCrossClusterStockoutEvictAfter | default "10m" | quote }}
+        {{- if and .Values.controller.multiKueueStockoutHold .Values.controller.multiKueueStockoutHold.enabled }}
+        - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED
+          value: "true"
+        - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_DURATION
+          value: {{ .Values.controller.multiKueueStockoutHold.holdDuration | default "45s" | quote }}
+        {{- end }}
+        - name: WEBHOOK_NAME
+          value: {{ .Values.controller.webhookName | quote }}
+        - name: WEBHOOK_SERVICE_NAME
+          value: "hibernaut-controller"
+        - name: GCS_BUCKET
+          value: {{ $effectiveBucket | quote }}
+        - name: GCS_STATE_BUCKET_EXPLICIT
+          value: {{ $stateBucketExplicit | quote }}
+        {{- if $localBucket }}
+        - name: GCS_LOCAL_BUCKET
+          value: {{ $localBucket | quote }}
+        {{- end }}
+        {{- if .Values.gcs.allowedBuckets }}
+        - name: GCS_ALLOWED_BUCKETS
+          value: {{ join "," .Values.gcs.allowedBuckets | quote }}
+        {{- end }}
+        - name: GCS_PREFIX
+          value: {{ .Values.gcs.prefix | quote }}
+        - name: GCS_NAMESPACE_ISOLATION
+          value: {{ ternary "true" "false" .Values.gcs.namespaceIsolation | quote }}
+        - name: GCS_REQUIRE_SIGNED_MANIFESTS
+          value: {{ ternary "true" "false" .Values.gcs.requireSignedManifests | quote }}
+        {{- if gt (int (.Values.gcs.httpTransports | default 0)) 0 }}
+        - name: GCS_HTTP_TRANSPORTS
+          value: {{ int .Values.gcs.httpTransports | quote }}
+        {{- end }}
+        - name: GCS_TCP_BUFFER_MIB
+          value: {{ .Values.gcs.tcpBufferMiB | quote }}
+        {{- if .Values.gcs.manifestHmacSecretRef.name }}
+        - name: HIBERNAUT_MANIFEST_HMAC_SECRET_NAME
+          value: {{ .Values.gcs.manifestHmacSecretRef.name | quote }}
+        - name: HIBERNAUT_MANIFEST_HMAC_SECRET_KEY
+          value: {{ .Values.gcs.manifestHmacSecretRef.key | default "manifest-hmac-key" | quote }}
+        - name: HIBERNAUT_MANIFEST_HMAC_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.gcs.manifestHmacSecretRef.name | quote }}
+              key: {{ .Values.gcs.manifestHmacSecretRef.key | default "manifest-hmac-key" | quote }}
+        {{- if .Values.gcs.manifestHmacSecretRef.previousKey }}
+        - name: HIBERNAUT_MANIFEST_HMAC_PREVIOUS_KEY
+          value: {{ .Values.gcs.manifestHmacSecretRef.previousKey | quote }}
+        - name: HIBERNAUT_PREVIOUS_MANIFEST_HMAC_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.gcs.manifestHmacSecretRef.name | quote }}
+              key: {{ .Values.gcs.manifestHmacSecretRef.previousKey | quote }}
+              optional: true
+        {{- end }}
+        {{- end }}
+        - name: HIBERNAUT_CUINTERPOSE_CARRIERS_FOR_ALL
+          value: {{ ternary "true" "false" .Values.controller.cuInterposeCarriersForAll | quote }}
+        - name: ENABLE_CAPACITY_ADVISOR
+          value: {{ ternary "true" "false" .Values.controller.capacityAdvisor.enabled | quote }}
+        {{- if .Values.metrics.enabled }}
+        - name: METRICS_ADDR
+          value: {{ printf ":%d" (int .Values.metrics.controllerPort) | quote }}
+        {{- end }}
+        - name: GCP_REQUIRE_WORKLOAD_IDENTITY
+          value: {{ ternary "true" "false" .Values.workloadIdentity.requireWorkloadIdentity | quote }}
+        {{- if $ctrlGSA }}
+        - name: GCP_SERVICE_ACCOUNT
+          value: {{ $ctrlGSA | quote }}
+        {{- end }}
+        {{- if .Values.workloadIdentity.workloadIdentityPool }}
+        - name: GCP_WORKLOAD_IDENTITY_POOL
+          value: {{ .Values.workloadIdentity.workloadIdentityPool | quote }}
+        - name: GCP_KSA_TOKEN_FILE
+          value: "/var/run/secrets/hibernaut.gke.io/wi/token"
+        {{- end }}
+        {{- if .Values.workloadIdentity.workloadIdentityProvider }}
+        - name: GCP_WORKLOAD_IDENTITY_PROVIDER
+          value: {{ .Values.workloadIdentity.workloadIdentityProvider | quote }}
+        {{- end }}
+        ports:
+        - name: https
+          containerPort: 8443
+        {{- if .Values.metrics.enabled }}
+        - name: metrics
+          containerPort: {{ .Values.metrics.controllerPort }}
+        {{- end }}
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8443
+            scheme: HTTPS
+          initialDelaySeconds: 2
+          periodSeconds: 5
+          timeoutSeconds: 4
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8443
+            scheme: HTTPS
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        {{- if .Values.workloadIdentity.workloadIdentityPool }}
+        - name: wi-ksa-token
+          mountPath: /var/run/secrets/hibernaut.gke.io/wi
+          readOnly: true
+        {{- end }}
+        resources:
+          {{- toYaml .Values.controller.resources | nindent 10 }}
+      volumes:
+      - name: tmp
+        emptyDir: {}
+      {{- if .Values.workloadIdentity.workloadIdentityPool }}
+      - name: wi-ksa-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: token
+              expirationSeconds: 3600
+              audience: {{ .Values.workloadIdentity.workloadIdentityPool | quote }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: hibernaut-controller
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: hibernaut-controller
+    {{- include "gke-hibernaut.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: hibernaut-controller
+  ports:
+  - name: https
+    port: 443
+    targetPort: 8443
+  {{- if .Values.metrics.enabled }}
+  - name: metrics
+    port: {{ .Values.metrics.controllerPort }}
+    targetPort: {{ .Values.metrics.controllerPort }}
+  {{- end }}

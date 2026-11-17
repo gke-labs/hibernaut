@@ -1,0 +1,7 @@
+go 1.27.3
+
+use (
+	.
+	./third_party/ai-dynamo-snapshot/agent
+	./third_party/ai-dynamo-snapshot/api
+)

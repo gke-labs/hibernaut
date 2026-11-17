@@ -1,0 +1,147 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pytorch-ddp-2gpu-spot
+  labels:
+    hibernaut.gke.io/enabled: "true"
+spec:
+  podReplacementPolicy: Failed
+  completions: 1
+  parallelism: 1
+  backoffLimit: 6
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 180
+      # Targets the turnkey hibernaut-spot-l4 ComputeClass. Auto-provisioned GPU nodes
+      # scale down to zero automatically via GKE cluster autoscaler several minutes after Pods terminate.
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        command:
+        - /bin/bash
+        - -c
+        - |
+          cat << 'EOF' > /tmp/train_ddp.py
+          import glob
+          import os
+          import time
+          import torch
+          import torch.nn as nn
+          import torch.distributed as dist
+          from torch.nn.parallel import DistributedDataParallel as DDP
+
+          def host_fingerprint():
+              boot_id = "unknown"
+              try:
+                  with open("/proc/sys/kernel/random/boot_id") as f:
+                      boot_id = f.read().strip()[:12]
+              except Exception:
+                  pass
+              gpu_buses = []
+              try:
+                  for p in sorted(glob.glob("/proc/driver/nvidia/gpus/*/information")):
+                      gpu_buses.append(os.path.basename(os.path.dirname(p)))
+              except Exception:
+                  pass
+              return f"host_boot={boot_id} gpu_pci={','.join(gpu_buses)}"
+
+          def main():
+              dist.init_process_group(backend="nccl")
+              local_rank = int(os.environ["LOCAL_RANK"])
+              world_size = dist.get_world_size()
+              torch.cuda.set_device(local_rank)
+              device = torch.device(f"cuda:{local_rank}")
+
+              if local_rank == 0:
+                  print(
+                      f"[Init DDP] PyTorch {torch.__version__} | "
+                      f"world_size={world_size} | "
+                      f"devices=[{torch.cuda.get_device_name(0)}, {torch.cuda.get_device_name(1)}] | "
+                      f"{host_fingerprint()}",
+                      flush=True,
+                  )
+
+              torch.manual_seed(42)
+              base_model = nn.Sequential(
+                  nn.Linear(4096, 4096),
+                  nn.GELU(),
+                  nn.Linear(4096, 4096),
+                  nn.GELU(),
+                  nn.Linear(4096, 4096),
+                  nn.GELU(),
+                  nn.Linear(4096, 1024),
+              ).to(device)
+
+              model = DDP(base_model, device_ids=[local_rank])
+              optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+              criterion = nn.MSELoss()
+
+              torch.manual_seed(100 + local_rank)
+              x = torch.randn(256, 4096, device=device)
+              target = torch.zeros(256, 1024, device=device)
+
+              # 120 steps (~4 minutes at 2.0s/step) provides ample window to trigger simulated or real Spot preemption.
+              total_steps = 120
+              for step in range(1, total_steps + 1):
+                  optimizer.zero_grad()
+                  out = model(x)
+                  loss = criterion(out, target)
+                  loss.backward()
+                  optimizer.step()
+
+                  loss_reduced = loss.detach().clone()
+                  dist.all_reduce(loss_reduced, op=dist.ReduceOp.AVG)
+                  torch.cuda.synchronize()
+
+                  if local_rank == 0:
+                      first_state = next(iter(optimizer.state.values()))
+                      mom_norm = first_state["exp_avg"].norm().item()
+                      vram_mb = torch.cuda.memory_allocated(0) / (1024 * 1024)
+                      print(
+                          f"[Step {step:03d}/{total_steps}] "
+                          f"ddp_gpus={world_size} | "
+                          f"loss={loss_reduced.item():.6f} | "
+                          f"momentum_norm={mom_norm:.4f} | "
+                          f"vram_per_gpu_mb={vram_mb:.1f} | "
+                          f"{host_fingerprint()}",
+                          flush=True,
+                      )
+                  time.sleep(2.0)
+
+              dist.destroy_process_group()
+              if local_rank == 0:
+                  print("[Complete] 2-GPU DDP Training finished all steps with zero application-level checkpoints!", flush=True)
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          exec torchrun --standalone --nproc_per_node=2 /tmp/train_ddp.py
+        resources:
+          limits:
+            nvidia.com/gpu: "2"
+            memory: "24Gi"
+          requests:
+            nvidia.com/gpu: "2"
+            cpu: "4"
+            memory: "12Gi"
