@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-{{- if and .Values.metrics.enabled .Values.metrics.podMonitoring.enabled }}
+{{- if and (include "gke-hibernaut.bool" .Values.metrics.enabled) (include "gke-hibernaut.bool" .Values.metrics.podMonitoring.enabled) }}
 apiVersion: monitoring.googleapis.com/v1
 kind: PodMonitoring
 metadata:

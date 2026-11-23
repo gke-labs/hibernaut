@@ -18,7 +18,7 @@ configure a shared gcs.bucket across all peer clusters:
   --set gcs.bucket=<shared-state-bucket> --set gcs.localBucket={{ $localBucket }}
 {{- end }}
 {{- if not .Values.agent.nodeSelector }}
-{{- if .Values.agent.gpuNodesOnly }}
+{{- if (include "gke-hibernaut.bool" .Values.agent.gpuNodesOnly) }}
 
 NOTE: agent.nodeSelector is empty and agent.gpuNodesOnly=true. On dedicated single-tenant clusters,
 agent.gpuNodesOnly=true already scopes the hibernaut-agent DaemonSet to GPU nodes. On shared
@@ -43,4 +43,4 @@ or opted-in StatefulSet Pod template, add the single Pod label:
 
 Optional Pod annotations:
   hibernaut.gke.io/fallback-policy: "ColdRestart" # or "Fail"
-  hibernaut.gke.io/stockout-evict-after: "10m" # applies only to MultiKueue / cross-cluster Kueue workloads
+  hibernaut.gke.io/stockout-evict-after: "10m" # default 10m on MultiKueue / cross-cluster Kueue workloads; explicit opt-in on single-cluster Kueue workloads

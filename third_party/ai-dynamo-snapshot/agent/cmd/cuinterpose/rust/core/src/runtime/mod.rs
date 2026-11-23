@@ -491,6 +491,29 @@ fn install_runtime(candidate: &mut RuntimeCandidate) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn install_test_runtime_without_driver() -> Result<PathBuf> {
+    let mut runtime = prepare_runtime()?;
+    let namespace_pid = runtime
+        .state
+        .get_mut()
+        .map_err(|_| Error::Startup("CUDA state mutex poisoned"))?
+        .namespace_pid;
+    let socket_path = runtime.socket_path.clone();
+    let Some(workers) = control::PreparedWorkers::prepare(namespace_pid)? else {
+        return Err(Error::Startup("runtime already published"));
+    };
+    let mut candidate = RuntimeCandidate {
+        runtime: Some(runtime),
+        workers,
+    };
+    let _installation = INSTALL_LOCK
+        .lock()
+        .map_err(|_| Error::Startup("installation mutex poisoned"))?;
+    install_runtime(&mut candidate)?;
+    Ok(socket_path)
+}
+
 struct RuntimeCandidate {
     // Ownership moves out of the candidate only when the runtime is published in
     // RUNTIME, leaving unused candidates responsible for cleanup.

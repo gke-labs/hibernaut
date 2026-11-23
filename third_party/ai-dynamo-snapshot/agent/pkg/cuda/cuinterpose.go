@@ -356,24 +356,41 @@ func (c coordinatorCommand) args() []string {
 const (
 	// QuiesceTimeoutEnv overrides the overall timeout budget (in milliseconds)
 	// for QuiesceProcessTreeForCuInterpose and QuiesceRestoredProcessTreeForCuInterpose.
-	QuiesceTimeoutEnv = "HIBERNAUT_QUIESCE_TIMEOUT_MS"
+	QuiesceTimeoutEnv     = "HIBERNAUT_QUIESCE_TIMEOUT_MS"
+	QuiesceCatchupR1Env   = "HIBERNAUT_QUIESCE_CATCHUP_R1_MS"
+	QuiesceCatchupR2Env   = "HIBERNAUT_QUIESCE_CATCHUP_R2_MS"
+	QuiesceCatchupR3Env   = "HIBERNAUT_QUIESCE_CATCHUP_R3_MS"
+	QuiesceCatchupR4Env   = "HIBERNAUT_QUIESCE_CATCHUP_R4_MS"
+	QuiesceCatchupR5Env   = "HIBERNAUT_QUIESCE_CATCHUP_R5_MS"
+	QuiesceCatchupR6Env   = "HIBERNAUT_QUIESCE_CATCHUP_R6_MS"
+	QuiesceRetryMinEnv    = "HIBERNAUT_QUIESCE_RETRY_MIN_MS"
+	QuiesceRetryJitterEnv = "HIBERNAUT_QUIESCE_RETRY_JITTER_MS"
 
-	defaultQuiesceTimeout              = 10 * time.Second
-	quiesceFirstAttemptLockTimeoutMs   = 500
-	quiesceSecondAttemptLockTimeoutMs  = 1500
-	quiesceThirdAttemptLockTimeoutMs   = 3000
-	defaultQuiesceAttemptLockTimeoutMs = 4000
-	splitCollectiveSubRoundLockCapMs   = 1000
-	quiesceDeadlineSafetyReserveMs     = 200
-	taintedTracerDetachWaitTimeout     = 500 * time.Millisecond
-	quiesceRetryBackoffMin             = 15 * time.Millisecond
-	quiesceRetryBackoffJitterMax       = 35 * time.Millisecond
-	quiesceCleanupTimeout              = 5 * time.Second
-	maxQuiesceRescanPasses             = 8
-	maxCriticalDrainRounds             = 20
-	maxAdvisoryStackDrainRounds        = 4
-	maxSplitCollectiveSubRounds        = 2
-	criticalStackScanBytes             = 8192
+	defaultQuiesceTimeout                = 10 * time.Second
+	quiesceFirstAttemptLockTimeoutMs     = 500
+	quiesceSecondAttemptLockTimeoutMs    = 1500
+	quiesceThirdAttemptLockTimeoutMs     = 3000
+	defaultQuiesceAttemptLockTimeoutMs   = 4000
+	splitCollectiveSubRoundLockCapMs     = 1000
+	splitCollectiveInitialProbeTimeoutMs = 100
+	splitCollectiveProbeLockTimeoutMs    = 200
+	quiesceDeadlineSafetyReserveMs       = 200
+	taintedTracerDetachWaitTimeout       = 500 * time.Millisecond
+	quiesceDefaultCatchupR1              = 60 * time.Millisecond
+	quiesceDefaultCatchupR2              = 120 * time.Millisecond
+	quiesceDefaultCatchupR3              = 180 * time.Millisecond
+	quiesceDefaultCatchupR4              = 240 * time.Millisecond
+	quiesceDefaultCatchupR5              = 300 * time.Millisecond
+	quiesceDefaultCatchupR6              = 650 * time.Millisecond
+	quiesceMaxScaledCatchup              = 800 * time.Millisecond
+	quiesceRetryBackoffMin               = 80 * time.Millisecond
+	quiesceRetryBackoffJitterMax         = 120 * time.Millisecond
+	quiesceCleanupTimeout                = 5 * time.Second
+	maxQuiesceRescanPasses               = 8
+	maxCriticalDrainRounds               = 20
+	maxAdvisoryStackDrainRounds          = 4
+	maxSplitCollectiveSubRounds          = 6
+	criticalStackScanBytes               = 8192
 )
 
 var (
@@ -1964,11 +1981,25 @@ func unlockOneQuiescePID(ctx context.Context, pid int, jobFile, helperBinaryPath
 	return err
 }
 
+type partialQuiesceUnlockError struct {
+	pids  []int
+	cause error
+}
+
+func (e *partialQuiesceUnlockError) Error() string {
+	return e.cause.Error()
+}
+
+func (e *partialQuiesceUnlockError) Unwrap() error {
+	return e.cause
+}
+
 func unlockLockedQuiescePIDs(pids []int, locked, ambiguous []bool, jobFile, helperBinaryPath string, log logr.Logger) error {
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), quiesceCleanupTimeout)
 	defer cancel()
 
 	var errs error
+	var stuckPIDs []int
 	for i, pid := range pids {
 		shouldUnlock := locked[i]
 		if !shouldUnlock && ambiguous[i] {
@@ -1980,10 +2011,19 @@ func unlockLockedQuiescePIDs(pids []int, locked, ambiguous []bool, jobFile, help
 			continue
 		}
 		if err := unlockOneQuiescePID(cleanupCtx, pid, jobFile, helperBinaryPath, log); err != nil {
-			errs = errors.Join(errs, fmt.Errorf("unlock pid %d: %w", pid, err))
+			retryCtx, cancelRetry := context.WithTimeout(context.Background(), quiesceCleanupTimeout)
+			retryErr := unlockOneQuiescePID(retryCtx, pid, jobFile, helperBinaryPath, log)
+			cancelRetry()
+			if retryErr != nil {
+				stuckPIDs = append(stuckPIDs, pid)
+				errs = errors.Join(errs, fmt.Errorf("unlock pid %d: %w", pid, retryErr))
+			}
 		}
 	}
-	return errs
+	if errs != nil {
+		return &partialQuiesceUnlockError{pids: stuckPIDs, cause: errs}
+	}
+	return nil
 }
 
 func lockAllForQuiesceDetailed(parentCtx context.Context, attemptTimeoutMs int, pids []int, jobFile string, log logr.Logger) ([]bool, []bool, int, error) {
@@ -2024,7 +2064,9 @@ func lockAllForQuiesceDetailed(parentCtx context.Context, attemptTimeoutMs int, 
 			}
 		}
 		if firstErr != nil {
-			_ = unlockLockedQuiescePIDs(pids, locked, ambiguous, jobFile, cudaCheckpointHelperBinary, log)
+			if unlockErr := unlockLockedQuiescePIDs(pids, locked, ambiguous, jobFile, cudaCheckpointHelperBinary, log); unlockErr != nil {
+				return locked, ambiguous, 0, errors.Join(firstErr, unlockErr)
+			}
 			return locked, ambiguous, lockedCount, firstErr
 		}
 		return locked, ambiguous, lockedCount, nil
@@ -2037,7 +2079,9 @@ func lockAllForQuiesceDetailed(parentCtx context.Context, attemptTimeoutMs int, 
 			if attemptCtx.Err() != nil {
 				ambiguous[i] = true
 			}
-			_ = unlockLockedQuiescePIDs(pids, locked, ambiguous, jobFile, cudaCheckpointHelperBinary, log)
+			if unlockErr := unlockLockedQuiescePIDs(pids, locked, ambiguous, jobFile, cudaCheckpointHelperBinary, log); unlockErr != nil {
+				return locked, ambiguous, 0, errors.Join(err, unlockErr)
+			}
 			return locked, ambiguous, lockedCount, err
 		}
 		locked[i] = true
@@ -2134,9 +2178,173 @@ func clampSplitRoundLockTimeoutMs(attemptMs, splitRound, remUntilDeadlineMs int,
 	return roundLockMs, true
 }
 
+func parseQuiesceMillisEnv(envName string, defaultDur time.Duration, minMs, maxMs int) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(envName))
+	if raw == "" {
+		return defaultDur
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed < minMs {
+		return defaultDur
+	}
+	if parsed > maxMs {
+		parsed = maxMs
+	}
+	return time.Duration(parsed) * time.Millisecond
+}
+
+func quiesceSplitCatchupDuration(splitRound int) time.Duration {
+	switch splitRound {
+	case 0:
+		return parseQuiesceMillisEnv(QuiesceCatchupR1Env, quiesceDefaultCatchupR1, 1, 2000)
+	case 1:
+		return parseQuiesceMillisEnv(QuiesceCatchupR2Env, quiesceDefaultCatchupR2, 1, 2000)
+	case 2:
+		return parseQuiesceMillisEnv(QuiesceCatchupR3Env, quiesceDefaultCatchupR3, 1, 2000)
+	case 3:
+		return parseQuiesceMillisEnv(QuiesceCatchupR4Env, quiesceDefaultCatchupR4, 1, 2000)
+	case 4:
+		return parseQuiesceMillisEnv(QuiesceCatchupR5Env, quiesceDefaultCatchupR5, 1, 2000)
+	default:
+		return parseQuiesceMillisEnv(QuiesceCatchupR6Env, quiesceDefaultCatchupR6, 1, 2000)
+	}
+}
+
+// waitForBusyRankDrain watches a ptrace-stopped busy rank (whose CPU threads cannot
+// enqueue any subsequent collective K+1) while detached lagging ranks advance into
+// collective K. Because cuCheckpointProcessLock inside libcuda.so returns 0 as soon
+// as busyPID's hardware channels drain collective K, this exits immediately when
+// collective K completes rather than oversleeping into collective K+1.
+func waitForBusyRankDrain(quiesceCtx context.Context, busyPID int, ceiling time.Duration, jobFile string, log logr.Logger) (locked, ambiguous bool) {
+	if busyPID <= 0 || ceiling <= 0 {
+		return false, false
+	}
+	deadline := time.Now().Add(ceiling)
+	for quiesceCtx.Err() == nil {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return false, false
+		}
+		if rem < time.Duration(minExplicitLockTimeoutMs)*time.Millisecond {
+			select {
+			case <-time.After(rem):
+			case <-quiesceCtx.Done():
+			}
+			return false, false
+		}
+		probeMs := min(int(rem.Milliseconds()), maxLockTimeoutMs)
+		probeBudget := time.Duration(probeMs)*time.Millisecond + 2*time.Second
+		probeCtx, cancelProbe := context.WithTimeout(withLockTimeoutMs(quiesceCtx, probeMs), probeBudget)
+		_, err := lockWithJobFileTimed(probeCtx, busyPID, jobFile, log)
+		probeTimedOut := probeCtx.Err() != nil
+		cancelProbe()
+		if err == nil {
+			return true, false
+		}
+		if probeTimedOut {
+			return false, true
+		}
+		if IsUnsupportedCUDADriverOutput(err.Error()) {
+			return false, false
+		}
+		remAfter := time.Until(deadline)
+		if remAfter <= 0 {
+			return false, false
+		}
+		pollStep := min(4*time.Millisecond, remAfter)
+		select {
+		case <-time.After(pollStep):
+		case <-quiesceCtx.Done():
+			return false, false
+		}
+	}
+	return false, false
+}
+
+func quiesceSplitCatchupForAttempt(quiesceCtx context.Context, attempts, splitRound int, prevSplit bool) time.Duration {
+	dur := quiesceSplitCatchupDuration(splitRound)
+	if attempts > 1 && prevSplit {
+		scale := time.Duration(min(attempts, 3))
+		dur = min(dur*scale, quiesceMaxScaledCatchup)
+	}
+	if dl, ok := quiesceCtx.Deadline(); ok {
+		rem := time.Until(dl)
+		reserve := time.Duration(quiesceDeadlineSafetyReserveMs+minExplicitLockTimeoutMs+50) * time.Millisecond
+		if rem > reserve {
+			if maxCatchup := rem - reserve; dur > maxCatchup {
+				dur = maxCatchup
+			}
+		} else if rem > 0 && dur > rem/4 {
+			dur = max(5*time.Millisecond, rem/4)
+		}
+	}
+	return dur
+}
+
+func anyPIDMapsCuInterpose(procRoot string, pids []int) bool {
+	if procRoot == "" {
+		procRoot = quiesceProcRoot
+	}
+	for _, pid := range pids {
+		raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "maps"))
+		if err != nil {
+			continue
+		}
+		for line := range strings.Lines(string(raw)) {
+			fields := strings.Fields(strings.TrimSpace(line))
+			if len(fields) < 6 {
+				continue
+			}
+			pathname := strings.TrimSuffix(strings.Join(fields[5:], " "), " (deleted)")
+			base := filepath.Base(pathname)
+			if base == "libcuinterpose.so" ||
+				strings.HasPrefix(base, "libcuinterpose_") ||
+				strings.HasPrefix(base, "libcuinterpose.") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func subsetQuiesceHookTarget(base CuInterposeTarget, laggingPIDs []int) CuInterposeTarget {
+	procRoot := base.ProcRoot
+	if procRoot == "" {
+		procRoot = quiesceProcRoot
+	}
+	lagNs := make([]int, 0, len(laggingPIDs))
+	for _, hostPID := range laggingPIDs {
+		mapped := 0
+		if details, err := snapshotruntime.ReadProcessDetails(procRoot, hostPID); err == nil && details.InnermostPID > 0 {
+			if slices.Contains(base.NamespacePIDs, details.InnermostPID) {
+				mapped = details.InnermostPID
+			}
+		}
+		if mapped == 0 && slices.Contains(base.NamespacePIDs, hostPID) {
+			mapped = hostPID
+		}
+		if mapped > 0 {
+			lagNs = append(lagNs, mapped)
+		}
+	}
+	if len(lagNs) == 0 {
+		return base
+	}
+	slices.Sort(lagNs)
+	lagNs = slices.Compact(lagNs)
+	out := base
+	out.NamespacePIDs = lagNs
+	return out
+}
+
 func quiesceRetryBackoffDuration(quiesceCtx context.Context) time.Duration {
-	jitterNs := rand.Int64N(int64(quiesceRetryBackoffJitterMax) + 1)
-	backoff := quiesceRetryBackoffMin + time.Duration(jitterNs)
+	minBackoff := parseQuiesceMillisEnv(QuiesceRetryMinEnv, quiesceRetryBackoffMin, 1, 2000)
+	jitterMax := parseQuiesceMillisEnv(QuiesceRetryJitterEnv, quiesceRetryBackoffJitterMax, 0, 2000)
+	var jitterNs int64
+	if jitterMax > 0 {
+		jitterNs = rand.Int64N(int64(jitterMax) + 1)
+	}
+	backoff := minBackoff + time.Duration(jitterNs)
 	if dl, ok := quiesceCtx.Deadline(); ok {
 		if rem := time.Until(dl); rem > 0 && rem < 2*backoff {
 			return max(5*time.Millisecond, rem/4)
@@ -2206,6 +2414,7 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 
 	var pausedWorkerTIDs map[int]map[int]bool
 	var hasPausedWorkerTIDs bool
+	var prevAttemptSplitCollective bool
 	var lastErr error
 	for attempts := 1; ; attempts++ {
 		if err := ctx.Err(); err != nil {
@@ -2282,23 +2491,50 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 
 		var lockErr error
 		var fatalReseizeErr error
+		sawSplitCollective := false
 		for splitRound := 0; ; splitRound++ {
 			roundDl, hasRoundDl := quiesceCtx.Deadline()
 			remRoundMs := 0
 			if hasRoundDl {
 				remRoundMs = int(time.Until(roundDl).Milliseconds())
 			}
-			roundLockMs, hasRoundBudget := clampSplitRoundLockTimeoutMs(attemptMs, splitRound, remRoundMs, hasRoundDl)
+			probeAttemptMs := attemptMs
+			usedFastMultiRankInitProbe := false
+			if splitRound > 0 || prevAttemptSplitCollective {
+				probeAttemptMs = min(probeAttemptMs, splitCollectiveProbeLockTimeoutMs)
+			} else if jobFile == "" && len(validPIDs) > 1 && probeAttemptMs > splitCollectiveInitialProbeTimeoutMs {
+				probeAttemptMs = splitCollectiveInitialProbeTimeoutMs
+				usedFastMultiRankInitProbe = true
+			}
+			roundLockMs, hasRoundBudget := clampSplitRoundLockTimeoutMs(probeAttemptMs, splitRound, remRoundMs, hasRoundDl)
 			if !hasRoundBudget {
 				break
 			}
 			var locked []bool
 			var lockedCount int
 			locked, _, lockedCount, lockErr = lockAllForQuiesceDetailed(quiesceCtx, roundLockMs, validPIDs, jobFile, log)
+			if lockErr != nil && usedFastMultiRankInitProbe && lockedCount == 0 {
+				var initUnlockErr *partialQuiesceUnlockError
+				if !errors.As(lockErr, &initUnlockErr) && !IsUnsupportedCUDADriverOutput(lockErr.Error()) && ctx.Err() == nil && quiesceCtx.Err() == nil {
+					remInitMs := 0
+					if hasRoundDl {
+						remInitMs = int(time.Until(roundDl).Milliseconds())
+					}
+					fullRemMs := max(minExplicitLockTimeoutMs, attemptMs-roundLockMs)
+					if followMs, followOK := clampSplitRoundLockTimeoutMs(fullRemMs, 0, remInitMs, hasRoundDl); followOK {
+						locked, _, lockedCount, lockErr = lockAllForQuiesceDetailed(quiesceCtx, followMs, validPIDs, jobFile, log)
+					}
+				}
+			}
 			if lockErr == nil {
 				break
 			}
+			if lockedCount > 0 && lockedCount < len(validPIDs) {
+				sawSplitCollective = true
+			}
+			var partialUnlockErr *partialQuiesceUnlockError
 			if jobFile != "" || len(validPIDs) <= 1 || len(pool.workers) <= 1 ||
+				errors.As(lockErr, &partialUnlockErr) ||
 				lockedCount <= 0 || lockedCount >= len(validPIDs) ||
 				splitRound >= maxSplitCollectiveSubRounds ||
 				IsUnsupportedCUDADriverOutput(lockErr.Error()) ||
@@ -2307,33 +2543,108 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 			}
 			laggingIndices := make([]int, 0, lockedCount)
 			laggingPIDs := make([]int, 0, lockedCount)
+			busyPID := 0
 			for idx, isLocked := range locked {
 				if isLocked {
 					laggingIndices = append(laggingIndices, idx)
 					laggingPIDs = append(laggingPIDs, validPIDs[idx])
+				} else if busyPID == 0 {
+					busyPID = validPIDs[idx]
 				}
 			}
-			pool.detachIndices(laggingIndices)
-			catchupDur := 8 * time.Millisecond
-			if splitRound > 0 {
-				catchupDur = 20 * time.Millisecond
+			catchupDur := quiesceSplitCatchupForAttempt(quiesceCtx, attempts, splitRound, prevAttemptSplitCollective)
+			hookProcRoot := quiesceProcRoot
+			if hookTarget.ProcRoot != "" {
+				hookProcRoot = hookTarget.ProcRoot
 			}
+
+			// Reopen CuInterpose hooks for lagging ranks BEFORE detaching ptrace (control/peer
+			// listener threads are unseized) so detached lagging threads never wake into GATE_PAUSED.
+			reopenedLaggingHooks := false
+			var laggingTarget CuInterposeTarget
+			if hasHookTarget && hooksPaused && (splitRound > 0 || anyPIDMapsCuInterpose(hookProcRoot, laggingPIDs)) {
+				laggingTarget = subsetQuiesceHookTarget(hookTarget, laggingPIDs)
+				resumeLagCtx, cancelResumeLag := context.WithTimeout(quiesceCtx, min(2*time.Second, quiesceCleanupTimeout))
+				rErr := ResumeCuInterposeHooks(resumeLagCtx, laggingTarget)
+				cancelResumeLag()
+				if rErr != nil {
+					lockErr = fmt.Errorf("resume CuInterpose hooks for lagging ranks %v: %w", laggingPIDs, rErr)
+					break
+				}
+				reopenedLaggingHooks = true
+			}
+
+			// Start watching busyPID's hardware channel drain BEFORE detaching laggingIndices
+			// so cuda-checkpoint is already inside cuCheckpointProcessLock when lagging ranks
+			// enter the collective, waking immediately as soon as the collective completes.
+			type busyDrainResult struct {
+				locked    bool
+				ambiguous bool
+			}
+			var busyDrainCh chan busyDrainResult
+			if busyPID > 0 && catchupDur >= time.Duration(minExplicitLockTimeoutMs)*time.Millisecond {
+				busyDrainCh = make(chan busyDrainResult, 1)
+				go func(watchPID int, watchCeiling time.Duration) {
+					bLocked, bAmb := waitForBusyRankDrain(quiesceCtx, watchPID, watchCeiling, jobFile, log)
+					busyDrainCh <- busyDrainResult{locked: bLocked, ambiguous: bAmb}
+				}(busyPID, catchupDur)
+			}
+
+			pool.detachIndices(laggingIndices)
 			log.Info("Split multi-rank CUDA lock detected; advancing lagging ranks while holding busy ranks traced",
 				"lagging_pids", laggingPIDs,
+				"busy_watch_pid", busyPID,
 				"locked_count", lockedCount,
 				"total_pids", len(validPIDs),
 				"split_round", splitRound+1,
 				"catchup_ms", catchupDur.Milliseconds(),
+				"reopened_lagging_hooks", reopenedLaggingHooks,
 			)
-			select {
-			case <-time.After(catchupDur):
-			case <-quiesceCtx.Done():
+
+			var bRes busyDrainResult
+			if busyDrainCh != nil {
+				bRes = <-busyDrainCh
+			} else {
+				select {
+				case <-time.After(catchupDur):
+				case <-quiesceCtx.Done():
+				}
 			}
+
+			// Freeze laggingIndices via direct ptrace syscalls immediately upon collective drain
+			// (before subprocess fork/exec) concurrently with unlocking busyPID while busyPID is TASK_TRACED.
+			var busyUnlockErr error
+			var busyUnlockWG sync.WaitGroup
+			if bRes.locked || bRes.ambiguous {
+				busyUnlockWG.Add(1)
+				go func(watchPID int, wasLocked, wasAmb bool) {
+					defer busyUnlockWG.Done()
+					busyUnlockErr = unlockLockedQuiescePIDs(
+						[]int{watchPID},
+						[]bool{wasLocked},
+						[]bool{wasAmb},
+						jobFile,
+						cudaCheckpointHelperBinary,
+						log,
+					)
+				}(busyPID, bRes.locked, bRes.ambiguous)
+			}
+
 			if ctx.Err() != nil || quiesceCtx.Err() != nil {
+				busyUnlockWG.Wait()
+				if busyUnlockErr != nil {
+					lockErr = errors.Join(lockErr, busyUnlockErr)
+				}
 				break
 			}
+
 			var reseizeErr error
 			seizedTIDs, reseizeErr = pool.seizeSubset(seizeCtx, quiesceProcRoot, laggingIndices, restoreTIDs, true)
+			busyUnlockWG.Wait()
+			if busyUnlockErr != nil {
+				lockErr = busyUnlockErr
+				break
+			}
 			if reseizeErr != nil {
 				var stopTimeoutErr *ptraceStopTimeoutError
 				if !errors.As(reseizeErr, &stopTimeoutErr) {
@@ -2341,6 +2652,42 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 				}
 				lockErr = reseizeErr
 				break
+			}
+
+			if reopenedLaggingHooks {
+				pauseBudget := min(time.Duration(roundLockMs)*time.Millisecond+2*time.Second, 5*time.Second)
+				pauseLagCtx, cancelPauseLag := context.WithTimeout(quiesceCtx, pauseBudget)
+				lagWorkerTIDs, lagHasWorkerTIDs, pauseLagErr := pauseCuInterposeHooksWithWorkerTIDs(pauseLagCtx, laggingTarget)
+				cancelPauseLag()
+				if pauseLagErr != nil {
+					pool.detachIndices(laggingIndices)
+					pauseFallbackCtx, cancelFallback := context.WithTimeout(quiesceCtx, pauseBudget)
+					lagWorkerTIDs, lagHasWorkerTIDs, pauseLagErr = pauseCuInterposeHooksWithWorkerTIDs(pauseFallbackCtx, laggingTarget)
+					cancelFallback()
+					if pauseLagErr != nil {
+						lockErr = fmt.Errorf("re-pause CuInterpose hooks for lagging ranks %v: %w", laggingPIDs, pauseLagErr)
+						break
+					}
+					seizedTIDs, reseizeErr = pool.seizeSubset(seizeCtx, quiesceProcRoot, laggingIndices, restoreTIDs, true)
+					if reseizeErr != nil {
+						var stopTimeoutErr *ptraceStopTimeoutError
+						if !errors.As(reseizeErr, &stopTimeoutErr) {
+							fatalReseizeErr = reseizeErr
+						}
+						lockErr = reseizeErr
+						break
+					}
+				}
+				if lagHasWorkerTIDs {
+					if pausedWorkerTIDs == nil {
+						pausedWorkerTIDs = make(map[int]map[int]bool, len(lagWorkerTIDs))
+					}
+					for nsPID, tidSet := range lagWorkerTIDs {
+						pausedWorkerTIDs[nsPID] = tidSet
+					}
+					hasPausedWorkerTIDs = true
+					seizeCtx = WithVerifiedCuInterposeWorkerTIDs(quiesceCtx, pausedWorkerTIDs)
+				}
 			}
 		}
 
@@ -2351,6 +2698,16 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 		}
 
 		if lockErr != nil {
+			var stuckUnlockErr *partialQuiesceUnlockError
+			if errors.As(lockErr, &stuckUnlockErr) {
+				// Retry unlocking any potentially still-LOCKED ranks while all threads remain
+				// TASK_TRACED, and fail closed without continuing outer retry attempts.
+				_ = unlockAllForQuiesce(context.Background(), stuckUnlockErr.pids, jobFile, cudaCheckpointHelperBinary, log)
+				pool.detachAll()
+				resumePausedHooks()
+				return nil, fmt.Errorf("quiesce CUDA process tree %v aborted fail-closed after partial unlock error on attempt %d: %w", validPIDs, attempts, lockErr)
+			}
+			prevAttemptSplitCollective = sawSplitCollective
 			pool.detachAll()
 			resumePausedHooks()
 			lastErr = lockErr

@@ -61,11 +61,11 @@ func (s *captureLogSink) Joined() string {
 }
 
 func TestRC11RT3SignedEarlyManifestLiveTailAndFinishIsolation(t *testing.T) {
-	t.Setenv("GCE_ACCESS_TOKEN", "rc11-rt3-token")
+	t.Setenv("GCE_ACCESS_TOKEN", "track-hmac-token")
 	ctx := context.Background()
 	f := newFaultInjectingGCSServer(t)
 
-	hmacKey := []byte("rc11-rt3-secret-hmac-key-32bytes")
+	hmacKey := []byte("test-idx-secret-hmac-key-32bytes")
 	const chunkSize = 256 * 1024
 
 	newSignedClient := func() *Client {
@@ -372,7 +372,7 @@ func TestRC11RT3SignedEarlyManifestLiveTailAndFinishIsolation(t *testing.T) {
 }
 
 func TestRC11Perf08aWorkerFloorOptInChunkAutotuneAndMaxInflight(t *testing.T) {
-	t.Setenv("GCE_ACCESS_TOKEN", "rc11-perf08a-token")
+	t.Setenv("GCE_ACCESS_TOKEN", "stream-perf-token")
 	origProbe := hostAutotuneProbeFn
 	t.Cleanup(func() { hostAutotuneProbeFn = origProbe })
 
@@ -498,7 +498,7 @@ func TestRC11Perf08aWorkerFloorOptInChunkAutotuneAndMaxInflight(t *testing.T) {
 }
 
 func TestRC11CompByteLimiterAccountsSlabCapacityAndSlabFenceRaceStress(t *testing.T) {
-	t.Setenv("GCE_ACCESS_TOKEN", "rc11-slab-token")
+	t.Setenv("GCE_ACCESS_TOKEN", "slab-reuse-token")
 	ctx := context.Background()
 	f := newFaultInjectingGCSServer(t)
 
@@ -686,7 +686,7 @@ func TestRC11PodCgroupCouplingInShouldPunchSidecarChunk(t *testing.T) {
 	// 2. Simulated 512 GiB MemAvailable host + 1 TiB tmpfs (768 GiB free):
 	//    - memory.max = "max" -> shouldPunchSidecarChunk() == false
 	//    - memory.max = 24 GiB, memory.current = 10 GiB -> shouldPunchSidecarChunk() == true!
-	t.Setenv("GCE_ACCESS_TOKEN", "rc11-cg-token")
+	t.Setenv("GCE_ACCESS_TOKEN", "cgroup-limit-token")
 	origStatfs := statfsStagingFn
 	t.Cleanup(func() { statfsStagingFn = origStatfs })
 

@@ -1,8 +1,8 @@
-# GKE Hibernaut Live Gate Evidence & Reference Smoke Tests (`test/live/`, `v0.1.0`)
+# GKE Hibernaut Live Gate Evidence & Reference Smoke Tests (`test/live/`, `v0.1.1`)
 
 This directory contains two distinct layers for **GKE Hibernaut** live verification:
 
-1. **Full Sanitized Release-Candidate Gate Records (`results/`, internal engineering checkouts only):** Archived JSON evidence from the comprehensive multi-cluster release-candidate verification suites (`v0.1.0-alpha.10` through `v0.1.0-rc.17`). Note that `test/live/results/` is retained in internal engineering repository checkouts for auditability and is omitted from external Customer PoC distributions (`gke-labs/hibernaut` and `dist/gke-hibernaut-v0.1.0-poc.tar.gz`).
+1. **Full Sanitized Release-Candidate Gate Records (`results/`, internal engineering checkouts only):** Archived JSON evidence from the comprehensive multi-cluster release-candidate verification suites (`v0.1.0-alpha.10` through `v0.1.1`). Note that `test/live/results/` is retained in internal engineering repository checkouts for auditability and is omitted from external Customer PoC distributions (`gke-labs/hibernaut` and `dist/gke-hibernaut-v0.1.1-poc.tar.gz`).
 2. **Parameterized Reference Smoke Tests ([`single_digest_gates.py`](./single_digest_gates.py) & [`drivers/`](./drivers)):** Portable, zero-internal-default Python smoke test drivers (unit-tested via [`single_digest_gates_test.py`](./single_digest_gates_test.py)) that automate representative live cluster smoke legs (`1A`+`1D`, `2E`, `3A`, `4D`, `5A`+`5B`, `T1`, and `B1..B9`) against any user-supplied GKE evaluation cluster and Artifact Registry repository.
 
 > [!IMPORTANT]

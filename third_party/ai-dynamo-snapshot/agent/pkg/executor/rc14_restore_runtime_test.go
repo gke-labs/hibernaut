@@ -157,7 +157,7 @@ func TestRC14ExecuteRestoreStagingGPUMountsDetachAndPlaceholderSync(t *testing.T
 				resCh <- nsSetupResult{err: err}
 				return
 			}
-			pNS, err := os.Open("/proc/self/ns/mnt")
+			pNS, err := os.Open(fmt.Sprintf("/proc/self/task/%d/ns/mnt", unix.Gettid()))
 			if err != nil {
 				resCh <- nsSetupResult{err: err}
 				return
@@ -184,7 +184,7 @@ func TestRC14ExecuteRestoreStagingGPUMountsDetachAndPlaceholderSync(t *testing.T
 				resCh <- nsSetupResult{err: fmt.Errorf("bind staging /dev/nvidia1: %w", err)}
 				return
 			}
-			sNS, err := os.Open("/proc/self/ns/mnt")
+			sNS, err := os.Open(fmt.Sprintf("/proc/self/task/%d/ns/mnt", unix.Gettid()))
 			if err != nil {
 				_ = pNS.Close()
 				resCh <- nsSetupResult{err: err}
@@ -355,7 +355,7 @@ func TestRC14ExecuteRestoreStagingGPUMountsDetachAndPlaceholderSync(t *testing.T
 			return cuda.RestorePhaseTimings{}, nil
 		}
 
-		cgBase, targetLeaf, _ := setupTestHostLeafCgroup(t, "rc14-gpu-sync")
+		cgBase, targetLeaf, _ := setupTestHostLeafCgroup(t, "restore-gpu-sync")
 		ckptDir := t.TempDir()
 		snap := &types.RestoreContainerSnapshot{
 			PlaceholderPID:        1,
@@ -387,7 +387,7 @@ func TestRC14ExecuteRestoreStagingGPUMountsDetachAndPlaceholderSync(t *testing.T
 		ipcClient := NewHostCUDARestoreClient(notifyFile, ackFile)
 
 		manifest := types.NewCheckpointManifest(
-			"rc14-uid",
+			"restore-test-uid",
 			"main",
 			types.CRIUDumpManifest{ExtMnt: map[string]string{"/": "/", "/dev/nvidia0": "/dev/nvidia0"}},
 			types.SourcePodManifest{},
@@ -651,7 +651,7 @@ func TestINDRC145LegacyExtMntTmpSelfBindsOnlyInStagingMntNS(t *testing.T) {
 	}
 
 	manifest := types.NewCheckpointManifest(
-		"rc14-coldrestart-upgrade",
+		"coldrestart-upgrade-uid",
 		"main",
 		types.CRIUDumpManifest{ExtMnt: map[string]string{"/": "/", "/tmp": "/tmp"}},
 		types.SourcePodManifest{},

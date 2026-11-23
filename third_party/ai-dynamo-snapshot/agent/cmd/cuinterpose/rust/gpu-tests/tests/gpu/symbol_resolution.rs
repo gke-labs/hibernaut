@@ -57,6 +57,56 @@ fn dlsym_on_libcuda_handle_returns_wrappers_only_for_intercepted_apis() {
 }
 
 #[test]
+fn dlsym_before_cuinit_returns_frontend_wrappers_and_leaves_core_unloaded() {
+    run(|| {
+        let maps_before = fs::read_to_string("/proc/self/maps").unwrap();
+        assert!(
+            !maps_before.contains("libcuinterpose_core.so"),
+            "core library loaded before cuInit:\n{maps_before}",
+        );
+
+        let driver = open_driver();
+        for name in [
+            c"cuInit",
+            c"cuMemCreate",
+            c"cuMemMap",
+            c"cuMemAlloc_v2",
+            c"cuCtxEnablePeerAccess",
+            c"cuDeviceGetAttribute",
+            c"cuGraphInstantiateWithFlags",
+            c"cuGetProcAddress",
+            c"cuGetProcAddress_v2",
+        ] {
+            in_frontend(symbol(driver, name), name);
+            in_frontend(symbol(libc::RTLD_DEFAULT, name), name);
+        }
+
+        let maps_after_dlsym = fs::read_to_string("/proc/self/maps").unwrap();
+        assert!(
+            !maps_after_dlsym.contains("libcuinterpose_core.so"),
+            "dlsym before cuInit must not load libcuinterpose_core.so:\n{maps_after_dlsym}",
+        );
+
+        // Pre-cuInit memory hooks resolved via dlsym must fail closed with NOT_INITIALIZED.
+        let pre_alloc_sym = symbol(driver, c"cuMemAlloc_v2");
+        let pre_alloc: Alloc = cast(pre_alloc_sym);
+        let mut pre_ptr = 0x1234;
+        assert_eq!(
+            unsafe { pre_alloc(&mut pre_ptr, 4096) },
+            CUresult::CUDA_ERROR_NOT_INITIALIZED,
+        );
+        assert_eq!(pre_ptr, 0x1234);
+
+        // Initializing CUDA via the dlsym-resolved cuInit pointer activates the core backend
+        // and allows the pre-cuInit dlsym function pointer to allocate tracked memory.
+        let init_fn: unsafe extern "C" fn(c_uint) -> CUresult = cast(symbol(driver, c"cuInit"));
+        assert_eq!(unsafe { init_fn(0) }, SUCCESS);
+        cuda::primary_contexts(1);
+        allocate(pre_alloc_sym);
+    });
+}
+
+#[test]
 fn dlsym_default_and_next_search_the_calling_library_scope() {
     let (plugin, dependency) = fixtures::scope_plugin();
     run(move || {

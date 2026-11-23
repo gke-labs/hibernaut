@@ -55,7 +55,7 @@ func TestNSRestoreKillOnFailedRestoreAndPostCRIUFailureMarker(t *testing.T) {
 	t.Run("fails_closed_when_StagingMntNS_is_nil", func(t *testing.T) {
 		ckptDir := t.TempDir()
 		manifest := types.NewCheckpointManifest(
-			"rc13-sec6-nil-staging",
+			"nil-staging-guard",
 			"main",
 			types.CRIUDumpManifest{ExtMnt: map[string]string{"/": "/"}},
 			types.SourcePodManifest{},
@@ -133,7 +133,7 @@ func TestNSRestoreKillOnFailedRestoreAndPostCRIUFailureMarker(t *testing.T) {
 
 				ckptDir := t.TempDir()
 				manifest := types.NewCheckpointManifest(
-					"rc11-sec5-uid",
+					"sec-guard-uid",
 					"main",
 					types.CRIUDumpManifest{ExtMnt: map[string]string{"/": "/"}},
 					types.SourcePodManifest{},
@@ -411,7 +411,7 @@ func setupAgentRootPivot(t *testing.T, compiledHelperPath string) string {
 	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
 		t.Fatalf("make / MS_PRIVATE: %v", err)
 	}
-	ws, err := os.MkdirTemp("", "rc11-agent-ws-*")
+	ws, err := os.MkdirTemp("", "agent-ws-test-*")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -527,7 +527,7 @@ func startOverlayContainer(
 	setupMergedBeforePivot func(mergedDir string) string,
 ) *overlayContainerHandle {
 	t.Helper()
-	base, err := os.MkdirTemp("", "rc11-ovl-*")
+	base, err := os.MkdirTemp("", "ovl-restore-test-*")
 	if err != nil {
 		t.Fatal(err)
 	}

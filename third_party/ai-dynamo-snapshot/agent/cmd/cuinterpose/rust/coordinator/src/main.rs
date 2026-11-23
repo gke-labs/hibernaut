@@ -349,6 +349,7 @@ impl Peer {
         expected_bytes: u64,
         owners: Vec<AllocationOwner>,
         sidecar_mode: SidecarMode<'_>,
+        active_peers: Option<u32>,
     ) -> Result<()> {
         if matches!(
             operation,
@@ -449,6 +450,7 @@ impl Peer {
                     namespace_pid: self.namespace_pid,
                     owners,
                     uploader_reserve_mib,
+                    active_peers,
                 };
                 self.request_with_fds(&request, &fds)
             }
@@ -512,6 +514,7 @@ impl Peer {
                     namespace_pid: self.namespace_pid,
                     punch_holes: effective_punch,
                     expected_bytes: Some(expected_bytes),
+                    active_peers,
                 };
                 self.request_with_fds(&request, &fds)
             }
@@ -567,6 +570,27 @@ impl Peer {
     }
 }
 
+fn count_active_carrier_peers(expected_bytes: &[u64]) -> u32 {
+    let active = expected_bytes.iter().filter(|&&b| b > 0).count().max(1);
+    u32::try_from(active).unwrap_or(u32::MAX)
+}
+
+fn count_active_carrier_peers_for_allocations(
+    peers: &[Peer],
+    allocations: &[AllocationSummary],
+) -> u32 {
+    let active = peers
+        .iter()
+        .filter(|peer| {
+            allocations
+                .iter()
+                .any(|a| a.uses_host_carrier() && a.owner_pid == peer.namespace_pid && a.size > 0)
+        })
+        .count()
+        .max(1);
+    u32::try_from(active).unwrap_or(u32::MAX)
+}
+
 /// Every rank must reply before a phase can advance, so a bounded worker pool could
 /// deadlock a rank waiting for an exchange that has not started. Every started exchange
 /// is joined even if a participant fails.
@@ -594,6 +618,7 @@ fn command_all(
                 })
         })
         .collect::<Result<_>>()?;
+    let active_peers = Some(count_active_carrier_peers(&expected_bytes));
     std::thread::scope(|scope| {
         let mut jobs = Vec::with_capacity(peers.len());
         let mut failures = Vec::new();
@@ -611,7 +636,7 @@ fn command_all(
                 Vec::new()
             };
             match std::thread::Builder::new().spawn_scoped(scope, move || {
-                peer.execute(operation, bytes, owners, sidecar_mode)
+                peer.execute(operation, bytes, owners, sidecar_mode, active_peers)
             }) {
                 Ok(job) => jobs.push((peer, job)),
                 Err(error) => failures.push(format!(
@@ -890,6 +915,7 @@ fn run() -> Result<()> {
     let mut inspect_dur = inspect_start.elapsed();
     if args.prepare {
         let allocations = inspected_allocations;
+        let active_carrier_peers = count_active_carrier_peers_for_allocations(&peers, &allocations);
         let save_mode = SidecarMode::Prepare {
             checkpoint_dir: &checkpoint_dir,
             uploader_reserve_mib: prepare_uploader_reserve_mib,
@@ -926,8 +952,9 @@ fn run() -> Result<()> {
         }
         let publish_state_ms = phase_start.elapsed().as_millis();
         eprintln!(
-            "cuinterpose-coordinator timings: action=prepare peers={} inspect_ms={} prepare_multicast_ms={} save_allocations_ms={} prepare_unicast_ms={} publish_state_ms={} total_ms={}",
+            "cuinterpose-coordinator timings: action=prepare peers={} active_carrier_peers={} inspect_ms={} prepare_multicast_ms={} save_allocations_ms={} prepare_unicast_ms={} publish_state_ms={} total_ms={}",
             peers.len(),
+            active_carrier_peers,
             inspect_dur.as_millis(),
             prepare_multicast_ms,
             save_allocations_ms,
@@ -938,6 +965,7 @@ fn run() -> Result<()> {
     } else {
         let validate_expected_start = Instant::now();
         let allocations = topology::validate(&expected)?;
+        let active_carrier_peers = count_active_carrier_peers_for_allocations(&peers, &allocations);
         inspect_dur += validate_expected_start.elapsed();
         drop(inspected_allocations);
         drop(participants);
@@ -995,8 +1023,9 @@ fn run() -> Result<()> {
         }
         inspect_dur += verify_start.elapsed();
         eprintln!(
-            "cuinterpose-coordinator timings: action=restore peers={} inspect_ms={} load_allocations_ms={} restore_unicast_ms={} restore_multicast_ms={} total_ms={}",
+            "cuinterpose-coordinator timings: action=restore peers={} active_carrier_peers={} inspect_ms={} load_allocations_ms={} restore_unicast_ms={} restore_multicast_ms={} total_ms={}",
             peers.len(),
+            active_carrier_peers,
             inspect_dur.as_millis(),
             load_allocations_ms,
             restore_unicast_ms,
@@ -1251,6 +1280,7 @@ mod tests {
                     namespace_pid,
                     owners: Vec::new(),
                     uploader_reserve_mib: None,
+                    active_peers: None,
                 },
                 carrier,
             ),
@@ -1259,6 +1289,7 @@ mod tests {
                     namespace_pid,
                     punch_holes: true,
                     expected_bytes: Some(4096),
+                    active_peers: None,
                 },
                 carrier,
             ),
@@ -1610,5 +1641,14 @@ mod tests {
         let dumpable = unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
         assert_eq!(dumpable, 0);
         let _ = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 1, 0, 0, 0) };
+    }
+
+    #[test]
+    fn active_carrier_peers_excludes_zero_byte_cpu_helpers() {
+        assert_eq!(count_active_carrier_peers(&[]), 1);
+        assert_eq!(count_active_carrier_peers(&[0, 0, 0, 0]), 1);
+        assert_eq!(count_active_carrier_peers(&[4096, 0, 0, 0]), 1);
+        assert_eq!(count_active_carrier_peers(&[4096, 0, 8192, 0, 4096]), 3);
+        assert_eq!(count_active_carrier_peers(&[1024; 8]), 8);
     }
 }

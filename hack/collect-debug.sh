@@ -644,10 +644,33 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Scrape http://127.0.0.1:<port>/metrics using pure bash /dev/tcp (zero curl/wget dependency).
+scrape_loopback_http_metrics_devtcp() {
+  local port="$1"
+  local read_timeout="${HIBERNAUT_DEBUG_DEVTCP_READ_TIMEOUT:-4}"
+  bash -c '
+    port="$1"
+    read_timeout="$2"
+    exec 3<>"/dev/tcp/127.0.0.1/${port}" || exit 1
+    printf "GET /metrics HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" >&3 || exit 1
+    in_body=0
+    while IFS= read -t "${read_timeout}" -r line <&3 || [[ -n "${line}" ]]; do
+      line="${line%$'\''\r'\''}"
+      if [[ "${in_body}" -eq 1 ]]; then
+        printf "%s\n" "${line}"
+      elif [[ -z "${line}" ]]; then
+        in_body=1
+      fi
+    done
+    exec 3<&- 3>&-
+  ' _ "${port}" "${read_timeout}" 2>/dev/null
+}
+
 # Collect hibernaut-agent Prometheus metrics cleanly even when :2113 is bound
 # strictly to host loopback (127.0.0.1:2113): try apiserver pod/node proxy first,
-# then short-lived kubectl port-forward + local curl/python3 on the workstation,
-# then POSIX /bin/sh curl/wget via kubectl exec, skipping cleanly if RBAC forbids access.
+# then short-lived kubectl port-forward with an 8s (16 x 0.5s) readiness poll +
+# curl / pure-bash /dev/tcp/127.0.0.1:<port> fallback, then kubectl exec via
+# wget / curl / pure-bash /dev/tcp/127.0.0.1/2113, skipping cleanly if RBAC forbids access.
 capture_agent_metrics() {
   local apod="$1"
   local anode="$2"
@@ -656,6 +679,9 @@ capture_agent_metrics() {
   local pf_log="${STAGE_ROOT}/pf-agent-metrics-${apod}.log"
   local pf_pid=""
   local pf_port=""
+  local pf_polls="${HIBERNAUT_DEBUG_PF_POLLS:-16}"
+  local pf_sleep="${HIBERNAUT_DEBUG_PF_SLEEP:-0.5}"
+  local poll_idx=0
   local captured_via=""
 
   mkdir -p "$(dirname "${outfile}")"
@@ -679,31 +705,38 @@ capture_agent_metrics() {
     : > "${pf_log}"
     kubectl port-forward -n "${SYSTEM_NS}" "pod/${apod}" ":2113" > "${pf_log}" 2>&1 &
     pf_pid="$!"
-    for _ in 1 2 3 4 5 6 7 8 9 10; do
-      if ! kill -0 "${pf_pid}" 2>/dev/null; then
-        break
+    poll_idx=0
+    while [[ "${poll_idx}" -lt "${pf_polls}" ]]; do
+      poll_idx=$((poll_idx + 1))
+      if [[ -z "${pf_port}" ]]; then
+        pf_port="$(sed -n 's/.*127\.0\.0\.1:\([0-9][0-9]*\)[[:space:]]*->.*/\1/p' "${pf_log}" 2>/dev/null | head -n 1)"
       fi
-      pf_port="$(sed -n 's/.*127\.0\.0\.1:\([0-9][0-9]*\)[[:space:]]*->.*/\1/p' "${pf_log}" 2>/dev/null | head -n 1)"
       if [[ -n "${pf_port}" ]]; then
-        break
-      fi
-      sleep 0.2
-    done
-    if [[ -n "${pf_port}" ]]; then
-      if command -v curl >/dev/null 2>&1; then
-        curl -sf --max-time 4 "http://127.0.0.1:${pf_port}/metrics" > "${raw_tmp}" 2>/dev/null || true
-      else
-        python3 - "${pf_port}" > "${raw_tmp}" 2>/dev/null <<'PY' || true
+        : > "${raw_tmp}"
+        if [[ "${HIBERNAUT_DEBUG_FORCE_DEVTCP:-false}" != "true" ]] && command -v curl >/dev/null 2>&1; then
+          curl -sf --max-time 4 "http://127.0.0.1:${pf_port}/metrics" > "${raw_tmp}" 2>/dev/null || true
+        fi
+        if ! grep -q '^hibernaut_' "${raw_tmp}" 2>/dev/null; then
+          scrape_loopback_http_metrics_devtcp "${pf_port}" > "${raw_tmp}" || true
+        fi
+        if ! grep -q '^hibernaut_' "${raw_tmp}" 2>/dev/null && [[ "${HIBERNAUT_DEBUG_FORCE_DEVTCP:-false}" != "true" ]]; then
+          python3 - "${pf_port}" > "${raw_tmp}" 2>/dev/null <<'PY' || true
 import sys, urllib.request
 port = sys.argv[1]
 with urllib.request.urlopen(f"http://127.0.0.1:{port}/metrics", timeout=4) as resp:
     sys.stdout.write(resp.read().decode("utf-8", errors="replace"))
 PY
+        fi
+        if grep -q '^hibernaut_' "${raw_tmp}" 2>/dev/null; then
+          captured_via="kubectl port-forward -n ${SYSTEM_NS} pod/${apod} :2113 -> http://127.0.0.1:2113/metrics"
+          break
+        fi
       fi
-      if grep -q '^hibernaut_' "${raw_tmp}" 2>/dev/null; then
-        captured_via="kubectl port-forward -n ${SYSTEM_NS} pod/${apod} :2113 -> http://127.0.0.1:2113/metrics"
+      if ! kill -0 "${pf_pid}" 2>/dev/null; then
+        break
       fi
-    fi
+      sleep "${pf_sleep}"
+    done
     if [[ -n "${pf_pid}" ]]; then
       kill "${pf_pid}" 2>/dev/null || true
       wait "${pf_pid}" 2>/dev/null || true
@@ -717,6 +750,22 @@ PY
         wget -qO- http://127.0.0.1:2113/metrics
       elif command -v curl >/dev/null 2>&1; then
         curl -sf http://127.0.0.1:2113/metrics
+      elif command -v bash >/dev/null 2>&1; then
+        bash -c '\''
+          exec 3<>/dev/tcp/127.0.0.1/2113 || exit 1
+          printf "GET /metrics HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n" >&3 || exit 1
+          in_body=0
+          while IFS= read -t 4 -r line <&3 || [ -n "$line" ]; do
+            cr=$(printf "\r")
+            line="${line%$cr}"
+            if [ "$in_body" -eq 1 ]; then
+              printf "%s\n" "$line"
+            elif [ -z "$line" ]; then
+              in_body=1
+            fi
+          done
+          exec 3<&- 3>&-
+        '\''
       else
         exit 1
       fi

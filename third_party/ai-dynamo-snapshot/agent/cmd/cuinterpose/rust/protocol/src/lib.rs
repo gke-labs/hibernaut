@@ -157,6 +157,8 @@ pub enum Request {
         owners: Vec<AllocationOwner>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         uploader_reserve_mib: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_peers: Option<u32>,
     },
     LoadSidecarAllocations {
         namespace_pid: NamespacePid,
@@ -164,6 +166,8 @@ pub enum Request {
         punch_holes: bool,
         #[serde(default)]
         expected_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_peers: Option<u32>,
     },
     Export {
         namespace_pid: NamespacePid,

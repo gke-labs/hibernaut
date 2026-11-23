@@ -17,6 +17,7 @@ package gcsstore
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"hash/crc32"
@@ -1049,7 +1050,7 @@ func TestV0010SignedManifestIndexNamespaceIsolationAndSuspendedRetention(t *test
 	srv, backend := newFakeGCSServer(t)
 	chunkSize := int64(256 * 1024)
 
-	t.Run("S-05: SnapshotIndex HMAC-SHA256 signing and tamper rejection", func(t *testing.T) {
+	t.Run("SnapshotIndex HMAC-SHA256 signing and tamper rejection", func(t *testing.T) {
 		client := newTestGCSClient(srv, "local-usc1", "hibernaut", chunkSize)
 		hmacKey := bytes.Repeat([]byte{0x5C}, 32)
 		client.SetManifestHMACKey(hmacKey, true)
@@ -1107,7 +1108,7 @@ func TestV0010SignedManifestIndexNamespaceIsolationAndSuspendedRetention(t *test
 		}
 	})
 
-	t.Run("S-05: GCS_NAMESPACE_ISOLATION prevents cross-namespace snapshot reads", func(t *testing.T) {
+	t.Run("GCS_NAMESPACE_ISOLATION prevents cross-namespace snapshot reads", func(t *testing.T) {
 		baseClient := newTestGCSClient(srv, "local-usc1", "hibernaut-iso", chunkSize)
 		baseClient.NamespaceIsolation = true
 
@@ -1132,7 +1133,7 @@ func TestV0010SignedManifestIndexNamespaceIsolationAndSuspendedRetention(t *test
 		}
 	})
 
-	t.Run("S-05: RequireWorkloadIdentity fails closed when GCP_SERVICE_ACCOUNT is unset", func(t *testing.T) {
+	t.Run("RequireWorkloadIdentity fails closed when GCP_SERVICE_ACCOUNT is unset", func(t *testing.T) {
 		t.Setenv("GCP_REQUIRE_WORKLOAD_IDENTITY", "true")
 		t.Setenv("GCP_SERVICE_ACCOUNT", "")
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", "")
@@ -1626,6 +1627,215 @@ func TestWave4DisjointMemoryPoolsStagingReservationAndLiveTailYieldRefs(t *testi
 		rel2()
 		if LiveTailYielded() {
 			t.Fatal("expected LiveTailYielded=false once all leases released")
+		}
+	})
+}
+
+func TestSidecarWatermarkDoubleReadAndMonotonicClamping(t *testing.T) {
+	t.Run("concurrent writer across 32-bit boundaries produces zero torn reads and monotonic watermarks", func(t *testing.T) {
+		dir := t.TempDir()
+		carrierPath := filepath.Join(dir, "cuinterpose-carrier-0.bin")
+		wmPath := carrierPath + ".wm"
+		wmFile, err := os.OpenFile(wmPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wmFile.Close()
+
+		var initBuf [8]byte
+		if _, err := wmFile.WriteAt(initBuf[:], 0); err != nil {
+			t.Fatal(err)
+		}
+
+		// Step across multiple 2^32 boundaries so any hypothetical 32-bit high/low tear is immediately visible.
+		steps := make([]uint64, 4096)
+		validSet := make(map[uint64]bool, len(steps)+1)
+		validSet[0] = true
+		for i := range steps {
+			val := (uint64(i/256) << 32) | uint64(0xFFFF0000+uint32(i)*64)
+			steps[i] = val
+			validSet[val] = true
+		}
+
+		doneCh := make(chan struct{})
+		var readerWG sync.WaitGroup
+		for r := 0; r < 4; r++ {
+			readerWG.Add(1)
+			go func() {
+				defer readerWG.Done()
+				var prev uint64
+				for {
+					select {
+					case <-doneCh:
+						return
+					default:
+					}
+					wm, exists := readSidecarCommittedWatermark(carrierPath, "")
+					if !exists {
+						t.Errorf("expected exists=true on active watermark file")
+						return
+					}
+					if !validSet[wm] {
+						t.Errorf("observed torn watermark %#x not in committed writer sequence", wm)
+						return
+					}
+					if wm < prev {
+						t.Errorf("watermark regressed from %#x to %#x during monotonic writes", prev, wm)
+						return
+					}
+					prev = wm
+				}
+			}()
+		}
+
+		var wbuf [8]byte
+		for _, v := range steps {
+			binary.LittleEndian.PutUint64(wbuf[:], v)
+			if _, err := unix.Pwrite(int(wmFile.Fd()), wbuf[:], 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		close(doneCh)
+		readerWG.Wait()
+
+		finalWM, exists := readSidecarCommittedWatermark(carrierPath, "")
+		if !exists || finalWM != steps[len(steps)-1] {
+			t.Fatalf("expected final watermark %#x (exists=true), got %#x (exists=%v)", steps[len(steps)-1], finalWM, exists)
+		}
+
+		// Deterministic torn-read sequence: a single Pread would return the torn 64-bit word
+		// 0x00000002_deadbeef, whereas double-read retries until two consecutive reads match (0x200000000),
+		// and under continuous advancement across all 8 pairs returns min(lastPair) conservatively.
+		seq := []uint64{0x00000002_deadbeef, 0x00000001_00000000, 0x00000002_00000000, 0x00000002_00000000}
+		idx := 0
+		gotMatched, okM := readSidecarCommittedWatermarkFromReader(func() (uint64, bool) {
+			v := seq[min(idx, len(seq)-1)]
+			idx++
+			return v, true
+		})
+		if !okM || gotMatched != 0x00000002_00000000 {
+			t.Fatalf("expected double-read retry to reject torn value and settle at 0x200000000, got %#x (ok=%v)", gotMatched, okM)
+		}
+		adv := uint64(100)
+		gotLowerBound, okLB := readSidecarCommittedWatermarkFromReader(func() (uint64, bool) {
+			adv += 64
+			return adv, true
+		})
+		// After 8 pairs: last pair is (100+15*64=1060, 100+16*64=1124), so min(v1,v2) == 1060.
+		if !okLB || gotLowerBound != 1060 {
+			t.Fatalf("expected conservative min(v1,v2)=1060 on continuously advancing watermark, got %d (ok=%v)", gotLowerBound, okLB)
+		}
+	})
+
+	t.Run("runSidecarStreamer clamps watermark monotonically across transient regression and streams live before Finish", func(t *testing.T) {
+		ctx := context.Background()
+		srv, _ := newFakeGCSServer(t)
+		const chunkSize = 64 * 1024
+		client := newTestGCSClient(srv, "wm-mono-bkt", "hibernaut", chunkSize)
+
+		baseDir := t.TempDir()
+		uid := "01aa-wm-monotonic"
+		finalDir, err := nsmount.ResolveArtifactPath(baseDir, uid, "trainer")
+		if err != nil {
+			t.Fatal(err)
+		}
+		carriersDir := filepath.Join(finalDir, "carriers")
+		if err := os.MkdirAll(carriersDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		carrierPath := filepath.Join(carriersDir, "cuinterpose-carrier-0.bin")
+		wmPath := carrierPath + ".wm"
+		payload := bytes.Repeat([]byte("WATERMARK-MONOTONIC-STRIPE-DATA!"), (4*chunkSize)/32)
+		carrierFile, err := os.OpenFile(carrierPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer carrierFile.Close()
+		wmFile, err := os.OpenFile(wmPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wmFile.Close()
+
+		// Initially write 2 chunks (128 KiB) of carrier data, while .wm already records 3 chunks (192 KiB).
+		if _, err := unix.Pwrite(int(carrierFile.Fd()), payload[:2*chunkSize], 0); err != nil {
+			t.Fatal(err)
+		}
+
+		writeWM := func(v uint64) {
+			var b [8]byte
+			binary.LittleEndian.PutUint64(b[:], v)
+			if _, err := unix.Pwrite(int(wmFile.Fd()), b[:], 0); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeWM(3 * chunkSize)
+
+		sess, err := client.StartPipelinedUpload(ctx, baseDir, uid, "trainer", logr.Discard())
+		if err != nil {
+			t.Fatal(err)
+		}
+		sess.StartSidecarStreaming(finalDir)
+
+		// Wait until chunks 0 and 1 have been enqueued while maxCommittedWMByRel records 3*chunkSize.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			sess.mu.Lock()
+			sc := sess.streamedChunks
+			sess.mu.Unlock()
+			if sc >= 2 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		// Now transiently regress .wm on disk to 1*chunkSize AND append chunk 2 via Pwrite (to 3*chunkSize):
+		// monotonic clamping MUST preserve committedWM=3*chunkSize and stream chunk 2 LIVE before Finish!
+		writeWM(1 * chunkSize)
+		if _, err := unix.Pwrite(int(carrierFile.Fd()), payload[2*chunkSize:3*chunkSize], 2*chunkSize); err != nil {
+			t.Fatal(err)
+		}
+		streamedThree := false
+		deadline2 := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline2) {
+			sess.mu.Lock()
+			sc := sess.streamedChunks
+			sess.mu.Unlock()
+			if sc >= 3 {
+				streamedThree = true
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !streamedThree {
+			sess.Abort()
+			t.Fatalf("expected monotonic watermark clamping to stream chunk 2 live before Finish despite transient .wm regression")
+		}
+
+		if _, err := unix.Pwrite(int(carrierFile.Fd()), payload[3*chunkSize:], 3*chunkSize); err != nil {
+			t.Fatal(err)
+		}
+		writeWM(uint64(len(payload)))
+		if err := os.WriteFile(filepath.Join(finalDir, "cuinterpose.state"), []byte("state"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(finalDir, "pstree.img"), []byte("pstree"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(finalDir, "manifest.yaml"), []byte("version: v1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sess.Finish(ctx); err != nil {
+			t.Fatalf("Finish failed: %v", err)
+		}
+
+		dstDir := t.TempDir()
+		if _, err := client.DownloadSnapshot(ctx, dstDir, uid, "trainer", logr.Discard()); err != nil {
+			t.Fatalf("DownloadSnapshot failed: %v", err)
+		}
+		restoredArt, _ := nsmount.ResolveArtifactPath(dstDir, uid, "trainer")
+		gotCarrier, err := os.ReadFile(filepath.Join(restoredArt, "carriers", "cuinterpose-carrier-0.bin"))
+		if err != nil || !bytes.Equal(gotCarrier, payload) {
+			t.Fatalf("restored carrier mismatch (len=%d want=%d err=%v)", len(gotCarrier), len(payload), err)
 		}
 	})
 }

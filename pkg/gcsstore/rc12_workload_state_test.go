@@ -29,8 +29,8 @@ import (
 // a newer run's state.
 
 const (
-	rc12StateBucket = "rc12-state-bkt"
-	rc12SnapBucket  = "rc12-snap-bkt"
+	rc12StateBucket = "shared-state-bkt"
+	rc12SnapBucket  = "local-snap-bkt"
 	rc12StateKey    = "train-ns/train-key"
 )
 

@@ -27,11 +27,50 @@ app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end -}}
 
+{{- define "gke-hibernaut.bool" -}}
+{{- if kindIs "bool" . -}}
+{{- if . -}}true{{- end -}}
+{{- else if kindIs "string" . -}}
+{{- $v := lower (trim .) -}}
+{{- if eq $v "true" -}}true{{- else if eq $v "false" -}}{{- else -}}
+{{- fail (printf "chart boolean value must be true or false, got %q" .) -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "chart boolean value must be true or false, got %s (%v)" (kindOf .) .) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.boolStr" -}}
+{{- if (include "gke-hibernaut.bool" .) -}}"true"{{- else -}}"false"{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.validateStockoutHoldDuration" -}}
+{{- $raw := trim (toString (. | default "45s")) -}}
+{{- if not (regexMatch "^([0-9]+(ms|s|m|h))+$" $raw) -}}
+{{- fail (printf "controller.multiKueueStockoutHold.holdDuration %q must be a positive Go duration between 5s and 5m (for example \"45s\" or \"2m\")" $raw) -}}
+{{- end -}}
+{{- $totalMs := 0 -}}
+{{- range $part := (regexFindAll "[0-9]+(ms|s|m|h)" $raw -1) -}}
+{{- if hasSuffix "ms" $part -}}
+{{- $totalMs = add $totalMs (int (trimSuffix "ms" $part)) -}}
+{{- else if hasSuffix "h" $part -}}
+{{- $totalMs = add $totalMs (mul (int (trimSuffix "h" $part)) 3600000) -}}
+{{- else if hasSuffix "m" $part -}}
+{{- $totalMs = add $totalMs (mul (int (trimSuffix "m" $part)) 60000) -}}
+{{- else if hasSuffix "s" $part -}}
+{{- $totalMs = add $totalMs (mul (int (trimSuffix "s" $part)) 1000) -}}
+{{- end -}}
+{{- end -}}
+{{- if or (lt $totalMs 5000) (gt $totalMs 300000) -}}
+{{- fail (printf "controller.multiKueueStockoutHold.holdDuration %q must be between 5s and 5m (5000ms..300000ms)" $raw) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "gke-hibernaut.image" -}}
 {{- $repo := required "image.repository is required (for example: --set image.repository=us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut)" (.Values.image.repository | default "" | trim) -}}
 {{- $tag := .Values.image.tag | default .Chart.AppVersion -}}
 {{- $digest := trim (.Values.image.digest | default "") -}}
-{{- $allowTagOnly := eq (toString (.Values.image.allowTagOnly | default false) | lower | trim) "true" -}}
+{{- $allowTagOnly := include "gke-hibernaut.bool" (.Values.image.allowTagOnly | default false) -}}
 {{- if $digest -}}
 {{- if not (hasPrefix "sha256:" $digest) -}}
 {{- $digest = printf "sha256:%s" $digest -}}

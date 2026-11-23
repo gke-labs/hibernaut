@@ -539,7 +539,7 @@ func TestWave1NewBug02AndS13IntegrityInvariants(t *testing.T) {
 		t.Fatalf("expected Finish() to fail closed on missing chunk CRC32C, got %v", err)
 	}
 
-	// S-13: Single-object CRC32C recorded on upload, verified on download, and 0-byte empty file handled cleanly.
+	// Single-object CRC32C recorded on upload, verified on download, and 0-byte empty file handled cleanly.
 	srcSingle := t.TempDir()
 	uidSingle := newTestShardedSnapshotID("w1-single-crc", time.Now().Add(time.Second))
 	dirSingle, _ := nsmount.ResolveArtifactPath(srcSingle, uidSingle, "trainer")
@@ -622,7 +622,7 @@ func TestWave1S1S3S4SHA256KeyRotationAndMetadataBinding(t *testing.T) {
 	srv, backend := newFakeGCSServer(t)
 	chunkSize := int64(512 * 1024)
 
-	t.Run("S-1_per_chunk_and_single_object_SHA256", func(t *testing.T) {
+	t.Run("per_chunk_and_single_object_SHA256", func(t *testing.T) {
 		client := newTestGCSClient(srv, "local-usc1", "hibernaut-s1", chunkSize)
 		hmacKey := bytes.Repeat([]byte{0x4D}, 32)
 		client.SetManifestHMACKey(hmacKey, true)
@@ -727,7 +727,7 @@ func TestWave1S1S3S4SHA256KeyRotationAndMetadataBinding(t *testing.T) {
 		}
 	})
 
-	t.Run("S-3_dual_key_rotation_and_fail_closed_untrusted_keyID", func(t *testing.T) {
+	t.Run("dual_key_rotation_and_fail_closed_untrusted_keyID", func(t *testing.T) {
 		keyOld := bytes.Repeat([]byte{0x11}, 32)
 		keyNew := bytes.Repeat([]byte{0x22}, 32)
 		keyRogue := bytes.Repeat([]byte{0x99}, 32)
@@ -779,13 +779,13 @@ func TestWave1S1S3S4SHA256KeyRotationAndMetadataBinding(t *testing.T) {
 			t.Fatalf("expected snapshot signed with primary ManifestHMACKey to succeed, got %v", err)
 		}
 
-		// CRITICAL S-3 invariant: Snapshot signed with an untrusted HMACKeyID MUST fail closed EVEN WHEN RequireSignedManifests == false!
+		// Critical invariant: Snapshot signed with an untrusted HMACKeyID MUST fail closed EVEN WHEN RequireSignedManifests == false!
 		if _, err := reader.DownloadSnapshot(ctx, t.TempDir(), uidRogue, "trainer", logr.Discard()); err == nil || !strings.Contains(err.Error(), "untrusted keyId") {
 			t.Fatalf("expected untrusted HMACKeyID to fail closed even with RequireSignedManifests=false, got %v", err)
 		}
 	})
 
-	t.Run("S-4_index_and_livetail_metadata_binding", func(t *testing.T) {
+	t.Run("index_and_livetail_metadata_binding", func(t *testing.T) {
 		base := newTestGCSClient(srv, "local-usc1", "hibernaut-s4", chunkSize)
 		base.NamespaceIsolation = true
 		hmacKey := bytes.Repeat([]byte{0x7E}, 32)
@@ -809,7 +809,7 @@ func TestWave1S1S3S4SHA256KeyRotationAndMetadataBinding(t *testing.T) {
 		}
 
 		// Replay signed team-alpha gcs-index.json into team-beta's GCS path (and into a wrong containerName / wrong UID path):
-		// HMAC signature is genuinely valid under hmacKey, so ONLY S-4 metadata binding catches the replay!
+		// HMAC signature is genuinely valid under hmacKey, so metadata binding catches the replay!
 		alphaIdxKey := alpha.objectPrefix(uidA, "trainer") + "/" + indexFileName
 		backend.mu.RLock()
 		signedIdxObj := backend.buckets["local-usc1"][alphaIdxKey]
@@ -1311,7 +1311,7 @@ func TestWave1NewBug20LiveTailPromotionUnmountAndPrune(t *testing.T) {
 }
 
 func TestWave1S9S12AndWorkloadIdentityPoolingSingleflight(t *testing.T) {
-	t.Run("S-9_zstd_decoder_allows_gt64MiB_single_segment_and_caps_window_at_32MiB", func(t *testing.T) {
+	t.Run("zstd_decoder_allows_gt64MiB_single_segment_and_caps_window_at_32MiB", func(t *testing.T) {
 		// 1. 68 MiB compressible single-segment zstd frame (window <= 8 MiB, frame content size > 64 MiB)
 		// must decode cleanly without tripping a 64 MiB MaxMemory cap!
 		const size68MiB = 68 * 1024 * 1024
@@ -1345,7 +1345,7 @@ func TestWave1S9S12AndWorkloadIdentityPoolingSingleflight(t *testing.T) {
 		}
 	})
 
-	t.Run("S-12_non_retryable_local_filesystem_errors_fail_immediately", func(t *testing.T) {
+	t.Run("non_retryable_local_filesystem_errors_fail_immediately", func(t *testing.T) {
 		for _, fsErr := range []error{
 			syscall.ENOSPC,
 			syscall.EROFS,
@@ -1489,7 +1489,7 @@ func TestWave1S9S12AndWorkloadIdentityPoolingSingleflight(t *testing.T) {
 func TestWave2DataPlaneAndScopeHardening(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("and_S-4_LiveTail_0600_permissions_zero_tmp_and_tamper_redownload", func(t *testing.T) {
+	t.Run("LiveTail_0600_permissions_zero_tmp_and_tamper_redownload", func(t *testing.T) {
 		srv, backend := newFakeGCSServer(t)
 		chunkSize := int64(64 * 1024)
 		writer := newTestGCSClient(srv, "lt-bkt", "hibernaut", chunkSize)

@@ -192,7 +192,7 @@ spec:
         resources:
           limits:
             nvidia.com/gpu: "2"
-            memory: "24Gi"
+            memory: "64Gi"
           requests:
             nvidia.com/gpu: "2"
             cpu: "4"
@@ -294,7 +294,7 @@ spec:
         resources:
           limits:
             nvidia.com/gpu: "2"
-            memory: "24Gi"
+            memory: "64Gi"
           requests:
             nvidia.com/gpu: "2"
             cpu: "4"

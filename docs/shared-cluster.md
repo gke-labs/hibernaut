@@ -1,10 +1,10 @@
 # Shared-Cluster Administration & Multi-Tenant Isolation Guide
 
-This guide explains how to install and operate **GKE Hibernaut** (`v0.1.0`) safely on a shared GKE cluster where cooperative engineering teams or non-Hibernaut GPU workloads coexist.
+This guide explains how to install and operate **GKE Hibernaut** (`v0.1.1`) safely on a shared GKE cluster where cooperative engineering teams or non-Hibernaut GPU workloads coexist.
 
 > [!IMPORTANT]
-> **Cluster/Bucket Blast Radius & Cooperative vs. Hostile Trust Boundaries (`v0.1.0`):**
-> `v0.1.0` (`hibernaut.gke.io/v1alpha1`) is scoped for **single-trust-domain clusters and cooperative engineering teams**. [`hack/setup-tester-namespace.sh`](../hack/setup-tester-namespace.sh) (`--email <user@domain>` required) enforces per-team namespace isolation, RBAC (omitting `pods/ephemeralcontainers` while keeping `patch` on `hibernauts` fenced by `ValidatingAdmissionPolicy` `hibernaut-spec-guard`), Pod Security Admission (`baseline` at `v1.33`; note the `KEP-4940` kubelet host-netns blind SSRF residual below), optional `--with-kueue` `LocalQueue` onboarding, GCS prefix/HMAC, and `ResourceQuota` isolation across cooperative teams. However, because `hibernaut-agent` holds bucket-wide GCS `roles/storage.objectAdmin` and the cluster-wide `manifest-hmac-key`, **compromising one GPU node compromises all snapshots in that cluster/bucket**:
+> **Cluster/Bucket Blast Radius & Cooperative vs. Hostile Trust Boundaries (`v0.1.1`):**
+> `v0.1.1` (`hibernaut.gke.io/v1alpha1`) is scoped for **single-trust-domain clusters and cooperative engineering teams**. [`hack/setup-tester-namespace.sh`](../hack/setup-tester-namespace.sh) (`--email <user@domain>` required) enforces per-team namespace isolation, RBAC (omitting `pods/ephemeralcontainers` while keeping `patch` on `hibernauts` fenced by `ValidatingAdmissionPolicy` `hibernaut-spec-guard`), Pod Security Admission (`baseline` at `v1.33`; note the `KEP-4940` kubelet host-netns blind SSRF residual below), optional `--with-kueue` `LocalQueue` onboarding, GCS prefix/HMAC, and `ResourceQuota` isolation across cooperative teams. However, because `hibernaut-agent` holds bucket-wide GCS `roles/storage.objectAdmin` and the cluster-wide `manifest-hmac-key`, **compromising one GPU node compromises all snapshots in that cluster/bucket**:
 > - **Hostile or compliance-separated trust domains MUST use separate GKE clusters, separate GCS buckets, and separate HMAC Secrets** (`agent.nodeSelector` + node taints within one cluster isolate cooperative teams and protect neighbor non-Hibernaut GPU pools, **not** hostile tenants).
 > - **GPU node pools and NAP defaults MUST use a dedicated minimal node Service Account with `GKE_METADATA` enabled** (`--workload-metadata=GKE_METADATA`, never the GCE `default` Service Account; see [`docs/security-model.md`](./security-model.md)).
 
@@ -48,7 +48,7 @@ Store your shared-cluster configuration in `my-values.yaml` so subsequent Helm u
 # my-values.yaml
 image:
   repository: "us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut"
-  tag: "v0.1.0"
+  tag: "v0.1.1"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 gcs:
   bucket: "<YOUR_GCS_SNAPSHOT_BUCKET>"
@@ -77,7 +77,7 @@ helm upgrade --install gke-hibernaut ./deploy/charts/gke-hibernaut \
 
 Setting `agent.nodeSelector` (`hibernaut-enabled: "true"`) aligns all three layers without manual Pod spec boilerplate:
 1. **`hibernaut-agent` DaemonSet Scoping:** `hibernaut-agent` schedules **only** onto GPU nodes carrying both `cloud.google.com/gke-accelerator` (`agent.gpuNodesOnly: true`) and `hibernaut-enabled: "true"`. Neighbor GPU nodes never receive `hibernaut-agent`, `/checkpoints` `tmpfs` mounts, `/var/lib/kubelet/seccomp/profiles/hibernaut-*.json` files, or `/etc/systemd/logind.conf.d/99-zz-hibernaut.conf` (`InhibitDelayMaxSec=150s`).
-2. **Automatic `ComputeClass` Node Pool Labeling, Bottom-Up `1g -> 2g -> 4g -> 8g` Priority Order & Zone Alignment:** Helm automatically propagates non-reserved keys in `agent.nodeSelector` into `spec.nodePoolConfig.nodeLabels` on all chart-rendered `ComputeClass` objects (`hibernaut-spot-*` and optional `hibernaut-flex-start-*`). Multi-shape `ComputeClass`es order priorities **bottom-up (`1g -> 2g -> 4g -> 8g`)** so sub-node `1-GPU`, `2-GPU`, and `4-GPU` workloads provision the smallest fitting VM shape rather than over-provisioning `8-GPU` hosts, while `8-GPU` pods match `8g` automatically. When setting `computeClasses.zones`, align GKE `--autoprovisioning-locations` to the exact same zones so NAP and `ComputeClass` rules match. Any node auto-provisioned by a Hibernaut `ComputeClass` comes up pre-labeled with `hibernaut-enabled: "true"`.
+2. **Automatic `ComputeClass` Node Pool Labeling, Bottom-Up `1g -> 2g -> 4g -> 8g` Priority Order & Zone Alignment:** Helm automatically propagates non-reserved keys in `agent.nodeSelector` into `spec.nodePoolConfig.nodeLabels` on all chart-rendered `ComputeClass` objects (`hibernaut-spot-*` and optional `hibernaut-flex-start-*`). Multi-shape `ComputeClass`es order priorities **bottom-up (`1g -> 2g -> 4g -> 8g`)** so sub-node `1-GPU`, `2-GPU`, and `4-GPU` workloads provision the smallest fitting VM shape rather than over-provisioning `8-GPU` hosts, while `8-GPU` pods match `8g` automatically. When setting `computeClasses.zones`, align GKE `--autoprovisioning-locations` to the exact same **verified GPU-capable** zones (never include a zone lacking the target `gpu.type`), and when authoring custom multi-zone `ComputeClass` objects, list verified GPU zones as separate single-zone `spec.priorities[]` entries so an `OutOfResources` event in one zone immediately falls through to sibling zones instead of placing a combined multi-zone priority entry into `ProvisioningConstrained` cooldown. Any node auto-provisioned by a Hibernaut `ComputeClass` comes up pre-labeled with `hibernaut-enabled: "true"`.
 3. **Automatic Mutating Webhook Pod Steering:** When an opted-in Pod (`hibernaut.gke.io/enabled: "true"`) is admitted, `hibernaut-controller` automatically injects `RequiredDuringSchedulingIgnoredDuringExecution` `nodeAffinity` matching `agent.nodeSelector`, preventing opted-in Pods from landing on non-agent GPU nodes.
 
 ### 2.3 Provisioning Manual Node Pools (Without `ComputeClass` Auto-Creation)
@@ -112,7 +112,7 @@ gcloud container node-pools create hibernaut-spot-l4-pool \
    ```
 2. **Upgrade with `-f my-values.yaml` (Primary Recommended) or `--reset-then-reuse-values` (Secondary Alternative, Helm `>= 3.14`):**
    - **Never rely on `--reuse-values` across version upgrades:** `--reuse-values` preserves the old `image.tag` and `image.digest` from the previous release and silently keeps old controller/agent pods running!
-   - **Primary Recommended Command (`-f my-values.yaml`):** Update `image.repository`, `image.tag` (`v0.1.0`), and `image.digest` in `my-values.yaml`, then run:
+   - **Primary Recommended Command (`-f my-values.yaml`):** Update `image.repository`, `image.tag` (`v0.1.1`), and `image.digest` in `my-values.yaml`, then run:
      ```bash
      helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut -n hibernaut-system -f my-values.yaml
      ```
@@ -121,7 +121,7 @@ gcloud container node-pools create hibernaut-spot-l4-pool \
      helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut -n hibernaut-system \
        --reset-then-reuse-values \
        --set image.repository="us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut" \
-       --set image.tag=v0.1.0 \
+       --set image.tag=v0.1.1 \
        --set image.digest="sha256:<YOUR_BUILT_IMAGE_DIGEST>"
      ```
 3. **Verify Post-Upgrade Pod `imageID` Digests:**
@@ -129,7 +129,7 @@ gcloud container node-pools create hibernaut-spot-l4-pool \
    kubectl get pods -n hibernaut-system -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.containerStatuses[0].imageID}{"\n"}{end}'
    ```
 4. **In-Place Upgrades Changing `CuInterpose` (`CuInterposeVersionSkew`):**
-   - In-place Hibernaut upgrades that change `CuInterpose` (`libcuinterpose.so` / `libcuinterpose_core.so`) emit a **`CuInterposeVersionSkew` `Warning` `Event`** on already-running GPU pods and recover via a fast (`< 0.5s` `4 KiB` `manifest.yaml` preflight) **one-time `ColdRestartFallback`** on their next preemption (with **`0` wasted snapshot chunk downloads**), resuming from their latest application-level checkpoint.
+   - Any in-place upgrade across releases or release-candidate digests that changes `CuInterpose` (`libcuinterpose.so` / `libcuinterpose_core.so`, such as `v0.1.0 -> v0.1.1`, `v0.1.1-rc.1 -> v0.1.1-rc.2 -> v0.1.1-rc.3`, or rolling back `v0.1.1 -> v0.1.0`) emits a **`CuInterposeVersionSkew` `Warning` `Event`** on already-running GPU pods and recovers via a fast (`< 0.5s` `4 KiB` `manifest.yaml` preflight) **one-time `ColdRestartFallback`** on their next preemption (with **`0` wasted snapshot chunk downloads**), resuming from their latest application-level checkpoint. Upgrade all MultiKueue worker clusters together before cross-cluster failover.
 
 ---
 

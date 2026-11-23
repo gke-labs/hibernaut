@@ -11,17 +11,17 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-{{- $enableStatusVAP := true -}}
+{{- $enableStatusVAP := "true" -}}
 {{- if and (hasKey .Values "rbac") (kindIs "map" .Values.rbac) (hasKey .Values.rbac "statusValidatingAdmissionPolicy") (kindIs "map" .Values.rbac.statusValidatingAdmissionPolicy) (hasKey .Values.rbac.statusValidatingAdmissionPolicy "enabled") -}}
-{{- $enableStatusVAP = .Values.rbac.statusValidatingAdmissionPolicy.enabled -}}
+{{- $enableStatusVAP = include "gke-hibernaut.bool" .Values.rbac.statusValidatingAdmissionPolicy.enabled -}}
 {{- end -}}
-{{- $enableSpecVAP := true -}}
+{{- $enableSpecVAP := "true" -}}
 {{- if and (hasKey .Values "rbac") (kindIs "map" .Values.rbac) (hasKey .Values.rbac "specValidatingAdmissionPolicy") (kindIs "map" .Values.rbac.specValidatingAdmissionPolicy) (hasKey .Values.rbac.specValidatingAdmissionPolicy "enabled") -}}
-{{- $enableSpecVAP = .Values.rbac.specValidatingAdmissionPolicy.enabled -}}
+{{- $enableSpecVAP = include "gke-hibernaut.bool" .Values.rbac.specValidatingAdmissionPolicy.enabled -}}
 {{- end -}}
-{{- $enablePodVAP := true -}}
+{{- $enablePodVAP := "true" -}}
 {{- if and (hasKey .Values "rbac") (kindIs "map" .Values.rbac) (hasKey .Values.rbac "podValidatingAdmissionPolicy") (kindIs "map" .Values.rbac.podValidatingAdmissionPolicy) (hasKey .Values.rbac.podValidatingAdmissionPolicy "enabled") -}}
-{{- $enablePodVAP = .Values.rbac.podValidatingAdmissionPolicy.enabled -}}
+{{- $enablePodVAP = include "gke-hibernaut.bool" .Values.rbac.podValidatingAdmissionPolicy.enabled -}}
 {{- end -}}
 {{- if $enableStatusVAP }}
 apiVersion: admissionregistration.k8s.io/v1

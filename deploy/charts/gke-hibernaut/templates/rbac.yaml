@@ -35,11 +35,11 @@ metadata:
   annotations:
     iam.gke.io/gcp-service-account: {{ .Values.workloadIdentity.gcpServiceAccount | quote }}
   {{- end }}
-{{- $enableCritQuota := true -}}
+{{- $enableCritQuota := "true" -}}
 {{- $critQuotaPods := 10000 -}}
 {{- if and (hasKey .Values "rbac") (kindIs "map" .Values.rbac) (hasKey .Values.rbac "criticalPodsQuota") (kindIs "map" .Values.rbac.criticalPodsQuota) -}}
 {{- if hasKey .Values.rbac.criticalPodsQuota "enabled" -}}
-{{- $enableCritQuota = .Values.rbac.criticalPodsQuota.enabled -}}
+{{- $enableCritQuota = include "gke-hibernaut.bool" .Values.rbac.criticalPodsQuota.enabled -}}
 {{- end -}}
 {{- if hasKey .Values.rbac.criticalPodsQuota "pods" -}}
 {{- $critQuotaPods = int .Values.rbac.criticalPodsQuota.pods -}}
@@ -66,7 +66,7 @@ spec:
       - system-cluster-critical
 {{- end }}
 ---
-# Least-privilege control-plane ClusterRole for hibernaut-controller-sa (S-01).
+# Least-privilege control-plane ClusterRole for hibernaut-controller-sa.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -109,8 +109,8 @@ rules:
   verbs: ["get", "list", "watch", "update", "patch"]
 - apiGroups: ["kueue.x-k8s.io"]
   resources: ["localqueues"]
-  {{- if and .Values.controller.multiKueueStockoutHold .Values.controller.multiKueueStockoutHold.enabled }}
-  verbs: ["get", "list", "watch", "update", "patch"]
+  {{- if and .Values.controller.multiKueueStockoutHold (include "gke-hibernaut.bool" .Values.controller.multiKueueStockoutHold.enabled) }}
+  verbs: ["get", "list", "watch", "update"]
   {{- else }}
   verbs: ["get", "list", "watch"]
   {{- end }}
@@ -140,7 +140,7 @@ subjects:
   name: hibernaut-controller-sa
   namespace: {{ .Release.Namespace }}
 ---
-# Namespace-scoped Role for shared webhook TLS, internal HMAC auth secret, and HA Lease (S-03).
+# Namespace-scoped Role for shared webhook TLS, internal HMAC auth secret, and HA Lease.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -191,7 +191,7 @@ subjects:
   name: hibernaut-controller-sa
   namespace: {{ .Release.Namespace }}
 ---
-# Least-privilege node-agent ClusterRole for hibernaut-agent-sa (S-01):
+# Least-privilege node-agent ClusterRole for hibernaut-agent-sa:
 # zero write permissions on Nodes, Pods, Workloads, or MutatingWebhookConfigurations.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole

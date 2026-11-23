@@ -126,7 +126,15 @@ def run_single_sku_leg(
 
     pod0 = wait_until(_step_10_pod, timeout_s=1200, interval_s=3.0, description=f"{jname} step >= 10")
     node0 = pod0["spec"]["nodeName"]
-    zone0 = client.kubectl_json(["get", "node", node0])["metadata"]["labels"]["topology.kubernetes.io/zone"]
+    node0_obj = client.kubectl_json(["get", "node", node0])
+    zone0 = node0_obj["metadata"]["labels"]["topology.kubernetes.io/zone"]
+    boot0 = node0_obj.get("status", {}).get("nodeInfo", {}).get("bootID", "")
+    pool_nodes = [
+        n["metadata"]["name"]
+        for n in client.kubectl_json(
+            ["get", "nodes", "-l", f"cloud.google.com/gke-accelerator={spec['accelerator']}"]
+        ).get("items", [])
+    ]
     client.simulate_maintenance_event(node0, zone0)
 
     def _completed() -> bool:
@@ -135,6 +143,15 @@ def run_single_sku_leg(
 
     wait_until(_completed, timeout_s=1200, interval_s=5.0, description=f"{jname} post-restore completion")
     pods = client.kubectl_json(["-n", ns, "get", "pods", "-l", f"job-name={jname}"]).get("items", [])
+    succ_pods = [p for p in pods if p.get("status", {}).get("phase") == "Succeeded"]
+    target_pod = succ_pods[-1] if succ_pods else pods[-1]
+    node1 = target_pod.get("spec", {}).get("nodeName", "")
+    boot1 = ""
+    if node1:
+        node1_obj = client.kubectl_json(["get", "node", node1])
+        boot1 = node1_obj.get("status", {}).get("nodeInfo", {}).get("bootID", "")
+    hb_items = client.kubectl_json(["-n", ns, "get", "hibernauts"]).get("items", [])
+    hb_status = hb_items[0].get("status", {}) if hb_items else {}
     logs_all = "\n".join(client.kubectl(["-n", ns, "logs", p["metadata"]["name"]], check=False) for p in pods)
     passed = "bit_errors=0 pass=True" in logs_all
     client.kubectl(["delete", "namespace", ns, "--ignore-not-found"], check=False)
@@ -143,6 +160,13 @@ def run_single_sku_leg(
         "executed": True,
         "accelerator": spec["accelerator"],
         "gpu_count": gpu_count,
+        "pool_nodes": len(pool_nodes),
+        "source_node": node0,
+        "target_node": node1,
+        "distinct_node": bool(node0 and node1 and node0 != node1),
+        "different_boot_id": bool(boot0 and boot1 and boot0 != boot1),
+        "last_capture_duration": hb_status.get("lastCaptureDuration", ""),
+        "last_restore_duration": hb_status.get("lastRestoreDuration", ""),
         "passed": passed,
     }
 

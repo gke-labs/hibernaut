@@ -153,6 +153,7 @@ pub fn load_carrier(pid: u32, checkpoint_dir: &Path) -> Result<Reply, String> {
             namespace_pid: pid,
             punch_holes: false,
             expected_bytes,
+            active_peers: None,
         };
         request_with_fd(pid, &req, Some(OwnedFd::from(file)))
     } else {

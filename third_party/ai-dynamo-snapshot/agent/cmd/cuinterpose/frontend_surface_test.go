@@ -379,7 +379,7 @@ func TestCuInterposePureCUDASurfaceAndSmallStackPthread(t *testing.T) {
 		t.Fatal(err)
 	}
 	sampleFile := filepath.Join(workDir, "sample.txt")
-	if err := os.WriteFile(sampleFile, []byte("rc7-rt3-ok\n"), 0o644); err != nil {
+	if err := os.WriteFile(sampleFile, []byte("small-stack-ok\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -397,7 +397,7 @@ func TestCuInterposePureCUDASurfaceAndSmallStackPthread(t *testing.T) {
 	}
 }
 
-func TestREL13cFrontendInterceptsGraphInstantiateAndDeviceAttribute(t *testing.T) {
+func TestFrontendInterceptsGraphInstantiateAndDeviceAttribute(t *testing.T) {
 	cc := findMusttailCC(t)
 	tmp := t.TempDir()
 
@@ -661,7 +661,7 @@ int main(void) {
 	}
 }
 
-func TestREL13cSelectiveFailOpenVsMemoryFailClosed(t *testing.T) {
+func TestFrontendSelectiveFailOpenVsMemoryFailClosed(t *testing.T) {
 	cc := findMusttailCC(t)
 	tmp := t.TempDir()
 

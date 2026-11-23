@@ -38,13 +38,13 @@ func TestRC15NewClientDefaultsNamespaceIsolationTrue(t *testing.T) {
 	t.Setenv("GCS_NAMESPACE_ISOLATION", "")
 	t.Setenv("GCE_ACCESS_TOKEN", "test-token")
 
-	c := NewClient("rc15-bkt", "hibernaut")
+	c := NewClient("gcs-fixes-bkt", "hibernaut")
 	if !c.NamespaceIsolation {
 		t.Fatal("expected NewClient to default NamespaceIsolation=true when GCS_NAMESPACE_ISOLATION is unset")
 	}
 
 	t.Setenv("GCS_NAMESPACE_ISOLATION", "false")
-	cDisabled := NewClient("rc15-bkt", "hibernaut")
+	cDisabled := NewClient("gcs-fixes-bkt", "hibernaut")
 	if cDisabled.NamespaceIsolation {
 		t.Fatal("expected explicit GCS_NAMESPACE_ISOLATION=false to be honored")
 	}

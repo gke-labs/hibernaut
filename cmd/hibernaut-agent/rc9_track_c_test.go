@@ -168,7 +168,7 @@ func TestRC9TrackCRel03ManifestPreflightZeroChunkEgressAndIncompatibleAccelerato
 	statfsAvailBytesFn = func(string) (int64, bool) { return 128 * 1024 * 1024 * 1024, true }
 
 	// Build a counting proxy around fakeAgentGCS so we assert exact 0 chunk GETs!
-	hmacKey := []byte("rel03-manifest-hmac-secret-key!!")
+	hmacKey := []byte("claim-manifest-hmac-secret-key!!")
 	baseGCS, _ := newFakeAgentGCS(t, "test-bkt", "hibernaut")
 	baseGCS.ManifestHMACKey = hmacKey
 	baseGCS.RequireSignedManifests = true
@@ -250,7 +250,7 @@ func TestRC9TrackCRel03ManifestPreflightZeroChunkEgressAndIncompatibleAccelerato
 		},
 	}
 	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: "rel03-job", Namespace: "default", UID: "uid-rel03-job"},
+		ObjectMeta: metav1.ObjectMeta{Name: "claim-race-job", Namespace: "default", UID: "uid-claim-race-job"},
 	}
 	makePod := func(name, uid, restoreFrom string, phase corev1.PodPhase) *corev1.Pod {
 		return &corev1.Pod{
@@ -260,10 +260,10 @@ func TestRC9TrackCRel03ManifestPreflightZeroChunkEgressAndIncompatibleAccelerato
 				UID:       k8stypes.UID(uid),
 				Labels: map[string]string{
 					workload.LabelEnabled:          "true",
-					"batch.kubernetes.io/job-name": "rel03-job",
+					"batch.kubernetes.io/job-name": "claim-race-job",
 				},
 				Annotations: map[string]string{
-					annMigrationName:                  "rel03-job",
+					annMigrationName:                  "claim-race-job",
 					annRestoreFrom:                    restoreFrom,
 					annPrestageOnSchedule:             "true",
 					annLiveChunkTailing:               "true",
@@ -272,8 +272,8 @@ func TestRC9TrackCRel03ManifestPreflightZeroChunkEgressAndIncompatibleAccelerato
 				OwnerReferences: []metav1.OwnerReference{{
 					APIVersion:         "batch/v1",
 					Kind:               "Job",
-					Name:               "rel03-job",
-					UID:                "uid-rel03-job",
+					Name:               "claim-race-job",
+					UID:                "uid-claim-race-job",
 					Controller:         ptr.To(true),
 					BlockOwnerDeletion: ptr.To(true),
 				}},
@@ -296,8 +296,8 @@ func TestRC9TrackCRel03ManifestPreflightZeroChunkEgressAndIncompatibleAccelerato
 		Object: map[string]interface{}{
 			"apiVersion": "hibernaut.gke.io/v1alpha1",
 			"kind":       "Hibernaut",
-			"metadata":   map[string]interface{}{"name": "rel03-job", "namespace": "default"},
-			"spec":       map[string]interface{}{"workloadKind": "Job", "workloadName": "rel03-job"},
+			"metadata":   map[string]interface{}{"name": "claim-race-job", "namespace": "default"},
+			"spec":       map[string]interface{}{"workloadKind": "Job", "workloadName": "claim-race-job"},
 			"status": map[string]interface{}{
 				"phase":                "Snapshotting",
 				"inProgressSnapshotID": snapID,
@@ -309,8 +309,8 @@ func TestRC9TrackCRel03ManifestPreflightZeroChunkEgressAndIncompatibleAccelerato
 	listKinds := map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, sm)
 
-	pendingPod := makePod("rel03-pod-pending", "uid-rel03-pending", pendingRestorePrefix+snapID, corev1.PodPending)
-	runningPod := makePod("rel03-pod-run-1", "uid-rel03-run-1", snapID, corev1.PodRunning)
+	pendingPod := makePod("claim-race-pod-pending", "uid-claim-race-pending", pendingRestorePrefix+snapID, corev1.PodPending)
+	runningPod := makePod("claim-race-pod-run-1", "uid-claim-race-run-1", snapID, corev1.PodRunning)
 	k8sClient := k8sfake.NewSimpleClientset(nodeBadA100, job, pendingPod)
 
 	agent := &HibernautAgent{
@@ -413,7 +413,7 @@ func TestRC9TrackCRel03ManifestPreflightZeroChunkEgressAndIncompatibleAccelerato
 		t.Fatalf("expected 0 chunk GETs and 0 restoreExecutor calls, got chunks=%d restoreCalled=%v", chunkGETs.Load(), restoreExecCalled.Load())
 	}
 
-	after1, _ := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "rel03-job", metav1.GetOptions{})
+	after1, _ := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "claim-race-job", metav1.GetOptions{})
 	incompatNodes1, _, _ := unstructured.NestedStringSlice(after1.Object, "status", "incompatibleRestoreNodes")
 	incompatAccels1, _, _ := unstructured.NestedStringSlice(after1.Object, "status", "incompatibleAccelerators")
 	if !slices.Equal(incompatNodes1, []string{"node-a2-highgpu"}) {
@@ -438,24 +438,24 @@ func TestRC9TrackCRel03ManifestPreflightZeroChunkEgressAndIncompatibleAccelerato
 
 	// First check deduplication when maxAttempts=3.
 	t.Setenv("HIBERNAUT_MAX_RESTORE_ATTEMPTS_PER_SNAPSHOT", "3")
-	runningPod2 := makePod("rel03-pod-run-2", "uid-rel03-run-2", snapID, corev1.PodRunning)
+	runningPod2 := makePod("claim-race-pod-run-2", "uid-claim-race-run-2", snapID, corev1.PodRunning)
 	runningPod2.Spec.NodeName = "node-a2-highgpu-b"
 	_, _ = k8sClient.CoreV1().Pods("default").Create(ctx, runningPod2, metav1.CreateOptions{})
 	agent.restorePodOnce(ctx, runningPod2, snapID)
 
-	after2, _ := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "rel03-job", metav1.GetOptions{})
+	after2, _ := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "claim-race-job", metav1.GetOptions{})
 	incompatAccels2, _, _ := unstructured.NestedStringSlice(after2.Object, "status", "incompatibleAccelerators")
 	if !slices.Equal(incompatAccels2, []string{"nvidia-tesla-a100"}) {
 		t.Fatalf("expected deduplicated incompatibleAccelerators=[nvidia-tesla-a100], got %v", incompatAccels2)
 	}
 
 	// Third attempt exhausts maxAttempts=3 -> ColdRestart clears incompatibleAccelerators!
-	runningPod3 := makePod("rel03-pod-run-3", "uid-rel03-run-3", snapID, corev1.PodRunning)
+	runningPod3 := makePod("claim-race-pod-run-3", "uid-claim-race-run-3", snapID, corev1.PodRunning)
 	runningPod3.Spec.NodeName = "node-a2-highgpu-b"
 	_, _ = k8sClient.CoreV1().Pods("default").Create(ctx, runningPod3, metav1.CreateOptions{})
 	agent.restorePodOnce(ctx, runningPod3, snapID)
 
-	after3, _ := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "rel03-job", metav1.GetOptions{})
+	after3, _ := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "claim-race-job", metav1.GetOptions{})
 	phase3, _, _ := unstructured.NestedString(after3.Object, "status", "phase")
 	clearedNodes, _, _ := unstructured.NestedStringSlice(after3.Object, "status", "incompatibleRestoreNodes")
 	clearedAccels, _, _ := unstructured.NestedStringSlice(after3.Object, "status", "incompatibleAccelerators")

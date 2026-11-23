@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -43,8 +44,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
@@ -1551,6 +1554,147 @@ func TestAlpha10BenchA93AndN8GCS1ConfigEventsAndTransports(t *testing.T) {
 		if !found || gotTransports != gcsClient.HTTPTransportCount() || gotTransports < 4 {
 			t.Fatalf("expected http_transports=%d (>=4) in startup log KV, got found=%v val=%d kv=%v",
 				gcsClient.HTTPTransportCount(), found, gotTransports, kv)
+		}
+	})
+
+	t.Run("persistWorkloadState_decouples_canceled_caller_ctx_and_caps_shutdown_deadline", func(t *testing.T) {
+		gcsClient, _ := newFakeAgentGCS(t, "state-bkt", "hibernaut")
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ws-pod-cancel",
+				Namespace: "default",
+				UID:       "uid-ws-pod-cancel",
+				Labels:    map[string]string{workload.LabelEnabled: "true", "batch.kubernetes.io/job-name": "ws-job-cancel"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "batch/v1", Kind: "Job", Name: "ws-job-cancel", UID: "uid-ws-job-cancel", Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
+				}},
+			},
+		}
+		k8sClient := k8sfake.NewSimpleClientset(pod)
+		reg := metrics.NewRegistry(false)
+		agent := &HibernautAgent{
+			nodeName:              "node-ws",
+			clientset:             k8sClient,
+			dynClient:             dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}),
+			gcsClient:             gcsClient,
+			metrics:               reg,
+			lastWorkloadStateEvAt: make(map[string]time.Time),
+			log:                   logr.Discard(),
+		}
+
+		// 1. Nominal budget is 30s and actually persists verified WorkloadState in GCS (0 sync failures)
+		//    even when caller ctx is already canceled.
+		if got := agent.persistWorkloadStateTimeout(pod); got != 30*time.Second {
+			t.Fatalf("expected 30s nominal persistWorkloadStateTimeout, got %v", got)
+		}
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		agent.persistWorkloadState(canceledCtx, pod, nil, "trainer", "02bb-snap", "state-bkt", "", "", "Migrating")
+		loadedWS, loadErr := gcsClient.WithNamespace("").LoadWorkloadState(context.Background(), "default/ws-job-cancel")
+		if loadErr != nil || loadedWS == nil || loadedWS.LastSnapshotID != "02bb-snap" {
+			t.Fatalf("expected verified WorkloadState object persisted in GCS, got ws=%+v err=%v", loadedWS, loadErr)
+		}
+		mRec := httptest.NewRecorder()
+		reg.Handler().ServeHTTP(mRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		if strings.Contains(mRec.Body.String(), `hibernaut_workload_state_sync_failures_total{component="agent"}`) {
+			t.Fatalf("expected 0 WorkloadState sync failures on successful persistence, metrics:\n%s", mRec.Body.String())
+		}
+
+		// 2. Active GCE preemption clamps timeout inside remaining shutdown window (with 2s floor).
+		agent.preemptionDetectedAt = time.Now().Add(-100 * time.Second) // 110s - 100s - 2s = ~8s
+		clamped := agent.persistWorkloadStateTimeout(pod)
+		if clamped <= 2*time.Second || clamped > 10*time.Second {
+			t.Fatalf("expected clamped preemption persistWorkloadStateTimeout in (2s, 10s], got %v", clamped)
+		}
+		agent.preemptionDetectedAt = time.Now().Add(-130 * time.Second)
+		if floor := agent.persistWorkloadStateTimeout(pod); floor != 2*time.Second {
+			t.Fatalf("expected 2s floor when preemption grace is exhausted, got %v", floor)
+		}
+
+		// 3. Kubelet shutdown pod DeletionTimestamp (Kubernetes apiserver sets DeletionTimestamp
+		//    to the future expiration instant now + DeletionGracePeriodSeconds) clamps cleanly.
+		agent.preemptionDetectedAt = time.Time{}
+		futureExpiry := metav1.NewTime(time.Now().Add(9 * time.Second))
+		graceSec := int64(115) // must NOT be double-added on top of DeletionTimestamp!
+		shuttingPod := pod.DeepCopy()
+		shuttingPod.Status.Reason = "TerminationByKubelet"
+		shuttingPod.DeletionTimestamp = &futureExpiry
+		shuttingPod.DeletionGracePeriodSeconds = &graceSec
+		podClamped := agent.persistWorkloadStateTimeout(shuttingPod)
+		if podClamped <= 2*time.Second || podClamped > 9*time.Second {
+			t.Fatalf("expected pod shutdown clamped timeout in (2s, 9s] without double-adding DeletionGracePeriodSeconds, got %v", podClamped)
+		}
+
+		expiredTS := metav1.NewTime(time.Now().Add(-1 * time.Second))
+		shuttingPod.DeletionTimestamp = &expiredTS
+		if expiredFloor := agent.persistWorkloadStateTimeout(shuttingPod); expiredFloor != 2*time.Second {
+			t.Fatalf("expected 2s floor when pod DeletionTimestamp has already expired, got %v", expiredFloor)
+		}
+
+		// 4. Agent process SIGTERM shutdown window also clamps cleanly.
+		agent.processShutdownAt = time.Now().Add(-4 * time.Second) // 12s - 4s - 2s = ~6s
+		procClamped := agent.persistWorkloadStateTimeout(pod)
+		if procClamped <= 2*time.Second || procClamped > 8*time.Second {
+			t.Fatalf("expected agent process shutdown clamped timeout in (2s, 8s], got %v", procClamped)
+		}
+
+		// 5. When SaveWorkloadState exceeds persistWorkloadStateTimeout (expired persistCtx),
+		//    recordWorkloadStateSyncFailure emits WorkloadStateSyncFailed via a detached 5s context
+		//    over a real HTTP kubernetes.Clientset (which enforces ctx.Err() before sending HTTP requests).
+		var evMu sync.Mutex
+		var capturedEvents []corev1.Event
+		k8sEvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events") {
+				var ev corev1.Event
+				_ = json.NewDecoder(r.Body).Decode(&ev)
+				evMu.Lock()
+				capturedEvents = append(capturedEvents, ev)
+				evMu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(&ev)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(k8sEvSrv.Close)
+		realK8sClient, kErr := kubernetes.NewForConfig(&rest.Config{
+			Host:          k8sEvSrv.URL,
+			ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+		})
+		if kErr != nil {
+			t.Fatalf("NewForConfig: %v", kErr)
+		}
+
+		stallSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(3 * time.Second):
+			}
+		}))
+		t.Cleanup(stallSrv.Close)
+		stallGCS := gcsstore.NewClient("state-bkt", "hibernaut")
+		stallGCS.BaseURL = stallSrv.URL
+		stallGCS.RetryMaxAttempts = 1
+		agent.clientset = realK8sClient
+		agent.gcsClient = stallGCS
+		agent.processShutdownAt = time.Time{}
+		agent.preemptionDetectedAt = time.Now().Add(-130 * time.Second) // 2s persistCtx floor
+		agent.lastWorkloadStateEvAt = make(map[string]time.Time)
+
+		agent.persistWorkloadState(context.Background(), pod, nil, "trainer", "03cc-timeout-snap", "state-bkt", "", "", "Migrating")
+		evMu.Lock()
+		evsSnapshot := slices.Clone(capturedEvents)
+		evMu.Unlock()
+		foundTimeoutEvent := false
+		for _, ev := range evsSnapshot {
+			if ev.Reason == events.ReasonWorkloadStateSyncFailed && strings.Contains(ev.Message, "03cc-timeout-snap") {
+				foundTimeoutEvent = true
+				break
+			}
+		}
+		if !foundTimeoutEvent {
+			t.Fatalf("expected WorkloadStateSyncFailed Warning Event delivered via detached 5s context after persistCtx timeout, got events=%+v", evsSnapshot)
 		}
 	})
 }

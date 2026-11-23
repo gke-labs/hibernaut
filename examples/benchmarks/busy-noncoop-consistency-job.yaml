@@ -279,5 +279,5 @@ spec:
             nvidia.com/gpu: "8"
           limits:
             cpu: "90"
-            memory: "350Gi"
+            memory: "340Gi"
             nvidia.com/gpu: "8"

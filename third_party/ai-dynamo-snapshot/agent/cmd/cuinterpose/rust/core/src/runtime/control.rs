@@ -36,10 +36,12 @@ enum ControlRequest {
         file: std::fs::File,
         watermark: Option<std::fs::File>,
         uploader_reserve_mib: Option<u64>,
+        active_peers: Option<u32>,
     },
     LoadSidecarAllocations {
         file: std::fs::File,
         punch_holes: bool,
+        active_peers: Option<u32>,
     },
 }
 
@@ -394,19 +396,24 @@ fn dispatch(
         Request::SaveSidecarAllocations {
             owners,
             uploader_reserve_mib,
+            active_peers,
             ..
         } => ControlRequest::SaveSidecarAllocations {
             owners,
             file: carrier_file.take().expect("checked sidecar descriptor"),
             watermark: watermark_file.take(),
             uploader_reserve_mib,
+            active_peers,
         },
-        Request::LoadSidecarAllocations { punch_holes, .. } => {
-            ControlRequest::LoadSidecarAllocations {
-                file: carrier_file.take().expect("checked sidecar descriptor"),
-                punch_holes,
-            }
-        }
+        Request::LoadSidecarAllocations {
+            punch_holes,
+            active_peers,
+            ..
+        } => ControlRequest::LoadSidecarAllocations {
+            file: carrier_file.take().expect("checked sidecar descriptor"),
+            punch_holes,
+            active_peers,
+        },
         Request::Export { allocation, .. } => {
             if super::RUNTIME_FAILED.load(Ordering::Acquire) {
                 return refuse(&socket, namespace_pid, "cuinterpose state failed");
@@ -476,10 +483,19 @@ fn serve(
             file,
             watermark,
             uploader_reserve_mib,
-        } => checkpoint::save_sidecar_allocations(&owners, file, watermark, uploader_reserve_mib),
-        ControlRequest::LoadSidecarAllocations { file, punch_holes } => {
-            checkpoint::load_sidecar_allocations(file, punch_holes)
-        }
+            active_peers,
+        } => checkpoint::save_sidecar_allocations(
+            &owners,
+            file,
+            watermark,
+            uploader_reserve_mib,
+            active_peers,
+        ),
+        ControlRequest::LoadSidecarAllocations {
+            file,
+            punch_holes,
+            active_peers,
+        } => checkpoint::load_sidecar_allocations(file, punch_holes, active_peers),
     };
     let (result, fatal) = match outcome {
         checkpoint::ControlOutcome::Reply(result) => (result, false),
@@ -580,5 +596,148 @@ mod tests {
         assert!(!peer_uid_authorized(u32::MAX, 1000));
         let (a, _b) = UnixStream::pair().unwrap();
         assert!(peer_is_authorized(&a).unwrap());
+    }
+
+    #[test]
+    fn unix_socket_roundtrip_populates_dynamic_and_effective_peer_count() {
+        use crate::memory::host_carrier::dynamic_and_effective_local_peer_count_for_test;
+        use cuinterpose_protocol::Reply;
+        use std::os::fd::{AsFd, OwnedFd};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("cuinterpose-sock-rt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // Configure a misconfigured LOCAL_WORLD_SIZE=2 (< active_peers) inside the child
+            // to prove end-to-end Unix socket SaveSidecarAllocations & LoadSidecarAllocations
+            // populate DYNAMIC_PEER_COUNT and enforce max(explicit, dynamic_peers) up to 64!
+            // SAFETY: single-threaded right after fork before spawning runtime workers.
+            unsafe {
+                std::env::set_var("CUINTERPOSE_SOCKET_DIR", &dir);
+                std::env::set_var("LOCAL_WORLD_SIZE", "2");
+            }
+            let child_pid = unsafe { libc::getpid() } as u32;
+            let sock_path = match crate::runtime::install_test_runtime_without_driver() {
+                Ok(p) => p,
+                Err(_) => unsafe { libc::_exit(2) },
+            };
+
+            let send_req = |req: &Request, fds: &[OwnedFd]| -> Reply {
+                let conn = protocol::connect(&sock_path, Duration::from_secs(5)).unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                conn.set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let borrowed: Vec<_> = fds.iter().map(AsFd::as_fd).collect();
+                protocol::send_fds(&conn, req, &borrowed).unwrap();
+                let (resp, extra_fd): (Response, _) = protocol::receive(&conn).unwrap();
+                assert!(extra_fd.is_none());
+                assert_eq!(resp.namespace_pid, child_pid);
+                resp.result.unwrap()
+            };
+
+            assert!(matches!(
+                send_req(
+                    &Request::BeginCheckpoint {
+                        namespace_pid: child_pid,
+                        uploader_reserve_mib: Some(2048),
+                    },
+                    &[],
+                ),
+                Reply::Inspection { .. }
+            ));
+            assert!(matches!(
+                send_req(
+                    &Request::Execute {
+                        namespace_pid: child_pid,
+                        operation: Operation::PrepareMulticast,
+                    },
+                    &[],
+                ),
+                Reply::Completed {
+                    operation: Operation::PrepareMulticast,
+                    ..
+                }
+            ));
+
+            let carrier_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(dir.join("carrier.bin"))
+                .unwrap();
+            let wm_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(dir.join("carrier.bin.wm"))
+                .unwrap();
+            assert!(matches!(
+                send_req(
+                    &Request::SaveSidecarAllocations {
+                        namespace_pid: child_pid,
+                        owners: Vec::new(),
+                        uploader_reserve_mib: Some(2048),
+                        active_peers: Some(8),
+                    },
+                    &[OwnedFd::from(carrier_file), OwnedFd::from(wm_file)],
+                ),
+                Reply::Completed {
+                    operation: Operation::SaveAllocations,
+                    ..
+                }
+            ));
+            assert_eq!(dynamic_and_effective_local_peer_count_for_test(), (8, 8));
+
+            assert!(matches!(
+                send_req(
+                    &Request::Execute {
+                        namespace_pid: child_pid,
+                        operation: Operation::PrepareUnicast,
+                    },
+                    &[],
+                ),
+                Reply::Completed {
+                    operation: Operation::PrepareUnicast,
+                    ..
+                }
+            ));
+
+            let load_file = std::fs::OpenOptions::new()
+                .read(true)
+                .open(dir.join("carrier.bin"))
+                .unwrap();
+            assert!(matches!(
+                send_req(
+                    &Request::LoadSidecarAllocations {
+                        namespace_pid: child_pid,
+                        punch_holes: false,
+                        expected_bytes: Some(0),
+                        active_peers: Some(32),
+                    },
+                    &[OwnedFd::from(load_file)],
+                ),
+                Reply::Completed {
+                    operation: Operation::LoadAllocations,
+                    ..
+                }
+            ));
+            assert_eq!(dynamic_and_effective_local_peer_count_for_test(), (32, 32));
+            unsafe { libc::_exit(0) };
+        }
+
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(waited, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "child failed with status {status:#x}"
+        );
     }
 }

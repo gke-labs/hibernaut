@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+// Modifications Copyright 2026 Google LLC
 // SPDX-License-Identifier: Apache-2.0
 
 //! C fixtures that must be separately linked objects. They compile with the system C
@@ -85,15 +86,18 @@ fn build(name: &str, source: &str, output: &str, flags: &[&str]) -> PathBuf {
     fs::create_dir_all(&directory).unwrap();
     let source_path = directory.join(name);
     fs::write(&source_path, source).unwrap();
-    let output = Command::new(env::var("CC").unwrap_or_else(|_| "cc".into()))
-        .env_remove("LD_PRELOAD")
+    let mut cmd = Command::new(env::var("CC").unwrap_or_else(|_| "cc".into()));
+    cmd.env_remove("LD_PRELOAD")
         .args(["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror"])
         .arg(&source_path)
         .arg("-o")
-        .arg(&path)
-        .args(flags)
-        .output()
-        .expect("run the C compiler");
+        .arg(&path);
+    for lib_dir in ["/usr/local/nvidia/lib64", "/usr/local/cuda/compat"] {
+        if std::path::Path::new(lib_dir).is_dir() {
+            cmd.arg(format!("-L{lib_dir}"));
+        }
+    }
+    let output = cmd.args(flags).output().expect("run the C compiler");
     assert!(
         output.status.success(),
         "cannot build {name}:\n{}",

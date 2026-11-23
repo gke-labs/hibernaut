@@ -879,7 +879,7 @@ func TestV0010SecuritySupplyChainPrestopAndMultiPodGuardrail(t *testing.T) {
 		log:                 logr.Discard(),
 	}
 
-	t.Run("S-02/S-04/S-06: GPU pod uses gke-hibernaut init image, zero hostPath, RuntimeDefault seccomp, and HMAC prestop header", func(t *testing.T) {
+	t.Run("GPU pod uses gke-hibernaut init image, zero hostPath, RuntimeDefault seccomp, and HMAC prestop header", func(t *testing.T) {
 		pod := corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace:    "default",
@@ -935,7 +935,7 @@ func TestV0010SecuritySupplyChainPrestopAndMultiPodGuardrail(t *testing.T) {
 		}
 	})
 
-	t.Run("S-02: rejects customer pod attempting to mount /var/lib/hibernaut hostPath", func(t *testing.T) {
+	t.Run("rejects customer pod attempting to mount /var/lib/hibernaut hostPath", func(t *testing.T) {
 		badPod := corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Namespace: "default",
@@ -1047,7 +1047,7 @@ func TestV0010SecuritySupplyChainPrestopAndMultiPodGuardrail(t *testing.T) {
 		}
 	})
 
-	t.Run("S-01: /internal/agent-action enforces TokenReview SA and node ownership", func(t *testing.T) {
+	t.Run("/internal/agent-action enforces TokenReview SA and node ownership", func(t *testing.T) {
 		nodeA := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}}
 		nodeB := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b"}}
 		podOnA := &corev1.Pod{
@@ -2040,7 +2040,7 @@ func TestMilestone3HelmValuesAndComputeClassSecondaryBootDisks(t *testing.T) {
 			t.Fatalf("missing expected rendered resources (got keys=%v)", len(docs))
 		}
 
-		// CKPT-1: GCS_TCP_BUFFER_MIB defaults to "0" in both agent and controller.
+		// GCS_TCP_BUFFER_MIB defaults to "0" in both agent and controller.
 		if !docHasEnvValue(agentDoc, "GCS_TCP_BUFFER_MIB", "0") {
 			t.Fatalf("expected GCS_TCP_BUFFER_MIB=\"0\" in hibernaut-agent DaemonSet:\n%s", agentDoc)
 		}
@@ -2048,12 +2048,12 @@ func TestMilestone3HelmValuesAndComputeClassSecondaryBootDisks(t *testing.T) {
 			t.Fatalf("expected GCS_TCP_BUFFER_MIB=\"0\" in hibernaut-controller Deployment:\n%s", ctrlDoc)
 		}
 
-		// CKPT-2: TMPFS_HUGE_MODE defaults to "always" in hibernaut-agent DaemonSet.
+		// TMPFS_HUGE_MODE defaults to "always" in hibernaut-agent DaemonSet.
 		if !docHasEnvValue(agentDoc, "TMPFS_HUGE_MODE", "always") {
 			t.Fatalf("expected TMPFS_HUGE_MODE=\"always\" in hibernaut-agent DaemonSet:\n%s", agentDoc)
 		}
 
-		// CKPT-1 & CKPT-6: Optional 0-default tuning knobs are omitted when 0.
+		// Optional 0-default tuning knobs are omitted when 0.
 		for _, omittedEnv := range []string{
 			"GCS_DOWNLOAD_CONCURRENCY",
 			"GCS_MAX_COMPRESSED_INFLIGHT_MIB",

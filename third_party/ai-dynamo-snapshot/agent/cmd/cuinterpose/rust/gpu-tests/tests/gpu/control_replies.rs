@@ -65,6 +65,7 @@ fn only_lost_successful_load_allocations_reply_aborts_process() {
         namespace_pid: pid,
         punch_holes: false,
         expected_bytes: Some(size),
+        active_peers: None,
     };
     shim::request_with_fd_without_reply(pid, &sidecar_load, Some(OwnedFd::from(sidecar)));
     let stderr = child.wait_for_signal(libc::SIGABRT);

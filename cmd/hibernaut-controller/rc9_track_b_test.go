@@ -145,7 +145,7 @@ func newRC9DynamicScheme(t *testing.T) (*runtime.Scheme, map[schema.GroupVersion
 	return scheme, listKinds
 }
 
-// TestRC9REL01ComputeClassNodeSelectorAndMixedGPUWarnings verifies 
+// TestRC9REL01ComputeClassNodeSelectorAndMixedGPUWarnings verifies
 //   - Verified ComputeClasses carrying c.agentNodeSelector in spec.nodePoolConfig.nodeLabels
 //     do NOT get c.agentNodeSelector injected into pod requiredMatchExprs (preventing GKE 1.37
 //     0->1 NAP UNHELPABLE simulation failures).
@@ -494,7 +494,7 @@ func TestRC9SEC06OwnerChainSpecFingerprintAndBlockOwnerDeletion(t *testing.T) {
 	}
 }
 
-// TestRC9REL02MultiKueueHydrationFencing verifies 
+// TestRC9REL02MultiKueueHydrationFencing verifies
 //   - PrebuiltWorkloadName, ExplicitWorkloadKey, and SpecFingerprint are persisted on
 //     Hibernaut.spec and in GCS WorkloadState.
 //   - Without an explicit workload-key, buildHydratedHibernautInMemory refuses hydration
@@ -503,14 +503,14 @@ func TestRC9SEC06OwnerChainSpecFingerprintAndBlockOwnerDeletion(t *testing.T) {
 func TestRC9REL02MultiKueueHydrationFencing(t *testing.T) {
 	ctx := context.Background()
 	scheme, listKinds := newRC9DynamicScheme(t)
-	gcsClient, _ := newFakeControllerGCS(t, "rel02-bkt", "hibernaut")
+	gcsClient, _ := newFakeControllerGCS(t, "state-sync-bkt", "hibernaut")
 	snapRun1 := "b2c3-snap-mk-train-0-1793100000"
 	seedCommittedSnapshotInFakeGCS(t, gcsClient, "default", snapRun1, "trainer")
 
 	ctrl := &Controller{
 		dynClient:  dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds),
 		gcsClient:  gcsClient,
-		storageURI: "gs://rel02-bkt/hibernaut",
+		storageURI: "gs://state-sync-bkt/hibernaut",
 		nowFn:      func() time.Time { return time.Unix(1793100060, 0).UTC() },
 		log:        logr.Discard(),
 	}
@@ -542,7 +542,7 @@ func TestRC9REL02MultiKueueHydrationFencing(t *testing.T) {
 			"status": map[string]interface{}{
 				"phase":          "Suspended",
 				"lastSnapshotID": snapRun1,
-				"snapshotBucket": "rel02-bkt",
+				"snapshotBucket": "state-sync-bkt",
 				"containerName":  "trainer",
 			},
 		},
@@ -808,7 +808,7 @@ func TestRC9SEC08AgentActionHardeningAndRestoredAt(t *testing.T) {
 //     Unconfined seccomp, ephemeralContainers, or hostPort 18443/2113.
 //   - mutatePod is strictly idempotent on Pass-2 reinvocation and cleanly unwinds Pass-1 mutations
 //     if a late mutating webhook introduces a security-bypass trigger.
-//   Helm webhook, VAP, RBAC, and CRD schemas match contracts; disabled stockout-hold cleanup runs once.
+//     Helm webhook, VAP, RBAC, and CRD schemas match contracts; disabled stockout-hold cleanup runs once.
 func TestRC9SEC09HostPathCapabilitiesReinvocationVAPAndLocalQueueRBAC(t *testing.T) {
 	ctx := context.Background()
 	scheme, listKinds := newRC9DynamicScheme(t)
@@ -1091,7 +1091,7 @@ func TestRC9SEC09HostPathCapabilitiesReinvocationVAPAndLocalQueueRBAC(t *testing
 	}
 }
 
-// TestRC9REL09InformerGenSlotStarvationFailClosedAndPrune verifies 
+// TestRC9REL09InformerGenSlotStarvationFailClosedAndPrune verifies
 //   - startLeaderInformers informerGen prevents a cancelled prior lease goroutine from niling
 //     a newly elected leader's listers.
 //   - Standby restore-slot acquisition fails closed when leader forwarding fails.
@@ -1258,7 +1258,7 @@ func TestRC9REL09InformerGenSlotStarvationFailClosedAndPrune(t *testing.T) {
 	}
 }
 
-// TestRC9REL11StockoutRequeueCapOrphanGraceAndResumedDeleteRetention verifies 
+// TestRC9REL11StockoutRequeueCapOrphanGraceAndResumedDeleteRetention verifies
 //   - Stockout eviction sets requeueState.count to max(prevCount, 1) without unbounded increments.
 //   - orphanSweepGraceSec < 300 is clamped to 300s.
 //   - Deleting a Resumed cross-cluster Hibernaut CR normalizes WorkloadState.Phase to "Migrating"
@@ -1270,7 +1270,7 @@ func TestRC9REL11StockoutRequeueCapOrphanGraceAndResumedDeleteRetention(t *testi
 	curNow := baseNow
 	scheme, listKinds := newRC9DynamicScheme(t)
 
-	gcsClient, gcsSrv := newFakeControllerGCS(t, "rel11-bkt", "hibernaut")
+	gcsClient, gcsSrv := newFakeControllerGCS(t, "orphan-sweep-bkt", "hibernaut")
 	youngOrphan := workload.FormatShardedSnapshotID("young-orphan-0", realNow.Add(-200*time.Second))
 	resumedSnap := workload.FormatShardedSnapshotID("resumed-mk-0", baseNow.Add(-1*time.Hour))
 	seedCommittedSnapshotInFakeGCS(t, gcsClient, "default", youngOrphan, "trainer")
@@ -1314,7 +1314,7 @@ func TestRC9REL11StockoutRequeueCapOrphanGraceAndResumedDeleteRetention(t *testi
 				"phase":          "Resumed",
 				"crossCluster":   true,
 				"lastSnapshotID": resumedSnap,
-				"snapshotBucket": "rel11-bkt",
+				"snapshotBucket": "orphan-sweep-bkt",
 				"containerName":  "trainer",
 			},
 		},
@@ -1325,8 +1325,8 @@ func TestRC9REL11StockoutRequeueCapOrphanGraceAndResumedDeleteRetention(t *testi
 		clientset:           k8sfake.NewSimpleClientset(),
 		dynClient:           dynClient,
 		gcsClient:           gcsClient,
-		localBucket:         "rel11-bkt",
-		storageURI:          "gs://rel11-bkt/hibernaut",
+		localBucket:         "orphan-sweep-bkt",
+		storageURI:          "gs://orphan-sweep-bkt/hibernaut",
 		orphanSweepGraceSec: 30, // Misconfigured below 300s -> must clamp to 300s!
 		nowFn:               func() time.Time { return curNow },
 		log:                 logr.Discard(),
@@ -1364,21 +1364,22 @@ func TestRC9REL11StockoutRequeueCapOrphanGraceAndResumedDeleteRetention(t *testi
 	//    NEITHER youngOrphan NOR resumedSnap is swept!
 	curNow = realNow
 	ctrl.sweepOrphanSnapshots(ctx, nil)
-	if !gcsSrv.hasSnapshotIndex("rel11-bkt", "hibernaut", "default", youngOrphan, "trainer") {
+	if !gcsSrv.hasSnapshotIndex("orphan-sweep-bkt", "hibernaut", "default", youngOrphan, "trainer") {
 		t.Fatal("200s-old snapshot was swept despite 300s minimum orphanSweepGraceSec clamp")
 	}
-	if !gcsSrv.hasSnapshotIndex("rel11-bkt", "hibernaut", "default", resumedSnap, "trainer") {
+	if !gcsSrv.hasSnapshotIndex("orphan-sweep-bkt", "hibernaut", "default", resumedSnap, "trainer") {
 		t.Fatal("preserved cross-cluster snapshot from Resumed CR was swept after 48h instead of 7-day retention")
 	}
 }
 
 // TestRC9REL14HardAvoidancePreconditionsStatefulSetDelayAndCapacityAdvisor verifies -d:
-//   incompatibleRestoreNodes and incompatibleAccelerators remain hard-avoided
-//     (RequiredDuringSchedulingIgnoredDuringExecution) even when antiAffinityRelaxed=true.
-//   Hibernaut CR Delete passes UID Preconditions.
-//   StatefulSet pod on unreachable node waits >= 60s before force-deletion (immediate if NodeNotFound).
-//   CapacityAdvisor deduplicates concurrent requests via singleflight, falls back to stale cache
-//     on upstream 5xx, and queries DWS_FLEX_START + non-Spot priorities for provisioningModel="flex-start".
+//
+//	incompatibleRestoreNodes and incompatibleAccelerators remain hard-avoided
+//	  (RequiredDuringSchedulingIgnoredDuringExecution) even when antiAffinityRelaxed=true.
+//	Hibernaut CR Delete passes UID Preconditions.
+//	StatefulSet pod on unreachable node waits >= 60s before force-deletion (immediate if NodeNotFound).
+//	CapacityAdvisor deduplicates concurrent requests via singleflight, falls back to stale cache
+//	  on upstream 5xx, and queries DWS_FLEX_START + non-Spot priorities for provisioningModel="flex-start".
 func TestRC9REL14HardAvoidancePreconditionsStatefulSetDelayAndCapacityAdvisor(t *testing.T) {
 	ctx := context.Background()
 	curNow := time.Unix(1793500000, 0).UTC()
@@ -1386,7 +1387,7 @@ func TestRC9REL14HardAvoidancePreconditionsStatefulSetDelayAndCapacityAdvisor(t 
 
 	// Hard avoidance of incompatibleRestoreNodes & incompatibleAccelerators ---
 	relJob := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Name: "rel14-job", Namespace: "default", UID: "uid-rel14-job"},
+		ObjectMeta: metav1.ObjectMeta{Name: "reconcile-job", Namespace: "default", UID: "uid-reconcile-job"},
 		Spec: batchv1.JobSpec{
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
@@ -1403,18 +1404,18 @@ func TestRC9REL14HardAvoidancePreconditionsStatefulSetDelayAndCapacityAdvisor(t 
 			"apiVersion": "hibernaut.gke.io/v1alpha1",
 			"kind":       "Hibernaut",
 			"metadata": map[string]interface{}{
-				"name":      "rel14-job",
+				"name":      "reconcile-job",
 				"namespace": "default",
-				"uid":       "uid-sm-rel14",
+				"uid":       "uid-sm-reconcile",
 				"ownerReferences": []interface{}{map[string]interface{}{
-					"apiVersion": "batch/v1", "kind": "Job", "name": "rel14-job", "uid": "uid-rel14-job",
+					"apiVersion": "batch/v1", "kind": "Job", "name": "reconcile-job", "uid": "uid-reconcile-job",
 					"controller": true, "blockOwnerDeletion": true,
 				}},
 			},
-			"spec": map[string]interface{}{"workloadKind": "Job", "workloadName": "rel14-job"},
+			"spec": map[string]interface{}{"workloadKind": "Job", "workloadName": "reconcile-job"},
 			"status": map[string]interface{}{
 				"phase":                    "Migrating",
-				"lastSnapshotID":           "a1b2-snap-rel14-0-1793500000",
+				"lastSnapshotID":           "a1b2-snap-reconcile-0-1793500000",
 				"antiAffinityRelaxed":      true,
 				"preemptedNode":            "node-preempted-soft",
 				"failedRestoreNodes":       []interface{}{"node-transient-fail"},
@@ -1480,10 +1481,10 @@ func TestRC9REL14HardAvoidancePreconditionsStatefulSetDelayAndCapacityAdvisor(t 
 
 	podIn := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "rel14-job-0", Namespace: "default",
-			Labels: map[string]string{labelEnabled: "true", workload.LabelBatchJobName: "rel14-job"},
+			Name: "reconcile-job-0", Namespace: "default",
+			Labels: map[string]string{labelEnabled: "true", workload.LabelBatchJobName: "reconcile-job"},
 			OwnerReferences: []metav1.OwnerReference{{
-				APIVersion: "batch/v1", Kind: "Job", Name: "rel14-job", UID: "uid-rel14-job",
+				APIVersion: "batch/v1", Kind: "Job", Name: "reconcile-job", UID: "uid-reconcile-job",
 				Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
 			}},
 		},
@@ -1667,7 +1668,7 @@ func TestRC9REL14HardAvoidancePreconditionsStatefulSetDelayAndCapacityAdvisor(t 
 	}
 }
 
-// TestRC9CODE02ComputeClassTemplateDeduplication verifies 
+// TestRC9CODE02ComputeClassTemplateDeduplication verifies
 //   - deploy/charts/gke-hibernaut/templates/computeclass.yaml is deduplicated (<= 150 LOC)
 //     and renders all 8 Spot ComputeClasses + optional 8 Flex-Start ComputeClasses cleanly.
 func TestRC9CODE02ComputeClassTemplateDeduplication(t *testing.T) {

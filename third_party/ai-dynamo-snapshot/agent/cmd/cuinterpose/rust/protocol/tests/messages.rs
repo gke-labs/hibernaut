@@ -249,6 +249,7 @@ fn send_fds_and_receive_fds_pass_carrier_and_watermark_pair_and_reject_excess() 
         namespace_pid: 7,
         owners: Vec::new(),
         uploader_reserve_mib: None,
+        active_peers: None,
     };
     send_fds(&sender, &request, &[fd_zero.as_fd(), fd_null.as_fd()]).unwrap();
     let (decoded, [first, second]): (Request, _) = receive_fds(&receiver, 2).unwrap();
@@ -320,18 +321,49 @@ fn worker_tids_and_expected_bytes_roundtrip_and_default_cleanly() {
         namespace_pid: 9,
         punch_holes: true,
         expected_bytes: Some(8192),
+        active_peers: None,
     };
     let req_bytes = encode(&req).unwrap();
+    assert!(
+        !req_bytes
+            .windows(b"active_peers".len())
+            .any(|w| w == b"active_peers"),
+        "None active_peers must be omitted on the wire for backward compatibility"
+    );
     let decoded_req: Request = decode(&req_bytes).unwrap();
     match decoded_req {
         Request::LoadSidecarAllocations {
             namespace_pid,
             punch_holes,
             expected_bytes,
+            active_peers,
         } => {
             assert_eq!(namespace_pid, 9);
             assert!(punch_holes);
             assert_eq!(expected_bytes, Some(8192));
+            assert_eq!(active_peers, None);
+        }
+        other => panic!("unexpected request {other:?}"),
+    }
+
+    let load_peers_bytes = encode(&Request::LoadSidecarAllocations {
+        namespace_pid: 10,
+        punch_holes: false,
+        expected_bytes: Some(4096),
+        active_peers: Some(8),
+    })
+    .unwrap();
+    match decode::<Request>(&load_peers_bytes).unwrap() {
+        Request::LoadSidecarAllocations {
+            namespace_pid,
+            punch_holes,
+            expected_bytes,
+            active_peers,
+        } => {
+            assert_eq!(namespace_pid, 10);
+            assert!(!punch_holes);
+            assert_eq!(expected_bytes, Some(4096));
+            assert_eq!(active_peers, Some(8));
         }
         other => panic!("unexpected request {other:?}"),
     }
@@ -363,6 +395,7 @@ fn worker_tids_and_expected_bytes_roundtrip_and_default_cleanly() {
         namespace_pid: 12,
         owners: Vec::new(),
         uploader_reserve_mib: Some(3686),
+        active_peers: Some(4),
     })
     .unwrap();
     match decode::<Request>(&dyn_save_bytes).unwrap() {
@@ -370,10 +403,12 @@ fn worker_tids_and_expected_bytes_roundtrip_and_default_cleanly() {
             namespace_pid,
             owners,
             uploader_reserve_mib,
+            active_peers,
         } => {
             assert_eq!(namespace_pid, 12);
             assert!(owners.is_empty());
             assert_eq!(uploader_reserve_mib, Some(3686));
+            assert_eq!(active_peers, Some(4));
         }
         other => panic!("unexpected request {other:?}"),
     }

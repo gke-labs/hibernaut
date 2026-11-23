@@ -257,9 +257,9 @@ metadata:
   name: hibernaut-critical-pods-quota
   namespace: hibernaut-system
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   hard:
@@ -292,9 +292,9 @@ metadata:
   namespace: hibernaut-system
   labels:
     app: hibernaut-controller
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   minAvailable: 1
@@ -321,9 +321,9 @@ metadata:
   name: hibernaut-controller-sa
   namespace: hibernaut-system
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 ---
 apiVersion: v1
@@ -332,20 +332,20 @@ metadata:
   name: hibernaut-agent-sa
   namespace: hibernaut-system
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 ---
-# Least-privilege control-plane ClusterRole for hibernaut-controller-sa (S-01).
+# Least-privilege control-plane ClusterRole for hibernaut-controller-sa.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: hibernaut-controller-role
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 rules:
 - apiGroups: [""]
@@ -383,7 +383,7 @@ rules:
   verbs: ["get", "list", "watch", "update", "patch"]
 - apiGroups: ["kueue.x-k8s.io"]
   resources: ["localqueues"]
-  verbs: ["get", "list", "watch"]
+  verbs: ["get", "list", "watch", "update"]
 - apiGroups: ["cloud.google.com"]
   resources: ["computeclasses"]
   verbs: ["get", "list", "watch"]
@@ -395,16 +395,16 @@ rules:
   resourceNames: ["hibernaut-webhook"]
   verbs: ["get", "update", "patch"]
 ---
-# Least-privilege node-agent ClusterRole for hibernaut-agent-sa (S-01):
+# Least-privilege node-agent ClusterRole for hibernaut-agent-sa:
 # zero write permissions on Nodes, Pods, Workloads, or MutatingWebhookConfigurations.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: hibernaut-agent-role
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 rules:
 - apiGroups: [""]
@@ -446,9 +446,9 @@ kind: ClusterRoleBinding
 metadata:
   name: hibernaut-controller-binding
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -464,9 +464,9 @@ kind: ClusterRoleBinding
 metadata:
   name: hibernaut-agent-binding
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -477,16 +477,16 @@ subjects:
   name: hibernaut-agent-sa
   namespace: hibernaut-system
 ---
-# Namespace-scoped Role for shared webhook TLS, internal HMAC auth secret, and HA Lease (S-03).
+# Namespace-scoped Role for shared webhook TLS, internal HMAC auth secret, and HA Lease.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: hibernaut-controller-ns-role
   namespace: hibernaut-system
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 rules:
 - apiGroups: [""]
@@ -521,9 +521,9 @@ metadata:
   name: hibernaut-agent-ns-role
   namespace: hibernaut-system
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 rules:
 - apiGroups: [""]
@@ -537,9 +537,9 @@ metadata:
   name: hibernaut-controller-ns-binding
   namespace: hibernaut-system
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -556,9 +556,9 @@ metadata:
   name: hibernaut-agent-ns-binding
   namespace: hibernaut-system
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 roleRef:
   apiGroup: rbac.authorization.k8s.io
@@ -576,9 +576,9 @@ metadata:
   namespace: hibernaut-system
   labels:
     app: hibernaut-controller
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   selector:
@@ -611,9 +611,9 @@ metadata:
   namespace: hibernaut-system
   labels:
     app: hibernaut-agent
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   updateStrategy:
@@ -627,9 +627,9 @@ spec:
     metadata:
       labels:
         app: hibernaut-agent
-        helm.sh/chart: gke-hibernaut-0.1.0
+        helm.sh/chart: gke-hibernaut-0.1.1
         app.kubernetes.io/part-of: gke-hibernaut
-        app.kubernetes.io/version: "v0.1.0"
+        app.kubernetes.io/version: "v0.1.1"
         app.kubernetes.io/managed-by: Helm
       annotations:
         cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
@@ -650,7 +650,7 @@ spec:
       - operator: Exists
       containers:
       - name: hibernaut-agent
-        image: <YOUR_ARTIFACT_REGISTRY_REPO>/gke-hibernaut:v0.1.0@sha256:<YOUR_IMAGE_SHA256_DIGEST>
+        image: <YOUR_ARTIFACT_REGISTRY_REPO>/gke-hibernaut:v0.1.1@sha256:<YOUR_IMAGE_SHA256_DIGEST>
         imagePullPolicy: IfNotPresent
         command: ["/usr/local/bin/hibernaut-agent-entrypoint.sh"]
         securityContext:
@@ -857,9 +857,9 @@ metadata:
   namespace: hibernaut-system
   labels:
     app: hibernaut-controller
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   replicas: 2
@@ -870,9 +870,9 @@ spec:
     metadata:
       labels:
         app: hibernaut-controller
-        helm.sh/chart: gke-hibernaut-0.1.0
+        helm.sh/chart: gke-hibernaut-0.1.1
         app.kubernetes.io/part-of: gke-hibernaut
-        app.kubernetes.io/version: "v0.1.0"
+        app.kubernetes.io/version: "v0.1.1"
         app.kubernetes.io/managed-by: Helm
     spec:
       serviceAccountName: hibernaut-controller-sa
@@ -908,7 +908,7 @@ spec:
               topologyKey: kubernetes.io/hostname
       containers:
       - name: hibernaut-controller
-        image: <YOUR_ARTIFACT_REGISTRY_REPO>/gke-hibernaut:v0.1.0@sha256:<YOUR_IMAGE_SHA256_DIGEST>
+        image: <YOUR_ARTIFACT_REGISTRY_REPO>/gke-hibernaut:v0.1.1@sha256:<YOUR_IMAGE_SHA256_DIGEST>
         imagePullPolicy: IfNotPresent
         command: ["/usr/local/bin/hibernaut-controller"]
         securityContext:
@@ -934,7 +934,7 @@ spec:
             fieldRef:
               fieldPath: spec.serviceAccountName
         - name: HIBERNAUT_INIT_IMAGE
-          value: "<YOUR_ARTIFACT_REGISTRY_REPO>/gke-hibernaut:v0.1.0@sha256:<YOUR_IMAGE_SHA256_DIGEST>"
+          value: "<YOUR_ARTIFACT_REGISTRY_REPO>/gke-hibernaut:v0.1.1@sha256:<YOUR_IMAGE_SHA256_DIGEST>"
         - name: HIBERNAUT_AGENT_SA
           value: "hibernaut-agent-sa"
         - name: HIBERNAUT_ORPHAN_SWEEP_GRACE
@@ -947,6 +947,10 @@ spec:
           value: "80"
         - name: HIBERNAUT_DEFAULT_CROSS_CLUSTER_STOCKOUT_EVICT_AFTER
           value: "10m"
+        - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED
+          value: "true"
+        - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_DURATION
+          value: "45s"
         - name: WEBHOOK_NAME
           value: "hibernaut-webhook"
         - name: WEBHOOK_SERVICE_NAME
@@ -1066,9 +1070,9 @@ kind: MutatingWebhookConfiguration
 metadata:
   name: hibernaut-webhook
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 webhooks:
 - name: mutate.hibernaut.gke.io
@@ -1111,9 +1115,9 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: hibernaut-agent-node-scope-status
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   failurePolicy: Fail
@@ -1155,9 +1159,9 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: hibernaut-spec-guard
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   failurePolicy: Fail
@@ -1183,9 +1187,9 @@ kind: ValidatingAdmissionPolicy
 metadata:
   name: hibernaut-pod-annotation-guard
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   failurePolicy: Fail
@@ -1384,9 +1388,9 @@ kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: hibernaut-agent-node-scope-status-binding
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   policyName: hibernaut-agent-node-scope-status
@@ -1398,9 +1402,9 @@ kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: hibernaut-spec-guard-binding
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   policyName: hibernaut-spec-guard
@@ -1412,9 +1416,9 @@ kind: ValidatingAdmissionPolicyBinding
 metadata:
   name: hibernaut-pod-annotation-guard-binding
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.0
+    helm.sh/chart: gke-hibernaut-0.1.1
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.0"
+    app.kubernetes.io/version: "v0.1.1"
     app.kubernetes.io/managed-by: Helm
 spec:
   policyName: hibernaut-pod-annotation-guard

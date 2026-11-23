@@ -40,20 +40,40 @@ fi
 VER="$(tr -d '[:space:]' < "${REPO_ROOT}/VERSION")"
 TAG="v${VER#v}"
 
+REPO_ROOT_REAL="$(cd "${REPO_ROOT}" && pwd -P)"
+GIT_TOP_MATCH=0
+if command -v git >/dev/null 2>&1; then
+  GIT_TOP_RAW="$(git -C "${REPO_ROOT}" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [[ -n "${GIT_TOP_RAW}" ]]; then
+    GIT_TOP_REAL="$(cd "${GIT_TOP_RAW}" 2>/dev/null && pwd -P || true)"
+    if [[ "${GIT_TOP_REAL}" == "${REPO_ROOT_REAL}" ]]; then
+      GIT_TOP_MATCH=1
+    fi
+  fi
+fi
+
 SOURCE_SHA="${SOURCE_COMMIT_OVERRIDE:-}"
-if [[ -z "${SOURCE_SHA}" ]] && command -v git >/dev/null 2>&1 && [[ -d "${REPO_ROOT}/.git" ]]; then
-  if [[ -z "$(git status --porcelain -- cmd pkg third_party Dockerfile)" ]]; then
-    SOURCE_SHA="$(git log -n 1 --format=%h --abbrev=12 -- cmd pkg third_party Dockerfile)"
+if [[ -z "${SOURCE_SHA}" && "${GIT_TOP_MATCH}" == "1" ]]; then
+  if [[ -z "$(git -C "${REPO_ROOT}" status --porcelain -- cmd pkg third_party Dockerfile ':(exclude)third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/gpu-tests')" ]]; then
+    SOURCE_SHA="$(git -C "${REPO_ROOT}" log -n 1 --format=%h --abbrev=12 -- cmd pkg third_party Dockerfile ':(exclude)third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/gpu-tests')"
   fi
   if [[ -z "${SOURCE_SHA}" ]]; then
-    SOURCE_SHA="$(git rev-parse --short=12 HEAD)"
+    SOURCE_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD)"
   fi
 fi
 if [[ -z "${SOURCE_SHA}" && -f "${REPO_ROOT}/SOURCE_COMMIT" ]]; then
   SOURCE_SHA="$(tr -d '[:space:]' < "${REPO_ROOT}/SOURCE_COMMIT")"
 fi
-if [[ ! "${SOURCE_SHA}" =~ ^[0-9a-f]{12}$ ]]; then
-  echo "ERROR: could not resolve 12-char hex SOURCE_COMMIT (got '${SOURCE_SHA}')" >&2
+if [[ -z "${SOURCE_SHA}" ]]; then
+  SOURCE_SHA="unknown"
+fi
+if [[ "${GIT_TOP_MATCH}" == "1" ]]; then
+  if [[ ! "${SOURCE_SHA}" =~ ^[0-9a-f]{12}$ ]]; then
+    echo "ERROR: could not resolve 12-char hex SOURCE_COMMIT from git repository (got '${SOURCE_SHA}')" >&2
+    exit 1
+  fi
+elif [[ ! "${SOURCE_SHA}" =~ ^([0-9a-f]{12}|unknown)$ ]]; then
+  echo "ERROR: invalid SOURCE_COMMIT '${SOURCE_SHA}' (expected 12-char lowercase hex SHA or 'unknown')" >&2
   exit 1
 fi
 
@@ -109,6 +129,7 @@ for hack_file in \
   boilerplate.apache.txt \
   collect-debug.sh \
   collect_debug_test.py \
+  chart_template_test.py \
   pin-image-digest.sh \
   render-manifests.sh \
   set-version.sh \
@@ -123,14 +144,17 @@ for hack_file in \
   fi
 done
 
-if [[ -d "${REPO_ROOT}/test/live" ]]; then
+if [[ -d "${REPO_ROOT}/test" ]]; then
   mkdir -p "${STAGE_DIR}/test/live"
+  if [[ -f "${REPO_ROOT}/test/collect_debug_test.py" ]]; then
+    cp -p "${REPO_ROOT}/test/collect_debug_test.py" "${STAGE_DIR}/test/collect_debug_test.py"
+  fi
   for live_item in README.md single_digest_gates.py single_digest_gates_test.py preshare_gates.py drivers; do
     if [[ -e "${REPO_ROOT}/test/live/${live_item}" ]]; then
       cp -a "${REPO_ROOT}/test/live/${live_item}" "${STAGE_DIR}/test/live/${live_item}"
     fi
   done
-  find "${STAGE_DIR}/test/live" -name '__pycache__' -type d -prune -exec rm -rf {} +
+  find "${STAGE_DIR}/test" -name '__pycache__' -type d -prune -exec rm -rf {} +
 fi
 
 # Clear any internal Commit B image digest on the staged customer tree so

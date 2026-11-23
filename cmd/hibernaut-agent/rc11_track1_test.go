@@ -316,7 +316,7 @@ func TestRC10RT1PreflightCuInterposeMismatchFastColdRestartAndProactiveSkewWarni
 	v1FrontHash := sha256HexBytes(v1Frontend)
 	v1CoreHash := sha256HexBytes(v1Core)
 
-	hmacKey := []byte("rc10-rt1-manifest-hmac-key-32b!!")
+	hmacKey := []byte("test-idx-manifest-hmac-key-32b!!")
 	baseGCS, _ := newFakeAgentGCS(t, "test-bkt", "hibernaut")
 	baseGCS.ManifestHMACKey = hmacKey
 	baseGCS.RequireSignedManifests = true

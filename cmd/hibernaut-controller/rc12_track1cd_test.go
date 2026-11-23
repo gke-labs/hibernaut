@@ -1124,7 +1124,7 @@ func TestP01P11P21ForgedInjectedReinvocationReplayAndBypassedWorkloadTemplate(t 
 		}
 	}
 
-	// 1. + [P0-1]: Forged hibernaut.gke.io/injected="true" on CREATE (with spoofed hibernaut-tmp,
+	// 1. Forged hibernaut.gke.io/injected="true" on CREATE (with spoofed hibernaut-tmp,
 	// unmounted snapshot-control, /var mount, or forged prestop-nonce) must NOT be trusted as Pass-1!
 	forgedCases := []struct {
 		name   string

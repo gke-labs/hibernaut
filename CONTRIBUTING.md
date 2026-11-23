@@ -1,6 +1,6 @@
 # How to Contribute
 
-> **Private Prototype Phase Notice:** GKE Hibernaut (`v0.1.0`) is currently shared with selected Google Cloud customers as a private evaluation prototype. External pull requests are closed during this prototype phase; please send prototype bug reports and technical questions to `adamgalczynski@google.com` (and report security vulnerabilities exclusively via `https://g.co/vulnz` as described in `SECURITY.md`).
+> **Private Prototype Phase Notice:** GKE Hibernaut (`v0.1.1`) is currently shared with selected Google Cloud customers as a private evaluation prototype. External pull requests are closed during this prototype phase; please send prototype bug reports and technical questions to `adamgalczynski@google.com` (and report security vulnerabilities exclusively via `https://g.co/vulnz` as described in `SECURITY.md`).
 
 Once the repository opens for public contributions, patches and pull requests will follow the Google Open Source process below.
 

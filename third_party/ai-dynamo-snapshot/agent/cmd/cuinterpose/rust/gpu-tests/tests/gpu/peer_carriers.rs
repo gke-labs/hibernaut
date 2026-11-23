@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+// Modifications Copyright 2026 Google LLC
 // SPDX-License-Identifier: Apache-2.0
 
 //! Peer access alone selects a host carrier for unexported allocations.
 
-use cuinterpose_gpu_tests::process::{self, channel, pid, run, spawn};
+use cuinterpose_gpu_tests::process::{self, Options, channel, pid, run, spawn, spawn_with};
 use cuinterpose_gpu_tests::sys::{self, CUcontext, CUmemAllocationHandleType, CUresult};
 use cuinterpose_gpu_tests::{cu, cuda, shim};
 use cuinterpose_protocol::Record;
@@ -310,4 +311,144 @@ fn nonexportable_allocation_is_tracked_and_export_fails() {
         assert_eq!(status, CUresult::CUDA_ERROR_INVALID_VALUE);
         assert_eq!(allocations(&shim::records(pid())), tracked);
     });
+}
+
+#[test]
+fn overfull_tmpfs_mmap_write_falls_back_to_enospc_without_sigbus() {
+    if process::role().as_deref() == Some("enospc_worker") {
+        let limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) }, 0);
+        let _contexts = cuda::primary_contexts(2);
+        let properties = cuda::allocation_properties(0, false);
+        let alloc_bytes = 640 << 20;
+        let (_handle, address, _) = cuda::create_mapped(&properties, Some(alloc_bytes));
+        cuda::set_access(address, alloc_bytes, &[(cuda::device(1), cuda::READWRITE)]);
+        cu!(cuMemsetD32_v2(address, 0x1234_5678, alloc_bytes / 4));
+        cu!(cuCtxSynchronize());
+        channel().send(&"ready");
+        channel().recv::<()>();
+        return;
+    }
+
+    use std::ffi::CString;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mnt_dir, mounted_here, c_target) =
+        if let Ok(ext_dir) = std::env::var("CUINTERPOSE_TEST_OVERFULL_TMPFS_DIR") {
+            let p = PathBuf::from(ext_dir);
+            std::fs::create_dir_all(&p).unwrap();
+            let c = CString::new(p.to_str().unwrap()).unwrap();
+            (p, false, c)
+        } else {
+            let p = process::work_dir().join("overfull-tmpfs");
+            std::fs::create_dir_all(&p).unwrap();
+            let c_t = CString::new(p.to_str().unwrap()).unwrap();
+            let c_fstype = CString::new("tmpfs").unwrap();
+            let c_opts_huge = CString::new("size=1024m,huge=always").unwrap();
+            let c_opts_plain = CString::new("size=1024m").unwrap();
+            let ok = unsafe {
+                libc::mount(
+                    c_fstype.as_ptr(),
+                    c_t.as_ptr(),
+                    c_fstype.as_ptr(),
+                    0,
+                    c_opts_huge.as_ptr().cast(),
+                ) == 0
+                    || libc::mount(
+                        c_fstype.as_ptr(),
+                        c_t.as_ptr(),
+                        c_fstype.as_ptr(),
+                        0,
+                        c_opts_plain.as_ptr().cast(),
+                    ) == 0
+            };
+            assert!(ok, "mount 1024m tmpfs for overfull-tmpfs GPU test");
+            (p, true, c_t)
+        };
+
+    // Leave ~608 MiB free (>= 64 MiB stripe + 512 MiB safe_fs_margin = 576 MiB) so Stripe 1
+    // enters MAP_SHARED + MADV_POPULATE_WRITE, then race a filler to exhaust tmpfs mid-save.
+    let filler1 = mnt_dir.join("filler1.bin");
+    std::fs::write(&filler1, vec![0xa5u8; 416 << 20]).unwrap();
+
+    let opts = Options::default()
+        .env("CUINTERPOSE_SIDECAR_WRITE_MMAP", "1")
+        .env("CUINTERPOSE_SIDECAR_WRITE_STRIPE_MIB", "64")
+        .env("CUINTERPOSE_CARRIER_THROTTLE_TIMEOUT_SECS", "0");
+    let child = spawn_with("enospc_worker", opts);
+    assert_eq!(child.recv::<String>(), "ready");
+
+    let stop_filler = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop_filler);
+    let bg_mnt = mnt_dir.clone();
+    let child_pid = child.pid();
+    let filler_thread = std::thread::spawn(move || {
+        let carrier = bg_mnt
+            .join("carriers")
+            .join(format!("cuinterpose-carrier-{child_pid}.bin"));
+        while !stop_bg.load(Ordering::Acquire) {
+            if let Ok(meta) = std::fs::metadata(&carrier)
+                && meta.len() >= (64 << 20)
+            {
+                let f2 = bg_mnt.join("filler2.bin");
+                if let Ok(mut f) = std::fs::File::create(&f2) {
+                    use std::io::Write;
+                    let chunk = vec![0x5au8; 4 << 20];
+                    for _ in 0..145 {
+                        if f.write_all(&chunk).is_err() {
+                            break;
+                        }
+                    }
+                }
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    });
+
+    let prep = shim::coordinate("--prepare", &[child_pid], Some(&mnt_dir));
+    stop_filler.store(true, Ordering::Release);
+    let _ = filler_thread.join();
+
+    assert!(
+        !prep.success,
+        "expected --prepare to fail on overfull tmpfs"
+    );
+    assert!(
+        prep.stderr.contains("No space left on device") || prep.stderr.contains("os error 28"),
+        "expected clean ENOSPC without SIGBUS, got stderr:\n{}",
+        prep.stderr,
+    );
+    assert!(
+        !mnt_dir
+            .join("carriers")
+            .join(format!("cuinterpose-carrier-{child_pid}.bin"))
+            .exists(),
+        "coordinator must clean up partial carrier file after ENOSPC",
+    );
+
+    // Worker must NOT die from SIGBUS (signal 7): after replying ENOSPC cleanly over the
+    // control socket, post-PrepareMulticast complete_lifecycle terminates via SIGABRT (signal 6).
+    let worker_stderr = child.wait_for_signal(libc::SIGABRT);
+    assert!(
+        worker_stderr.contains("unrecoverable SaveAllocations failure")
+            && (worker_stderr.contains("No space left on device")
+                || worker_stderr.contains("os error 28")),
+        "unexpected worker stderr:\n{worker_stderr}",
+    );
+    assert!(
+        !worker_stderr.contains("SIGBUS"),
+        "worker must never hit SIGBUS:\n{worker_stderr}",
+    );
+
+    let _ = std::fs::remove_file(mnt_dir.join("filler2.bin"));
+    let _ = std::fs::remove_file(&filler1);
+    if mounted_here {
+        unsafe { libc::umount2(c_target.as_ptr(), libc::MNT_DETACH) };
+    }
 }

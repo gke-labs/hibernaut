@@ -942,6 +942,7 @@ pub(crate) fn begin_with_uploader_reserve(
         .begin_checkpoint()
         .map_err(|error| format!("application is not ready for checkpoint: {error}"))?;
     super::host_carrier::reset_or_set_dynamic_uploader_reserve_mib(uploader_reserve_mib);
+    super::host_carrier::reset_or_set_dynamic_peer_count(None);
     Ok(Reply::Inspection {
         records,
         worker_tids: runtime::worker_tids(),
@@ -1013,6 +1014,7 @@ pub(crate) fn save_sidecar_allocations(
     sidecar_file: std::fs::File,
     watermark_file: Option<std::fs::File>,
     uploader_reserve_mib: Option<u64>,
+    active_peers: Option<u32>,
 ) -> ControlOutcome {
     let mut state = match runtime::get() {
         Ok(state) => state,
@@ -1034,6 +1036,7 @@ pub(crate) fn save_sidecar_allocations(
         return ControlOutcome::Reply(Err(format!("{operation:?}: invalid owner plan: {error}")));
     }
     super::host_carrier::set_dynamic_uploader_reserve_mib(uploader_reserve_mib);
+    super::host_carrier::reset_or_set_dynamic_peer_count(active_peers);
     let namespace_pid = state.namespace_pid;
     let result = state.save_sidecar_lifecycle(sidecar_file, watermark_file);
     drop(state);
@@ -1043,6 +1046,7 @@ pub(crate) fn save_sidecar_allocations(
 pub(crate) fn load_sidecar_allocations(
     sidecar_file: std::fs::File,
     punch_holes: bool,
+    active_peers: Option<u32>,
 ) -> ControlOutcome {
     let mut state = match runtime::get() {
         Ok(state) => state,
@@ -1056,6 +1060,7 @@ pub(crate) fn load_sidecar_allocations(
         drop(sidecar_file);
         return ControlOutcome::Reply(Err(format!("{operation:?}: {error}")));
     }
+    super::host_carrier::reset_or_set_dynamic_peer_count(active_peers);
     let namespace_pid = state.namespace_pid;
     let result = state.load_sidecar_lifecycle(sidecar_file, punch_holes);
     drop(state);
@@ -1369,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    fn ind_rc14_10b_cuda_graphs_reject_shared_or_peer_allocs() {
+    fn cuda_graphs_reject_shared_or_peer_allocs() {
         let _guard = crate::handlers::CUDA_GRAPHS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());

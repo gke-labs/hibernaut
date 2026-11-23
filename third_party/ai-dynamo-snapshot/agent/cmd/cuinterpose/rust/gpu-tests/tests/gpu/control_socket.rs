@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
+// Modifications Copyright 2026 Google LLC
 // SPDX-License-Identifier: Apache-2.0
 
 //! When and how the frontend's cuInit starts the process's control socket.
@@ -107,6 +108,26 @@ fn proc_address_query_before_cuinit_returns_wrapper_without_creating_socket() {
         );
         assert!(!endpoint().exists());
         assert_eq!(cu_init(0), SUCCESS);
+    });
+}
+
+#[test]
+fn optional_driver_queries_before_cuinit_do_not_map_core_library() {
+    run(|| {
+        let attr = proc_address(c"cuGetProcAddress_v2", c"cuDeviceGetAttribute");
+        assert_eq!(attr, frontend_address(c"cuDeviceGetAttribute"));
+        let graph = proc_address(c"cuGetProcAddress_v2", c"cuGraphInstantiateWithFlags");
+        assert_eq!(graph, frontend_address(c"cuGraphInstantiateWithFlags"));
+        let maps = fs::read_to_string("/proc/self/maps").unwrap();
+        assert!(
+            !maps.contains("libcuinterpose_core.so"),
+            "libcuinterpose_core.so must remain unmapped before cuInit:\n{maps}"
+        );
+        assert!(!endpoint().exists());
+        assert_eq!(cu_init(0), SUCCESS);
+        let maps_after = fs::read_to_string("/proc/self/maps").unwrap();
+        assert!(maps_after.contains("libcuinterpose_core.so"));
+        assert!(endpoint().exists());
     });
 }
 

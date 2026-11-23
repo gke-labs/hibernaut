@@ -17,6 +17,9 @@
 {{- $stateBucketExplicit := ternary "true" "false" (ne $explicitBucket "") -}}
 {{- $ctrlGSA := default .Values.workloadIdentity.gcpServiceAccount .Values.workloadIdentity.controllerGcpServiceAccount -}}
 {{- include "gke-hibernaut.validateExtraEnv" (dict "scope" "controller" "extraEnv" .Values.controller.extraEnv) }}
+{{- if and .Values.controller.multiKueueStockoutHold (hasKey .Values.controller.multiKueueStockoutHold "holdDuration") }}
+{{- include "gke-hibernaut.validateStockoutHoldDuration" .Values.controller.multiKueueStockoutHold.holdDuration }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -127,7 +130,7 @@ spec:
           value: {{ .Values.controller.estimatedNodeRestoreGbps | default 80 | quote }}
         - name: HIBERNAUT_DEFAULT_CROSS_CLUSTER_STOCKOUT_EVICT_AFTER
           value: {{ .Values.controller.defaultCrossClusterStockoutEvictAfter | default "10m" | quote }}
-        {{- if and .Values.controller.multiKueueStockoutHold .Values.controller.multiKueueStockoutHold.enabled }}
+        {{- if and .Values.controller.multiKueueStockoutHold (include "gke-hibernaut.bool" .Values.controller.multiKueueStockoutHold.enabled) }}
         - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED
           value: "true"
         - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_DURATION
@@ -152,9 +155,9 @@ spec:
         - name: GCS_PREFIX
           value: {{ .Values.gcs.prefix | quote }}
         - name: GCS_NAMESPACE_ISOLATION
-          value: {{ ternary "true" "false" .Values.gcs.namespaceIsolation | quote }}
+          value: {{ include "gke-hibernaut.boolStr" .Values.gcs.namespaceIsolation }}
         - name: GCS_REQUIRE_SIGNED_MANIFESTS
-          value: {{ ternary "true" "false" .Values.gcs.requireSignedManifests | quote }}
+          value: {{ include "gke-hibernaut.boolStr" .Values.gcs.requireSignedManifests }}
         {{- if gt (int (.Values.gcs.httpTransports | default 0)) 0 }}
         - name: GCS_HTTP_TRANSPORTS
           value: {{ int .Values.gcs.httpTransports | quote }}
@@ -183,15 +186,15 @@ spec:
         {{- end }}
         {{- end }}
         - name: HIBERNAUT_CUINTERPOSE_CARRIERS_FOR_ALL
-          value: {{ ternary "true" "false" .Values.controller.cuInterposeCarriersForAll | quote }}
+          value: {{ include "gke-hibernaut.boolStr" .Values.controller.cuInterposeCarriersForAll }}
         - name: ENABLE_CAPACITY_ADVISOR
-          value: {{ ternary "true" "false" .Values.controller.capacityAdvisor.enabled | quote }}
-        {{- if .Values.metrics.enabled }}
+          value: {{ include "gke-hibernaut.boolStr" .Values.controller.capacityAdvisor.enabled }}
+        {{- if (include "gke-hibernaut.bool" .Values.metrics.enabled) }}
         - name: METRICS_ADDR
           value: {{ printf ":%d" (int .Values.metrics.controllerPort) | quote }}
         {{- end }}
         - name: GCP_REQUIRE_WORKLOAD_IDENTITY
-          value: {{ ternary "true" "false" .Values.workloadIdentity.requireWorkloadIdentity | quote }}
+          value: {{ include "gke-hibernaut.boolStr" .Values.workloadIdentity.requireWorkloadIdentity }}
         {{- if $ctrlGSA }}
         - name: GCP_SERVICE_ACCOUNT
           value: {{ $ctrlGSA | quote }}
@@ -209,7 +212,7 @@ spec:
         ports:
         - name: https
           containerPort: 8443
-        {{- if .Values.metrics.enabled }}
+        {{- if (include "gke-hibernaut.bool" .Values.metrics.enabled) }}
         - name: metrics
           containerPort: {{ .Values.metrics.controllerPort }}
         {{- end }}
@@ -267,7 +270,7 @@ spec:
   - name: https
     port: 443
     targetPort: 8443
-  {{- if .Values.metrics.enabled }}
+  {{- if (include "gke-hibernaut.bool" .Values.metrics.enabled) }}
   - name: metrics
     port: {{ .Values.metrics.controllerPort }}
     targetPort: {{ .Values.metrics.controllerPort }}

@@ -16,15 +16,22 @@
 # build provenance and SPDX + CycloneDX SBOM generation. Supports building both
 # from a Git checkout and from the .git-free Customer PoC archive (using the
 # stamped SOURCE_COMMIT file). Pass _VERSION without a leading "v" (for example
-# _VERSION=0.1.0, matching the VERSION file).
+# _VERSION=0.1.1, matching the VERSION file).
 #
 # Example invocation:
 #   gcloud builds submit --config=cloudbuild.yaml \
 #     --substitutions=_IMAGE_REPO=us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut
+#
+# Fresh GCP projects with a default 10-vCPU regional Cloud Build quota can override
+# the default E2_HIGHCPU_32 builder via the gcloud CLI --machine-type flag without
+# editing this file (note: Cloud Build's BuildOptions.MachineType is a client-side
+# Protobuf enum and rejects ${_...} substitution strings in options.machineType):
+#   gcloud builds submit --config=cloudbuild.yaml --machine-type=e2-highcpu-8 \
+#     --substitutions=_IMAGE_REPO=us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut
 
 substitutions:
   _IMAGE_REPO: us-central1-docker.pkg.dev/${PROJECT_ID}/gke-hibernaut/gke-hibernaut
-  _VERSION: "0.1.0"
+  _VERSION: "0.1.1"
   _GIT_COMMIT: ""
   _SBOM_GCS_URI: ""
 
@@ -54,7 +61,7 @@ steps:
         fi
         case "$${VER}" in
           v*)
-            echo "ERROR: _VERSION='$${VER}' must omit a leading 'v' (for example '0.1.0') because images: prepends 'v'." >&2
+            echo "ERROR: _VERSION='$${VER}' must omit a leading 'v' (for example '0.1.1') because images: prepends 'v'." >&2
             exit 1
             ;;
         esac
@@ -65,8 +72,11 @@ steps:
         if [ -z "$${COMMIT}" ] && [ -f SOURCE_COMMIT ]; then
           COMMIT="$$(tr -d '[:space:]' < SOURCE_COMMIT)"
         fi
-        if [ -z "$${COMMIT}" ] && command -v git >/dev/null 2>&1 && [ -d .git ]; then
-          COMMIT="$$(git rev-parse --short=12 HEAD 2>/dev/null || true)"
+        if [ -z "$${COMMIT}" ] && command -v git >/dev/null 2>&1; then
+          GIT_TOP="$$(git rev-parse --show-toplevel 2>/dev/null || true)"
+          if [ -n "$${GIT_TOP}" ] && [ "$$(cd "$${GIT_TOP}" 2>/dev/null && pwd -P)" = "$$(pwd -P)" ]; then
+            COMMIT="$$(git rev-parse --short=12 HEAD 2>/dev/null || true)"
+          fi
         fi
         if [ -z "$${COMMIT}" ]; then
           COMMIT="unknown"

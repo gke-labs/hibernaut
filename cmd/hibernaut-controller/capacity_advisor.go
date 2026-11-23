@@ -308,7 +308,7 @@ func l4ShapesForGPUs(gpus int64) []string {
 	case gpus >= 2:
 		return []string{"g2-standard-24", "g2-standard-48"}
 	default:
-		return []string{"g2-standard-12", "g2-standard-8", "g2-standard-4"}
+		return []string{"g2-standard-12", "g2-standard-16", "g2-standard-8", "g2-standard-4"}
 	}
 }
 

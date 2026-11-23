@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-{{- if and .Values.controller.pdb.enabled (gt (int .Values.controller.replicas) 1) }}
+{{- if and (include "gke-hibernaut.bool" .Values.controller.pdb.enabled) (gt (int .Values.controller.replicas) 1) }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

@@ -166,7 +166,7 @@ func TestRC13ZeroSnapshotBinariesContainerMountsOnRestore(t *testing.T) {
 				})
 
 				base := t.TempDir()
-				uid := "rc13-zero-mounts-" + mode
+				uid := "zero-mounts-" + mode
 				artifactDir, err := nsmount.ResolveArtifactPath(base, uid, "main")
 				if err != nil {
 					t.Fatal(err)
@@ -264,7 +264,7 @@ func TestRC13ZeroSnapshotBinariesContainerMountsOnRestore(t *testing.T) {
 				cuInterposeBundlePath = bundleDir
 
 				base := t.TempDir()
-				uid := "rc13-cu-" + caseName
+				uid := "cu-mount-" + caseName
 				artifactDir, err := nsmount.ResolveArtifactPath(base, uid, "main")
 				if err != nil {
 					t.Fatal(err)
@@ -990,7 +990,7 @@ int main(int argc, char **argv) {
 			{ContainerID: 0, HostID: os.Getgid(), Size: 1},
 		},
 	}
-	beforeSandboxEntries, _ := filepath.Glob("/tmp/rc13-sandbox-*")
+	beforeSandboxEntries, _ := filepath.Glob("/tmp/criu-sandbox-*")
 	beforeSet := make(map[string]struct{}, len(beforeSandboxEntries))
 	for _, p := range beforeSandboxEntries {
 		beforeSet[p] = struct{}{}
@@ -1006,7 +1006,7 @@ int main(int argc, char **argv) {
 	if !strings.Contains(string(out), "CONFINEMENT_TEST_USERNS_SANDBOX_OK") {
 		t.Fatalf("missing CONFINEMENT_TEST_USERNS_SANDBOX_OK marker in sandbox output:\n%s", out)
 	}
-	afterSandboxEntries, _ := filepath.Glob("/tmp/rc13-sandbox-*")
+	afterSandboxEntries, _ := filepath.Glob("/tmp/criu-sandbox-*")
 	var leaked []string
 	for _, p := range afterSandboxEntries {
 		if _, existed := beforeSet[p]; !existed {
@@ -1014,7 +1014,7 @@ int main(int argc, char **argv) {
 		}
 	}
 	if len(leaked) > 0 {
-		t.Fatalf("leaked /tmp/rc13-sandbox-* directories: %v", leaked)
+		t.Fatalf("leaked /tmp/criu-sandbox-* directories: %v", leaked)
 	}
 }
 
@@ -1034,7 +1034,7 @@ func runRC13UsernsOuterSandbox(t *testing.T) {
 	must("make / private", unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
 	must("mount fresh outer /proc", unix.Mount("proc", "/proc", "proc", unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""))
 
-	workDir, err := os.MkdirTemp("/tmp", "rc13-sandbox-*")
+	workDir, err := os.MkdirTemp("/tmp", "criu-sandbox-*")
 	must("mkdirtemp workDir", err)
 	defer func() {
 		_ = unix.Unmount(workDir, unix.MNT_DETACH)
@@ -1828,7 +1828,7 @@ func TestRC13ReleaseHostCUDARunsAfterCuInterposeRestore(t *testing.T) {
 			ipcClient := NewHostCUDARestoreClient(notifyFile, ackFile)
 
 			manifest := types.NewCheckpointManifest(
-				"rc13-hoist-uid",
+				"hoist-mount-uid",
 				"main",
 				types.CRIUDumpManifest{ExtMnt: map[string]string{"/": "/"}},
 				types.SourcePodManifest{},

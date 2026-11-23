@@ -339,7 +339,7 @@ func (a *HibernautAgent) refreshInternalAuthMaterial(ctx context.Context, force 
 	if needTransportRebuild {
 		var pool *x509.CertPool
 		if len(caPEM) > 0 {
-			// S-6: Pin strictly to the controller's CA PEM bundle when present.
+			// Pin strictly to the controller's CA PEM bundle when present.
 			pinned := x509.NewCertPool()
 			if pinned.AppendCertsFromPEM(caPEM) {
 				pool = pinned
@@ -386,7 +386,7 @@ func (a *HibernautAgent) refreshInternalAuthMaterial(ctx context.Context, force 
 	a.authLoadedAt = time.Now()
 	a.authMu.Unlock()
 
-	// X-agent-2: Close idle keep-alive sockets on the retired Transport after CA bundle rotation.
+	// Close idle keep-alive sockets on the retired Transport after CA bundle rotation.
 	if oldTransport != nil && oldTransport != newTransport {
 		oldTransport.CloseIdleConnections()
 	}
@@ -1220,7 +1220,7 @@ func (a *HibernautAgent) acquireRestoreSlot(ctx context.Context, pod *corev1.Pod
 		if ctx.Err() != nil {
 			return workload.RestoreSlotResponse{}, ctx.Err()
 		}
-		// X-agent-1: Never fail open on 400/401/403 or authentication errors; only fail open
+		// Never fail open on 400/401/403 or authentication errors; only fail open
 		// with an explicit warning after transient transport/5xx retries are exhausted.
 		if isPermanentControllerActionError(err) {
 			a.log.Error(err, "Controller restore-slot acquisition rejected; refusing fail-open", "pod", pod.Name, "snapshotID", snapshotID)

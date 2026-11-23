@@ -308,6 +308,17 @@ impl Harness {
         expected_bytes: u64,
         owners: Vec<AllocationOwner>,
     ) -> UnixStream {
+        self.execute_carrier_peers(pid, operation, expected_bytes, owners, 1)
+    }
+
+    fn execute_carrier_peers(
+        &self,
+        pid: NamespacePid,
+        operation: Operation,
+        expected_bytes: u64,
+        owners: Vec<AllocationOwner>,
+        active_peers: u32,
+    ) -> UnixStream {
         use std::os::unix::fs::FileExt;
         let namespace_pid = pid;
         if operation == Operation::SaveAllocations && expected_bytes > 0 {
@@ -317,6 +328,7 @@ impl Harness {
                     namespace_pid,
                     owners,
                     uploader_reserve_mib: None,
+                    active_peers: Some(active_peers),
                 },
                 2,
             );
@@ -349,6 +361,7 @@ impl Harness {
                     namespace_pid,
                     punch_holes: true,
                     expected_bytes: Some(expected_bytes),
+                    active_peers: Some(active_peers),
                 },
             );
             let mut buf = Vec::new();
@@ -382,9 +395,10 @@ impl Harness {
     /// Complete one phase, holding participant 1's reply until participant 2 replies.
     fn phase_with(&self, operation: Operation, carrier: [u64; 2], owners: &Owners) {
         let [first, second] = owners.clone();
+        let active_peers = (u32::from(carrier[0] > 0) + u32::from(carrier[1] > 0)).max(1);
         // Accepting both requests before any reply detects serial dispatch.
-        let held = self.execute_carrier(1, operation, carrier[0], first);
-        let other = self.execute_carrier(2, operation, carrier[1], second);
+        let held = self.execute_carrier_peers(1, operation, carrier[0], first, active_peers);
+        let other = self.execute_carrier_peers(2, operation, carrier[1], second, active_peers);
         reply(other, 2, completed(operation, carrier[1]));
         self.assert_no_request(
             "advanced before every participant replied",
@@ -924,6 +938,7 @@ fn sidecar_carriers_pass_scm_rights_fd_and_respect_keep_sidecar() {
                     namespace_pid: 1,
                     owners: expected_owners.clone(),
                     uploader_reserve_mib: None,
+                    active_peers: Some(1),
                 }
             )
         );
@@ -988,6 +1003,7 @@ fn sidecar_carriers_pass_scm_rights_fd_and_respect_keep_sidecar() {
                         namespace_pid: 1,
                         punch_holes: !keep,
                         expected_bytes: Some(4096),
+                        active_peers: Some(1),
                     }
                 )
             );
@@ -1095,6 +1111,7 @@ fn prepare_propagates_uploader_reserve_mib_flag_to_participants() {
                 namespace_pid: 1,
                 owners: expected_owners,
                 uploader_reserve_mib: Some(3686),
+                active_peers: Some(1),
             },
             2,
         );
@@ -1118,4 +1135,178 @@ fn prepare_propagates_uploader_reserve_mib_flag_to_participants() {
     harness.phase(Operation::PrepareUnicast);
     let (status, stderr) = coord.finish();
     assert!(status.success(), "{stderr}");
+}
+
+#[test]
+fn prepare_and_restore_count_only_carrier_bearing_peers_across_cpu_helpers() {
+    use std::os::unix::fs::FileExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pids = [1u32, 2, 3, 4, 5];
+    let mut listeners = BTreeMap::new();
+    for &pid in &pids {
+        let sock = protocol::socket_path(dir.path(), pid);
+        listeners.insert(pid, UnixListener::bind(sock).unwrap());
+    }
+
+    let make_carrier_rec = |pid: u32, tag: u8| {
+        let alloc_ref = AllocationReference {
+            id: [tag; 16],
+            creator_pid: pid,
+        };
+        with!(shared(), Allocation.allocation = alloc_ref)
+    };
+
+    let records_by_pid: BTreeMap<u32, Vec<Record>> = BTreeMap::from([
+        (1, vec![make_carrier_rec(1, 0x11)]),
+        (2, Vec::new()),
+        (3, vec![make_carrier_rec(3, 0x33)]),
+        (4, Vec::new()),
+        (5, vec![make_carrier_rec(5, 0x55)]),
+    ]);
+
+    let mut prep_cmd = Command::new(BINARY);
+    prep_cmd
+        .args(["--prepare", "--socket-dir"])
+        .arg(dir.path())
+        .arg("--checkpoint-dir")
+        .arg(dir.path());
+    for &pid in &pids {
+        prep_cmd.arg("--process").arg(pid.to_string());
+    }
+    let mut prep = Coordinator::spawn(&mut prep_cmd, HANG_TIMEOUT);
+
+    for &pid in &pids {
+        let (conn, _) = listeners[&pid].accept().unwrap();
+        let (req, fd): (Request, _) = protocol::receive(&conn).unwrap();
+        assert!(fd.is_none());
+        match req {
+            Request::BeginCheckpoint { namespace_pid, .. } => assert_eq!(namespace_pid, pid),
+            other => panic!("expected BeginCheckpoint for {pid}, got {other:?}"),
+        }
+        reply(conn, pid, inspection(records_by_pid[&pid].clone()));
+    }
+    for &pid in &pids {
+        let (conn, _) = listeners[&pid].accept().unwrap();
+        let (req, _): (Request, _) = protocol::receive(&conn).unwrap();
+        match req {
+            Request::Execute {
+                namespace_pid,
+                operation,
+            } => {
+                assert_eq!(namespace_pid, pid);
+                assert_eq!(operation, Operation::PrepareMulticast);
+            }
+            other => panic!("expected PrepareMulticast for {pid}, got {other:?}"),
+        }
+        reply(conn, pid, completed(Operation::PrepareMulticast, 0));
+    }
+    for &pid in &pids {
+        let (conn, _) = listeners[&pid].accept().unwrap();
+        let (req, [fd, wm_fd]): (Request, _) = protocol::receive_fds(&conn, 2).unwrap();
+        if matches!(pid, 1 | 3 | 5) {
+            match req {
+                Request::SaveSidecarAllocations {
+                    namespace_pid,
+                    active_peers,
+                    ..
+                } => {
+                    assert_eq!(namespace_pid, pid);
+                    assert_eq!(active_peers, Some(3));
+                }
+                other => panic!("expected SaveSidecarAllocations for {pid}, got {other:?}"),
+            }
+            let mut f = File::from(fd.unwrap());
+            let wf = File::from(wm_fd.unwrap());
+            f.write_all(&vec![0xa5u8; 4096]).unwrap();
+            wf.write_all_at(&4096u64.to_le_bytes(), 0).unwrap();
+            reply(conn, pid, completed(Operation::SaveAllocations, 4096));
+        } else {
+            assert!(fd.is_none() && wm_fd.is_none());
+            match req {
+                Request::SaveAllocations { namespace_pid, .. } => assert_eq!(namespace_pid, pid),
+                other => panic!("expected SaveAllocations for {pid}, got {other:?}"),
+            }
+            reply(conn, pid, completed(Operation::SaveAllocations, 0));
+        }
+    }
+    for &pid in &pids {
+        let (conn, _) = listeners[&pid].accept().unwrap();
+        let (req, _): (Request, _) = protocol::receive(&conn).unwrap();
+        match req {
+            Request::Execute {
+                namespace_pid,
+                operation,
+            } => {
+                assert_eq!(namespace_pid, pid);
+                assert_eq!(operation, Operation::PrepareUnicast);
+            }
+            other => panic!("expected PrepareUnicast for {pid}, got {other:?}"),
+        }
+        reply(conn, pid, completed(Operation::PrepareUnicast, 0));
+    }
+    let (prep_status, prep_stderr) = prep.finish();
+    assert!(prep_status.success(), "{prep_stderr}");
+    assert!(
+        prep_stderr.contains("peers=5 active_carrier_peers=3"),
+        "{prep_stderr}"
+    );
+
+    let mut rst_cmd = Command::new(BINARY);
+    rst_cmd
+        .args(["--restore", "--socket-dir"])
+        .arg(dir.path())
+        .arg("--checkpoint-dir")
+        .arg(dir.path());
+    for &pid in &pids {
+        rst_cmd.arg("--process").arg(pid.to_string());
+    }
+    let mut rst = Coordinator::spawn(&mut rst_cmd, HANG_TIMEOUT);
+    for &pid in &pids {
+        let (conn, _) = listeners[&pid].accept().unwrap();
+        let (_req, _): (Request, _) = protocol::receive(&conn).unwrap();
+        reply(conn, pid, inspection(records_by_pid[&pid].clone()));
+    }
+    for &pid in &pids {
+        let (conn, _) = listeners[&pid].accept().unwrap();
+        let (req, fd): (Request, _) = protocol::receive(&conn).unwrap();
+        if matches!(pid, 1 | 3 | 5) {
+            match req {
+                Request::LoadSidecarAllocations {
+                    namespace_pid,
+                    active_peers,
+                    expected_bytes,
+                    ..
+                } => {
+                    assert_eq!(namespace_pid, pid);
+                    assert_eq!(active_peers, Some(3));
+                    assert_eq!(expected_bytes, Some(4096));
+                }
+                other => panic!("expected LoadSidecarAllocations for {pid}, got {other:?}"),
+            }
+            drop(fd.unwrap());
+            reply(conn, pid, completed(Operation::LoadAllocations, 4096));
+        } else {
+            assert!(fd.is_none());
+            reply(conn, pid, completed(Operation::LoadAllocations, 0));
+        }
+    }
+    for &op in &RESTORE[1..] {
+        for &pid in &pids {
+            let (conn, _) = listeners[&pid].accept().unwrap();
+            let (_req, _): (Request, _) = protocol::receive(&conn).unwrap();
+            reply(conn, pid, completed(op, 0));
+        }
+    }
+    for &pid in &pids {
+        let (conn, _) = listeners[&pid].accept().unwrap();
+        let (_req, _): (Request, _) = protocol::receive(&conn).unwrap();
+        reply(conn, pid, inspection(records_by_pid[&pid].clone()));
+    }
+    let (rst_status, rst_stderr) = rst.finish();
+    assert!(rst_status.success(), "{rst_stderr}");
+    assert!(
+        rst_stderr.contains("peers=5 active_carrier_peers=3"),
+        "{rst_stderr}"
+    );
 }

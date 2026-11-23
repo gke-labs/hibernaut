@@ -26,6 +26,8 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 )
 
@@ -486,7 +488,8 @@ func TestAlpha11Wave3MultiDocYAMLAPIVersionAndKindGuards(t *testing.T) {
 			"--set", "computeClasses.flexStartClasses=true",
 		)
 		wantMachines := map[string][]string{
-			"ComputeClass/hibernaut-spot-l4":           {"g2-standard-12", "g2-standard-24", "g2-standard-48", "g2-standard-96"},
+			"ComputeClass/hibernaut-spot-l4":           {"g2-standard-12", "g2-standard-16", "g2-standard-8", "g2-standard-24", "g2-standard-48", "g2-standard-96"},
+			"ComputeClass/hibernaut-flex-start-l4":     {"g2-standard-12", "g2-standard-16", "g2-standard-8", "g2-standard-24", "g2-standard-48", "g2-standard-96"},
 			"ComputeClass/hibernaut-spot-rtx-pro-6000": {"g4-standard-48", "g4-standard-96", "g4-standard-192", "g4-standard-384"},
 			"ComputeClass/hibernaut-spot-a100":         {"a2-highgpu-1g", "a2-highgpu-2g", "a2-highgpu-4g", "a2-highgpu-8g"},
 			"ComputeClass/hibernaut-spot-a100-80gb":    {"a2-ultragpu-1g", "a2-ultragpu-2g", "a2-ultragpu-4g", "a2-ultragpu-8g"},
@@ -510,11 +513,23 @@ func TestAlpha11Wave3MultiDocYAMLAPIVersionAndKindGuards(t *testing.T) {
 				if gotMT != wantMT {
 					t.Fatalf("%s priority[%d]: expected bottom-up machineType %q, got %q", docKey, i, wantMT, gotMT)
 				}
-				if i > 0 && parsed.Spec.Priorities[i].GPU.Count <= parsed.Spec.Priorities[i-1].GPU.Count {
-					t.Fatalf("%s priority[%d] GPU count %d not strictly greater than priority[%d] GPU count %d",
+				if i > 0 && parsed.Spec.Priorities[i].GPU.Count < parsed.Spec.Priorities[i-1].GPU.Count {
+					t.Fatalf("%s priority[%d] GPU count %d decreased below priority[%d] GPU count %d",
 						docKey, i, parsed.Spec.Priorities[i].GPU.Count, i-1, parsed.Spec.Priorities[i-1].GPU.Count)
 				}
 			}
+			if parsed.Spec.Priorities[len(wantOrder)-1].GPU.Count <= parsed.Spec.Priorities[0].GPU.Count {
+				t.Fatalf("%s: expected multi-GPU fallback tiers after 1-GPU shapes", docKey)
+			}
+		}
+
+		// Default controller renders HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED="true" ("45s").
+		defaultCtrlDoc := docs["Deployment/hibernaut-controller"]
+		if !docHasEnvValue(defaultCtrlDoc, "HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED", "true") {
+			t.Fatalf("expected default HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED=\"true\", got:\n%s", defaultCtrlDoc)
+		}
+		if !docHasEnvValue(defaultCtrlDoc, "HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_DURATION", "45s") {
+			t.Fatalf("expected default HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_DURATION=\"45s\", got:\n%s", defaultCtrlDoc)
 		}
 
 		// Default: GCS_CHUNK_SIZE_MIB="64" and GCS_UPLOAD_CONCURRENCY omitted when 0.
@@ -542,4 +557,82 @@ func TestAlpha11Wave3MultiDocYAMLAPIVersionAndKindGuards(t *testing.T) {
 			t.Fatalf("expected gcs.uploadConcurrency=144 to render GCS_UPLOAD_CONCURRENCY=\"144\", got:\n%s", customAgentDoc)
 		}
 	})
+}
+
+func collectPodTemplateSpecs(node any, out *[]map[string]any) {
+	switch val := node.(type) {
+	case map[string]any:
+		if tmpl, ok := val["template"].(map[string]any); ok {
+			if spec, ok := tmpl["spec"].(map[string]any); ok {
+				if _, hasCtrs := spec["containers"]; hasCtrs {
+					*out = append(*out, spec)
+				}
+			}
+		}
+		for _, child := range val {
+			collectPodTemplateSpecs(child, out)
+		}
+	case []any:
+		for _, item := range val {
+			collectPodTemplateSpecs(item, out)
+		}
+	}
+}
+
+func TestTurnkeyExampleWorkloadsSatisfyTightMemoryLimitAdvisory(t *testing.T) {
+	exampleGlobs := []string{
+		filepath.Join("..", "..", "examples", "workloads", "*.yaml"),
+		filepath.Join("..", "..", "examples", "benchmarks", "*.yaml"),
+	}
+	checkedTemplates := 0
+	foundOneGPUExample := false
+
+	for _, pattern := range exampleGlobs {
+		paths, err := filepath.Glob(pattern)
+		if err != nil {
+			t.Fatalf("glob %s: %v", pattern, err)
+		}
+		for _, path := range paths {
+			if filepath.Base(path) == "pytorch-spot-1gpu-job.yaml" {
+				foundOneGPUExample = true
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			dec := k8syaml.NewYAMLOrJSONDecoder(bufio.NewReader(strings.NewReader(string(raw))), 4096)
+			for {
+				var obj unstructured.Unstructured
+				if dErr := dec.Decode(&obj); dErr != nil {
+					if errors.Is(dErr, io.EOF) {
+						break
+					}
+					t.Fatalf("decode %s: %v", path, dErr)
+				}
+				if len(obj.Object) == 0 {
+					continue
+				}
+				var specs []map[string]any
+				collectPodTemplateSpecs(obj.Object, &specs)
+				for idx, specMap := range specs {
+					var podSpec corev1.PodSpec
+					if cErr := runtime.DefaultUnstructuredConverter.FromUnstructured(specMap, &podSpec); cErr != nil {
+						t.Fatalf("%s (%s#%d): convert PodSpec: %v", path, obj.GetName(), idx, cErr)
+					}
+					checkedTemplates++
+					pod := corev1.Pod{Spec: podSpec}
+					if tight, msg := inspectTightMemoryLimitAdvisory(&pod); tight {
+						t.Fatalf("%s (%s#%d) triggers TightMemoryLimitAdvisory: %s", path, obj.GetName(), idx, msg)
+					}
+				}
+			}
+		}
+	}
+
+	if !foundOneGPUExample {
+		t.Fatal("expected examples/workloads/pytorch-spot-1gpu-job.yaml to exist")
+	}
+	if checkedTemplates < 10 {
+		t.Fatalf("expected at least 10 PodSpec templates across examples/, checked %d", checkedTemplates)
+	}
 }

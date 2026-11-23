@@ -11,22 +11,24 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-{{- if .Values.computeClasses.enabled }}
+{{- if (include "gke-hibernaut.bool" .Values.computeClasses.enabled) }}
 {{- $graceTotal := int .Values.computeClasses.shutdownGracePeriodSeconds -}}
 {{- $graceCrit := int .Values.computeClasses.shutdownGracePeriodCriticalPodsSeconds -}}
 {{- $zones := .Values.computeClasses.zones -}}
 {{- $defaultDriverVersion := default "latest" .Values.computeClasses.driverVersion -}}
-{{- $defaultFlexStartFallback := false -}}
+{{- $defaultFlexStartFallback := "" -}}
 {{- if hasKey .Values.computeClasses "flexStartFallback" -}}
-{{- $defaultFlexStartFallback = .Values.computeClasses.flexStartFallback -}}
+{{- $defaultFlexStartFallback = include "gke-hibernaut.bool" .Values.computeClasses.flexStartFallback -}}
 {{- end -}}
-{{- $enableFlexStartClasses := false -}}
+{{- $enableFlexStartClasses := "" -}}
 {{- if hasKey .Values.computeClasses "flexStartClasses" -}}
-{{- $enableFlexStartClasses = .Values.computeClasses.flexStartClasses -}}
+{{- $enableFlexStartClasses = include "gke-hibernaut.bool" .Values.computeClasses.flexStartClasses -}}
 {{- end -}}
 {{- $classes := list
   (dict "name" "hibernaut-spot-l4" "flexName" "hibernaut-flex-start-l4" "imageType" "ubuntu_containerd" "gpuType" "nvidia-l4" "diskType" "pd-balanced" "shapes" (list
     (dict "machineType" "g2-standard-12" "count" 1 "localSSDCount" 1 "bundledLSSD" false)
+    (dict "machineType" "g2-standard-16" "count" 1 "localSSDCount" 1 "bundledLSSD" false)
+    (dict "machineType" "g2-standard-8" "count" 1 "localSSDCount" 1 "bundledLSSD" false)
     (dict "machineType" "g2-standard-24" "count" 2 "localSSDCount" 2 "bundledLSSD" false)
     (dict "machineType" "g2-standard-48" "count" 4 "localSSDCount" 4 "bundledLSSD" false)
     (dict "machineType" "g2-standard-96" "count" 8 "localSSDCount" 8 "bundledLSSD" false)
@@ -73,12 +75,12 @@
 {{- $secondaryBootDisks := $.Values.computeClasses.secondaryBootDisks -}}
 {{- $driverVersion := $defaultDriverVersion -}}
 {{- $flexStartFallback := $defaultFlexStartFallback -}}
-{{- $enableGvnic := true -}}
-{{- if hasKey $.Values.computeClasses "gvnic" -}}{{- $enableGvnic = $.Values.computeClasses.gvnic -}}{{- end -}}
-{{- $enableBundledLSSD := true -}}
-{{- if hasKey $.Values.computeClasses "bundledLocalSSD" -}}{{- $enableBundledLSSD = $.Values.computeClasses.bundledLocalSSD -}}{{- end -}}
-{{- $enableOptionalLSSD := false -}}
-{{- if hasKey $.Values.computeClasses "optionalLocalSSD" -}}{{- $enableOptionalLSSD = $.Values.computeClasses.optionalLocalSSD -}}{{- end -}}
+{{- $enableGvnic := "true" -}}
+{{- if hasKey $.Values.computeClasses "gvnic" -}}{{- $enableGvnic = include "gke-hibernaut.bool" $.Values.computeClasses.gvnic -}}{{- end -}}
+{{- $enableBundledLSSD := "true" -}}
+{{- if hasKey $.Values.computeClasses "bundledLocalSSD" -}}{{- $enableBundledLSSD = include "gke-hibernaut.bool" $.Values.computeClasses.bundledLocalSSD -}}{{- end -}}
+{{- $enableOptionalLSSD := "" -}}
+{{- if hasKey $.Values.computeClasses "optionalLocalSSD" -}}{{- $enableOptionalLSSD = include "gke-hibernaut.bool" $.Values.computeClasses.optionalLocalSSD -}}{{- end -}}
 {{- $nodeLabels := dict -}}
 {{- if and (hasKey $.Values "agent") (kindIs "map" $.Values.agent) (hasKey $.Values.agent "nodeSelector") (kindIs "map" $.Values.agent.nodeSelector) -}}
 {{- range $k, $v := $.Values.agent.nodeSelector -}}
@@ -102,11 +104,11 @@
 {{- if and (hasKey $ov "nodeLabels") (kindIs "map" $ov.nodeLabels) -}}
 {{- range $k, $v := $ov.nodeLabels -}}{{- $_ := set $nodeLabels $k ($v | toString) -}}{{- end -}}
 {{- end -}}
-{{- if hasKey $ov "gvnic" -}}{{- $enableGvnic = $ov.gvnic -}}{{- end -}}
-{{- if hasKey $ov "bundledLocalSSD" -}}{{- $enableBundledLSSD = $ov.bundledLocalSSD -}}{{- end -}}
-{{- if hasKey $ov "optionalLocalSSD" -}}{{- $enableOptionalLSSD = $ov.optionalLocalSSD -}}{{- end -}}
+{{- if hasKey $ov "gvnic" -}}{{- $enableGvnic = include "gke-hibernaut.bool" $ov.gvnic -}}{{- end -}}
+{{- if hasKey $ov "bundledLocalSSD" -}}{{- $enableBundledLSSD = include "gke-hibernaut.bool" $ov.bundledLocalSSD -}}{{- end -}}
+{{- if hasKey $ov "optionalLocalSSD" -}}{{- $enableOptionalLSSD = include "gke-hibernaut.bool" $ov.optionalLocalSSD -}}{{- end -}}
 {{- if hasKey $ov "driverVersion" -}}{{- $driverVersion = $ov.driverVersion -}}{{- end -}}
-{{- if hasKey $ov "flexStartFallback" -}}{{- $flexStartFallback = $ov.flexStartFallback -}}{{- end -}}
+{{- if hasKey $ov "flexStartFallback" -}}{{- $flexStartFallback = include "gke-hibernaut.bool" $ov.flexStartFallback -}}{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -116,9 +118,9 @@
 {{- fail (printf "ComputeClass %s nodeLabels key %q contains a GKE Warden reserved substring (gke.io, kubernetes.io, k8s.io, or cloud.google.com) disallowed by custom-compute-class-limitation. Use a non-reserved node label key such as hibernaut-enabled=true." $cc.name $k) -}}
 {{- end -}}
 {{- end -}}
-{{- $enableImageStreaming := false -}}
-{{- if hasKey $.Values.computeClasses "imageStreaming" -}}{{- $enableImageStreaming = $.Values.computeClasses.imageStreaming -}}
-{{- else if $secondaryBootDisks -}}{{- $enableImageStreaming = true -}}{{- end -}}
+{{- $enableImageStreaming := "" -}}
+{{- if hasKey $.Values.computeClasses "imageStreaming" -}}{{- $enableImageStreaming = include "gke-hibernaut.bool" $.Values.computeClasses.imageStreaming -}}
+{{- else if $secondaryBootDisks -}}{{- $enableImageStreaming = "true" -}}{{- end -}}
 {{- $spotModes := list "spot" -}}
 {{- if $flexStartFallback -}}{{- $spotModes = append $spotModes "flex" -}}{{- end }}
 {{ include "gke-hibernaut.computeClassDoc" (dict "root" $ "docSep" (gt $idx 0) "name" $cc.name "cc" $cc "nodeLabels" $nodeLabels "enableGvnic" $enableGvnic "enableImageStreaming" $enableImageStreaming "graceTotal" $graceTotal "graceCrit" $graceCrit "zones" $zones "modes" $spotModes "secondaryBootDisks" $secondaryBootDisks "enableBundledLSSD" $enableBundledLSSD "enableOptionalLSSD" $enableOptionalLSSD "driverVersion" $driverVersion) -}}

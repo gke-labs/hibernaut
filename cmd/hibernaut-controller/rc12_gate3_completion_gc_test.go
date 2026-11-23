@@ -52,8 +52,8 @@ import (
 const (
 	gate3NS       = "gate3-s3-rc12"
 	gate3Bucket   = "gate3-bkt"
-	gate3JobName  = "s3-mk-10m-rc12-r2"
-	gate3Prebuilt = "job-s3-mk-10m-rc12-r2-vzbwg"
+	gate3JobName  = "s3-mk-10m-complete-gc"
+	gate3Prebuilt = "job-s3-mk-10m-complete-gc-vzbwg"
 )
 
 type gate3Fixture struct {

@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -42,19 +43,31 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 
 	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/events"
+	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/gcsstore"
 	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/workload"
 )
 
 func TestRC2SecHA1DefaultInitImageVersionAligned(t *testing.T) {
-	const wantPrefix = "gke-hibernaut:v0.1.0"
-	if !strings.HasPrefix(defaultHibernautInitImage, wantPrefix) {
-		t.Fatalf("expected defaultHibernautInitImage to start with %q, got %q", wantPrefix, defaultHibernautInitImage)
+	verBytes, err := os.ReadFile(filepath.Join("..", "..", "VERSION"))
+	if err != nil {
+		t.Fatalf("read VERSION: %v", err)
+	}
+	ver := strings.TrimSpace(string(verBytes))
+	if ver == "" {
+		t.Fatal("VERSION file is empty")
+	}
+	wantExact := "gke-hibernaut:v" + ver
+	wantDigestPrefix := wantExact + "@sha256:"
+	if defaultHibernautInitImage != wantExact && !strings.HasPrefix(defaultHibernautInitImage, wantDigestPrefix) {
+		t.Fatalf("expected defaultHibernautInitImage to equal %q or start with %q, got %q", wantExact, wantDigestPrefix, defaultHibernautInitImage)
 	}
 	if strings.Contains(defaultHibernautInitImage, "44214fb5729f") {
 		t.Fatalf("expected defaultHibernautInitImage not to reference stale v0.1.0-rc.1 digest, got %q", defaultHibernautInitImage)
@@ -767,6 +780,9 @@ func TestRC2CL1_4LocalQueueHoldBeforeWorkloadEvictAndRollback(t *testing.T) {
 				"metadata": map[string]interface{}{
 					"name":      "wl-order",
 					"namespace": "default",
+					"labels": map[string]interface{}{
+						workload.LabelKueueMultiKueueOrigin: "mk-manager-us",
+					},
 				},
 				"spec": map[string]interface{}{
 					"queueName": "gpu-lq",
@@ -1189,8 +1205,12 @@ func TestRC8IdempotentInitStagingLocalQueueHoldAndStockoutRateLimit(t *testing.T
 
 	for _, qName := range []string{"lq-drain", "lq-manual-hold"} {
 		if rb := ctrl.applyLocalQueueStockoutHold(ctx, desiredMigration{
-			Namespace: "default",
-			Labels:    map[string]string{workload.LabelKueueQueueName: qName},
+			Namespace:    "default",
+			CrossCluster: true,
+			Labels: map[string]string{
+				workload.LabelKueueQueueName:        qName,
+				workload.LabelKueueMultiKueueOrigin: "mk-manager-us",
+			},
 		}, nil); rb != nil {
 			t.Fatalf("expected nil rollback (no mutation) for operator-owned LocalQueue %s", qName)
 		}
@@ -1207,8 +1227,12 @@ func TestRC8IdempotentInitStagingLocalQueueHoldAndStockoutRateLimit(t *testing.T
 	// Apply Hibernaut-owned hold on lq-managed, then disable multiKueueStockoutHoldEnabled BEFORE expiry:
 	// releaseExpiredLocalQueueStockoutHolds MUST release the hold cleanly!
 	ctrl.applyLocalQueueStockoutHold(ctx, desiredMigration{
-		Namespace: "default",
-		Labels:    map[string]string{workload.LabelKueueQueueName: "lq-managed"},
+		Namespace:    "default",
+		CrossCluster: true,
+		Labels: map[string]string{
+			workload.LabelKueueQueueName:        "lq-managed",
+			workload.LabelKueueMultiKueueOrigin: "mk-manager-us",
+		},
 	}, nil)
 	gotHeld, _ := dynClient.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Get(ctx, "lq-managed", metav1.GetOptions{})
 	if sp, _, _ := unstructured.NestedString(gotHeld.Object, "spec", "stopPolicy"); sp != "Hold" || gotHeld.GetAnnotations()[annStockoutHoldUntil] == "" {
@@ -1221,7 +1245,7 @@ func TestRC8IdempotentInitStagingLocalQueueHoldAndStockoutRateLimit(t *testing.T
 		t.Fatalf("expected flag-disabled releaseExpiredLocalQueueStockoutHolds to restore stopPolicy=None and clear hold annotations, got stopPolicy=%q anns=%v", sp, gotReleased.GetAnnotations())
 	}
 
-	// 3. P3: Deduplicated Warning StockoutAnnotationIgnored Event (1/hour rate limit).
+	// 3. Deduplicated Warning StockoutAnnotationIgnored Event (1/hour rate limit).
 	dmNonKueue := desiredMigration{
 		Namespace:    "default",
 		Name:         "gpu-init-job",
@@ -1286,4 +1310,379 @@ func newRC2DynamicScheme(t *testing.T) (*runtime.Scheme, map[schema.GroupVersion
 	listKinds[kueueLocalQueueV1Beta2GVR] = "LocalQueueList"
 	listKinds[kueueLocalQueueV1Beta1GVR] = "LocalQueueList"
 	return scheme, listKinds
+}
+
+func TestMultiKueueOnlyStockoutHoldStrictBooleansAndL4Shapes(t *testing.T) {
+	ctx := context.Background()
+	scheme, listKinds := newRC2DynamicScheme(t)
+
+	t.Run("single-cluster Kueue workload with stockout-evict-after evicts Workload without holding LocalQueue", func(t *testing.T) {
+		now := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+		wlSingle := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "kueue.x-k8s.io/v1beta2",
+				"kind":       "Workload",
+				"metadata": map[string]interface{}{
+					"name":      "job-single-kueue-wl",
+					"namespace": "default",
+					"ownerReferences": []interface{}{
+						map[string]interface{}{
+							"apiVersion": "batch/v1",
+							"kind":       "Job",
+							"name":       "single-kueue-job",
+							"uid":        "uid-single-kueue-job",
+						},
+					},
+				},
+				"spec": map[string]interface{}{
+					"queueName": "single-cluster-lq",
+				},
+			},
+		}
+		lqSingle := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "kueue.x-k8s.io/v1beta2",
+				"kind":       "LocalQueue",
+				"metadata": map[string]interface{}{
+					"name":      "single-cluster-lq",
+					"namespace": "default",
+				},
+				"spec": map[string]interface{}{
+					"stopPolicy": "None",
+				},
+			},
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, wlSingle, lqSingle)
+		var lqUpdates atomic.Int32
+		dyn.PrependReactor("update", "localqueues", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			lqUpdates.Add(1)
+			return false, nil, nil
+		})
+		ctrl := &Controller{
+			dynClient:                      dyn,
+			multiKueueStockoutHoldEnabled:  true,
+			multiKueueStockoutHoldDuration: 45 * time.Second,
+			nowFn:                          func() time.Time { return now },
+			log:                            logr.Discard(),
+		}
+		dmSingle := desiredMigration{
+			Namespace:    "default",
+			Name:         "single-kueue-job",
+			WorkloadKind: workload.KindJob,
+			WorkloadName: "single-kueue-job",
+			OwnerUID:     "uid-single-kueue-job",
+			Labels: map[string]string{
+				workload.LabelKueueQueueName: "single-cluster-lq",
+			},
+			Annotations: map[string]string{
+				workload.AnnotationStockoutEvict: "30s",
+			},
+		}
+		if !ctrl.evictKueueWorkloadForMigration(ctx, dmSingle, "stockout") {
+			t.Fatal("expected single-cluster Kueue workload eviction to succeed")
+		}
+		if got := lqUpdates.Load(); got != 0 {
+			t.Fatalf("expected 0 LocalQueue updates for single-cluster Kueue workload, got %d", got)
+		}
+		gotLQ, err := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Get(ctx, "single-cluster-lq", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sp, _, _ := unstructured.NestedString(gotLQ.Object, "spec", "stopPolicy"); sp != "None" || len(gotLQ.GetAnnotations()) != 0 {
+			t.Fatalf("expected single-cluster LocalQueue stopPolicy=None with 0 annotations, got stopPolicy=%q anns=%v", sp, gotLQ.GetAnnotations())
+		}
+	})
+
+	t.Run("holdDuration bounds, operator stopPolicy preservation, partial-list release, and 403 StockoutHoldReleaseFailed Event", func(t *testing.T) {
+		if d, clamped := clampMultiKueueStockoutHoldDuration(1 * time.Second); d != 5*time.Second || !clamped {
+			t.Fatalf("expected 1s clamped to 5s, got %v clamped=%v", d, clamped)
+		}
+		if d, clamped := clampMultiKueueStockoutHoldDuration(45 * time.Second); d != 45*time.Second || clamped {
+			t.Fatalf("expected 45s unclamped, got %v clamped=%v", d, clamped)
+		}
+		if d, clamped := clampMultiKueueStockoutHoldDuration(10 * time.Minute); d != 5*time.Minute || !clamped {
+			t.Fatalf("expected 10m clamped to 5m, got %v clamped=%v", d, clamped)
+		}
+
+		curNow := time.Date(2026, 4, 20, 13, 0, 0, 0, time.UTC)
+		var nowMu sync.Mutex
+		getNow := func() time.Time { nowMu.Lock(); defer nowMu.Unlock(); return curNow }
+		setNow := func(ts time.Time) { nowMu.Lock(); curNow = ts; nowMu.Unlock() }
+
+		lqOpNone := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "kueue.x-k8s.io/v1beta2",
+				"kind":       "LocalQueue",
+				"metadata":   map[string]interface{}{"name": "lq-op-none", "namespace": "default"},
+				"spec":       map[string]interface{}{"stopPolicy": "Hold"},
+			},
+		}
+		lqPartial := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "kueue.x-k8s.io/v1beta2",
+				"kind":       "LocalQueue",
+				"metadata":   map[string]interface{}{"name": "lq-partial", "namespace": "default"},
+				"spec":       map[string]interface{}{"stopPolicy": "None"},
+			},
+		}
+		lq403 := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "kueue.x-k8s.io/v1beta2",
+				"kind":       "LocalQueue",
+				"metadata":   map[string]interface{}{"name": "lq-403", "namespace": "default", "uid": "uid-lq-403"},
+				"spec":       map[string]interface{}{"stopPolicy": "None"},
+			},
+		}
+		k8s := k8sfake.NewSimpleClientset()
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, lqOpNone, lqPartial, lq403)
+		ctrl := &Controller{
+			clientset:                      k8s,
+			dynClient:                      dyn,
+			multiKueueStockoutHoldEnabled:  true,
+			multiKueueStockoutHoldDuration: 30 * time.Minute, // also tests runtime clamping to 5m
+			nowFn:                          getNow,
+			log:                            logr.Discard(),
+		}
+
+		// Operator manually set lq-op-none to Hold before eviction -> applyLocalQueueStockoutHold leaves it untouched.
+		if rb := ctrl.applyLocalQueueStockoutHold(ctx, desiredMigration{
+			Namespace:    "default",
+			CrossCluster: true,
+			Labels:       map[string]string{workload.LabelKueueQueueName: "lq-op-none"},
+		}, nil); rb != nil {
+			t.Fatal("expected operator manual Hold queue to be left untouched")
+		}
+		// Now reset lq-op-none to None, let Hibernaut hold it, then have operator manually change stopPolicy to None mid-hold:
+		// releaseExpiredLocalQueueStockoutHolds must preserve None and clean up annotations!
+		_ = unstructured.SetNestedField(lqOpNone.Object, "None", "spec", "stopPolicy")
+		_, _ = dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Update(ctx, lqOpNone, metav1.UpdateOptions{})
+		ctrl.applyLocalQueueStockoutHold(ctx, desiredMigration{
+			Namespace:    "default",
+			CrossCluster: true,
+			Labels:       map[string]string{workload.LabelKueueQueueName: "lq-op-none"},
+		}, nil)
+		heldOp, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Get(ctx, "lq-op-none", metav1.GetOptions{})
+		_ = unstructured.SetNestedField(heldOp.Object, "HoldAndDrain", "spec", "stopPolicy")
+		_, _ = dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Update(ctx, heldOp, metav1.UpdateOptions{})
+		setNow(getNow().Add(6 * time.Minute))
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		afterOp, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Get(ctx, "lq-op-none", metav1.GetOptions{})
+		if sp, _, _ := unstructured.NestedString(afterOp.Object, "spec", "stopPolicy"); sp != "HoldAndDrain" || len(afterOp.GetAnnotations()) != 0 {
+			t.Fatalf("expected operator mid-hold HoldAndDrain preserved and annotations cleared, got stopPolicy=%q anns=%v", sp, afterOp.GetAnnotations())
+		}
+
+		// Set Hibernaut hold on lq-partial and verify runtime clamping to 5m:
+		ctrl.applyLocalQueueStockoutHold(ctx, desiredMigration{
+			Namespace:    "default",
+			CrossCluster: true,
+			Labels:       map[string]string{workload.LabelKueueQueueName: "lq-partial"},
+		}, nil)
+		heldPartial, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Get(ctx, "lq-partial", metav1.GetOptions{})
+		untilTS, err := time.Parse(time.RFC3339, heldPartial.GetAnnotations()[annStockoutHoldUntil])
+		if err != nil || untilTS.Sub(getNow()) != 5*time.Minute {
+			t.Fatalf("expected holdUntil clamped to +5m, got %q (err=%v)", heldPartial.GetAnnotations()[annStockoutHoldUntil], err)
+		}
+
+		// Inject a transient JobSet list failure so collectDesiredMigrations returns complete=false,
+		// advance clock past +5m, and verify reconcileWorkloads STILL releases lq-partial!
+		var failJobSets atomic.Bool
+		failJobSets.Store(true)
+		dyn.PrependReactor("list", "jobsets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if failJobSets.Load() {
+				return true, nil, apierrors.NewServiceUnavailable("transient apiserver error")
+			}
+			return false, nil, nil
+		})
+		setNow(getNow().Add(6 * time.Minute))
+		ctrl.reconcileWorkloads(ctx)
+		releasedPartial, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Get(ctx, "lq-partial", metav1.GetOptions{})
+		if sp, _, _ := unstructured.NestedString(releasedPartial.Object, "spec", "stopPolicy"); sp != "None" || len(releasedPartial.GetAnnotations()) != 0 {
+			t.Fatalf("expected reconcileWorkloads to release expired hold even during partial workload list failure, got stopPolicy=%q anns=%v",
+				sp, releasedPartial.GetAnnotations())
+		}
+		failJobSets.Store(false)
+
+		// Now apply hold on lq-403, reject LocalQueue Update with 403 Forbidden (simulating RBAC downgrade),
+		// pass an ALREADY-EXPIRED parent ctx, and verify StockoutHoldReleaseFailed Warning Event is emitted via detached 5s context!
+		ctrl.applyLocalQueueStockoutHold(ctx, desiredMigration{
+			Namespace:    "default",
+			CrossCluster: true,
+			Labels:       map[string]string{workload.LabelKueueQueueName: "lq-403"},
+		}, nil)
+		dyn.PrependReactor("update", "localqueues", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "localqueues"}, "lq-403", fmt.Errorf("RBAC update removed"))
+		})
+		setNow(getNow().Add(6 * time.Minute))
+		expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		cancelExpired()
+		// Note: list uses ctx so pass a live ctx for list while testing Sync/Event; also verify syncWorkloadStateToGCS with expired ctx below.
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+
+		evList, err := k8s.CoreV1().Events("default").List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		foundReleaseFail := false
+		for _, ev := range evList.Items {
+			if ev.Reason == events.ReasonStockoutHoldReleaseFailed &&
+				strings.Contains(ev.Message, "kubectl patch localqueue -n default lq-403") {
+				foundReleaseFail = true
+				break
+			}
+		}
+		if !foundReleaseFail {
+			t.Fatalf("expected StockoutHoldReleaseFailed Warning Event with kubectl patch remediation command, got %+v", evList.Items)
+		}
+
+		// Also verify controller syncWorkloadStateToGCS delivers WorkloadStateSyncFailed Warning Event
+		// over a real HTTP kubernetes.Clientset even when parent ctx is expired!
+		var evMu sync.Mutex
+		var capturedEvents []corev1.Event
+		k8sEvSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events") {
+				var ev corev1.Event
+				_ = json.NewDecoder(r.Body).Decode(&ev)
+				evMu.Lock()
+				capturedEvents = append(capturedEvents, ev)
+				evMu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(&ev)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(k8sEvSrv.Close)
+		realK8s, kErr := kubernetes.NewForConfig(&rest.Config{
+			Host:          k8sEvSrv.URL,
+			ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+		})
+		if kErr != nil {
+			t.Fatalf("NewForConfig: %v", kErr)
+		}
+		ctrl.clientset = realK8s
+
+		failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+		}))
+		t.Cleanup(failSrv.Close)
+		t.Setenv("GCE_ACCESS_TOKEN", "fake-ctrl-token")
+		failGCS := gcsstore.NewClient("fail-bkt", "hibernaut")
+		failGCS.BaseURL = failSrv.URL
+		failGCS.RetryMaxAttempts = 1
+		ctrl.gcsClient = failGCS
+		sm := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": "sm-timeout", "namespace": "default", "uid": "uid-sm-timeout"},
+				"spec":       map[string]interface{}{"workloadKind": "Job", "workloadName": "sm-timeout", "logicalKey": "default/sm-timeout"},
+				"status":     map[string]interface{}{"lastSnapshotID": "01aa-snap", "snapshotBucket": "fail-bkt", "containerName": "trainer", "phase": "Migrating"},
+			},
+		}
+		ctrl.syncWorkloadStateToGCS(expiredCtx, sm, "default/sm-timeout")
+		evMu.Lock()
+		evsSnap := slices.Clone(capturedEvents)
+		evMu.Unlock()
+		foundSyncFail := false
+		for _, ev := range evsSnap {
+			if ev.Reason == events.ReasonWorkloadStateSyncFailed && ev.InvolvedObject.Name == "sm-timeout" {
+				foundSyncFail = true
+				break
+			}
+		}
+		if !foundSyncFail {
+			t.Fatalf("expected WorkloadStateSyncFailed Warning Event delivered via detached 5s context on expired parent ctx, got %+v", evsSnap)
+		}
+	})
+
+	t.Run("Helm strict booleans reject string-false truthiness, omit patch on localqueues, validate holdDuration, and cover 1x L4 shapes", func(t *testing.T) {
+		// Verify CapacityAdvisor 1x L4 candidate priority order includes g2-standard-12, g2-standard-16, and g2-standard-8.
+		gotL4 := l4ShapesForGPUs(1)
+		wantL4 := []string{"g2-standard-12", "g2-standard-16", "g2-standard-8", "g2-standard-4"}
+		if !slices.Equal(gotL4, wantL4) {
+			t.Fatalf("expected l4ShapesForGPUs(1)=%v, got %v", wantL4, gotL4)
+		}
+
+		helmBin := resolveHelmBinaryForAlpha11Test(t)
+		chartDir := filepath.Join("..", "..", "deploy", "charts", "gke-hibernaut")
+		dig := "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+		// Default render: multiKueueStockoutHold.enabled=true grants get/list/watch/update (NO patch!) on localqueues.
+		_, defaultDocs, _ := renderHelmChartForAlpha11Test(t, helmBin, chartDir, "--set", "image.digest="+dig)
+		roleDoc := defaultDocs["ClusterRole/hibernaut-controller-role"]
+		if !strings.Contains(roleDoc, `resources: ["localqueues"]`) ||
+			!strings.Contains(roleDoc, `verbs: ["get", "list", "watch", "update"]`) ||
+			strings.Contains(roleDoc, `resources: ["localqueues"]`+"\n"+`  verbs: ["get", "list", "watch", "update", "patch"]`) {
+			t.Fatalf("expected localqueues verbs [get, list, watch, update] without patch in default ClusterRole:\n%s", roleDoc)
+		}
+
+		// String "false" via --set-string MUST evaluate false across all boolean gates!
+		_, strFalseDocs, _ := renderHelmChartForAlpha11Test(t, helmBin, chartDir,
+			"--set", "image.digest="+dig,
+			"--set-string", "controller.multiKueueStockoutHold.enabled=false",
+			"--set-string", "metrics.bindAllInterfaces=false",
+			"--set-string", "metrics.podMonitoring.enabled=false",
+			"--set-string", "controller.pdb.enabled=false",
+			"--set-string", "networkPolicy.enabled=false",
+			"--set-string", "computeClasses.enabled=false",
+			"--set-string", "rbac.criticalPodsQuota.enabled=false",
+			"--set-string", "rbac.statusValidatingAdmissionPolicy.enabled=false",
+			"--set-string", "rbac.specValidatingAdmissionPolicy.enabled=false",
+			"--set-string", "rbac.podValidatingAdmissionPolicy.enabled=false",
+			"--set-string", "gcs.namespaceIsolation=false",
+			"--set-string", "gcs.requireSignedManifests=false",
+			"--set-string", "workloadIdentity.requireWorkloadIdentity=false",
+			"--set-string", "agent.gpuNodesOnly=false",
+			"--set-string", "agent.ephemeralStaging.enabled=false",
+		)
+		ctrlDoc := strFalseDocs["Deployment/hibernaut-controller"]
+		agentDoc := strFalseDocs["DaemonSet/hibernaut-agent"]
+		roleDisabled := strFalseDocs["ClusterRole/hibernaut-controller-role"]
+		if strings.Contains(ctrlDoc, "HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED") {
+			t.Fatalf("string 'false' must disable HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED:\n%s", ctrlDoc)
+		}
+		if !strings.Contains(roleDisabled, "resources: [\"localqueues\"]\n  verbs: [\"get\", \"list\", \"watch\"]") {
+			t.Fatalf("string 'false' must render read-only localqueues RBAC:\n%s", roleDisabled)
+		}
+		if !docHasEnvValue(agentDoc, "METRICS_ADDR", "127.0.0.1:2113") {
+			t.Fatalf("string 'false' on metrics.bindAllInterfaces must keep agent bound to 127.0.0.1:2113:\n%s", agentDoc)
+		}
+		if !docHasEnvValue(ctrlDoc, "GCS_NAMESPACE_ISOLATION", "false") ||
+			!docHasEnvValue(ctrlDoc, "GCS_REQUIRE_SIGNED_MANIFESTS", "false") ||
+			!docHasEnvValue(ctrlDoc, "GCP_REQUIRE_WORKLOAD_IDENTITY", "false") {
+			t.Fatalf("string 'false' must render \"false\" env strings on controller:\n%s", ctrlDoc)
+		}
+		if _, hasPDB := strFalseDocs["PodDisruptionBudget/hibernaut-controller"]; hasPDB {
+			t.Fatal("string 'false' on controller.pdb.enabled must omit PodDisruptionBudget")
+		}
+		if _, hasNP := strFalseDocs["NetworkPolicy/hibernaut-controller"]; hasNP {
+			t.Fatal("string 'false' on networkPolicy.enabled must omit NetworkPolicy")
+		}
+		if _, hasCC := strFalseDocs["ComputeClass/hibernaut-spot-l4"]; hasCC {
+			t.Fatal("string 'false' on computeClasses.enabled must omit ComputeClasses")
+		}
+		if _, hasQuota := strFalseDocs["ResourceQuota/hibernaut-critical-pods-quota"]; hasQuota {
+			t.Fatal("string 'false' on rbac.criticalPodsQuota.enabled must omit ResourceQuota")
+		}
+		if _, hasVAP := strFalseDocs["ValidatingAdmissionPolicy/hibernaut-spec-guard"]; hasVAP {
+			t.Fatal("string 'false' on ValidatingAdmissionPolicy flags must omit VAPs")
+		}
+		if strings.Contains(agentDoc, "HIBERNAUT_EPHEMERAL_STAGING_DIR") || strings.Contains(agentDoc, "cloud.google.com/gke-accelerator") {
+			t.Fatalf("string 'false' on ephemeralStaging.enabled and gpuNodesOnly must omit both in DaemonSet:\n%s", agentDoc)
+		}
+
+		// holdDuration outside [5s, 5m] must fail helm template!
+		for _, badDur := range []string{"4s", "10m", "0s", "invalid"} {
+			cmd := exec.Command(helmBin, "template", "hibernaut", chartDir,
+				"--set", "image.repository=example.pkg.dev/p/r/gke-hibernaut",
+				"--set", "image.digest="+dig,
+				"--set", "gcs.bucket=test-bkt",
+				"--set", "controller.multiKueueStockoutHold.holdDuration="+badDur,
+			)
+			if out, err := cmd.CombinedOutput(); err == nil {
+				t.Fatalf("expected helm template to reject holdDuration=%q, but it succeeded:\n%s", badDur, string(out))
+			}
+		}
+	})
 }

@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use std::ffi::{c_char, c_void};
 use std::fs::File;
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -32,7 +32,7 @@ const DEFAULT_SIDECAR_WINDOW_MIB: usize = 2048;
 const MULTI_RANK_TOTAL_WINDOW_MIB: usize = 4096;
 const MIN_MULTI_RANK_WINDOW_MIB: usize = 256;
 const MIN_AUTO_CGROUP_WINDOW_MIB: usize = 128;
-const MAX_LOCAL_PEER_RANKS: usize = 16;
+const MAX_LOCAL_PEER_RANKS: usize = 64;
 const MIN_SIDECAR_WINDOW_MIB: usize = 64;
 const SIDECAR_IO_BLOCK_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_DMA_STREAMS: usize = 4;
@@ -40,18 +40,33 @@ const MAX_DMA_STREAMS: usize = 16;
 const MAX_DMA_SLICE_BYTES: usize = 256 * 1024 * 1024;
 const MIN_DMA_SLICE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_SIDECAR_READ_THREADS: usize = 4;
+const DEFAULT_SIDECAR_WRITE_THREADS: usize = 4;
 const MAX_SIDECAR_READ_THREADS: usize = 8;
+const MAX_SIDECAR_IO_THREADS: usize = 8;
+const DEFAULT_SIDECAR_WRITE_STRIPE_MIB: usize = 256;
+const MIN_SIDECAR_WRITE_STRIPE_MIB: usize = 16;
+const MAX_SIDECAR_WRITE_STRIPE_MIB: usize = 256;
+const MMAP_POPULATE_WRITE_ADVICE: libc::c_int = 23;
+const MMAP_POPULATE_SUBCHUNK_BYTES: usize = 2 * 1024 * 1024;
+const MMAP_PREFAULT_FAILED_OP: &str = "prefault sidecar carrier mmap subchunk";
 const PUNCH_QUEUE_CAPACITY: usize = 16;
 const GIB_BYTES: u64 = 1024 * 1024 * 1024;
 const MIB_BYTES: u64 = 1024 * 1024;
 const DEFAULT_UPLOADER_RESERVE_MIB: u64 = 1024;
 const MAX_UPLOADER_RESERVE_MIB: u64 = 65_536;
 const DEFAULT_CARRIER_THROTTLE_TIMEOUT_SECS: u64 = 90;
+const DEFAULT_CARRIER_THROTTLE_POLL_MS: u64 = 10;
+const MIN_CARRIER_THROTTLE_POLL_MS: u64 = 1;
+const MAX_CARRIER_THROTTLE_POLL_MS: u64 = 250;
+#[cfg(test)]
 const CARRIER_THROTTLE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const CARRIER_EMERGENCY_OOM_GUARD_BYTES: u64 = 256 * MIB_BYTES;
+const ELASTIC_SCALEUP_NET_HEADROOM_THRESHOLD_BYTES: u64 = 32 * GIB_BYTES;
+const LIVE_CGROUP_STAT_FASTPATH_HEADROOM_BYTES: u64 = 192 * GIB_BYTES;
 
-const LOCAL_PEER_RANK_ENV_VARS: [&str; 5] = [
+const LOCAL_PEER_RANK_ENV_VARS: [&str; 6] = [
     "LOCAL_WORLD_SIZE",
+    "NPROC_PER_NODE",
     "OMPI_COMM_WORLD_LOCAL_SIZE",
     "MPI_LOCALNRANKS",
     "SLURM_LOCAL_TASKS",
@@ -67,7 +82,7 @@ fn default_sidecar_window_mib_for_peers(peer_count: usize) -> usize {
     }
 }
 
-fn parse_local_peer_count_from_env<F, S>(mut lookup: F) -> usize
+fn parse_optional_local_peer_count_from_env<F, S>(mut lookup: F) -> Option<usize>
 where
     F: FnMut(&str) -> Option<S>,
     S: AsRef<str>,
@@ -77,13 +92,112 @@ where
             && let Ok(parsed) = raw.as_ref().trim().parse::<usize>()
             && parsed > 0
         {
-            return parsed.clamp(1, MAX_LOCAL_PEER_RANKS);
+            return Some(parsed.clamp(1, MAX_LOCAL_PEER_RANKS));
         }
     }
-    1
+    None
+}
+
+#[cfg(test)]
+fn parse_local_peer_count_from_env<F, S>(lookup: F) -> usize
+where
+    F: FnMut(&str) -> Option<S>,
+    S: AsRef<str>,
+{
+    parse_optional_local_peer_count_from_env(lookup).unwrap_or(1)
+}
+
+static PEER_FLOOR_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn append_usize_ascii(buf: &mut [u8], pos: &mut usize, mut val: usize) {
+    let mut digits = [0u8; 20];
+    let mut len = 0usize;
+    if val == 0 {
+        digits[0] = b'0';
+        len = 1;
+    } else {
+        while val > 0 && len < digits.len() {
+            digits[len] = b'0' + (val % 10) as u8;
+            val /= 10;
+            len += 1;
+        }
+    }
+    while len > 0 && *pos < buf.len() {
+        len -= 1;
+        buf[*pos] = digits[len];
+        *pos += 1;
+    }
+}
+
+fn append_bytes(buf: &mut [u8], pos: &mut usize, src: &[u8]) {
+    let rem = buf.len().saturating_sub(*pos);
+    let n = rem.min(src.len());
+    buf[*pos..*pos + n].copy_from_slice(&src[..n]);
+    *pos += n;
+}
+
+// Emit a lock-free, allocation-free warning via raw fd 2 when an explicit peer env var
+// under-counts active coordinator GPU peers; application threads may be PTRACE_SEIZE-stopped
+// while holding stdio or allocator locks during SaveSidecarAllocations.
+fn warn_local_peer_count_floor_once(explicit: usize, dynamic_peers: usize) {
+    if PEER_FLOOR_WARNED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let mut buf = [0u8; 192];
+    let mut pos = 0usize;
+    append_bytes(
+        &mut buf,
+        &mut pos,
+        b"cuinterpose: warning: configured local peer count ",
+    );
+    append_usize_ascii(&mut buf, &mut pos, explicit);
+    append_bytes(&mut buf, &mut pos, b" is below ");
+    append_usize_ascii(&mut buf, &mut pos, dynamic_peers);
+    append_bytes(
+        &mut buf,
+        &mut pos,
+        b" active GPU peers; using effective peer count ",
+    );
+    append_usize_ascii(&mut buf, &mut pos, dynamic_peers);
+    append_bytes(&mut buf, &mut pos, b" to prevent OOM\n");
+    let _ = unsafe { libc::write(libc::STDERR_FILENO, buf.as_ptr().cast(), pos) };
+}
+
+fn resolve_effective_local_peer_count(
+    env_override_peers: Option<usize>,
+    dynamic_peers: usize,
+) -> usize {
+    let explicit = env_override_peers
+        .filter(|&v| v > 0)
+        .map(|v| v.clamp(1, MAX_LOCAL_PEER_RANKS));
+    let dyn_clamped = (dynamic_peers > 0).then(|| dynamic_peers.clamp(1, MAX_LOCAL_PEER_RANKS));
+    match (explicit, dyn_clamped) {
+        (Some(exp), Some(dyn_p)) => {
+            if exp < dyn_p {
+                warn_local_peer_count_floor_once(exp, dyn_p);
+            }
+            exp.max(dyn_p)
+        }
+        (Some(exp), None) => exp,
+        (None, Some(dyn_p)) => dyn_p,
+        (None, None) => 1,
+    }
 }
 
 static DYNAMIC_UPLOADER_RESERVE_BYTES: AtomicU64 = AtomicU64::new(0);
+static DYNAMIC_PEER_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn reset_or_set_dynamic_peer_count(peers: Option<u32>) {
+    match peers.filter(|&v| v > 0) {
+        Some(val) => {
+            let clamped = (val as usize).clamp(1, MAX_LOCAL_PEER_RANKS);
+            DYNAMIC_PEER_COUNT.store(clamped, Ordering::Release);
+        }
+        None => {
+            DYNAMIC_PEER_COUNT.store(0, Ordering::Release);
+        }
+    }
+}
 
 pub(crate) fn set_dynamic_uploader_reserve_mib(mib: Option<u64>) {
     if let Some(val) = mib.filter(|&v| v > 0) {
@@ -152,6 +266,68 @@ fn resolve_effective_sidecar_window_bytes(
     clamp_auto_sidecar_window_for_cgroup(base_window, peer_count, cg_avail_bytes)
 }
 
+fn resolve_elastic_sidecar_window_bytes(
+    explicit_override: Option<usize>,
+    peer_count: usize,
+    host_mem_bytes: Option<(u64, u64)>,
+    cg_level: Option<CgroupLevelHeadroom>,
+    uploader_reserve_bytes: u64,
+) -> usize {
+    if let Some(explicit_bytes) = explicit_override {
+        return explicit_bytes;
+    }
+    let Some((mem_total_bytes, mem_avail_bytes)) = host_mem_bytes else {
+        return resolve_effective_sidecar_window_bytes(
+            None,
+            peer_count,
+            cg_level.map(CgroupLevelHeadroom::level_headroom),
+        );
+    };
+    let peers_usize = peer_count.clamp(1, MAX_LOCAL_PEER_RANKS);
+    let peers = peers_usize as u64;
+    let host_reserve =
+        compute_carrier_node_reserve_bytes(mem_total_bytes, peer_count, uploader_reserve_bytes);
+    let host_net_avail = mem_avail_bytes.saturating_sub(host_reserve);
+    let host_pool = ((host_net_avail / 2).max(mem_avail_bytes / 8)).min(mem_avail_bytes / 4);
+
+    let (cg_pool, cg_net_avail) = match cg_level {
+        Some(lvl) => {
+            let cg_avail = lvl.level_headroom();
+            let cg_reserve = compute_carrier_cgroup_reserve_bytes(lvl.memory_max, peer_count);
+            let cg_net = cg_avail.saturating_sub(cg_reserve);
+            (((cg_net / 2).max(cg_avail / 8)).min(cg_avail / 4), cg_net)
+        }
+        None => (u64::MAX, u64::MAX),
+    };
+
+    let raw_pool = host_pool.min(cg_pool);
+    let effective_net_avail = host_net_avail.min(cg_net_avail);
+    let effective_pool = if peers_usize <= 1 {
+        raw_pool
+    } else {
+        let base_agg_bytes = (default_sidecar_window_mib_for_peers(peers_usize) as u64)
+            .saturating_mul(peers)
+            .saturating_mul(MIB_BYTES);
+        let elastic_cap_pool =
+            if effective_net_avail <= ELASTIC_SCALEUP_NET_HEADROOM_THRESHOLD_BYTES {
+                base_agg_bytes
+            } else {
+                base_agg_bytes.saturating_add(
+                    (effective_net_avail - ELASTIC_SCALEUP_NET_HEADROOM_THRESHOLD_BYTES) / 2,
+                )
+            };
+        raw_pool.min(elastic_cap_pool)
+    };
+
+    let per_peer_mib = (effective_pool / peers) / MIB_BYTES;
+    let max_window_bytes = DEFAULT_SIDECAR_WINDOW_MIB * 1024 * 1024;
+    let floor_bytes = MIN_DMA_SLICE_BYTES.min(max_window_bytes);
+    let candidate_bytes = usize::try_from(per_peer_mib)
+        .unwrap_or(usize::MAX)
+        .saturating_mul(1024 * 1024);
+    candidate_bytes.clamp(floor_bytes, max_window_bytes)
+}
+
 #[cfg(test)]
 fn parse_sidecar_window_bytes(raw: Option<&str>) -> usize {
     resolve_sidecar_window_bytes(raw, 1)
@@ -170,7 +346,27 @@ fn parse_sidecar_read_threads(raw: Option<&str>) -> usize {
         .unwrap_or(DEFAULT_SIDECAR_READ_THREADS)
 }
 
+fn parse_sidecar_write_threads(raw: Option<&str>) -> usize {
+    raw.and_then(|val| val.trim().parse::<usize>().ok())
+        .filter(|&val| val > 0)
+        .map(|val| val.clamp(1, MAX_SIDECAR_IO_THREADS))
+        .unwrap_or(DEFAULT_SIDECAR_WRITE_THREADS)
+}
+
+fn parse_sidecar_write_stripe_bytes(raw: Option<&str>) -> usize {
+    let mib = raw
+        .and_then(|val| val.trim().parse::<usize>().ok())
+        .filter(|&val| val > 0)
+        .map(|val| val.clamp(MIN_SIDECAR_WRITE_STRIPE_MIB, MAX_SIDECAR_WRITE_STRIPE_MIB))
+        .unwrap_or(DEFAULT_SIDECAR_WRITE_STRIPE_MIB);
+    mib.saturating_mul(1024 * 1024)
+}
+
 fn parse_sidecar_double_buffer(raw: Option<&str>) -> bool {
+    super::numa::parse_bool_flag(raw, true)
+}
+
+fn parse_sidecar_write_mmap(raw: Option<&str>) -> bool {
     super::numa::parse_bool_flag(raw, true)
 }
 
@@ -200,9 +396,32 @@ fn parse_carrier_throttle_timeout(raw: Option<&str>) -> Option<Duration> {
     }
 }
 
+fn parse_carrier_throttle_poll_interval(raw: Option<&str>) -> Duration {
+    let ms = raw
+        .and_then(|val| val.trim().parse::<u64>().ok())
+        .filter(|&val| val > 0)
+        .map(|val| val.clamp(MIN_CARRIER_THROTTLE_POLL_MS, MAX_CARRIER_THROTTLE_POLL_MS))
+        .unwrap_or(DEFAULT_CARRIER_THROTTLE_POLL_MS);
+    Duration::from_millis(ms)
+}
+
+fn env_local_peer_count_override() -> Option<usize> {
+    static ENV_PEERS: OnceLock<Option<usize>> = OnceLock::new();
+    *ENV_PEERS
+        .get_or_init(|| parse_optional_local_peer_count_from_env(|key| std::env::var(key).ok()))
+}
+
 fn local_peer_count() -> usize {
-    static PEERS: OnceLock<usize> = OnceLock::new();
-    *PEERS.get_or_init(|| parse_local_peer_count_from_env(|key| std::env::var(key).ok()))
+    resolve_effective_local_peer_count(
+        env_local_peer_count_override(),
+        DYNAMIC_PEER_COUNT.load(Ordering::Acquire),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn dynamic_and_effective_local_peer_count_for_test() -> (usize, usize) {
+    let dyn_p = DYNAMIC_PEER_COUNT.load(Ordering::Acquire);
+    (dyn_p, local_peer_count())
 }
 
 fn env_uploader_reserve_override_bytes() -> Option<u64> {
@@ -228,6 +447,14 @@ fn carrier_throttle_timeout() -> Option<Duration> {
     })
 }
 
+fn carrier_throttle_poll_interval() -> Duration {
+    static POLL_INTERVAL: OnceLock<Duration> = OnceLock::new();
+    *POLL_INTERVAL.get_or_init(|| {
+        let raw = std::env::var("CUINTERPOSE_CARRIER_THROTTLE_POLL_MS").ok();
+        parse_carrier_throttle_poll_interval(raw.as_deref())
+    })
+}
+
 fn explicit_sidecar_window_override_bytes() -> Option<usize> {
     static WINDOW_OVERRIDE: OnceLock<Option<usize>> = OnceLock::new();
     *WINDOW_OVERRIDE.get_or_init(|| {
@@ -237,10 +464,12 @@ fn explicit_sidecar_window_override_bytes() -> Option<usize> {
 }
 
 fn sidecar_window_bytes() -> usize {
-    resolve_effective_sidecar_window_bytes(
+    resolve_elastic_sidecar_window_bytes(
         explicit_sidecar_window_override_bytes(),
         local_peer_count(),
-        read_min_cgroup_available_bytes(),
+        read_live_host_mem_bytes(),
+        read_live_tightest_cgroup_level(),
+        uploader_reserve_bytes(),
     )
 }
 
@@ -260,11 +489,35 @@ fn sidecar_read_threads() -> usize {
     })
 }
 
+fn sidecar_write_threads() -> usize {
+    static WRITE_THREADS: OnceLock<usize> = OnceLock::new();
+    *WRITE_THREADS.get_or_init(|| {
+        let raw = std::env::var("CUINTERPOSE_SIDECAR_WRITE_THREADS").ok();
+        parse_sidecar_write_threads(raw.as_deref())
+    })
+}
+
+fn sidecar_write_stripe_bytes() -> usize {
+    static WRITE_STRIPE: OnceLock<usize> = OnceLock::new();
+    *WRITE_STRIPE.get_or_init(|| {
+        let raw = std::env::var("CUINTERPOSE_SIDECAR_WRITE_STRIPE_MIB").ok();
+        parse_sidecar_write_stripe_bytes(raw.as_deref())
+    })
+}
+
 fn sidecar_double_buffer_enabled() -> bool {
     static DOUBLE_BUFFER: OnceLock<bool> = OnceLock::new();
     *DOUBLE_BUFFER.get_or_init(|| {
         let raw = std::env::var("CUINTERPOSE_SIDECAR_DOUBLE_BUFFER").ok();
         parse_sidecar_double_buffer(raw.as_deref())
+    })
+}
+
+fn sidecar_write_mmap_enabled() -> bool {
+    static WRITE_MMAP: OnceLock<bool> = OnceLock::new();
+    *WRITE_MMAP.get_or_init(|| {
+        let raw = std::env::var("CUINTERPOSE_SIDECAR_WRITE_MMAP").ok();
+        parse_sidecar_write_mmap(raw.as_deref())
     })
 }
 
@@ -610,36 +863,68 @@ fn evaluate_carrier_slice_headroom(
     }
 }
 
-fn wait_for_carrier_slice_headroom_with<SampleFn, SleepFn>(
+fn can_use_tmpfs_mmap_for_stripe(
+    snap: &CarrierHeadroomSnapshot,
+    decision: CarrierThrottleDecision,
+    slice_bytes: usize,
+    peer_count: usize,
+) -> bool {
+    if !snap.is_tmpfs || slice_bytes == 0 || decision != CarrierThrottleDecision::AllowFastPath {
+        return false;
+    }
+    let peers = peer_count.clamp(1, MAX_LOCAL_PEER_RANKS) as u64;
+    let peer_stripes = peers.saturating_mul(slice_bytes as u64);
+    let safe_fs_margin =
+        compute_carrier_tmpfs_floor_bytes(snap.total_fs_bytes).max(512 * MIB_BYTES);
+    let safe_mem_margin = (2 * GIB_BYTES).min(snap.mem_total_bytes / 8);
+    snap.avail_fs_bytes >= peer_stripes.saturating_add(safe_fs_margin)
+        && snap.mem_avail_bytes >= peer_stripes.saturating_add(safe_mem_margin)
+}
+
+fn wait_for_carrier_slice_headroom_and_mode_with_poll<SampleFn, SleepFn>(
     slice_bytes: usize,
     policy: CarrierThrottlePolicy,
+    poll_interval: Duration,
     mut sample_fn: SampleFn,
     mut sleep_fn: SleepFn,
-) -> Result<Duration>
+) -> Result<(Duration, bool)>
 where
     SampleFn: FnMut() -> Option<CarrierHeadroomSnapshot>,
     SleepFn: FnMut(Duration),
 {
-    let Some(max_wait) = policy.timeout else {
-        return Ok(Duration::ZERO);
-    };
     if slice_bytes == 0 {
-        return Ok(Duration::ZERO);
+        return Ok((Duration::ZERO, false));
     }
+    let Some(max_wait) = policy.timeout else {
+        let mmap_ok = sample_fn().is_some_and(|snap| {
+            let dec = evaluate_carrier_slice_headroom(
+                &snap,
+                slice_bytes,
+                policy.peer_count,
+                policy.uploader_reserve_bytes,
+            );
+            can_use_tmpfs_mmap_for_stripe(&snap, dec, slice_bytes, policy.peer_count)
+        });
+        return Ok((Duration::ZERO, mmap_ok));
+    };
+    let effective_poll = poll_interval.max(Duration::from_millis(MIN_CARRIER_THROTTLE_POLL_MS));
     let mut waited = Duration::ZERO;
     loop {
         let Some(snap) = sample_fn() else {
-            return Ok(waited);
+            return Ok((waited, false));
         };
-        match evaluate_carrier_slice_headroom(
+        let decision = evaluate_carrier_slice_headroom(
             &snap,
             slice_bytes,
             policy.peer_count,
             policy.uploader_reserve_bytes,
-        ) {
+        );
+        match decision {
             CarrierThrottleDecision::AllowFastPath
             | CarrierThrottleDecision::AllowProgressFloor => {
-                return Ok(waited);
+                let mmap_ok =
+                    can_use_tmpfs_mmap_for_stripe(&snap, decision, slice_bytes, policy.peer_count);
+                return Ok((waited, mmap_ok));
             }
             CarrierThrottleDecision::ThrottleWait => {
                 if waited >= max_wait {
@@ -648,12 +933,54 @@ where
                         std::io::Error::from(std::io::ErrorKind::TimedOut),
                     ));
                 }
-                let step = CARRIER_THROTTLE_POLL_INTERVAL.min(max_wait.saturating_sub(waited));
+                let step = effective_poll.min(max_wait.saturating_sub(waited));
                 sleep_fn(step);
                 waited += step;
             }
         }
     }
+}
+
+#[cfg(test)]
+fn wait_for_carrier_slice_headroom_with_poll<SampleFn, SleepFn>(
+    slice_bytes: usize,
+    policy: CarrierThrottlePolicy,
+    poll_interval: Duration,
+    sample_fn: SampleFn,
+    sleep_fn: SleepFn,
+) -> Result<Duration>
+where
+    SampleFn: FnMut() -> Option<CarrierHeadroomSnapshot>,
+    SleepFn: FnMut(Duration),
+{
+    wait_for_carrier_slice_headroom_and_mode_with_poll(
+        slice_bytes,
+        policy,
+        poll_interval,
+        sample_fn,
+        sleep_fn,
+    )
+    .map(|(waited, _)| waited)
+}
+
+#[cfg(test)]
+fn wait_for_carrier_slice_headroom_with<SampleFn, SleepFn>(
+    slice_bytes: usize,
+    policy: CarrierThrottlePolicy,
+    sample_fn: SampleFn,
+    sleep_fn: SleepFn,
+) -> Result<Duration>
+where
+    SampleFn: FnMut() -> Option<CarrierHeadroomSnapshot>,
+    SleepFn: FnMut(Duration),
+{
+    wait_for_carrier_slice_headroom_with_poll(
+        slice_bytes,
+        policy,
+        CARRIER_THROTTLE_POLL_INTERVAL,
+        sample_fn,
+        sleep_fn,
+    )
 }
 
 fn read_small_file_cstr(path: *const c_char, out: &mut [u8]) -> Option<usize> {
@@ -939,7 +1266,11 @@ fn read_cgroup_reclaimable_file_cstr(path: *const c_char) -> u64 {
     stats.reclaimable_bytes()
 }
 
-fn read_cgroup_level_at_dir(root: &[u8], rel: &[u8]) -> Option<CgroupLevelHeadroom> {
+fn read_cgroup_level_at_dir_with_stat_threshold(
+    root: &[u8],
+    rel: &[u8],
+    stat_threshold_bytes: Option<u64>,
+) -> Option<CgroupLevelHeadroom> {
     let mut path_buf = [0u8; 512];
     let mut val_buf = [0u8; 64];
 
@@ -956,12 +1287,15 @@ fn read_cgroup_level_at_dir(root: &[u8], rel: &[u8]) -> Option<CgroupLevelHeadro
         .and_then(|n| parse_ascii_u64_bytes(&val_buf[..n]))
         .unwrap_or(0);
 
-    let reclaimable_file =
-        if build_cgroup_leaf_cpath(root, rel, b"memory.stat", &mut path_buf).is_some() {
-            read_cgroup_reclaimable_file_cstr(path_buf.as_ptr().cast::<c_char>())
-        } else {
-            0
-        };
+    let raw_headroom = memory_max.saturating_sub(memory_current);
+    let need_stat = stat_threshold_bytes.is_none_or(|thresh| raw_headroom < thresh);
+    let reclaimable_file = if need_stat
+        && build_cgroup_leaf_cpath(root, rel, b"memory.stat", &mut path_buf).is_some()
+    {
+        read_cgroup_reclaimable_file_cstr(path_buf.as_ptr().cast::<c_char>())
+    } else {
+        0
+    };
 
     Some(CgroupLevelHeadroom {
         memory_max,
@@ -970,9 +1304,10 @@ fn read_cgroup_level_at_dir(root: &[u8], rel: &[u8]) -> Option<CgroupLevelHeadro
     })
 }
 
-fn read_tightest_cgroup_level_from_root(
+fn read_tightest_cgroup_level_from_root_with_stat_threshold(
     cgroup_root: &[u8],
     proc_self_cgroup: Option<&[u8]>,
+    stat_threshold_bytes: Option<u64>,
 ) -> Option<CgroupLevelHeadroom> {
     let mut best: Option<CgroupLevelHeadroom> = None;
     let mut consider = |cand: Option<CgroupLevelHeadroom>| {
@@ -989,7 +1324,11 @@ fn read_tightest_cgroup_level_from_root(
 
     if let Some(mut cur) = proc_self_cgroup.and_then(extract_cgroup_v2_rel_path) {
         loop {
-            consider(read_cgroup_level_at_dir(cgroup_root, cur));
+            consider(read_cgroup_level_at_dir_with_stat_threshold(
+                cgroup_root,
+                cur,
+                stat_threshold_bytes,
+            ));
             let Some(slash) = cur.iter().rposition(|&b| b == b'/') else {
                 break;
             };
@@ -999,8 +1338,20 @@ fn read_tightest_cgroup_level_from_root(
             }
         }
     }
-    consider(read_cgroup_level_at_dir(cgroup_root, b""));
+    consider(read_cgroup_level_at_dir_with_stat_threshold(
+        cgroup_root,
+        b"",
+        stat_threshold_bytes,
+    ));
     best
+}
+
+#[cfg(test)]
+fn read_tightest_cgroup_level_from_root(
+    cgroup_root: &[u8],
+    proc_self_cgroup: Option<&[u8]>,
+) -> Option<CgroupLevelHeadroom> {
+    read_tightest_cgroup_level_from_root_with_stat_threshold(cgroup_root, proc_self_cgroup, None)
 }
 
 #[cfg(test)]
@@ -1012,6 +1363,7 @@ fn read_tightest_cgroup_headroom_from_root(
         .map(|lvl| (lvl.memory_max, lvl.effective_used()))
 }
 
+#[cfg(test)]
 fn read_min_cgroup_available_bytes_from_root(
     cgroup_root: &[u8],
     proc_self_cgroup: Option<&[u8]>,
@@ -1020,11 +1372,21 @@ fn read_min_cgroup_available_bytes_from_root(
         .map(CgroupLevelHeadroom::level_headroom)
 }
 
-fn read_min_cgroup_available_bytes() -> Option<u64> {
+fn read_live_host_mem_bytes() -> Option<(u64, u64)> {
+    let mut meminfo_buf = [0u8; 4096];
+    let meminfo_len = read_small_file_cstr(c"/proc/meminfo".as_ptr(), &mut meminfo_buf)?;
+    parse_meminfo_total_and_avail_bytes(&meminfo_buf[..meminfo_len])
+}
+
+fn read_live_tightest_cgroup_level() -> Option<CgroupLevelHeadroom> {
     let mut proc_cg_buf = [0u8; 512];
     let proc_cg_len = read_small_file_cstr(c"/proc/self/cgroup".as_ptr(), &mut proc_cg_buf);
     let proc_cg_opt = proc_cg_len.map(|n| &proc_cg_buf[..n]);
-    read_min_cgroup_available_bytes_from_root(b"/sys/fs/cgroup", proc_cg_opt)
+    read_tightest_cgroup_level_from_root_with_stat_threshold(
+        b"/sys/fs/cgroup",
+        proc_cg_opt,
+        Some(LIVE_CGROUP_STAT_FASTPATH_HEADROOM_BYTES),
+    )
 }
 
 #[allow(
@@ -1059,16 +1421,9 @@ fn sample_live_carrier_headroom(fd: RawFd) -> Option<CarrierHeadroomSnapshot> {
     }
     let carrier_allocated_bytes = u64::try_from(st.st_blocks).unwrap_or(0).saturating_mul(512);
 
-    let mut meminfo_buf = [0u8; 4096];
-    let meminfo_len = read_small_file_cstr(c"/proc/meminfo".as_ptr(), &mut meminfo_buf)?;
-    let (mem_total_bytes, mem_avail_bytes) =
-        parse_meminfo_total_and_avail_bytes(&meminfo_buf[..meminfo_len])?;
-
-    let mut proc_cg_buf = [0u8; 512];
-    let proc_cg_len = read_small_file_cstr(c"/proc/self/cgroup".as_ptr(), &mut proc_cg_buf);
-    let proc_cg_opt = proc_cg_len.map(|n| &proc_cg_buf[..n]);
+    let (mem_total_bytes, mem_avail_bytes) = read_live_host_mem_bytes()?;
     let (cgroup_limit_bytes, cgroup_current_bytes, cgroup_reclaimable_file_bytes) =
-        match read_tightest_cgroup_level_from_root(b"/sys/fs/cgroup", proc_cg_opt) {
+        match read_live_tightest_cgroup_level() {
             Some(lvl) => (
                 Some(lvl.memory_max),
                 lvl.memory_current,
@@ -1114,18 +1469,26 @@ fn sleep_without_alloc(dur: Duration) {
     }
 }
 
-fn wait_for_carrier_slice_headroom(fd: RawFd, slice_bytes: usize) -> Result<Duration> {
+fn wait_for_carrier_slice_headroom_and_mode(
+    fd: RawFd,
+    slice_bytes: usize,
+) -> Result<(Duration, bool)> {
     let policy = CarrierThrottlePolicy {
         peer_count: local_peer_count(),
         uploader_reserve_bytes: uploader_reserve_bytes(),
         timeout: carrier_throttle_timeout(),
     };
-    wait_for_carrier_slice_headroom_with(
+    wait_for_carrier_slice_headroom_and_mode_with_poll(
         slice_bytes,
         policy,
+        carrier_throttle_poll_interval(),
         || sample_live_carrier_headroom(fd),
         sleep_without_alloc,
     )
+}
+
+fn wait_for_carrier_slice_headroom(fd: RawFd, slice_bytes: usize) -> Result<Duration> {
+    wait_for_carrier_slice_headroom_and_mode(fd, slice_bytes).map(|(waited, _)| waited)
 }
 
 fn write_all_at_raw(
@@ -1153,6 +1516,18 @@ fn write_all_at_raw(
         data = &data[slice_len..];
     }
     Ok(throttled)
+}
+
+fn write_slice_at_raw(fd: RawFd, mut data: &[u8], mut offset: u64) -> Result<()> {
+    while !data.is_empty() {
+        let step = data.len().min(SIDECAR_IO_BLOCK_BYTES);
+        pwrite_all_at(fd, &data[..step], offset, "write sidecar carrier")?;
+        data = &data[step..];
+        offset = offset
+            .checked_add(step as u64)
+            .ok_or(CUDA_ERROR_OUT_OF_MEMORY)?;
+    }
+    Ok(())
 }
 
 fn read_exact_at_raw(fd: RawFd, mut dst: &mut [u8], mut offset: u64) -> Result<()> {
@@ -1275,12 +1650,18 @@ fn split_parallel_read_ranges(
 
 #[derive(Clone, Copy)]
 enum SidecarReaderTask {
-    Save {
+    WriteSlice {
         fd: RawFd,
-        watermark_fd: Option<RawFd>,
         buf_ptr: usize,
         len: usize,
         file_offset: u64,
+        numa: Option<NumaTarget>,
+    },
+    CopyMmap {
+        dst_ptr: usize,
+        src_ptr: usize,
+        len: usize,
+        page_size: usize,
         numa: Option<NumaTarget>,
     },
     ReadSlice {
@@ -1303,6 +1684,367 @@ struct SidecarReaderSlot {
     mutex: Mutex<SidecarReaderSlotState>,
     work_ready: Condvar,
     work_done: Condvar,
+}
+
+#[derive(Clone, Copy)]
+struct SidecarSaveBatchTask {
+    fd: RawFd,
+    watermark_fd: Option<RawFd>,
+    buf_ptr: usize,
+    len: usize,
+    file_offset: u64,
+    page_size: usize,
+    write_threads: usize,
+    stripe_bytes: usize,
+    allow_tmpfs_mmap: bool,
+    numa: Option<NumaTarget>,
+}
+
+struct SidecarSaveCoordState {
+    pending: Option<SidecarSaveBatchTask>,
+    completed: Option<Result<Duration>>,
+    shutdown: bool,
+}
+
+struct SidecarSaveCoordSlot {
+    tid: AtomicU32,
+    mutex: Mutex<SidecarSaveCoordState>,
+    work_ready: Condvar,
+    work_done: Condvar,
+}
+
+fn dispatch_worker_slots(
+    slots: &[Arc<SidecarReaderSlot>],
+    tasks: &[SidecarReaderTask],
+) -> Result<usize> {
+    assert!(tasks.len() <= slots.len());
+    let mut dispatched = 0usize;
+    for (slot, &task) in slots.iter().zip(tasks.iter()) {
+        let mut state = match slot.mutex.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let _ = wait_worker_slots(slots, dispatched)?;
+                return Err(Error::from(CUDA_ERROR_UNKNOWN));
+            }
+        };
+        state.completed = None;
+        state.pending = Some(task);
+        drop(state);
+        slot.work_ready.notify_one();
+        dispatched += 1;
+    }
+    Ok(dispatched)
+}
+
+fn wait_worker_slots(slots: &[Arc<SidecarReaderSlot>], active_count: usize) -> Result<Duration> {
+    let mut first_err: Option<Error> = None;
+    let mut throttled_total = Duration::ZERO;
+    for slot in slots.iter().take(active_count) {
+        let res = {
+            let mut state = match slot.mutex.lock() {
+                Ok(guard) => guard,
+                // Never unwind while a background thread may still access bounce memory.
+                Err(_) => std::process::abort(),
+            };
+            while state.completed.is_none() {
+                state = match slot.work_done.wait(state) {
+                    Ok(guard) => guard,
+                    Err(_) => std::process::abort(),
+                };
+            }
+            state.completed.take().unwrap()
+        };
+        match res {
+            Ok(throttled) => throttled_total += throttled,
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(throttled_total),
+    }
+}
+
+fn ftruncate_retry_eintr(fd: RawFd, len: libc::off_t) -> bool {
+    loop {
+        if unsafe { libc::ftruncate(fd, len) } == 0 {
+            return true;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SidecarStripeWindow {
+    buf_ptr: usize,
+    file_off: u64,
+    len: usize,
+    end_off: u64,
+}
+
+#[cfg(test)]
+static TEST_FORCE_MADVISE_ERRNO: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+static TEST_SLOW_NONZERO_WORKERS_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_WORKER_JOIN_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn call_madvise_populate_write(addr: *mut libc::c_void, len: usize) -> Result<()> {
+    loop {
+        #[cfg(test)]
+        {
+            let forced = TEST_FORCE_MADVISE_ERRNO.load(Ordering::Acquire);
+            if forced != 0 {
+                return Err(Error::io(
+                    MMAP_PREFAULT_FAILED_OP,
+                    std::io::Error::from_raw_os_error(forced as i32),
+                ));
+            }
+        }
+        let rc = unsafe { libc::madvise(addr, len, MMAP_POPULATE_WRITE_ADVICE) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(Error::io(MMAP_PREFAULT_FAILED_OP, err));
+    }
+}
+
+fn is_mmap_prefault_error(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Io { operation, .. } if *operation == MMAP_PREFAULT_FAILED_OP
+    )
+}
+
+fn copy_to_shared_mmap_populated(
+    dst_ptr: usize,
+    src_ptr: usize,
+    len: usize,
+    page_size: usize,
+) -> Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    let align = page_size.max(4096);
+    if !dst_ptr.is_multiple_of(align) || !len.is_multiple_of(align) {
+        return Err(Error::io(
+            MMAP_PREFAULT_FAILED_OP,
+            std::io::Error::from_raw_os_error(libc::EINVAL),
+        ));
+    }
+    // Populate and copy in 2 MiB sub-chunks matching both tmpfs PMD hugepages (huge=always)
+    // and per-core L2 cache capacity, so zeroed shmem pages stay cache-resident during memcpy
+    // while guaranteeing no byte is ever stored before MADV_POPULATE_WRITE succeeds.
+    let subchunk = MMAP_POPULATE_SUBCHUNK_BYTES.max(align);
+    let mut offset = 0usize;
+    while offset < len {
+        let step = (len - offset).min(subchunk);
+        let sub_dst = (dst_ptr + offset) as *mut libc::c_void;
+        let sub_src = (src_ptr + offset) as *const u8;
+        call_madvise_populate_write(sub_dst, step)?;
+        // SAFETY: `call_madvise_populate_write` returned `Ok(())` for `[sub_dst .. sub_dst + step)`,
+        // pinning allocated and memcg-charged shmem pages in the carrier file before any store,
+        // and `[sub_src .. sub_src + step)` is a disjoint sub-slice of `&BounceBuffer` valid until
+        // `wait_worker_slots` joins all dispatched workers.
+        unsafe {
+            std::ptr::copy_nonoverlapping(sub_src, sub_dst.cast::<u8>(), step);
+        }
+        offset += step;
+    }
+    Ok(())
+}
+
+fn try_write_stripe_via_tmpfs_mmap(
+    slots: &[Arc<SidecarReaderSlot>],
+    task: SidecarSaveBatchTask,
+    win: SidecarStripeWindow,
+    writers: usize,
+) -> Option<Result<()>> {
+    let align = task.page_size.max(4096);
+    if !task.allow_tmpfs_mmap
+        || task.watermark_fd.is_none()
+        || !win.file_off.is_multiple_of(align as u64)
+        || !win.len.is_multiple_of(align)
+    {
+        return None;
+    }
+    let Ok(map_off) = libc::off_t::try_from(win.file_off) else {
+        return None;
+    };
+    let Ok(end_off) = libc::off_t::try_from(win.end_off) else {
+        return None;
+    };
+    if !ftruncate_retry_eintr(task.fd, end_off) {
+        return None;
+    }
+    let raw_map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            win.len,
+            libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            task.fd,
+            map_off,
+        )
+    };
+    if raw_map == libc::MAP_FAILED {
+        let _ = ftruncate_retry_eintr(task.fd, map_off);
+        return None;
+    }
+
+    let copy_res = (|| -> Result<()> {
+        let (subranges, sub_count) =
+            split_parallel_read_ranges(win.buf_ptr, win.len, 0, writers, align)?;
+        let dst_base = raw_map as usize;
+        let mut tasks = [SidecarReaderTask::CopyMmap {
+            dst_ptr: 0,
+            src_ptr: 0,
+            len: 0,
+            page_size: align,
+            numa: None,
+        }; MAX_SIDECAR_IO_THREADS];
+        for (dst_task, sub) in tasks.iter_mut().zip(subranges[..sub_count].iter()) {
+            let rel_off = usize::try_from(sub.file_offset).map_err(|_| CUDA_ERROR_INVALID_VALUE)?;
+            let dst_ptr = dst_base
+                .checked_add(rel_off)
+                .ok_or(CUDA_ERROR_INVALID_VALUE)?;
+            *dst_task = SidecarReaderTask::CopyMmap {
+                dst_ptr,
+                src_ptr: sub.buf_ptr,
+                len: sub.len,
+                page_size: align,
+                numa: task.numa,
+            };
+        }
+        let active = dispatch_worker_slots(slots, &tasks[..sub_count])?;
+        let _ = wait_worker_slots(slots, active)?;
+        Ok(())
+    })();
+
+    // Unmap unconditionally after all dispatched workers have joined in `wait_worker_slots`
+    // and before advancing `watermark_fd`, so no worker holds a raw pointer and no VMA maps
+    // `[stripe_off, stripe_end)` once live upload hole-punching observes the watermark.
+    let unmap_rc = unsafe { libc::munmap(raw_map, win.len) };
+    if let Err(err) = copy_res {
+        let _ = ftruncate_retry_eintr(task.fd, map_off);
+        if is_mmap_prefault_error(&err) {
+            return None;
+        }
+        return Some(Err(err));
+    }
+    if unmap_rc != 0 {
+        return Some(Err(Error::io(
+            "munmap sidecar carrier stripe",
+            std::io::Error::last_os_error(),
+        )));
+    }
+    Some(Ok(()))
+}
+
+fn write_parallel_with_slots<H>(
+    slots: &[Arc<SidecarReaderSlot>],
+    task: SidecarSaveBatchTask,
+    mut headroom_fn: H,
+) -> Result<Duration>
+where
+    H: FnMut(RawFd, usize) -> Result<(Duration, bool)>,
+{
+    if task.len == 0 {
+        return Ok(Duration::ZERO);
+    }
+    let min_stripe = task.page_size.max(4096);
+    let stripe_cap = task.stripe_bytes.max(min_stripe);
+    let writers = task
+        .write_threads
+        .clamp(1, slots.len().clamp(1, MAX_SIDECAR_IO_THREADS));
+    let mut throttled_total = Duration::ZERO;
+    let mut cursor = 0usize;
+    while cursor < task.len {
+        let stripe_len = (task.len - cursor).min(stripe_cap);
+        let stripe_ptr = task
+            .buf_ptr
+            .checked_add(cursor)
+            .ok_or(CUDA_ERROR_INVALID_VALUE)?;
+        let stripe_off = task
+            .file_offset
+            .checked_add(cursor as u64)
+            .ok_or(CUDA_ERROR_OUT_OF_MEMORY)?;
+        let stripe_end = stripe_off
+            .checked_add(stripe_len as u64)
+            .ok_or(CUDA_ERROR_OUT_OF_MEMORY)?;
+
+        // Evaluate cgroup and host headroom strictly once on the stripe coordinator thread
+        // before waking parallel workers so K threads never evaluate headroom concurrently.
+        let (waited, mmap_headroom_ok) = headroom_fn(task.fd, stripe_len)?;
+        throttled_total += waited;
+
+        let win = SidecarStripeWindow {
+            buf_ptr: stripe_ptr,
+            file_off: stripe_off,
+            len: stripe_len,
+            end_off: stripe_end,
+        };
+        let used_mmap = if mmap_headroom_ok {
+            match try_write_stripe_via_tmpfs_mmap(slots, task, win, writers) {
+                Some(res) => {
+                    res?;
+                    true
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+
+        if !used_mmap {
+            let (subranges, sub_count) = split_parallel_read_ranges(
+                stripe_ptr,
+                stripe_len,
+                stripe_off,
+                writers,
+                task.page_size,
+            )?;
+            let mut tasks = [SidecarReaderTask::WriteSlice {
+                fd: task.fd,
+                buf_ptr: 0,
+                len: 0,
+                file_offset: 0,
+                numa: None,
+            }; MAX_SIDECAR_IO_THREADS];
+            for (dst_task, sub) in tasks.iter_mut().zip(subranges[..sub_count].iter()) {
+                *dst_task = SidecarReaderTask::WriteSlice {
+                    fd: task.fd,
+                    buf_ptr: sub.buf_ptr,
+                    len: sub.len,
+                    file_offset: sub.file_offset,
+                    numa: task.numa,
+                };
+            }
+            let active = dispatch_worker_slots(slots, &tasks[..sub_count])?;
+            let _ = wait_worker_slots(slots, active)?;
+        }
+
+        if let Some(wm_fd) = task.watermark_fd {
+            pwrite_all_at(
+                wm_fd,
+                &stripe_end.to_le_bytes(),
+                0,
+                "write sidecar watermark",
+            )?;
+        }
+        cursor += stripe_len;
+    }
+    Ok(throttled_total)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1332,28 +2074,65 @@ struct SidecarPunchSlot {
 
 type PunchFn = fn(RawFd, u64, u64, usize);
 
-/// Pre-spawned persistent background worker pool (`cuinterpose-io0..N-1` + `cuinterpose-pnc`)
-/// created at `cuInit` time so sidecar ping-pong DMA, multi-threaded `pread64`, and
-/// decoupled background hole punching never call `pthread_create` or allocate TLS/heap
-/// memory while application threads are stopped under `PTRACE_SEIZE`.
+/// Pre-spawned persistent background worker pool (`cuinterpose-io0..N-1`,
+/// `cuinterpose-sav`, and `cuinterpose-pnc`) created at `cuInit` time so sidecar
+/// ping-pong DMA, multi-threaded `pwrite64` / `pread64`, and decoupled background hole
+/// punching never call `pthread_create` or allocate TLS/heap memory while application
+/// threads are stopped under `PTRACE_SEIZE`.
 pub(crate) struct SidecarIoWorker {
-    readers: Vec<Arc<SidecarReaderSlot>>,
+    readers: Arc<Vec<Arc<SidecarReaderSlot>>>,
+    save_coord: Arc<SidecarSaveCoordSlot>,
     punch: Arc<SidecarPunchSlot>,
+    read_threads: usize,
+    write_threads: usize,
+    write_stripe_bytes: usize,
+    allow_tmpfs_mmap: bool,
 }
 
 impl SidecarIoWorker {
     pub(crate) fn spawn() -> Result<Self> {
-        Self::spawn_with_options(sidecar_read_threads(), punch_file_hole_raw)
+        Self::spawn_with_rw_options(
+            sidecar_read_threads(),
+            sidecar_write_threads(),
+            sidecar_write_stripe_bytes(),
+            sidecar_write_mmap_enabled(),
+            punch_file_hole_raw,
+        )
     }
 
+    #[cfg(test)]
     fn spawn_with_options(reader_count: usize, punch_fn: PunchFn) -> Result<Self> {
-        let _ = local_peer_count();
+        Self::spawn_with_rw_options(
+            reader_count,
+            reader_count,
+            DEFAULT_SIDECAR_WRITE_STRIPE_MIB * 1024 * 1024,
+            true,
+            punch_fn,
+        )
+    }
+
+    fn spawn_with_rw_options(
+        read_threads: usize,
+        write_threads: usize,
+        write_stripe_bytes: usize,
+        allow_tmpfs_mmap: bool,
+        punch_fn: PunchFn,
+    ) -> Result<Self> {
+        let _ = env_local_peer_count_override();
         let _ = env_uploader_reserve_override_bytes();
         let _ = carrier_throttle_timeout();
+        let _ = carrier_throttle_poll_interval();
         let _ = explicit_sidecar_window_override_bytes();
         let _ = dma_stream_count();
         let _ = sidecar_double_buffer_enabled();
-        let count = reader_count.clamp(1, MAX_SIDECAR_READ_THREADS);
+        let _ = sidecar_write_mmap_enabled();
+        let read_count = read_threads.clamp(1, MAX_SIDECAR_READ_THREADS);
+        let write_count = write_threads.clamp(1, MAX_SIDECAR_IO_THREADS);
+        let count = read_count.max(write_count);
+        let stripe_bytes = write_stripe_bytes.clamp(
+            MIN_SIDECAR_WRITE_STRIPE_MIB * 1024 * 1024,
+            MAX_SIDECAR_WRITE_STRIPE_MIB * 1024 * 1024,
+        );
         let punch = Arc::new(SidecarPunchSlot {
             tid: AtomicU32::new(0),
             mutex: Mutex::new(PunchQueueState {
@@ -1367,10 +2146,7 @@ impl SidecarIoWorker {
             work_ready: Condvar::new(),
             space_or_idle: Condvar::new(),
         });
-        let mut worker = Self {
-            readers: Vec::with_capacity(count),
-            punch: Arc::clone(&punch),
-        };
+        let mut reader_slots = Vec::with_capacity(count);
 
         for idx in 0..count {
             let slot = Arc::new(SidecarReaderSlot {
@@ -1390,6 +2166,7 @@ impl SidecarIoWorker {
                     worker_slot
                         .tid
                         .store(crate::runtime::current_tid(), Ordering::Release);
+                    std::hint::black_box(vec![0u8; 64]);
                     loop {
                         let task = {
                             let Ok(mut state) = worker_slot.mutex.lock() else {
@@ -1410,9 +2187,8 @@ impl SidecarIoWorker {
                             }
                         };
                         let outcome = match task {
-                            SidecarReaderTask::Save {
+                            SidecarReaderTask::WriteSlice {
                                 fd,
-                                watermark_fd,
                                 buf_ptr,
                                 len,
                                 file_offset,
@@ -1420,13 +2196,26 @@ impl SidecarIoWorker {
                             } => {
                                 let _numa_guard =
                                     numa.and_then(super::numa::bind_current_thread_to_target);
-                                // SAFETY: the caller blocks until `completed` is set,
-                                // keeping both the bounce buffer slice and file descriptors
-                                // valid and exclusively borrowed for the entire job.
+                                // SAFETY: each active writer receives a strictly disjoint
+                                // `[buf_ptr .. buf_ptr + len)` sub-slice of `&BounceBuffer`,
+                                // and the stripe coordinator blocks in `wait_worker_slots`
+                                // until every dispatched writer publishes `completed`.
                                 let data = unsafe {
                                     std::slice::from_raw_parts(buf_ptr as *const u8, len)
                                 };
-                                write_all_at_raw(fd, watermark_fd, data, file_offset)
+                                write_slice_at_raw(fd, data, file_offset).map(|()| Duration::ZERO)
+                            }
+                            SidecarReaderTask::CopyMmap {
+                                dst_ptr,
+                                src_ptr,
+                                len,
+                                page_size,
+                                numa,
+                            } => {
+                                let _numa_guard =
+                                    numa.and_then(super::numa::bind_current_thread_to_target);
+                                copy_to_shared_mmap_populated(dst_ptr, src_ptr, len, page_size)
+                                    .map(|()| Duration::ZERO)
                             }
                             SidecarReaderTask::ReadSlice {
                                 fd,
@@ -1447,6 +2236,14 @@ impl SidecarIoWorker {
                                 read_exact_at_raw(fd, dst, file_offset).map(|()| Duration::ZERO)
                             }
                         };
+                        #[cfg(test)]
+                        {
+                            let slow_ms = TEST_SLOW_NONZERO_WORKERS_MS.load(Ordering::Acquire);
+                            if slow_ms > 0 && idx > 0 {
+                                std::thread::sleep(Duration::from_millis(slow_ms));
+                            }
+                            TEST_WORKER_JOIN_COUNTER.fetch_add(1, Ordering::AcqRel);
+                        }
                         let Ok(mut state) = worker_slot.mutex.lock() else {
                             return;
                         };
@@ -1455,16 +2252,82 @@ impl SidecarIoWorker {
                     }
                 })
                 .map_err(|err| Error::io("start sidecar I/O worker", err))?;
-            worker.readers.push(slot);
+            reader_slots.push(slot);
+        }
+
+        let readers = Arc::new(reader_slots);
+        let save_coord = Arc::new(SidecarSaveCoordSlot {
+            tid: AtomicU32::new(0),
+            mutex: Mutex::new(SidecarSaveCoordState {
+                pending: None,
+                completed: None,
+                shutdown: false,
+            }),
+            work_ready: Condvar::new(),
+            work_done: Condvar::new(),
+        });
+        let save_coord_worker = Arc::clone(&save_coord);
+        let save_readers = Arc::clone(&readers);
+        if let Err(err) = std::thread::Builder::new()
+            .name("cuinterpose-sav".into())
+            .spawn(move || {
+                save_coord_worker
+                    .tid
+                    .store(crate::runtime::current_tid(), Ordering::Release);
+                std::hint::black_box(vec![0u8; 64]);
+                loop {
+                    let task = {
+                        let Ok(mut state) = save_coord_worker.mutex.lock() else {
+                            return;
+                        };
+                        while state.pending.is_none() && !state.shutdown {
+                            let Ok(guard) = save_coord_worker.work_ready.wait(state) else {
+                                return;
+                            };
+                            state = guard;
+                        }
+                        if state.shutdown && state.pending.is_none() {
+                            return;
+                        }
+                        match state.pending.take() {
+                            Some(task) => task,
+                            None => continue,
+                        }
+                    };
+                    let _numa_guard = task
+                        .numa
+                        .and_then(super::numa::bind_current_thread_to_target);
+                    let outcome = write_parallel_with_slots(
+                        &save_readers,
+                        task,
+                        wait_for_carrier_slice_headroom_and_mode,
+                    );
+                    drop(_numa_guard);
+                    let Ok(mut state) = save_coord_worker.mutex.lock() else {
+                        return;
+                    };
+                    state.completed = Some(outcome);
+                    save_coord_worker.work_done.notify_one();
+                }
+            })
+        {
+            for slot in readers.iter() {
+                if let Ok(mut state) = slot.mutex.lock() {
+                    state.shutdown = true;
+                    slot.work_ready.notify_one();
+                }
+            }
+            return Err(Error::io("start sidecar save coordinator", err));
         }
 
         let punch_worker_slot = Arc::clone(&punch);
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("cuinterpose-pnc".into())
             .spawn(move || {
                 punch_worker_slot
                     .tid
                     .store(crate::runtime::current_tid(), Ordering::Release);
+                std::hint::black_box(vec![0u8; 64]);
                 loop {
                     let job = {
                         let Ok(mut state) = punch_worker_slot.mutex.lock() else {
@@ -1505,17 +2368,41 @@ impl SidecarIoWorker {
                     }
                 }
             })
-            .map_err(|err| Error::io("start sidecar hole-punch worker", err))?;
+        {
+            for slot in readers.iter() {
+                if let Ok(mut state) = slot.mutex.lock() {
+                    state.shutdown = true;
+                    slot.work_ready.notify_one();
+                }
+            }
+            if let Ok(mut state) = save_coord.mutex.lock() {
+                state.shutdown = true;
+                save_coord.work_ready.notify_one();
+            }
+            return Err(Error::io("start sidecar hole-punch worker", err));
+        }
 
-        Ok(worker)
+        Ok(Self {
+            readers,
+            save_coord,
+            punch,
+            read_threads: read_count,
+            write_threads: write_count,
+            write_stripe_bytes: stripe_bytes,
+            allow_tmpfs_mmap,
+        })
     }
 
     pub(crate) fn collect_worker_tids(&self, out: &mut Vec<u32>, deadline: Instant) {
-        for slot in &self.readers {
+        for slot in self.readers.iter() {
             let tid = crate::runtime::wait_for_tid_slot(&slot.tid, deadline);
             if tid != 0 {
                 out.push(tid);
             }
+        }
+        let stid = crate::runtime::wait_for_tid_slot(&self.save_coord.tid, deadline);
+        if stid != 0 {
+            out.push(stid);
         }
         let ptid = crate::runtime::wait_for_tid_slot(&self.punch.tid, deadline);
         if ptid != 0 {
@@ -1524,75 +2411,77 @@ impl SidecarIoWorker {
     }
 
     fn dispatch_readers(&self, tasks: &[SidecarReaderTask]) -> Result<usize> {
-        assert!(tasks.len() <= self.readers.len());
-        let mut dispatched = 0usize;
-        for (slot, &task) in self.readers.iter().zip(tasks.iter()) {
-            let mut state = match slot.mutex.lock() {
-                Ok(guard) => guard,
-                Err(_) => {
-                    let _ = self.wait_readers(dispatched)?;
-                    return Err(Error::from(CUDA_ERROR_UNKNOWN));
-                }
-            };
-            state.completed = None;
-            state.pending = Some(task);
-            drop(state);
-            slot.work_ready.notify_one();
-            dispatched += 1;
-        }
-        Ok(dispatched)
+        dispatch_worker_slots(&self.readers, tasks)
     }
 
     fn wait_readers(&self, active_count: usize) -> Result<Duration> {
-        let mut first_err: Option<Error> = None;
-        let mut throttled_total = Duration::ZERO;
-        for slot in self.readers.iter().take(active_count) {
-            let res = {
-                let mut state = match slot.mutex.lock() {
-                    Ok(guard) => guard,
-                    // Never unwind while a background thread may still access bounce memory.
-                    Err(_) => std::process::abort(),
-                };
-                while state.completed.is_none() {
-                    state = match slot.work_done.wait(state) {
-                        Ok(guard) => guard,
-                        Err(_) => std::process::abort(),
-                    };
-                }
-                state.completed.take().unwrap()
-            };
-            match res {
-                Ok(throttled) => throttled_total += throttled,
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(throttled_total),
-        }
+        wait_worker_slots(&self.readers, active_count)
+    }
+
+    fn write_parallel(
+        &self,
+        io: SidecarIoOpts<'_>,
+        buf_ptr: usize,
+        len: usize,
+        file_offset: u64,
+        numa: Option<NumaTarget>,
+    ) -> Result<Duration> {
+        let _numa_guard = numa.and_then(super::numa::bind_current_thread_to_target);
+        write_parallel_with_slots(
+            &self.readers,
+            SidecarSaveBatchTask {
+                fd: io.file.as_raw_fd(),
+                watermark_fd: io.watermark.map(AsRawFd::as_raw_fd),
+                buf_ptr,
+                len,
+                file_offset,
+                page_size: io.page_size,
+                write_threads: self.write_threads,
+                stripe_bytes: self.write_stripe_bytes,
+                allow_tmpfs_mmap: self.allow_tmpfs_mmap,
+                numa,
+            },
+            wait_for_carrier_slice_headroom_and_mode,
+        )
     }
 
     fn run_save_concurrent<F>(
         &self,
-        save_task: SidecarReaderTask,
+        save_task: SidecarSaveBatchTask,
         dma_fn: F,
     ) -> Result<(Duration, Duration, Duration)>
     where
         F: FnOnce() -> Result<()>,
     {
-        let task = [save_task];
-        let active = self.dispatch_readers(&task)?;
+        {
+            let mut state = match self.save_coord.mutex.lock() {
+                Ok(guard) => guard,
+                Err(_) => return Err(Error::from(CUDA_ERROR_UNKNOWN)),
+            };
+            state.completed = None;
+            state.pending = Some(save_task);
+        }
+        self.save_coord.work_ready.notify_one();
 
         let dma_start = Instant::now();
         let dma_res = dma_fn();
         let step_dma = dma_start.elapsed();
 
         let wait_start = Instant::now();
-        let io_res = self.wait_readers(active);
+        let io_res = {
+            let mut state = match self.save_coord.mutex.lock() {
+                Ok(guard) => guard,
+                // Never unwind while cuinterpose-sav or I/O workers access bounce memory.
+                Err(_) => std::process::abort(),
+            };
+            while state.completed.is_none() {
+                state = match self.save_coord.work_done.wait(state) {
+                    Ok(guard) => guard,
+                    Err(_) => std::process::abort(),
+                };
+            }
+            state.completed.take().unwrap()
+        };
         let step_io_wait = wait_start.elapsed();
 
         dma_res?;
@@ -1610,7 +2499,7 @@ impl SidecarIoWorker {
         numa: Option<NumaTarget>,
     ) -> Result<()> {
         let (subranges, sub_count) =
-            split_parallel_read_ranges(buf_ptr, len, file_offset, self.readers.len(), page_size)?;
+            split_parallel_read_ranges(buf_ptr, len, file_offset, self.read_threads, page_size)?;
         if sub_count == 0 {
             return Ok(());
         }
@@ -1651,7 +2540,7 @@ impl SidecarIoWorker {
                 buf_ptr,
                 len,
                 file_offset,
-                self.readers.len(),
+                self.read_threads,
                 page_size,
             )?;
             let mut tasks = [SidecarReaderTask::ReadSlice {
@@ -1737,7 +2626,11 @@ impl SidecarIoWorker {
 
 impl Drop for SidecarIoWorker {
     fn drop(&mut self) {
-        for slot in &self.readers {
+        if let Ok(mut state) = self.save_coord.mutex.lock() {
+            state.shutdown = true;
+            self.save_coord.work_ready.notify_one();
+        }
+        for slot in self.readers.iter() {
             if let Ok(mut state) = slot.mutex.lock() {
                 state.shutdown = true;
                 slot.work_ready.notify_one();
@@ -1775,6 +2668,8 @@ struct SidecarTransferTimings {
     window_mib: usize,
     peers: usize,
     batches: usize,
+    io_threads: usize,
+    stripe_mib: usize,
     throttled: Duration,
     mem_create: Duration,
     temp_map: Duration,
@@ -1785,10 +2680,20 @@ struct SidecarTransferTimings {
 }
 
 impl SidecarTransferTimings {
-    fn with_transfer_config() -> Self {
+    fn with_transfer_config(load: bool) -> Self {
+        let (io_threads, stripe_mib) = if load {
+            (sidecar_read_threads(), 0)
+        } else {
+            (
+                sidecar_write_threads(),
+                sidecar_write_stripe_bytes() / (1024 * 1024),
+            )
+        };
         Self {
             window_mib: sidecar_window_bytes() / (1024 * 1024),
             peers: local_peer_count(),
+            io_threads,
+            stripe_mib,
             ..Self::default()
         }
     }
@@ -1800,7 +2705,8 @@ impl SidecarTransferTimings {
                 "cuinterpose-sidecar timings: op={} total_bytes={} ",
                 "total_mib={:.1} window_mib={} peers={} batches={} ",
                 "throttled_ms={} wall_ms={} mem_create_ms={} temp_map_ms={} ",
-                "host_reg_ms={} dma_ms={} io_wait_ms={} hole_punch_ms={}",
+                "host_reg_ms={} dma_ms={} io_wait_ms={} hole_punch_ms={} ",
+                "io_threads={} stripe_mib={}",
             ),
             op,
             total_bytes,
@@ -1816,6 +2722,8 @@ impl SidecarTransferTimings {
             self.dma.as_millis(),
             self.io_wait.as_millis(),
             self.hole_punch.as_millis(),
+            self.io_threads,
+            self.stripe_mib,
         )
     }
 
@@ -2451,7 +3359,7 @@ impl Arena {
             }
         }
         let wall_start = Instant::now();
-        let mut timings = SidecarTransferTimings::with_transfer_config();
+        let mut timings = SidecarTransferTimings::with_transfer_config(false);
         let device_numa =
             resolve_device_numa_map(allocations, super::numa::numa_node_for_device_opt);
         let order = ordered_sidecar_indices_with_numa(allocations, &device_numa);
@@ -2596,7 +3504,7 @@ impl Arena {
             return Ok(());
         }
         let wall_start = Instant::now();
-        let mut timings = SidecarTransferTimings::with_transfer_config();
+        let mut timings = SidecarTransferTimings::with_transfer_config(true);
         let order = self.ordered_load_indices(allocations)?;
         let mut fresh = allocations.to_vec();
         let file_meta = sidecar_file
@@ -2760,24 +3668,29 @@ impl Arena {
             }
         } else {
             let io_start = Instant::now();
-            let step_throttled = write_all_at_chunked(
-                io.file,
-                io.watermark,
-                bounce.as_slice(batch_len),
-                batch_file_off,
-            )?;
+            let step_throttled = if let Some(worker) = worker {
+                worker.write_parallel(io, bounce.ptr as usize, batch_len, batch_file_off, numa)?
+            } else {
+                write_all_at_chunked(
+                    io.file,
+                    io.watermark,
+                    bounce.as_slice(batch_len),
+                    batch_file_off,
+                )?
+            };
             timings.io_wait += io_start.elapsed();
             timings.throttled += step_throttled;
         }
         Ok(())
     }
 
-    /// Overlap PCIe DMA on the main CUDA thread with carrier file `pwrite64`, parallel
-    /// `pread64` (`cuinterpose-io0..N-1`), and decoupled background hole punching
-    /// (`cuinterpose-pnc`) across two ping-pong bounce buffers without calling
-    /// `pthread_create` or `malloc` during checkpoint or restore.
-    /// On snapshot (`!io.load`), file writes remain strictly sequential in ascending offset
-    /// order so Go live sidecar streaming observes contiguous 64 MiB growth without gaps.
+    /// Overlap PCIe DMA on the main CUDA thread with parallel carrier file `pwrite64` /
+    /// `pread64` (`cuinterpose-io0..N-1` coordinated by `cuinterpose-sav`) and decoupled
+    /// background hole punching (`cuinterpose-pnc`) across two ping-pong bounce buffers
+    /// without calling `pthread_create` or `malloc` during checkpoint or restore.
+    /// On snapshot (`!io.load`), contiguous stripes commit `watermark_fd` strictly after
+    /// all workers in each stripe complete so Go live sidecar streaming never reads an
+    /// unwritten hole.
     fn run_ping_pong_batches<F>(
         batches: &[&[SidecarSlice]],
         bounces: &mut [BounceBuffer; 2],
@@ -2813,12 +3726,16 @@ impl Arena {
                 };
                 assert!(prev_len <= prev_buf.len);
                 let (step_dma, step_io_wait, step_throttled) = worker.run_save_concurrent(
-                    SidecarReaderTask::Save {
+                    SidecarSaveBatchTask {
                         fd: file_fd,
                         watermark_fd,
                         buf_ptr: prev_buf.ptr as usize,
                         len: prev_len,
                         file_offset: prev_off,
+                        page_size: io.page_size,
+                        write_threads: worker.write_threads,
+                        stripe_bytes: worker.write_stripe_bytes,
+                        allow_tmpfs_mmap: worker.allow_tmpfs_mmap,
                         numa,
                     },
                     || run_dma(batch, cur_buf),
@@ -2831,12 +3748,8 @@ impl Arena {
                 prev_len = cur_len;
             }
             let tail_start = Instant::now();
-            let tail_throttled = write_all_at_chunked(
-                io.file,
-                io.watermark,
-                bounces[prev_idx].as_slice(prev_len),
-                prev_off,
-            )?;
+            let tail_ptr = bounces[prev_idx].ptr as usize;
+            let tail_throttled = worker.write_parallel(io, tail_ptr, prev_len, prev_off, numa)?;
             timings.io_wait += tail_start.elapsed();
             timings.throttled += tail_throttled;
             return Ok(());
@@ -3150,11 +4063,7 @@ impl Arena {
                                             },
                                         )?;
                                     } else {
-                                        let worker = if io.load {
-                                            crate::runtime::sidecar_io().ok()
-                                        } else {
-                                            None
-                                        };
+                                        let worker = crate::runtime::sidecar_io().ok();
                                         for batch in batches {
                                             Self::transfer_sidecar_batch(
                                                 batch,
@@ -3247,11 +4156,22 @@ impl Arena {
             timings.temp_map += map_start.elapsed();
             timings.batches += 1;
             if io.load {
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(address as usize as *mut u8, allocation.size)
-                };
                 let io_start = Instant::now();
-                read_exact_at_chunked(io.file, dst, file_offset)?;
+                if let Ok(worker) = crate::runtime::sidecar_io() {
+                    worker.read_parallel(
+                        io.file.as_raw_fd(),
+                        address as usize,
+                        allocation.size,
+                        file_offset,
+                        io.page_size,
+                        None,
+                    )?;
+                } else {
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(address as usize as *mut u8, allocation.size)
+                    };
+                    read_exact_at_chunked(io.file, dst, file_offset)?;
+                }
                 timings.io_wait += io_start.elapsed();
                 if io.punch_holes {
                     let punch_start = Instant::now();
@@ -3259,11 +4179,16 @@ impl Arena {
                     timings.hole_punch += punch_start.elapsed();
                 }
             } else {
-                let src = unsafe {
-                    std::slice::from_raw_parts(address as usize as *const u8, allocation.size)
-                };
                 let io_start = Instant::now();
-                let step_throttled = write_all_at_chunked(io.file, io.watermark, src, file_offset)?;
+                let step_throttled = if let Ok(worker) = crate::runtime::sidecar_io() {
+                    let host_ptr = address as usize;
+                    worker.write_parallel(io, host_ptr, allocation.size, file_offset, None)?
+                } else {
+                    let src = unsafe {
+                        std::slice::from_raw_parts(address as usize as *const u8, allocation.size)
+                    };
+                    write_all_at_chunked(io.file, io.watermark, src, file_offset)?
+                };
                 timings.io_wait += io_start.elapsed();
                 timings.throttled += step_throttled;
             }
@@ -4073,7 +4998,11 @@ mod tests {
         }
         assert_eq!(
             parse_local_peer_count_from_env(|k| (k == "LOCAL_WORLD_SIZE").then_some("64")),
-            16
+            64
+        );
+        assert_eq!(
+            parse_local_peer_count_from_env(|k| (k == "LOCAL_WORLD_SIZE").then_some("128")),
+            64
         );
         // Precedence: LOCAL_WORLD_SIZE wins when multiple launcher variables are set,
         // while empty/invalid higher-priority entries fall through cleanly.
@@ -4486,7 +5415,7 @@ mod tests {
     }
 
     #[test]
-    fn rel05b_carrier_headroom_throttle_fast_path_recovery_cgroup_peers_and_timeout() {
+    fn carrier_headroom_throttle_fast_path_recovery_cgroup_peers_and_timeout() {
         let slice_256m = MAX_DMA_SLICE_BYTES;
         let default_uploader = DEFAULT_UPLOADER_RESERVE_MIB * MIB_BYTES;
 
@@ -4595,7 +5524,7 @@ mod tests {
         );
 
         let cg_tmp = std::env::temp_dir().join(format!(
-            "cuinterpose-rel05b-cg-{}-{}",
+            "cuinterpose-headroom-cg-{}-{}",
             std::process::id(),
             os_page_size(),
         ));
@@ -4621,7 +5550,7 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&cg_tmp);
 
-        // (d) Multi-peer overshoot reserve math: node_reserve <= 16 GiB across 1..=16 peers!
+        // (d) Multi-peer overshoot reserve math across 1..=64 peers (<= 16 GiB up to 16 peers).
         for peers in 1..=MAX_LOCAL_PEER_RANKS {
             for mem_gib in [32u64, 128, 384, 1024, 2048] {
                 let nr = compute_carrier_node_reserve_bytes(
@@ -4629,12 +5558,18 @@ mod tests {
                     peers,
                     default_uploader,
                 );
-                assert!(
-                    nr <= 16 * GIB_BYTES,
-                    "node_reserve={nr} exceeded 16 GiB for peers={peers} mem_gib={mem_gib}",
-                );
                 let expected_overshoot =
                     (peers as u64) * (MAX_DMA_SLICE_BYTES as u64) + default_uploader;
+                if peers <= 16 {
+                    assert!(
+                        nr <= 16 * GIB_BYTES,
+                        "node_reserve={nr} exceeded 16 GiB for peers={peers} mem_gib={mem_gib}",
+                    );
+                }
+                assert!(
+                    nr <= (16 * GIB_BYTES).max(expected_overshoot),
+                    "node_reserve={nr} exceeded max(16 GiB, overshoot) for peers={peers} mem_gib={mem_gib}",
+                );
                 assert!(nr >= expected_overshoot);
             }
         }
@@ -4682,12 +5617,12 @@ mod tests {
     }
 
     #[test]
-    fn rc11_rt1_cgroup_memory_stat_reclaimable_file_and_bounce_clamping() {
+    fn cgroup_memory_stat_reclaimable_file_and_bounce_clamping() {
         let slice_256m = MAX_DMA_SLICE_BYTES;
         let default_uploader = DEFAULT_UPLOADER_RESERVE_MIB * MIB_BYTES;
 
         let cg_root = std::env::temp_dir().join(format!(
-            "cuinterpose-rc11-rt1-cg-{}-{}",
+            "cuinterpose-reclaim-cg-{}-{}",
             std::process::id(),
             os_page_size(),
         ));
@@ -4936,7 +5871,7 @@ mod tests {
     }
 
     #[test]
-    fn rc11_rt2_dynamic_uploader_reserve_precedence_and_atomic_update() {
+    fn dynamic_uploader_reserve_precedence_and_atomic_update() {
         DYNAMIC_UPLOADER_RESERVE_BYTES.store(0, Ordering::Release);
 
         // 1. Neither env nor dynamic prepare set -> 1024 MiB fallback.
@@ -4975,5 +5910,914 @@ mod tests {
         );
 
         DYNAMIC_UPLOADER_RESERVE_BYTES.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn elastic_multi_rank_sidecar_window_scales_with_host_and_cgroup_headroom() {
+        let up_20g = 20_480 * MIB_BYTES;
+        let up_1g = DEFAULT_UPLOADER_RESERVE_MIB * MIB_BYTES;
+        let host_h100_vram_max = Some((1843 * GIB_BYTES, 1790 * GIB_BYTES));
+        let host_h100_vrmax = Some((1843 * GIB_BYTES, 906 * GIB_BYTES));
+
+        // 1. Unconstrained 8-rank H100 hosts (both VRAM-Max and 1.45 TiB VRAM+RAM-Max)
+        //    elastically scale up to full 2048 MiB per rank (16 GiB total across 8 ranks).
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(None, 8, host_h100_vram_max, None, up_20g),
+            2048 * 1024 * 1024,
+        );
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(None, 8, host_h100_vrmax, None, up_20g),
+            2048 * 1024 * 1024,
+        );
+
+        // 2. Finite cgroup memory.max tiers on 8-rank Pods retain the 512 MiB/rank (4 GiB total)
+        //    cap whenever net cgroup headroom <= 32 GiB, clamp down under tighter cgroups, and
+        //    scale smoothly above 32 GiB net headroom up to 2048 MiB/rank:
+        //    128 GiB -> 2048 MiB, 68 GiB -> 2048 MiB, 42.5 GiB (40 GiB net) -> 1024 MiB,
+        //    32 GiB (29.5 GiB net <= 32 GiB) -> 512 MiB, 19.3 GiB -> 512 MiB,
+        //    16 GiB -> 512 MiB, 8 GiB -> 256 MiB, 2 GiB -> 32 MiB, 512 MiB -> 16 MiB.
+        let mk_cg = |max_gib: u64, avail_mib: u64| {
+            let max_b = max_gib * GIB_BYTES;
+            let avail_b = avail_mib * MIB_BYTES;
+            Some(CgroupLevelHeadroom {
+                memory_max: max_b,
+                memory_current: max_b.saturating_sub(avail_b),
+                reclaimable_file: 0,
+            })
+        };
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(
+                None,
+                8,
+                host_h100_vrmax,
+                mk_cg(1730, 128 * 1024),
+                up_20g,
+            ),
+            2048 * 1024 * 1024,
+        );
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(
+                None,
+                8,
+                host_h100_vrmax,
+                mk_cg(1024, 68 * 1024),
+                up_20g,
+            ),
+            2048 * 1024 * 1024,
+        );
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(
+                None,
+                8,
+                host_h100_vrmax,
+                mk_cg(512, 43_520),
+                up_20g,
+            ),
+            1024 * 1024 * 1024,
+        );
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(
+                None,
+                8,
+                host_h100_vrmax,
+                mk_cg(512, 32 * 1024),
+                up_20g,
+            ),
+            512 * 1024 * 1024,
+        );
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(
+                None,
+                8,
+                host_h100_vrmax,
+                mk_cg(43, 19_760),
+                up_20g,
+            ),
+            512 * 1024 * 1024,
+        );
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(
+                None,
+                8,
+                host_h100_vrmax,
+                mk_cg(512, 16 * 1024),
+                up_20g,
+            ),
+            512 * 1024 * 1024,
+        );
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(
+                None,
+                8,
+                host_h100_vrmax,
+                mk_cg(512, 8 * 1024),
+                up_20g,
+            ),
+            256 * 1024 * 1024,
+        );
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(
+                None,
+                8,
+                host_h100_vrmax,
+                mk_cg(256, 2 * 1024),
+                up_20g,
+            ),
+            32 * 1024 * 1024,
+        );
+        let cg_512m = mk_cg(256, 512);
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(None, 8, host_h100_vrmax, cg_512m, up_20g),
+            16 * 1024 * 1024,
+        );
+
+        // 2b. 16-rank (MAX_LOCAL_PEER_RANKS) tight 24 GiB cgroup stays <= 256 MiB/rank (4 GiB total),
+        //     tight 12 GiB cgroup clamps down to 192 MiB/rank, and unconstrained 16-rank host reaches 2048 MiB/rank.
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(
+                None,
+                16,
+                host_h100_vram_max,
+                mk_cg(48, 24 * 1024),
+                up_20g,
+            ),
+            256 * 1024 * 1024,
+        );
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(
+                None,
+                16,
+                host_h100_vram_max,
+                mk_cg(32, 12 * 1024),
+                up_20g,
+            ),
+            192 * 1024 * 1024,
+        );
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(None, 16, host_h100_vram_max, None, up_20g),
+            2048 * 1024 * 1024,
+        );
+
+        // 2c. Strict monotonicity across peer counts 1, 2, 4, 8, and 16 from 0 MiB to 160 GiB
+        //     (including across cg_avail == cg_reserve and effective_net_avail == 32 GiB).
+        for peers in [1usize, 2, 4, 8, 16] {
+            let mut prev_cg = 0usize;
+            let mut prev_host = 0usize;
+            for avail_mib in (0u64..=160 * 1024).step_by(8) {
+                let w_cg = resolve_elastic_sidecar_window_bytes(
+                    None,
+                    peers,
+                    host_h100_vram_max,
+                    mk_cg(256, avail_mib),
+                    up_1g,
+                );
+                assert!(
+                    w_cg >= prev_cg,
+                    "non-monotonic cgroup window for peers={peers} at avail_mib={avail_mib}: {w_cg} < {prev_cg}",
+                );
+                prev_cg = w_cg;
+
+                let w_host = resolve_elastic_sidecar_window_bytes(
+                    None,
+                    peers,
+                    Some((256 * GIB_BYTES, avail_mib * MIB_BYTES)),
+                    None,
+                    up_1g,
+                );
+                assert!(
+                    w_host >= prev_host,
+                    "non-monotonic host window for peers={peers} at avail_mib={avail_mib}: {w_host} < {prev_host}",
+                );
+                prev_host = w_host;
+            }
+        }
+
+        // 3. Low host MemAvailable (unlimited cgroup) clamps below static 512 MiB to protect node reserve.
+        let low_host = Some((128 * GIB_BYTES, 10 * GIB_BYTES));
+        let low_win = resolve_elastic_sidecar_window_bytes(None, 8, low_host, None, up_1g);
+        assert!(
+            (MIN_DMA_SLICE_BYTES..=256 * 1024 * 1024).contains(&low_win),
+            "low_win={low_win}",
+        );
+
+        // 4. Fallback when /proc/meminfo is None preserves conservative peer scaling, and explicit override wins.
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(None, 8, None, None, up_1g),
+            512 * 1024 * 1024,
+        );
+        let explicit_1536 = parse_explicit_sidecar_window_override_bytes(Some("1536"));
+        assert_eq!(
+            resolve_elastic_sidecar_window_bytes(
+                explicit_1536,
+                8,
+                host_h100_vrmax,
+                mk_cg(256, 2 * 1024),
+                up_20g,
+            ),
+            1536 * 1024 * 1024,
+        );
+
+        // 5. Poll interval parser clamps safely to [1ms, 250ms] and honors custom poll cadence.
+        assert_eq!(
+            parse_carrier_throttle_poll_interval(None),
+            Duration::from_millis(DEFAULT_CARRIER_THROTTLE_POLL_MS),
+        );
+        assert_eq!(
+            parse_carrier_throttle_poll_interval(Some("5")),
+            Duration::from_millis(5),
+        );
+        assert_eq!(
+            parse_carrier_throttle_poll_interval(Some("9999")),
+            Duration::from_millis(MAX_CARRIER_THROTTLE_POLL_MS),
+        );
+        let snap_wait = CarrierHeadroomSnapshot {
+            is_tmpfs: true,
+            mem_total_bytes: 64 * GIB_BYTES,
+            mem_avail_bytes: 2 * GIB_BYTES,
+            total_fs_bytes: 64 * GIB_BYTES,
+            avail_fs_bytes: 32 * GIB_BYTES,
+            cgroup_limit_bytes: None,
+            cgroup_current_bytes: 0,
+            cgroup_reclaimable_file_bytes: 0,
+            carrier_allocated_bytes: GIB_BYTES,
+        };
+        let mut custom_sleeps = Vec::new();
+        let mut calls = 0usize;
+        let waited = wait_for_carrier_slice_headroom_with_poll(
+            MAX_DMA_SLICE_BYTES,
+            CarrierThrottlePolicy {
+                peer_count: 1,
+                uploader_reserve_bytes: up_1g,
+                timeout: Some(Duration::from_secs(2)),
+            },
+            Duration::from_millis(10),
+            || {
+                calls += 1;
+                let mut s = snap_wait;
+                if calls >= 3 {
+                    s.mem_avail_bytes = 16 * GIB_BYTES;
+                }
+                Some(s)
+            },
+            |d| custom_sleeps.push(d),
+        )
+        .unwrap();
+        assert_eq!(custom_sleeps, vec![Duration::from_millis(10); 2]);
+        assert_eq!(waited, Duration::from_millis(20));
+    }
+
+    static PARALLEL_WRITE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn parallel_write_stripes_preserve_byte_exact_contents_and_monotonic_watermark() {
+        use std::sync::atomic::AtomicBool;
+        let _test_guard = PARALLEL_WRITE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let page_size = os_page_size();
+        let stripe_bytes = page_size * 8;
+        let num_stripes = 16usize;
+        let total_len = stripe_bytes * num_stripes;
+        let mut expected = vec![0u8; total_len];
+        for (idx, byte) in expected.iter_mut().enumerate() {
+            let v = ((idx * 131 + 17) & 0xff) as u8;
+            *byte = if v == 0 { 0x5a } else { v };
+        }
+        let expected_arc = Arc::new(expected);
+        let worker = SidecarIoWorker::spawn_with_options(4, punch_file_hole_raw).unwrap();
+
+        for use_mmap in [false, true] {
+            let pid = std::process::id();
+            let dir = std::env::temp_dir().join(format!("cuinterpose-wpar-ok-{pid}-{use_mmap}"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let carrier_path = dir.join("carrier.bin");
+            let wm_path = dir.join("carrier.bin.wm");
+            let carrier_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&carrier_path)
+                .unwrap();
+            let wm_file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(&wm_path)
+                .unwrap();
+            pwrite_all_at(wm_file.as_raw_fd(), &0u64.to_le_bytes(), 0, "init wm").unwrap();
+
+            let reader_carrier = carrier_file.try_clone().unwrap();
+            let reader_wm = wm_file.try_clone().unwrap();
+            let reader_expected = Arc::clone(&expected_arc);
+            let done = Arc::new(AtomicBool::new(false));
+            let reader_done = Arc::clone(&done);
+
+            // Simulate LiveStreamer polling carrier.bin.wm concurrently and reading [0..wm).
+            let streamer = std::thread::spawn(move || {
+                let mut prev_wm = 0u64;
+                let mut observed_advances = 0usize;
+                loop {
+                    let is_done = reader_done.load(Ordering::Acquire);
+                    let mut wm_buf = [0u8; 8];
+                    read_exact_at_chunked(&reader_wm, &mut wm_buf, 0).unwrap();
+                    let wm = u64::from_le_bytes(wm_buf);
+                    assert!(wm >= prev_wm, "watermark regressed: {wm} < {prev_wm}");
+                    if wm > prev_wm {
+                        observed_advances += 1;
+                        let wm_usize = usize::try_from(wm).unwrap();
+                        let mut prefix = vec![0u8; wm_usize];
+                        read_exact_at_chunked(&reader_carrier, &mut prefix, 0).unwrap();
+                        assert_eq!(&prefix[..], &reader_expected[..wm_usize]);
+                        prev_wm = wm;
+                    }
+                    if is_done {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                (prev_wm, observed_advances)
+            });
+
+            let coordinator_tid = std::thread::current().id();
+            let mut headroom_calls = 0usize;
+            let throttled = write_parallel_with_slots(
+                &worker.readers,
+                SidecarSaveBatchTask {
+                    fd: carrier_file.as_raw_fd(),
+                    watermark_fd: Some(wm_file.as_raw_fd()),
+                    buf_ptr: expected_arc.as_ptr() as usize,
+                    len: total_len,
+                    file_offset: 0,
+                    page_size,
+                    write_threads: 4,
+                    stripe_bytes,
+                    allow_tmpfs_mmap: use_mmap,
+                    numa: None,
+                },
+                |_fd, slice_len| {
+                    assert_eq!(std::thread::current().id(), coordinator_tid);
+                    assert_eq!(slice_len, stripe_bytes);
+                    headroom_calls += 1;
+                    std::thread::sleep(Duration::from_micros(150));
+                    Ok((Duration::from_millis(1), use_mmap))
+                },
+            )
+            .unwrap();
+
+            done.store(true, Ordering::Release);
+            let (final_wm, advances) = streamer.join().unwrap();
+            assert_eq!(headroom_calls, num_stripes);
+            assert_eq!(throttled, Duration::from_millis(num_stripes as u64));
+            assert_eq!(final_wm, total_len as u64);
+            assert!(advances >= 1);
+
+            let mut full = vec![0u8; total_len];
+            read_exact_at_chunked(&carrier_file, &mut full, 0).unwrap();
+            assert_eq!(&full[..], &expected_arc[..]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn parallel_write_mid_stripe_error_joins_all_workers_and_freezes_watermark() {
+        let _test_guard = PARALLEL_WRITE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let page_size = os_page_size();
+        let stripe_bytes = page_size * 8;
+        let total_len = stripe_bytes * 3;
+        let src = vec![0xa5u8; total_len];
+
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("cuinterpose-wpar-err-{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let carrier_path = dir.join("carrier-err.bin");
+        let wm_path = dir.join("carrier-err.bin.wm");
+        let carrier_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&carrier_path)
+            .unwrap();
+        let ro_file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&carrier_path)
+            .unwrap();
+        let wm_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&wm_path)
+            .unwrap();
+        pwrite_all_at(wm_file.as_raw_fd(), &0u64.to_le_bytes(), 0, "init wm").unwrap();
+
+        let worker = SidecarIoWorker::spawn_with_options(4, punch_file_hole_raw).unwrap();
+
+        // First stripe succeeds via mmap fast-path and advances watermark to stripe_bytes.
+        write_parallel_with_slots(
+            &worker.readers,
+            SidecarSaveBatchTask {
+                fd: carrier_file.as_raw_fd(),
+                watermark_fd: Some(wm_file.as_raw_fd()),
+                buf_ptr: src.as_ptr() as usize,
+                len: stripe_bytes,
+                file_offset: 0,
+                page_size,
+                write_threads: 4,
+                stripe_bytes,
+                allow_tmpfs_mmap: true,
+                numa: None,
+            },
+            |_fd, _len| Ok((Duration::ZERO, true)),
+        )
+        .unwrap();
+
+        // Second stripe on a read-only FD gracefully falls back from ftruncate/mmap to
+        // pwrite64 and fails across all 4 writers (EBADF). All 4 workers must join cleanly
+        // before returning Err, watermark must remain at stripe_bytes, and the worker pool
+        // must remain usable afterwards.
+        let err = write_parallel_with_slots(
+            &worker.readers,
+            SidecarSaveBatchTask {
+                fd: ro_file.as_raw_fd(),
+                watermark_fd: Some(wm_file.as_raw_fd()),
+                buf_ptr: unsafe { src.as_ptr().add(stripe_bytes) } as usize,
+                len: stripe_bytes * 2,
+                file_offset: stripe_bytes as u64,
+                page_size,
+                write_threads: 4,
+                stripe_bytes,
+                allow_tmpfs_mmap: true,
+                numa: None,
+            },
+            |_fd, _len| Ok((Duration::ZERO, true)),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Io { .. }));
+
+        let mut wm_buf = [0u8; 8];
+        read_exact_at_chunked(&wm_file, &mut wm_buf, 0).unwrap();
+        assert_eq!(u64::from_le_bytes(wm_buf), stripe_bytes as u64);
+
+        // Also verify tmpfs mmap headroom gate disables MAP_SHARED on non-tmpfs, tight
+        // tmpfs (< peer_stripes + safe_fs_margin), or AllowProgressFloor decisions.
+        let ample_tmpfs = CarrierHeadroomSnapshot {
+            is_tmpfs: true,
+            mem_total_bytes: 128 * GIB_BYTES,
+            mem_avail_bytes: 96 * GIB_BYTES,
+            total_fs_bytes: 64 * GIB_BYTES,
+            avail_fs_bytes: 48 * GIB_BYTES,
+            cgroup_limit_bytes: None,
+            cgroup_current_bytes: 0,
+            cgroup_reclaimable_file_bytes: 0,
+            carrier_allocated_bytes: 0,
+        };
+        assert!(can_use_tmpfs_mmap_for_stripe(
+            &ample_tmpfs,
+            CarrierThrottleDecision::AllowFastPath,
+            256 * 1024 * 1024,
+            8,
+        ));
+        assert!(!can_use_tmpfs_mmap_for_stripe(
+            &ample_tmpfs,
+            CarrierThrottleDecision::AllowProgressFloor,
+            256 * 1024 * 1024,
+            8,
+        ));
+        let tiny_tmpfs = CarrierHeadroomSnapshot {
+            avail_fs_bytes: GIB_BYTES,
+            total_fs_bytes: 2 * GIB_BYTES,
+            ..ample_tmpfs
+        };
+        assert!(!can_use_tmpfs_mmap_for_stripe(
+            &tiny_tmpfs,
+            CarrierThrottleDecision::AllowFastPath,
+            256 * 1024 * 1024,
+            8,
+        ));
+        let disk_fs = CarrierHeadroomSnapshot {
+            is_tmpfs: false,
+            ..ample_tmpfs
+        };
+        assert!(!can_use_tmpfs_mmap_for_stripe(
+            &disk_fs,
+            CarrierThrottleDecision::AllowFastPath,
+            256 * 1024 * 1024,
+            1,
+        ));
+
+        // Subsequent write on valid FD succeeds across all 4 workers.
+        write_parallel_with_slots(
+            &worker.readers,
+            SidecarSaveBatchTask {
+                fd: carrier_file.as_raw_fd(),
+                watermark_fd: Some(wm_file.as_raw_fd()),
+                buf_ptr: unsafe { src.as_ptr().add(stripe_bytes) } as usize,
+                len: stripe_bytes * 2,
+                file_offset: stripe_bytes as u64,
+                page_size,
+                write_threads: 4,
+                stripe_bytes,
+                allow_tmpfs_mmap: false,
+                numa: None,
+            },
+            |_fd, _len| Ok((Duration::ZERO, false)),
+        )
+        .unwrap();
+        read_exact_at_chunked(&wm_file, &mut wm_buf, 0).unwrap();
+        assert_eq!(u64::from_le_bytes(wm_buf), total_len as u64);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dynamic_peer_count_and_nproc_per_node_precedence_and_transitions() {
+        let _test_guard = PARALLEL_WRITE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            parse_optional_local_peer_count_from_env(|_| None::<&str>),
+            None
+        );
+        assert_eq!(
+            parse_optional_local_peer_count_from_env(|k| (k == "NPROC_PER_NODE").then_some("8")),
+            Some(8)
+        );
+        assert_eq!(
+            parse_optional_local_peer_count_from_env(|k| match k {
+                "LOCAL_WORLD_SIZE" => Some("4"),
+                "NPROC_PER_NODE" => Some("8"),
+                _ => None,
+            }),
+            Some(4)
+        );
+
+        // Safety floor precedence: max(explicit, dynamic_peers) clamped to [1, 64] so a
+        // misconfigured LOCAL_WORLD_SIZE=1 never under-counts active GPU peers, while
+        // honoring explicit > dynamic_peers and supporting up to 64 fractional-GPU actors.
+        assert_eq!(MAX_LOCAL_PEER_RANKS, 64);
+        assert_eq!(MAX_SIDECAR_WRITE_STRIPE_MIB, 256);
+        assert_eq!(resolve_effective_local_peer_count(None, 0), 1);
+        assert_eq!(resolve_effective_local_peer_count(None, 4), 4);
+        assert_eq!(resolve_effective_local_peer_count(None, 8), 8);
+        assert_eq!(resolve_effective_local_peer_count(None, 64), 64);
+        assert_eq!(resolve_effective_local_peer_count(None, 99), 64);
+        assert_eq!(resolve_effective_local_peer_count(Some(1), 8), 8);
+        assert_eq!(resolve_effective_local_peer_count(Some(2), 8), 8);
+        assert_eq!(resolve_effective_local_peer_count(Some(8), 2), 8);
+        assert_eq!(resolve_effective_local_peer_count(Some(32), 64), 64);
+        assert_eq!(resolve_effective_local_peer_count(Some(99), 8), 64);
+
+        // Multi-hop dynamic scaling transitions: 1 -> 4 -> 8 -> 2 -> 32 -> 64 -> reset(None -> 1).
+        reset_or_set_dynamic_peer_count(None);
+        assert_eq!(DYNAMIC_PEER_COUNT.load(Ordering::Acquire), 0);
+        for (input, expected) in [
+            (Some(4), 4usize),
+            (Some(8), 8),
+            (Some(2), 2),
+            (Some(32), 32),
+            (Some(99), 64),
+        ] {
+            reset_or_set_dynamic_peer_count(input);
+            let dyn_p = DYNAMIC_PEER_COUNT.load(Ordering::Acquire);
+            assert_eq!(dyn_p, expected);
+            assert_eq!(resolve_effective_local_peer_count(None, dyn_p), expected);
+        }
+        reset_or_set_dynamic_peer_count(None);
+        assert_eq!(DYNAMIC_PEER_COUNT.load(Ordering::Acquire), 0);
+
+        // Sidecar writer thread and stripe parsers clamp safely within MAX_DMA_SLICE_BYTES (256 MiB).
+        assert_eq!(
+            parse_sidecar_write_threads(None),
+            DEFAULT_SIDECAR_WRITE_THREADS
+        );
+        assert_eq!(
+            parse_sidecar_write_threads(Some("0")),
+            DEFAULT_SIDECAR_WRITE_THREADS
+        );
+        assert_eq!(parse_sidecar_write_threads(Some("2")), 2);
+        assert_eq!(
+            parse_sidecar_write_threads(Some("99")),
+            MAX_SIDECAR_IO_THREADS
+        );
+        assert_eq!(
+            parse_sidecar_write_stripe_bytes(None),
+            DEFAULT_SIDECAR_WRITE_STRIPE_MIB * 1024 * 1024
+        );
+        assert_eq!(
+            parse_sidecar_write_stripe_bytes(Some("4")),
+            MIN_SIDECAR_WRITE_STRIPE_MIB * 1024 * 1024
+        );
+        assert_eq!(
+            parse_sidecar_write_stripe_bytes(Some("128")),
+            128 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_sidecar_write_stripe_bytes(Some("512")),
+            MAX_SIDECAR_WRITE_STRIPE_MIB * 1024 * 1024
+        );
+        assert_eq!(
+            parse_sidecar_write_stripe_bytes(Some("9999")),
+            MAX_SIDECAR_WRITE_STRIPE_MIB * 1024 * 1024
+        );
+        assert_eq!(
+            parse_sidecar_write_stripe_bytes(Some("9999")),
+            MAX_DMA_SLICE_BYTES
+        );
+    }
+
+    #[test]
+    fn mmap_prefault_failure_truncates_rolls_back_and_falls_back_to_pwrite_without_sigbus() {
+        let _test_guard = PARALLEL_WRITE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let page_size = os_page_size();
+        let stripe_bytes = 4 * 1024 * 1024; // 2 x 2 MiB sub-chunks across 4 workers
+        let mut expected = vec![0u8; stripe_bytes * 2];
+        for (idx, b) in expected.iter_mut().enumerate() {
+            *b = ((idx * 73 + 19) & 0xff) as u8;
+        }
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("cuinterpose-prefault-fb-{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let carrier_path = dir.join("carrier.bin");
+        let wm_path = dir.join("carrier.bin.wm");
+        let carrier_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&carrier_path)
+            .unwrap();
+        let wm_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&wm_path)
+            .unwrap();
+        pwrite_all_at(wm_file.as_raw_fd(), &0u64.to_le_bytes(), 0, "init wm").unwrap();
+
+        let worker = SidecarIoWorker::spawn_with_options(4, punch_file_hole_raw).unwrap();
+
+        // Stripe 1 succeeds via MAP_SHARED + MADV_POPULATE_WRITE.
+        write_parallel_with_slots(
+            &worker.readers,
+            SidecarSaveBatchTask {
+                fd: carrier_file.as_raw_fd(),
+                watermark_fd: Some(wm_file.as_raw_fd()),
+                buf_ptr: expected.as_ptr() as usize,
+                len: stripe_bytes,
+                file_offset: 0,
+                page_size,
+                write_threads: 4,
+                stripe_bytes,
+                allow_tmpfs_mmap: true,
+                numa: None,
+            },
+            |_fd, _len| Ok((Duration::ZERO, true)),
+        )
+        .unwrap();
+        assert_eq!(carrier_file.metadata().unwrap().len(), stripe_bytes as u64);
+
+        // Inject EFAULT / EINVAL on MADV_POPULATE_WRITE AND slow workers 1..=3 by 35ms:
+        // (1) try_write_stripe_via_tmpfs_mmap must wait for ALL 4 workers before munmap,
+        //     truncate carrier.bin back to stripe_bytes, and return None;
+        // (2) write_parallel_with_slots must seamlessly fall back to WriteSlice (pwrite64),
+        //     join all 4 workers again (total 8 worker completions), and preserve exact bytes!
+        for errno_code in [libc::EFAULT as u32, libc::EINVAL as u32] {
+            carrier_file.set_len(stripe_bytes as u64).unwrap();
+            pwrite_all_at(
+                wm_file.as_raw_fd(),
+                &(stripe_bytes as u64).to_le_bytes(),
+                0,
+                "reset wm",
+            )
+            .unwrap();
+            TEST_WORKER_JOIN_COUNTER.store(0, Ordering::Release);
+            TEST_SLOW_NONZERO_WORKERS_MS.store(35, Ordering::Release);
+            TEST_FORCE_MADVISE_ERRNO.store(errno_code, Ordering::Release);
+
+            let mmap_direct = try_write_stripe_via_tmpfs_mmap(
+                &worker.readers,
+                SidecarSaveBatchTask {
+                    fd: carrier_file.as_raw_fd(),
+                    watermark_fd: Some(wm_file.as_raw_fd()),
+                    buf_ptr: unsafe { expected.as_ptr().add(stripe_bytes) } as usize,
+                    len: stripe_bytes,
+                    file_offset: stripe_bytes as u64,
+                    page_size,
+                    write_threads: 4,
+                    stripe_bytes,
+                    allow_tmpfs_mmap: true,
+                    numa: None,
+                },
+                SidecarStripeWindow {
+                    buf_ptr: unsafe { expected.as_ptr().add(stripe_bytes) } as usize,
+                    file_off: stripe_bytes as u64,
+                    len: stripe_bytes,
+                    end_off: (stripe_bytes * 2) as u64,
+                },
+                4,
+            );
+            assert!(
+                mmap_direct.is_none(),
+                "expected None fallback for errno {errno_code}"
+            );
+            assert_eq!(
+                TEST_WORKER_JOIN_COUNTER.load(Ordering::Acquire),
+                4,
+                "wait_worker_slots must join all 4 CopyMmap workers before munmap/return",
+            );
+            assert_eq!(
+                carrier_file.metadata().unwrap().len(),
+                stripe_bytes as u64,
+                "failed CopyMmap prefault must ftruncate carrier back to map_off",
+            );
+
+            TEST_WORKER_JOIN_COUNTER.store(0, Ordering::Release);
+            write_parallel_with_slots(
+                &worker.readers,
+                SidecarSaveBatchTask {
+                    fd: carrier_file.as_raw_fd(),
+                    watermark_fd: Some(wm_file.as_raw_fd()),
+                    buf_ptr: unsafe { expected.as_ptr().add(stripe_bytes) } as usize,
+                    len: stripe_bytes,
+                    file_offset: stripe_bytes as u64,
+                    page_size,
+                    write_threads: 4,
+                    stripe_bytes,
+                    allow_tmpfs_mmap: true,
+                    numa: None,
+                },
+                |_fd, _len| Ok((Duration::ZERO, true)),
+            )
+            .unwrap();
+            assert_eq!(
+                TEST_WORKER_JOIN_COUNTER.load(Ordering::Acquire),
+                8,
+                "4 CopyMmap + 4 WriteSlice workers must all join before completion",
+            );
+            TEST_FORCE_MADVISE_ERRNO.store(0, Ordering::Release);
+            TEST_SLOW_NONZERO_WORKERS_MS.store(0, Ordering::Release);
+
+            let mut actual = vec![0u8; stripe_bytes * 2];
+            read_exact_at_chunked(&carrier_file, &mut actual, 0).unwrap();
+            assert_eq!(actual, expected);
+        }
+
+        // Also prove WriteSlice worker-error path joins all 4 workers before returning Err!
+        let ro_file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(&carrier_path)
+            .unwrap();
+        TEST_WORKER_JOIN_COUNTER.store(0, Ordering::Release);
+        TEST_SLOW_NONZERO_WORKERS_MS.store(35, Ordering::Release);
+        let ws_err = write_parallel_with_slots(
+            &worker.readers,
+            SidecarSaveBatchTask {
+                fd: ro_file.as_raw_fd(),
+                watermark_fd: Some(wm_file.as_raw_fd()),
+                buf_ptr: expected.as_ptr() as usize,
+                len: stripe_bytes,
+                file_offset: 0,
+                page_size,
+                write_threads: 4,
+                stripe_bytes,
+                allow_tmpfs_mmap: false,
+                numa: None,
+            },
+            |_fd, _len| Ok((Duration::ZERO, false)),
+        );
+        let joined_ws = TEST_WORKER_JOIN_COUNTER.load(Ordering::Acquire);
+        TEST_SLOW_NONZERO_WORKERS_MS.store(0, Ordering::Release);
+        assert!(ws_err.is_err());
+        assert_eq!(
+            joined_ws, 4,
+            "wait_worker_slots must join all 4 WriteSlice workers before returning first error",
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_overfull_small_tmpfs_mmap_prefault_avoids_sigbus_and_returns_clean_enospc() {
+        use std::ffi::CString;
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let uid = unsafe { libc::getuid() };
+            let gid = unsafe { libc::getgid() };
+            if unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) } != 0 {
+                // Skip gracefully if unprivileged user+mount namespaces are disabled on host.
+                unsafe { libc::_exit(0) };
+            }
+            let _ = std::fs::write("/proc/self/setgroups", b"deny\n");
+            let _ = std::fs::write("/proc/self/uid_map", format!("0 {uid} 1\n"));
+            let _ = std::fs::write("/proc/self/gid_map", format!("0 {gid} 1\n"));
+
+            let mnt_dir = std::env::temp_dir()
+                .join(format!("cuinterpose-small-tmpfs-{}", unsafe {
+                    libc::getpid()
+                }));
+            let _ = std::fs::create_dir_all(&mnt_dir);
+            let c_target = CString::new(mnt_dir.to_str().unwrap()).unwrap();
+            let c_fstype = CString::new("tmpfs").unwrap();
+
+            for opts_str in ["size=16m", "size=16m,huge=always"] {
+                let c_opts = CString::new(opts_str).unwrap();
+                if unsafe {
+                    libc::mount(
+                        c_fstype.as_ptr(),
+                        c_target.as_ptr(),
+                        c_fstype.as_ptr(),
+                        0,
+                        c_opts.as_ptr().cast(),
+                    )
+                } != 0
+                {
+                    continue;
+                }
+
+                // Fill 12 MiB on the 16 MiB tmpfs, then attempt an 8 MiB MAP_SHARED stripe:
+                // MADV_POPULATE_WRITE fails cleanly with EFAULT (0 SIGBUS!), rolls back
+                // ftruncate(0), and falls back to WriteSlice -> clean Err(ENOSPC)!
+                let filler_path = mnt_dir.join("filler.bin");
+                std::fs::write(&filler_path, vec![0xaa; 12 * 1024 * 1024]).unwrap();
+
+                let carrier_path = mnt_dir.join("carrier.bin");
+                let wm_path = mnt_dir.join("carrier.bin.wm");
+                let carrier_file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .read(true)
+                    .write(true)
+                    .open(&carrier_path)
+                    .unwrap();
+                let wm_file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .read(true)
+                    .write(true)
+                    .open(&wm_path)
+                    .unwrap();
+                pwrite_all_at(wm_file.as_raw_fd(), &0u64.to_le_bytes(), 0, "init wm").unwrap();
+
+                let stripe_bytes = 8 * 1024 * 1024;
+                let src = vec![0x5cu8; stripe_bytes];
+                let worker = SidecarIoWorker::spawn_with_options(4, punch_file_hole_raw).unwrap();
+                let res = write_parallel_with_slots(
+                    &worker.readers,
+                    SidecarSaveBatchTask {
+                        fd: carrier_file.as_raw_fd(),
+                        watermark_fd: Some(wm_file.as_raw_fd()),
+                        buf_ptr: src.as_ptr() as usize,
+                        len: stripe_bytes,
+                        file_offset: 0,
+                        page_size: os_page_size(),
+                        write_threads: 4,
+                        stripe_bytes,
+                        allow_tmpfs_mmap: true,
+                        numa: None,
+                    },
+                    |_fd, _len| Ok((Duration::ZERO, true)),
+                );
+                let ok = match res {
+                    Err(Error::Io { source, .. }) => source.raw_os_error() == Some(libc::ENOSPC),
+                    _ => false,
+                };
+                let mut wm_buf = [0u8; 8];
+                read_exact_at_chunked(&wm_file, &mut wm_buf, 0).unwrap();
+                let wm_zero = u64::from_le_bytes(wm_buf) == 0;
+                drop(worker);
+                drop(carrier_file);
+                drop(wm_file);
+                unsafe { libc::umount2(c_target.as_ptr(), libc::MNT_DETACH) };
+                if !ok || !wm_zero {
+                    unsafe { libc::_exit(9) };
+                }
+            }
+            let _ = std::fs::remove_dir_all(&mnt_dir);
+            unsafe { libc::_exit(0) };
+        }
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "child died or failed (status={status:#x}, sig={})",
+            if libc::WIFSIGNALED(status) {
+                libc::WTERMSIG(status)
+            } else {
+                0
+            }
+        );
     }
 }

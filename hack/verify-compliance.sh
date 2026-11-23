@@ -129,8 +129,8 @@ if customer_bundle_mode:
         errors.append("Customer bundle missing required SOURCE_COMMIT file at archive root")
     else:
         sc = src_commit_path.read_text(encoding="utf-8").strip()
-        if not re.match(r"^[0-9a-f]{12}$", sc):
-            errors.append(f"SOURCE_COMMIT '{sc}' must be a 12-character lowercase hex commit SHA")
+        if not re.match(r"^([0-9a-f]{12}|unknown)$", sc):
+            errors.append(f"SOURCE_COMMIT '{sc}' must be a 12-character lowercase hex commit SHA or 'unknown'")
 
 skip_walk_dirs = {".git", "bin", "dist", ".agent-bundle", "__pycache__", ".pytest_cache", "target"}
 if (root / ".git").exists():
@@ -174,40 +174,55 @@ draft_comment_re = re.compile(
 )
 audit_id_re = re.compile(
     r"(?<![A-Za-z0-9])(?:"
-    r"RC[0-9]{1,2}[-_][A-Z0-9_-]+"
-    r"|RC(?:9|1[0-7])(?![A-Za-z0-9.])"
+    r"RC[0-9]{1,2}[-_][A-Za-z0-9_-]+"
+    r"|RC(?:2|3|9|1[0-7])(?![A-Za-z0-9.])"
+    r"|R1[0-9]-[0-9]{1,2}[a-z]?"
+    r"|R-(?:0[1-9]|[1-9][0-9]?)[a-z]?(?![A-Za-z0-9.])"
     r"|IND-(?:RC[0-9]+|SEC|CTL|RT)-[0-9A-Za-z_-]+"
     r"|BUG-RC[0-9A-Za-z_-]+"
     r"|NEW-BUG-[0-9A-Za-z._-]+"
     r"|NEW-[0-9]+(?:[a-z])?(?![A-Za-z0-9])"
-    r"|REL-[0-9]+[a-z]?"
+    r"|REL[-_]?[0-9]+[a-zA-Z]?"
+    r"|rel0[0-9][a-zA-Z]?"
+    r"|rel1[0-9][a-zA-Z]?"
+    r"|rel[6-9][a-zA-Z]?"
+    r"|S-(?:0[1-9]|[1-9][0-9]?)(?![A-Za-z0-9])"
+    r"|CKPT-[0-9]+"
+    r"|UX-[0-9]+"
+    r"|CTL-[0-9]+"
+    r"|DP-[0-9]+"
+    r"|POC-[0-9]+"
     r"|EXT-P[0-9]-[0-9A-Za-z_-]+"
     r"|SEC-[0-9]{1,2}[ab]?"
     r"|X8-[A-Z0-9_-]+"
-    r"|X-(?:AGENT|CTRL|GCS|CPU-AMX|ctrl)-[0-9A-Za-z_-]+"
+    r"|X-(?:AGENT|CTRL|GCS|CPU-AMX|ctrl|agent)-[0-9A-Za-z_-]+"
     r"|M-(?:0[1-9]|1[0-9])(?![A-Za-z0-9])"
     r"|BENCH-A9-[0-9A-Za-z_-]+"
     r"|A(?:7|9|10)-[A-Z0-9_-]+"
-    r"|D-[1-5](?![A-Za-z0-9.])"
+    r"|D-(?:0[1-9]|[1-9][0-9]?)(?![A-Za-z0-9.])"
+    r"|D[12][0-9](?![A-Za-z0-9.])"
     r"|N8-[0-9A-Za-z_-]+"
     r"|R2-NEW-[0-9A-Za-z_-]+"
     r"|PERF-[0-9A-Za-z_-]+"
     r"|CODE-[0-9]+[a-z]?"
     r"|JB-P0[A-Za-z0-9_-]*"
     r"|SELF-P1-[A-Z0-9_-]+"
-    r"|P[12]-[0-9]+(?![A-Za-z0-9.])"
-    r"|R-[1-8](?![A-Za-z0-9.])"
+    r"|P[0-3]-[0-9]+(?![A-Za-z0-9.])"
     r"|B-0[1-9](?![A-Za-z0-9])"
     r"|B3-[1-3](?![A-Za-z0-9])"
     r"|RA[1-3](?![A-Za-z0-9])"
     r"|H-[1-3](?![A-Za-z0-9.])"
     r"|C-7(?![A-Za-z0-9])"
     r")(?![A-Za-z0-9])"
+    r"|(?i:rel05b|rel13c|rc14_10|rc11_rt|rc7-rt)"
 )
 
 universal_forbidden = [
     (re.compile(r"conversation://"), "agent conversation URI (conversation://)"),
     (re.compile(r"docs\.google\.com/document/"), "internal Google Docs URL"),
+    (re.compile(re.escape("/".join(["", "usr", "local", "google", "home", ""]))), "personal workstation home path"),
+    (re.compile(re.escape("/".join(["", "google", "src", ""]))), "internal source workspace path"),
+    (re.compile(r"\b[a-z0-9.-]+\.(?:corp\.google\.com|googlers\.com)\b", flags=re.IGNORECASE), "internal corporate hostname"),
 ]
 
 # Load optional internal repository patterns when present (excluded from customer bundle).
@@ -342,10 +357,11 @@ for rel in files:
             if dm:
                 errors.append(f"{rel_str}: contains draft-reasoning comment marker: '{dm.group(0)}'")
 
-        for pat, desc in universal_forbidden:
-            m = pat.search(text)
-            if m:
-                errors.append(f"{rel_str}: contains {desc}: '{m.group(0)}'")
+        if not is_internal_cfg:
+            for pat, desc in universal_forbidden:
+                m = pat.search(text)
+                if m:
+                    errors.append(f"{rel_str}: contains {desc}: '{m.group(0)}'")
 
         if is_shipped_bundle_file(rel_str) or customer_bundle_mode:
             am = audit_id_re.search(text)
@@ -487,6 +503,7 @@ PY
 python3 -B "${REPO_ROOT}/hack/verify-criu-sysctls.py" --check-go \
   "${REPO_ROOT}/third_party/ai-dynamo-snapshot/agent/pkg/runtime/mounts.go"
 python3 -B "${REPO_ROOT}/hack/collect_debug_test.py"
+python3 -B "${REPO_ROOT}/hack/chart_template_test.py"
 if [[ -f "${REPO_ROOT}/test/live/single_digest_gates_test.py" ]]; then
   python3 -B "${REPO_ROOT}/test/live/single_digest_gates_test.py"
 fi

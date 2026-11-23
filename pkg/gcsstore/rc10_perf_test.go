@@ -97,7 +97,7 @@ func TestRC10Perf07bAcquireCompressedBufSizeClassesAndSafety(t *testing.T) {
 	})
 
 	t.Run("NonRecyclingOnUploadErrorAndUnconditionalByteLimiterRelease", func(t *testing.T) {
-		t.Setenv("GCE_ACCESS_TOKEN", "rc10-test-token")
+		t.Setenv("GCE_ACCESS_TOKEN", "perf-test-token")
 		var failUploads atomic.Bool
 		failUploads.Store(true)
 
@@ -113,7 +113,7 @@ func TestRC10Perf07bAcquireCompressedBufSizeClassesAndSafety(t *testing.T) {
 			w.Header().Set("X-Goog-Hash", "crc32c="+crcB64)
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"name":        r.URL.Query().Get("name"),
-				"bucket":      "rc10-bkt",
+				"bucket":      "perf-test-bkt",
 				"size":        strconv.Itoa(len(body)),
 				"crc32c":      crcB64,
 				"generation":  "1",
@@ -123,12 +123,12 @@ func TestRC10Perf07bAcquireCompressedBufSizeClassesAndSafety(t *testing.T) {
 		defer srv.Close()
 
 		const chunkSize = 512 * 1024
-		c := newTestGCSClient(srv, "rc10-bkt", "hibernaut", chunkSize)
+		c := newTestGCSClient(srv, "perf-test-bkt", "hibernaut", chunkSize)
 		c.ChunkCompressionEnabled = true
 		c.MaxCompressedInflightBytes = 64 * 1024 * 1024
 
 		baseDir := t.TempDir()
-		artDir, err := nsmount.ResolveArtifactPath(baseDir, "snap-rc10-err", "trainer")
+		artDir, err := nsmount.ResolveArtifactPath(baseDir, "snap-perf-err", "trainer")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -136,7 +136,7 @@ func TestRC10Perf07bAcquireCompressedBufSizeClassesAndSafety(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		sess, err := c.StartPipelinedUpload(context.Background(), baseDir, "snap-rc10-err", "trainer", logr.Discard())
+		sess, err := c.StartPipelinedUpload(context.Background(), baseDir, "snap-perf-err", "trainer", logr.Discard())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -267,7 +267,7 @@ func TestRC10Perf07cDownloadBufSizeAndHTTP412MetadataFastPath(t *testing.T) {
 		t.Fatalf("expected downloadWorkerBufSize (%d) == downloadWriteBlockSize (%d)", gotWorkerBuf, downloadWriteBlockSize)
 	}
 
-	t.Setenv("GCE_ACCESS_TOKEN", "rc10-412-token")
+	t.Setenv("GCE_ACCESS_TOKEN", "precond-412-token")
 	ctx := context.Background()
 
 	payload := makeIncompressibleBlock(128*1024, 777)
@@ -313,7 +313,7 @@ func TestRC10Perf07cDownloadBufSizeAndHTTP412MetadataFastPath(t *testing.T) {
 			mu.Unlock()
 			resp := map[string]string{
 				"name":        "hibernaut/snap-412/trainer/chunks/carrier.bin.part.0000",
-				"bucket":      "rc10-412-bkt",
+				"bucket":      "precond-412-bkt",
 				"size":        szStr,
 				"generation":  "99",
 				"timeCreated": time.Now().UTC().Format(time.RFC3339Nano),
@@ -329,7 +329,7 @@ func TestRC10Perf07cDownloadBufSizeAndHTTP412MetadataFastPath(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := newTestGCSClient(srv, "rc10-412-bkt", "hibernaut", 128*1024)
+	c := newTestGCSClient(srv, "precond-412-bkt", "hibernaut", 128*1024)
 	objName := "hibernaut/snap-412/trainer/chunks/carrier.bin.part.0000"
 
 	tmpFile := filepath.Join(t.TempDir(), "carrier.bin")
@@ -665,7 +665,7 @@ func TestRC10Perf08aNICSpeedDetectionAndAutotuning(t *testing.T) {
 				hostAutotuneProbeFn = func() (int64, int, int, bool) {
 					return tc.ram, tc.cpus, tc.nicMbps, true
 				}
-				c := NewClient("rc10-autotune-bkt", "hibernaut")
+				c := NewClient("autotune-test-bkt", "hibernaut")
 				if c.ChunkSize != tc.wantChunk {
 					t.Fatalf("ChunkSize = %d, want %d", c.ChunkSize, tc.wantChunk)
 				}
@@ -683,7 +683,7 @@ func TestRC10Perf08aNICSpeedDetectionAndAutotuning(t *testing.T) {
 		t.Setenv("GCS_UPLOAD_CONCURRENCY", "111")
 		t.Setenv("GCS_DOWNLOAD_CONCURRENCY", "144")
 		t.Setenv("GCS_CHUNK_SIZE_MIB", "128")
-		cOverride := NewClient("rc10-autotune-bkt", "hibernaut")
+		cOverride := NewClient("autotune-test-bkt", "hibernaut")
 		if cOverride.Concurrency != 111 || cOverride.DownloadConcurrency != 144 || cOverride.ChunkSize != 128*mib {
 			t.Fatalf("env overrides ignored: got up=%d dl=%d chunk=%d",
 				cOverride.Concurrency, cOverride.DownloadConcurrency, cOverride.ChunkSize)

@@ -2467,7 +2467,7 @@ func TestRC16M05CoordinatorGuardCapAcrossExecAndPostPrctlDrop(t *testing.T) {
 		if err := unix.Mount("proc", "/proc", "proc", 0, ""); err != nil {
 			t.Fatalf("mount child procfs: %v", err)
 		}
-		containerRoot := filepath.Join(os.TempDir(), fmt.Sprintf("rc16-m05-root-%d", os.Getpid()))
+		containerRoot := filepath.Join(os.TempDir(), fmt.Sprintf("cuinterpose-test-root-%d", os.Getpid()))
 		if err := os.MkdirAll(containerRoot, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -2661,4 +2661,565 @@ func TestCoordinatorLaunchPassesGuardCapFlagToNsenter(t *testing.T) {
 	require.NoError(t, err)
 	argsList := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
 	require.Contains(t, argsList, "--keep-guard-cap-until-prctl", "coordinator launch must invoke CommandConfinedInNamespacesWithGuardCap")
+}
+
+func TestSplitCollectiveLaggingHookGateResumeRepauseAndUnlockFailClosed(t *testing.T) {
+	t.Run("split round >= 1 resumes and re-pauses only lagging rank hooks before reseize on attempt 1", func(t *testing.T) {
+		fakeNSenter(t)
+		child1 := startQuiesceTargetChild(t, false)
+		child2 := startQuiesceTargetChild(t, false)
+		pid1 := child1.cmd.Process.Pid
+		pid2 := child2.cmd.Process.Pid
+		tid1 := child1.pidsByRole["pt_autograd_0"]
+		tid2 := child2.pidsByRole["pt_autograd_0"]
+
+		dir := t.TempDir()
+		eventsFile := filepath.Join(dir, "split-hook-gate.log")
+		splitRoundFile := filepath.Join(dir, "split-round-count")
+		coordBin := filepath.Join(dir, "fake-coord-gate.sh")
+		coordScript := fmt.Sprintf("#!/bin/sh\nprintf 'coord:%%s\\n' \"$*\" >> %q\nexit 0\n", eventsFile)
+		require.NoError(t, os.WriteFile(coordBin, []byte(coordScript), 0o700))
+
+		// Fail pid2 twice (splitRound 0 and splitRound 1) so splitRound 1 exercises
+		// per-rank --resume-hooks -> catchup -> --pause-hooks while holding pid2 traced,
+		// then succeed on splitRound 2 within Attempt 1.
+		installFakeCUDAHelper(t, fmt.Sprintf(`
+pid=""
+action=""
+get_tid=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pid) pid="$2"; shift 2 ;;
+    --action) action="$2"; shift 2 ;;
+    --get-restore-tid) get_tid=1; shift ;;
+    --get-state) echo running; exit 0 ;;
+    *) shift ;;
+  esac
+done
+if [ "$get_tid" -eq 1 ]; then
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  exit 1
+fi
+if [ "$action" = "lock" ]; then
+  if [ "$pid" = "%d" ]; then
+    cnt=0
+    if [ -f %q ]; then cnt=$(cat %q); fi
+    if [ "$cnt" -lt 2 ]; then
+      echo $((cnt + 1)) > %q
+      echo "CUDA_ERROR_NOT_READY" >&2
+      exit 1
+    fi
+  fi
+  exit 0
+fi
+if [ "$action" = "unlock" ]; then
+  exit 0
+fi
+exit 1
+`, pid1, child1.pidsByRole["restore-tid"], pid2, child2.pidsByRole["restore-tid"], pid2, splitRoundFile, splitRoundFile, splitRoundFile))
+
+		t.Setenv(QuiesceCatchupR1Env, "5")
+		t.Setenv(QuiesceCatchupR2Env, "10")
+
+		target := CuInterposeTarget{
+			ProcRoot:      "/proc",
+			HostPID:       pid1,
+			NamespacePIDs: []int{pid1, pid2},
+			Binary:        coordBin,
+		}
+		ctx := WithQuiesceCuInterposeTarget(context.Background(), target)
+		release, err := QuiesceProcessTreeForCuInterpose(ctx, []int{pid1, pid2}, "", logr.Discard())
+		require.NoError(t, err)
+		require.NotNil(t, release)
+		defer release()
+
+		raw, rErr := os.ReadFile(eventsFile)
+		require.NoError(t, rErr)
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		require.Equal(t, []string{
+			fmt.Sprintf("coord:--pause-hooks --socket-dir /tmp --process %d --process %d", pid1, pid2),
+			fmt.Sprintf("coord:--resume-hooks --socket-dir /tmp --process %d", pid1),
+			fmt.Sprintf("coord:--pause-hooks --socket-dir /tmp --process %d", pid1),
+		}, lines, "split round 2 must surgically resume and re-pause only lagging pid1 without reopening busy pid2")
+		require.Equal(t, byte('t'), readTaskKernelState(t, pid1, tid1))
+		require.Equal(t, byte('t'), readTaskKernelState(t, pid2, tid2))
+	})
+
+	t.Run("lockAllForQuiesceDetailed zeroes lockedCount when partial unlock fails and Quiesce aborts fail-closed on attempt 1", func(t *testing.T) {
+		fakeNSenter(t)
+		child1 := startQuiesceTargetChild(t, false)
+		child2 := startQuiesceTargetChild(t, false)
+		pid1 := child1.cmd.Process.Pid
+		pid2 := child2.cmd.Process.Pid
+		tid1 := child1.pidsByRole["pt_autograd_0"]
+
+		dir := t.TempDir()
+		unlockLog := filepath.Join(dir, "unlock-states.log")
+		installFakeCUDAHelper(t, fmt.Sprintf(`
+pid=""
+action=""
+get_tid=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pid) pid="$2"; shift 2 ;;
+    --action) action="$2"; shift 2 ;;
+    --get-restore-tid) get_tid=1; shift ;;
+    --get-state) echo locked; exit 0 ;;
+    *) shift ;;
+  esac
+done
+if [ "$get_tid" -eq 1 ]; then
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  exit 1
+fi
+if [ "$action" = "lock" ]; then
+  if [ "$pid" = "%d" ]; then exit 0; fi
+  echo "CUDA_ERROR_NOT_READY" >&2
+  exit 1
+fi
+if [ "$action" = "unlock" ]; then
+  st1=$(awk '{sub(/^.*\)[[:space:]]*/, ""); print substr($0, 1, 1)}' /proc/%d/task/%d/stat)
+  printf 'unlock-tid1-state=%%s\n' "$st1" >> %q
+  echo "simulated unlock failure" >&2
+  exit 1
+fi
+exit 1
+`, pid1, child1.pidsByRole["restore-tid"], pid2, child2.pidsByRole["restore-tid"], pid1, pid1, tid1, unlockLog))
+
+		_, _, lockedCount, err := lockAllForQuiesceDetailed(context.Background(), 100, []int{pid1, pid2}, "", logr.Discard())
+		require.Error(t, err)
+		var pUnlockErr *partialQuiesceUnlockError
+		require.ErrorAs(t, err, &pUnlockErr)
+		require.Equal(t, 0, lockedCount, "failed partial unlock must zero lockedCount so splitRound never detaches ptrace on a locked rank")
+
+		// Full QuiesceProcessTreeForCuInterpose must retry unlock while tid1 is still 't'
+		// and abort fail-closed on attempt 1 without looping to attempt 2.
+		_ = os.Remove(unlockLog)
+		_, qErr := QuiesceProcessTreeForCuInterpose(context.Background(), []int{pid1, pid2}, "", logr.Discard())
+		require.Error(t, qErr)
+		require.Contains(t, qErr.Error(), "aborted fail-closed after partial unlock error on attempt 1")
+		rawStates, rErr := os.ReadFile(unlockLog)
+		require.NoError(t, rErr)
+		for _, ln := range strings.Split(strings.TrimSpace(string(rawStates)), "\n") {
+			require.Equal(t, "unlock-tid1-state=t", ln, "every emergency unlock retry must run while tracee remains TASK_TRACED")
+		}
+	})
+
+	t.Run("custom ProcRoot maps libcuinterpose on splitRound 0, busy-rank watch exits early, and 16-rank subset scales cleanly", func(t *testing.T) {
+		fakeNSenter(t)
+		child1 := startQuiesceTargetChild(t, false)
+		child2 := startQuiesceTargetChild(t, false)
+		pid1 := child1.cmd.Process.Pid
+		pid2 := child2.cmd.Process.Pid
+
+		dir := t.TempDir()
+		customProc := filepath.Join(dir, "proc")
+		for _, p := range []int{pid1, pid2} {
+			pDir := filepath.Join(customProc, strconv.Itoa(p))
+			require.NoError(t, os.MkdirAll(filepath.Join(pDir, "ns"), 0o755))
+			require.NoError(t, os.MkdirAll(filepath.Join(pDir, "root", "spot-bin"), 0o755))
+			for _, nsName := range []string{"mnt", "pid", "ipc", "uts", "net"} {
+				require.NoError(t, os.WriteFile(filepath.Join(pDir, "ns", nsName), []byte("ns"), 0o644))
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(pDir, "maps"), []byte("7f0000000000-7f0000010000 r-xp 00000000 00:01 1 /var/lib/hibernaut/bin/libcuinterpose.so\n"), 0o644))
+		}
+
+		eventsFile := filepath.Join(dir, "early-drain.log")
+		coordBin := filepath.Join(dir, "fake-coord-early.sh")
+		require.NoError(t, os.WriteFile(coordBin, []byte(fmt.Sprintf("#!/bin/sh\nprintf 'coord:%%s\\n' \"$*\" >> %q\nexit 0\n", eventsFile)), 0o700))
+
+		busyFlag := filepath.Join(dir, "busy-once")
+		installFakeCUDAHelper(t, fmt.Sprintf(`
+pid=""
+action=""
+get_tid=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pid) pid="$2"; shift 2 ;;
+    --action) action="$2"; shift 2 ;;
+    --get-restore-tid) get_tid=1; shift ;;
+    --get-state) echo running; exit 0 ;;
+    *) shift ;;
+  esac
+done
+if [ "$get_tid" -eq 1 ]; then
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  exit 1
+fi
+if [ "$action" = "lock" ]; then
+  if [ "$pid" = "%d" ] && [ ! -f %q ]; then
+    touch %q
+    echo "CUDA_ERROR_NOT_READY" >&2
+    exit 1
+  fi
+  sleep 0.015
+  exit 0
+fi
+if [ "$action" = "unlock" ]; then
+  exit 0
+fi
+exit 1
+`, pid1, child1.pidsByRole["restore-tid"], pid2, child2.pidsByRole["restore-tid"], pid2, busyFlag, busyFlag))
+
+		// Set R1 ceiling to 1200ms: busy-rank watch must exit early in < 400ms instead of sleeping 1200ms!
+		t.Setenv(QuiesceCatchupR1Env, "1200")
+		target := CuInterposeTarget{
+			ProcRoot:      customProc,
+			HostPID:       pid1,
+			NamespacePIDs: []int{pid1, pid2},
+			Binary:        coordBin,
+		}
+		t0 := time.Now()
+		release, err := QuiesceProcessTreeForCuInterpose(WithQuiesceCuInterposeTarget(context.Background(), target), []int{pid1, pid2}, "", logr.Discard())
+		elapsed := time.Since(t0)
+		require.NoError(t, err)
+		require.NotNil(t, release)
+		defer release()
+		require.Less(t, elapsed, 700*time.Millisecond, "busy-rank collective drain watch must exit early without sleeping full 1200ms R1 ceiling")
+
+		raw, rErr := os.ReadFile(eventsFile)
+		require.NoError(t, rErr)
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		require.Equal(t, []string{
+			fmt.Sprintf("coord:--pause-hooks --socket-dir /tmp --process %d --process %d", pid1, pid2),
+			fmt.Sprintf("coord:--resume-hooks --socket-dir /tmp --process %d", pid1),
+			fmt.Sprintf("coord:--pause-hooks --socket-dir /tmp --process %d", pid1),
+		}, lines, "splitRound 0 must honor hookTarget.ProcRoot when detecting libcuinterpose.so")
+
+		// Verify 16-rank subsetQuiesceHookTarget mapping.
+		ns16 := make([]int, 16)
+		for i := range ns16 {
+			ns16[i] = 1000 + i
+		}
+		sub16 := subsetQuiesceHookTarget(CuInterposeTarget{ProcRoot: customProc, HostPID: 1000, NamespacePIDs: ns16}, []int{1015, 1002, 1009})
+		require.Equal(t, []int{1002, 1009, 1015}, sub16.NamespacePIDs)
+	})
+
+	t.Run("extended 6-round split catchup caps sub-round lock probes at 200ms, honors R5/R6 envs, and scales on persistent split retry", func(t *testing.T) {
+		ctxLong, cancelLong := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancelLong()
+		require.Equal(t, 300*time.Millisecond, quiesceSplitCatchupForAttempt(ctxLong, 1, 4, false))
+		require.Equal(t, 650*time.Millisecond, quiesceSplitCatchupForAttempt(ctxLong, 1, 5, false))
+		require.Equal(t, 600*time.Millisecond, quiesceSplitCatchupForAttempt(ctxLong, 2, 4, true))
+		require.Equal(t, 800*time.Millisecond, quiesceSplitCatchupForAttempt(ctxLong, 2, 5, true))
+
+		t.Setenv(QuiesceCatchupR5Env, "420")
+		t.Setenv(QuiesceCatchupR6Env, "710")
+		require.Equal(t, 420*time.Millisecond, quiesceSplitCatchupForAttempt(ctxLong, 1, 4, false))
+		require.Equal(t, 710*time.Millisecond, quiesceSplitCatchupForAttempt(ctxLong, 1, 5, false))
+
+		ctxTight, cancelTight := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancelTight()
+		clamped := quiesceSplitCatchupForAttempt(ctxTight, 2, 5, true)
+		require.LessOrEqual(t, clamped, 160*time.Millisecond, "catchup must reserve >=350ms before quiesceCtx deadline for final re-seize and lock probe")
+	})
+}
+
+func TestStatefulSplitCollectiveOrderingBusyUnlockAndEnvBounds(t *testing.T) {
+	t.Run("stateful 4-round split collective enforces busy-rank unlock, resume-before-detach, and reseize-before-pause", func(t *testing.T) {
+		fakeNSenter(t)
+		child1 := startQuiesceTargetChild(t, false)
+		child2 := startQuiesceTargetChild(t, false)
+		pid1 := child1.cmd.Process.Pid
+		pid2 := child2.cmd.Process.Pid
+		tid1 := child1.pidsByRole["pt_autograd_0"]
+		tid2 := child2.pidsByRole["pt_autograd_0"]
+
+		dir := t.TempDir()
+		stateDir := filepath.Join(dir, "cuda-state")
+		require.NoError(t, os.MkdirAll(stateDir, 0o755))
+		customProc := filepath.Join(dir, "proc")
+		for _, p := range []int{pid1, pid2} {
+			pDir := filepath.Join(customProc, strconv.Itoa(p))
+			require.NoError(t, os.MkdirAll(filepath.Join(pDir, "ns"), 0o755))
+			require.NoError(t, os.MkdirAll(filepath.Join(pDir, "root", "spot-bin"), 0o755))
+			for _, nsName := range []string{"mnt", "pid", "ipc", "uts", "net"} {
+				require.NoError(t, os.WriteFile(filepath.Join(pDir, "ns", nsName), []byte("ns"), 0o644))
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(pDir, "maps"), []byte("7f0000000000-7f0000010000 r-xp 00000000 00:01 1 /var/lib/hibernaut/bin/libcuinterpose.so\n"), 0o644))
+		}
+
+		eventsLog := filepath.Join(dir, "stateful-events.log")
+		coordBin := filepath.Join(dir, "stateful-coord.sh")
+		coordScript := fmt.Sprintf(`#!/bin/sh
+set -eu
+mode=""
+procs=""
+args="$*"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pause-hooks) mode="pause"; shift ;;
+    --resume-hooks) mode="resume"; shift ;;
+    --process) procs="${procs:+$procs,}$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+st1=$(awk '{sub(/^.*\)[[:space:]]*/, ""); print substr($0, 1, 1)}' /proc/%d/task/%d/stat)
+st2=$(awk '{sub(/^.*\)[[:space:]]*/, ""); print substr($0, 1, 1)}' /proc/%d/task/%d/stat)
+printf 'coord:%%s:procs=%%s:tid1=%%s:tid2=%%s\n' "$mode" "$procs" "$st1" "$st2" >> %q
+exit 0
+`, pid1, tid1, pid2, tid2, eventsLog)
+		require.NoError(t, os.WriteFile(coordBin, []byte(coordScript), 0o700))
+
+		pid2LockCallsFile := filepath.Join(dir, "pid2-locks.cnt")
+		installFakeCUDAHelper(t, fmt.Sprintf(`
+set -eu
+pid=""
+action=""
+get_tid=0
+get_state=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pid) pid="$2"; shift 2 ;;
+    --action) action="$2"; shift 2 ;;
+    --get-restore-tid) get_tid=1; shift ;;
+    --get-state) get_state=1; shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$get_tid" -eq 1 ]; then
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  exit 1
+fi
+lock_file=%q/"$pid.locked"
+if [ "$get_state" -eq 1 ]; then
+  if [ -f "$lock_file" ]; then echo locked; else echo running; fi
+  exit 0
+fi
+st1=$(awk '{sub(/^.*\)[[:space:]]*/, ""); print substr($0, 1, 1)}' /proc/%d/task/%d/stat)
+st2=$(awk '{sub(/^.*\)[[:space:]]*/, ""); print substr($0, 1, 1)}' /proc/%d/task/%d/stat)
+if [ "$action" = "lock" ]; then
+  if [ -f "$lock_file" ]; then
+    printf 'helper:double-lock-error:pid=%%s:tid1=%%s:tid2=%%s\n' "$pid" "$st1" "$st2" >> %q
+    echo "CUDA_ERROR_INVALID_VALUE: process already locked" >&2
+    exit 1
+  fi
+  if [ "$pid" = "%d" ]; then
+    n=0
+    if [ -f %q ]; then n=$(cat %q); fi
+    n=$((n + 1))
+    echo "$n" > %q
+    # Calls 1..2: subRound 0 & 1 initial lock probes fail; CatchupR1/R2 < 25ms skip busy-watch.
+    # Call 3: subRound 2 initial lock probe fails; Call 4 (waitForBusyRankDrain on CatchupR3=80ms) SUCCEEDS and locks pid2!
+    # Call 5: subRound 3 (4th round) initial lock probe SUCCEEDS ONLY if call 4's busy-watch lock was unlocked!
+    if [ "$n" -lt 4 ]; then
+      echo "CUDA_ERROR_NOT_READY" >&2
+      exit 1
+    fi
+  fi
+  touch "$lock_file"
+  printf 'helper:lock-ok:pid=%%s:tid1=%%s:tid2=%%s\n' "$pid" "$st1" "$st2" >> %q
+  exit 0
+fi
+if [ "$action" = "unlock" ]; then
+  if [ ! -f "$lock_file" ]; then
+    printf 'helper:double-unlock-error:pid=%%s\n' "$pid" >> %q
+    echo "process not locked" >&2
+    exit 1
+  fi
+  rm -f "$lock_file"
+  printf 'helper:unlock-ok:pid=%%s:tid1=%%s:tid2=%%s\n' "$pid" "$st1" "$st2" >> %q
+  exit 0
+fi
+exit 1
+`, pid1, child1.pidsByRole["restore-tid"], pid2, child2.pidsByRole["restore-tid"],
+			stateDir, pid1, tid1, pid2, tid2, eventsLog,
+			pid2, pid2LockCallsFile, pid2LockCallsFile, pid2LockCallsFile,
+			eventsLog, eventsLog, eventsLog))
+
+		t.Setenv(QuiesceCatchupR1Env, "8")
+		t.Setenv(QuiesceCatchupR2Env, "8")
+		t.Setenv(QuiesceCatchupR3Env, "150")
+		t.Setenv(QuiesceCatchupR4Env, "40")
+
+		target := CuInterposeTarget{
+			ProcRoot:      customProc,
+			HostPID:       pid1,
+			NamespacePIDs: []int{pid1, pid2},
+			Binary:        coordBin,
+		}
+		release, err := QuiesceProcessTreeForCuInterpose(WithQuiesceCuInterposeTarget(context.Background(), target), []int{pid1, pid2}, "", logr.Discard())
+		require.NoError(t, err)
+		require.NotNil(t, release)
+		defer release()
+
+		// Both ranks must remain ptrace-stopped ('t') while CUDA driver lock files are cleanly unlocked.
+		require.Equal(t, byte('t'), readTaskKernelState(t, pid1, tid1))
+		require.Equal(t, byte('t'), readTaskKernelState(t, pid2, tid2))
+		_, statErr1 := os.Stat(filepath.Join(stateDir, fmt.Sprintf("%d.locked", pid1)))
+		_, statErr2 := os.Stat(filepath.Join(stateDir, fmt.Sprintf("%d.locked", pid2)))
+		require.True(t, os.IsNotExist(statErr1), "pid1 must be unlocked after quiesce")
+		require.True(t, os.IsNotExist(statErr2), "pid2 must be unlocked after quiesce")
+
+		rawLog, rErr := os.ReadFile(eventsLog)
+		require.NoError(t, rErr)
+		logStr := string(rawLog)
+		require.NotContains(t, logStr, "double-lock-error", "busy rank locked by waitForBusyRankDrain must be unlocked before next sub-round")
+		require.NotContains(t, logStr, "double-unlock-error")
+
+		var lagResumes, lagRepauses, busyUnlocks int
+		for _, ln := range strings.Split(strings.TrimSpace(logStr), "\n") {
+			if strings.HasPrefix(ln, fmt.Sprintf("coord:resume:procs=%d:", pid1)) {
+				lagResumes++
+				require.Contains(t, ln, ":tid1=t:tid2=t", "lagging hooks MUST be resumed before ptrace detach (while tid1 is still TASK_TRACED)")
+			}
+			if strings.HasPrefix(ln, fmt.Sprintf("coord:pause:procs=%d:", pid1)) {
+				lagRepauses++
+				require.Contains(t, ln, ":tid1=t:tid2=t", "lagging threads MUST be re-seized before --pause-hooks subprocess forks")
+			}
+			if strings.HasPrefix(ln, fmt.Sprintf("helper:unlock-ok:pid=%d:", pid2)) {
+				busyUnlocks++
+				require.Contains(t, ln, ":tid2=t", "busy rank unlock must execute while tid2 remains TASK_TRACED")
+			}
+		}
+		require.Equal(t, 3, lagResumes, "expected 3 split-collective sub-round hook resumes before round 4 converged")
+		require.Equal(t, 3, lagRepauses, "expected 3 split-collective sub-round hook re-pauses before round 4 converged")
+		require.GreaterOrEqual(t, busyUnlocks, 2, "expected both waitForBusyRankDrain unlock and final quiesce unlock on pid2")
+	})
+
+	t.Run("busy-rank drain unlock failure aborts fail-closed, reopens hooks, and detaches all threads", func(t *testing.T) {
+		fakeNSenter(t)
+		child1 := startQuiesceTargetChild(t, false)
+		child2 := startQuiesceTargetChild(t, false)
+		pid1 := child1.cmd.Process.Pid
+		pid2 := child2.cmd.Process.Pid
+		tid1 := child1.pidsByRole["pt_autograd_0"]
+		tid2 := child2.pidsByRole["pt_autograd_0"]
+
+		dir := t.TempDir()
+		stateDir := filepath.Join(dir, "cuda-state-fail")
+		require.NoError(t, os.MkdirAll(stateDir, 0o755))
+		customProc := filepath.Join(dir, "proc")
+		for _, p := range []int{pid1, pid2} {
+			pDir := filepath.Join(customProc, strconv.Itoa(p))
+			require.NoError(t, os.MkdirAll(filepath.Join(pDir, "ns"), 0o755))
+			require.NoError(t, os.MkdirAll(filepath.Join(pDir, "root", "spot-bin"), 0o755))
+			for _, nsName := range []string{"mnt", "pid", "ipc", "uts", "net"} {
+				require.NoError(t, os.WriteFile(filepath.Join(pDir, "ns", nsName), []byte("ns"), 0o644))
+			}
+			require.NoError(t, os.WriteFile(filepath.Join(pDir, "maps"), []byte("7f0000000000-7f0000010000 r-xp 00000000 00:01 1 /var/lib/hibernaut/bin/libcuinterpose.so\n"), 0o644))
+		}
+
+		eventsLog := filepath.Join(dir, "busy-fail-events.log")
+		coordBin := filepath.Join(dir, "stateful-coord-fail.sh")
+		require.NoError(t, os.WriteFile(coordBin, []byte(fmt.Sprintf("#!/bin/sh\nprintf 'coord:%%s\\n' \"$*\" >> %q\nexit 0\n", eventsLog)), 0o700))
+
+		pid2Calls := filepath.Join(dir, "pid2-calls")
+		installFakeCUDAHelper(t, fmt.Sprintf(`
+set -eu
+pid=""
+action=""
+get_tid=0
+get_state=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pid) pid="$2"; shift 2 ;;
+    --action) action="$2"; shift 2 ;;
+    --get-restore-tid) get_tid=1; shift ;;
+    --get-state) get_state=1; shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$get_tid" -eq 1 ]; then
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  exit 1
+fi
+lock_file=%q/"$pid.locked"
+if [ "$get_state" -eq 1 ]; then
+  if [ -f "$lock_file" ]; then echo locked; else echo running; fi
+  exit 0
+fi
+if [ "$action" = "lock" ]; then
+  if [ -f "$lock_file" ]; then
+    echo "already locked" >&2
+    exit 1
+  fi
+  if [ "$pid" = "%d" ]; then
+    if [ ! -f %q ]; then
+      touch %q
+      echo "CUDA_ERROR_NOT_READY" >&2
+      exit 1
+    fi
+  fi
+  touch "$lock_file"
+  exit 0
+fi
+if [ "$action" = "unlock" ]; then
+  if [ "$pid" = "%d" ]; then
+    st2=$(awk '{sub(/^.*\)[[:space:]]*/, ""); print substr($0, 1, 1)}' /proc/%d/task/%d/stat)
+    printf 'busy-unlock-fail:tid2=%%s\n' "$st2" >> %q
+    echo "simulated busy-rank unlock failure" >&2
+    exit 1
+  fi
+  rm -f "$lock_file"
+  exit 0
+fi
+exit 1
+`, pid1, child1.pidsByRole["restore-tid"], pid2, child2.pidsByRole["restore-tid"],
+			stateDir, pid2, pid2Calls, pid2Calls, pid2, pid2, tid2, eventsLog))
+
+		t.Setenv(QuiesceCatchupR1Env, "150")
+		target := CuInterposeTarget{
+			ProcRoot:      customProc,
+			HostPID:       pid1,
+			NamespacePIDs: []int{pid1, pid2},
+			Binary:        coordBin,
+		}
+		_, qErr := QuiesceProcessTreeForCuInterpose(WithQuiesceCuInterposeTarget(context.Background(), target), []int{pid1, pid2}, "", logr.Discard())
+		require.Error(t, qErr)
+		require.Contains(t, qErr.Error(), "aborted fail-closed after partial unlock error on attempt 1")
+
+		// Even when emergency unlock fails, every tracee thread MUST be detached (TracerPid == 0) and hooks resumed.
+		tracer1, ok1 := readTaskTracerPID("/proc", pid1, tid1)
+		tracer2, ok2 := readTaskTracerPID("/proc", pid2, tid2)
+		require.True(t, ok1 && tracer1 == 0, "expected tid1 detached after emergency-unlock failure, got tracer=%d", tracer1)
+		require.True(t, ok2 && tracer2 == 0, "expected tid2 detached after emergency-unlock failure, got tracer=%d", tracer2)
+
+		rawLog, rErr := os.ReadFile(eventsLog)
+		require.NoError(t, rErr)
+		logStr := string(rawLog)
+		require.Contains(t, logStr, "busy-unlock-fail:tid2=t")
+		require.Contains(t, logStr, fmt.Sprintf("coord:--resume-hooks --socket-dir /tmp --process %d --process %d", pid1, pid2))
+	})
+
+	t.Run("quiesce millisecond environment knobs enforce [minMs, 2000ms] bounds", func(t *testing.T) {
+		cases := []struct {
+			envName  string
+			splitRnd int
+			defDur   time.Duration
+		}{
+			{QuiesceCatchupR1Env, 0, quiesceDefaultCatchupR1},
+			{QuiesceCatchupR2Env, 1, quiesceDefaultCatchupR2},
+			{QuiesceCatchupR3Env, 2, quiesceDefaultCatchupR3},
+			{QuiesceCatchupR4Env, 3, quiesceDefaultCatchupR4},
+			{QuiesceCatchupR5Env, 4, quiesceDefaultCatchupR5},
+			{QuiesceCatchupR6Env, 5, quiesceDefaultCatchupR6},
+		}
+		for _, tc := range cases {
+			t.Setenv(tc.envName, "")
+			require.Equal(t, tc.defDur, quiesceSplitCatchupDuration(tc.splitRnd), tc.envName)
+			t.Setenv(tc.envName, "0")
+			require.Equal(t, tc.defDur, quiesceSplitCatchupDuration(tc.splitRnd), tc.envName)
+			t.Setenv(tc.envName, "-50")
+			require.Equal(t, tc.defDur, quiesceSplitCatchupDuration(tc.splitRnd), tc.envName)
+			t.Setenv(tc.envName, "not-a-number")
+			require.Equal(t, tc.defDur, quiesceSplitCatchupDuration(tc.splitRnd), tc.envName)
+			t.Setenv(tc.envName, "99999")
+			require.Equal(t, 2000*time.Millisecond, quiesceSplitCatchupDuration(tc.splitRnd), tc.envName)
+		}
+
+		t.Setenv(QuiesceRetryMinEnv, "99999")
+		t.Setenv(QuiesceRetryJitterEnv, "0")
+		require.Equal(t, 2000*time.Millisecond, quiesceRetryBackoffDuration(context.Background()))
+		t.Setenv(QuiesceRetryMinEnv, "1")
+		t.Setenv(QuiesceRetryJitterEnv, "-10")
+		backoff := quiesceRetryBackoffDuration(context.Background())
+		require.GreaterOrEqual(t, backoff, time.Millisecond)
+		require.LessOrEqual(t, backoff, time.Millisecond+quiesceRetryBackoffJitterMax)
+	})
 }

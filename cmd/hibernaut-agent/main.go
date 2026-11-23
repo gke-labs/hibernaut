@@ -300,6 +300,7 @@ type HibernautAgent struct {
 	cordonedBootID           string
 	uncordonCheckedBoot      bool
 	preemptionDetectedAt     time.Time
+	processShutdownAt        time.Time
 	activeCaptures           map[string]chan struct{}
 	activeCapturePods        map[string]*corev1.Pod
 	activeCaptureSnapshots   map[string]int
@@ -737,6 +738,8 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	stopShutdownHook := context.AfterFunc(ctx, agent.markProcessShuttingDown)
+	defer stopShutdownHook()
 
 	if gcsClient != nil {
 		gcsClient.StartBackgroundTokenRefresh(ctx, "agent", 25*time.Minute, log)
@@ -1591,12 +1594,12 @@ func clampInt64(val, low, high int64) int64 {
 	return val
 }
 
-// computeREL05bTmpfsHeadroom computes the tmpfs live-headroom throttle:
+// computeTmpfsSafetyHeadroom computes the tmpfs live-headroom throttle:
 // node_reserve + bounce_window + peers * progress_floor, where:
 //   - node_reserve = clamp(memTotal/20, 3 GiB, 16 GiB)
 //   - bounce_window = min(4 GiB, max(2 GiB, podGPUs * 512 MiB))
 //   - progress_floor = 512 MiB
-func computeREL05bTmpfsHeadroom(memTotalBytes int64, podGPUs int64, peerCount int64) (nodeReserve, bounceWindow, progressFloor, totalRequired int64) {
+func computeTmpfsSafetyHeadroom(memTotalBytes int64, podGPUs int64, peerCount int64) (nodeReserve, bounceWindow, progressFloor, totalRequired int64) {
 	const (
 		mib = int64(1024 * 1024)
 		gib = 1024 * mib
@@ -2134,7 +2137,7 @@ func readCgroupReclaimableFileBytes(path string) int64 {
 }
 
 func requiredPodCgroupCaptureHeadroom(podGPUs int64) int64 {
-	_, bounceWindow, progressFloor, _ := computeREL05bTmpfsHeadroom(0, podGPUs, 1)
+	_, bounceWindow, progressFloor, _ := computeTmpfsSafetyHeadroom(0, podGPUs, 1)
 	if podGPUs > 0 {
 		const mib = int64(1024 * 1024)
 		return bounceWindow + max(progressFloor, podGPUs*256*mib) + 256*mib
@@ -2442,8 +2445,8 @@ func (a *HibernautAgent) reserveCapturePreflightAtBasePath(
 
 		memTotal, _ := readHostMemTotalBytes()
 		peers := a.activeConcurrentCapturePeers()
-		_, bounceWindow, progressFloor, _ := computeREL05bTmpfsHeadroom(memTotal, podGPUs, peers)
-		nodeReserve, _, _, singlePeerRequired := computeREL05bTmpfsHeadroom(memTotal, podGPUs, 1)
+		_, bounceWindow, progressFloor, _ := computeTmpfsSafetyHeadroom(memTotal, podGPUs, peers)
+		nodeReserve, _, _, singlePeerRequired := computeTmpfsSafetyHeadroom(memTotal, podGPUs, 1)
 		// gcsstore.ReservedUnwrittenTmpfsBytes() already accounts for (existing_peers * progressFloor),
 		// so comparing memAvailRaw - ReservedUnwrittenTmpfsBytes() against nodeReserve + bounceWindow + progressFloor
 		// enforces node_reserve + bounce_window + peers * progress_floor without double-charging.
@@ -5315,7 +5318,7 @@ func (a *HibernautAgent) handlePreStop(w http.ResponseWriter, r *http.Request) {
 		a.log.Error(err, "Failed to list local pods during preStop; falling back to active capture pod table")
 		pods = nil
 	}
-	// Race 1a & CKPT-5: Always inspect activeCapturePods even when Pods().List failed or
+	// Always inspect activeCapturePods even when Pods().List failed or
 	// after pre-dump disownPodMetadataOnly stripped hibernaut.gke.io/enabled=true, so
 	// Kubelet's preStop hook still blocks until any in-flight checkpoint finishes.
 	pods = a.mergeActiveCapturePods(pods)
@@ -6858,7 +6861,7 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 	// checkpoint fails or is cut short by VM termination before commit, the previous
 	// committed snapshot (lastSnapshotID) remains intact for rollback.
 	//
-	// CKPT-5 (Item 20): Launch the Kubernetes "Snapshotting" status update, PreemptionDetected
+	// Launch the Kubernetes "Snapshotting" status update, PreemptionDetected
 	// event emission, and Pod OwnerReference/label disownment concurrently in a background
 	// goroutine so GPU quiesce and CUDA host evacuation start ~100-350ms sooner.
 	detectMsg := fmt.Sprintf("Eviction/preemption detected (%s); snapshotting GPU + CPU state to %s", intent.reasonLabel, contentUID)
@@ -8155,10 +8158,76 @@ func (a *HibernautAgent) recordWorkloadStateSyncFailure(ctx context.Context, pod
 	a.lastWorkloadStateEvAt[logicalKey] = now
 	a.workloadStateEventMu.Unlock()
 
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	evCtx, cancelEv := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+	defer cancelEv()
 	msg := fmt.Sprintf("Failed to sync cross-cluster WorkloadState for %s (snapshot %s) to GCS bucket %s: %v",
 		logicalKey, lastSnapID, cmp.Or(a.gcsClient.Bucket, "unknown"), saveErr)
-	refs := a.eventRefsForPod(ctx, pod, sm)
-	events.Emit(ctx, a.clientset, "hibernaut-agent", a.effectiveNodeName(), corev1.EventTypeWarning, events.ReasonWorkloadStateSyncFailed, msg, refs...)
+	refs := a.eventRefsForPod(evCtx, pod, sm)
+	events.Emit(evCtx, a.clientset, "hibernaut-agent", a.effectiveNodeName(), corev1.EventTypeWarning, events.ReasonWorkloadStateSyncFailed, msg, refs...)
+}
+
+const (
+	defaultWorkloadStatePersistTimeout = 30 * time.Second
+	agentProcessShutdownPersistBudget  = 12 * time.Second
+	minWorkloadStatePersistTimeout     = 2 * time.Second
+	workloadStateShutdownSafetyMargin  = 2 * time.Second
+)
+
+func (a *HibernautAgent) markProcessShuttingDown() {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	if a.processShutdownAt.IsZero() {
+		a.processShutdownAt = time.Now()
+	}
+	a.mu.Unlock()
+}
+
+func (a *HibernautAgent) persistWorkloadStateTimeout(pod *corev1.Pod) time.Duration {
+	budget := defaultWorkloadStatePersistTimeout
+	if a != nil {
+		a.mu.Lock()
+		detectedAt := a.preemptionDetectedAt
+		procStopAt := a.processShutdownAt
+		a.mu.Unlock()
+		if !detectedAt.IsZero() {
+			grace := time.Duration(parsePositiveIntEnv("HIBERNAUT_SPOT_CAPTURE_TIMEOUT_SECONDS", 110)) * time.Second
+			if nonCrit, ok := readHostKubeletNonCriticalGrace(); ok && nonCrit > 0 {
+				grace = nonCrit
+			}
+			rem := grace - time.Since(detectedAt) - workloadStateShutdownSafetyMargin
+			if rem < minWorkloadStatePersistTimeout {
+				rem = minWorkloadStatePersistTimeout
+			}
+			if rem < budget {
+				budget = rem
+			}
+		}
+		if !procStopAt.IsZero() {
+			rem := agentProcessShutdownPersistBudget - time.Since(procStopAt) - workloadStateShutdownSafetyMargin
+			if rem < minWorkloadStatePersistTimeout {
+				rem = minWorkloadStatePersistTimeout
+			}
+			if rem < budget {
+				budget = rem
+			}
+		}
+	}
+	if pod != nil && hasKubeletShutdownDisruption(pod) && pod.DeletionTimestamp != nil {
+		rem := time.Until(pod.DeletionTimestamp.Time) - workloadStateShutdownSafetyMargin
+		if rem < minWorkloadStatePersistTimeout {
+			rem = minWorkloadStatePersistTimeout
+		}
+		if rem < budget {
+			budget = rem
+		}
+	}
+	return budget
 }
 
 func (a *HibernautAgent) persistWorkloadState(ctx context.Context, pod *corev1.Pod, sm *unstructured.Unstructured, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, phase string) {
@@ -8169,9 +8238,15 @@ func (a *HibernautAgent) persistWorkloadState(ctx context.Context, pod *corev1.P
 	if !ok || target.LogicalKey == "" {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), a.persistWorkloadStateTimeout(pod))
+	defer cancelPersist()
+
 	stateClient := a.clientForPodAndBucket(pod, a.gcsClient.Bucket).WithNamespace("")
 	if strings.TrimSpace(lastSnapID) == "" {
-		_ = stateClient.DeleteWorkloadState(ctx, target.LogicalKey)
+		_ = stateClient.DeleteWorkloadState(persistCtx, target.LogicalKey)
 		return
 	}
 	var preempts, coldRestarts int64
@@ -8229,7 +8304,7 @@ func (a *HibernautAgent) persistWorkloadState(ctx context.Context, pod *corev1.P
 	if specFingerprint == "" && pod != nil {
 		specFingerprint = workload.ComputePodSpecFingerprint(target.WorkloadKind, &pod.Spec)
 	}
-	if saveErr := stateClient.SaveWorkloadState(ctx, gcsstore.WorkloadState{
+	if saveErr := stateClient.SaveWorkloadState(persistCtx, gcsstore.WorkloadState{
 		LogicalKey:              target.LogicalKey,
 		Namespace:               target.Namespace,
 		WorkloadKind:            target.WorkloadKind,
@@ -8252,13 +8327,13 @@ func (a *HibernautAgent) persistWorkloadState(ctx context.Context, pod *corev1.P
 		UpdatedAt:               time.Now().UTC(),
 	}); saveErr != nil {
 		a.log.Error(saveErr, "Failed to persist cross-cluster WorkloadState to GCS", "logicalKey", target.LogicalKey, "snapshotID", lastSnapID)
-		a.recordWorkloadStateSyncFailure(ctx, pod, sm, target.LogicalKey, lastSnapID, saveErr)
+		a.recordWorkloadStateSyncFailure(persistCtx, pod, sm, target.LogicalKey, lastSnapID, saveErr)
 	}
 }
 
 // startPreDumpMetadataTasks runs the initial "Snapshotting" Hibernaut status update,
 // PreemptionDetected Kubernetes Event emission, and Pod OwnerReference/label disownment
-// concurrently in a background goroutine (CKPT-5 sub-item 3.2) so GPU quiesce and CUDA
+// concurrently in a background goroutine so GPU quiesce and CUDA
 // host evacuation start immediately.
 //
 // The returned waitPreDump barrier is idempotent and race-free across repeated or concurrent

@@ -62,7 +62,7 @@ func TestRC14RequireSignedManifestsDefaultAndWorkloadStateUIDHMAC(t *testing.T) 
 	t.Run("WorkloadState HibernautUID and OwnerUID round-trip and HMAC tamper detection", func(t *testing.T) {
 		srv, backend := newFakeGCSServer(t)
 		t.Setenv("GCE_ACCESS_TOKEN", "fake-token")
-		key := []byte("rc14-hmac-key-0123456789abcdef01")
+		key := []byte("test-hmac-key-0123456789abcdef01")
 
 		c := NewClient("uid-bkt", "hibernaut")
 		c.BaseURL = srv.URL

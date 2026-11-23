@@ -3393,10 +3393,30 @@ func isSidecarWatermarkRelPath(rel string) bool {
 	return strings.HasPrefix(base, "cuinterpose-carrier-") && strings.HasSuffix(base, ".bin.wm")
 }
 
+func preadSidecarWatermarkOnce(fd int) (uint64, bool) {
+	var buf [8]byte
+	for {
+		n, pErr := unix.Pread(fd, buf[:], 0)
+		if pErr != nil {
+			if errors.Is(pErr, unix.EINTR) {
+				continue
+			}
+			return 0, false
+		}
+		if n < 8 {
+			return 0, false
+		}
+		return binary.LittleEndian.Uint64(buf[:]), true
+	}
+}
+
 // readSidecarCommittedWatermark reads the 8-byte little-endian uint64 monotonic
 // committed byte offset from the companion watermark file (<carrier>.bin.wm) written
-// by host_carrier.rs after each 16 MiB pwrite64 batch. It returns exists=false ONLY
-// when the .wm file does not exist (ENOENT).
+// by host_carrier.rs after each sidecar stripe commits. It performs two consecutive
+// 8-byte unix.Pread reads at offset 0 (retrying up to 8 pairs if actively advancing
+// and falling back to min(v1, v2) as a conservative lower bound) so torn or mid-update
+// reads can never over-report committed bytes. It returns exists=false ONLY when the
+// .wm file does not exist (ENOENT).
 func readSidecarCommittedWatermark(localPath, fallbackPath string) (committed uint64, exists bool) {
 	var wmFile *os.File
 	var err error
@@ -3416,20 +3436,34 @@ func readSidecarCommittedWatermark(localPath, fallbackPath string) (committed ui
 	}
 	defer wmFile.Close()
 
-	var buf [8]byte
-	for {
-		n, pErr := unix.Pread(int(wmFile.Fd()), buf[:], 0)
-		if pErr != nil {
-			if errors.Is(pErr, unix.EINTR) {
-				continue
-			}
+	fd := int(wmFile.Fd())
+	return readSidecarCommittedWatermarkFromReader(func() (uint64, bool) {
+		return preadSidecarWatermarkOnce(fd)
+	})
+}
+
+func readSidecarCommittedWatermarkFromReader(readOnce func() (uint64, bool)) (committed uint64, exists bool) {
+	var lastMin uint64
+	havePair := false
+	for attempt := 0; attempt < 8; attempt++ {
+		v1, ok1 := readOnce()
+		if !ok1 {
 			return 0, true
 		}
-		if n < 8 {
+		v2, ok2 := readOnce()
+		if !ok2 {
 			return 0, true
 		}
-		return binary.LittleEndian.Uint64(buf[:]), true
+		if v1 == v2 {
+			return v1, true
+		}
+		lastMin = min(v1, v2)
+		havePair = true
 	}
+	if havePair {
+		return lastMin, true
+	}
+	return 0, true
 }
 
 func (s *PipelinedUploadSession) enqueueSidecarTask(t uploadTask) bool {
@@ -3531,6 +3565,7 @@ func (s *PipelinedUploadSession) runSidecarStreamer(stagingDir string) {
 		chunkSize = DefaultChunkSize
 	}
 	nextChunkByRel := make(map[string]int)
+	maxCommittedWMByRel := make(map[string]uint64)
 
 	scanOnce := func(finalPass bool) bool {
 		if s.aborted.Load() || s.firstErr.Load() != nil {
@@ -3618,6 +3653,13 @@ func (s *PipelinedUploadSession) runSidecarStreamer(stagingDir string) {
 			hasCarrierStat := false
 			if !finalizeAll && int64(nextIdx+1)*chunkSize <= size {
 				committedWM, hasWM = readSidecarCommittedWatermark(localCarrierPath, fallbackCarrierPath)
+				if hasWM {
+					if prevWM := maxCommittedWMByRel[rel]; committedWM < prevWM {
+						committedWM = prevWM
+					} else {
+						maxCommittedWMByRel[rel] = committedWM
+					}
+				}
 				f, openErr := os.Open(localCarrierPath)
 				if openErr != nil && os.IsNotExist(openErr) && fallbackCarrierPath != "" {
 					f, openErr = os.Open(fallbackCarrierPath)
@@ -4602,7 +4644,7 @@ func (s *PipelinedUploadSession) Finish(ctx context.Context) (TransferStats, err
 		if path == s.finalDir || d.IsDir() {
 			return nil
 		}
-		// Never record or follow symlinks in localDir when building SnapshotIndex.Files (S-2).
+		// Never record or follow symlinks in localDir when building SnapshotIndex.Files.
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
@@ -7777,12 +7819,20 @@ func (c *Client) workloadStateSnapshotMissing(ctx context.Context, ws *WorkloadS
 // timestamp already exceeds max(maxAge, 7d) are skipped before download ((1),
 // while active corrupt or tampered state.json files fail closed.
 func (c *Client) ReferencedWorkloadSnapshots(ctx context.Context, maxAge time.Duration) (map[string]bool, error) {
+	return c.ReferencedWorkloadSnapshotsAt(ctx, time.Now(), maxAge)
+}
+
+// ReferencedWorkloadSnapshotsAt evaluates active WorkloadState references relative
+// to caller-supplied reference clock now (falling back to time.Now() when now is zero).
+func (c *Client) ReferencedWorkloadSnapshotsAt(ctx context.Context, now time.Time, maxAge time.Duration) (map[string]bool, error) {
 	items, err := c.listObjectsWithPrefix(ctx, c.workloadsBasePrefix())
 	if err != nil {
 		return nil, err
 	}
 	refs := make(map[string]bool)
-	now := time.Now()
+	if now.IsZero() {
+		now = time.Now()
+	}
 	maxObjectAge := maxAge
 	if maxObjectAge > 0 && maxObjectAge < 7*24*time.Hour {
 		maxObjectAge = 7 * 24 * time.Hour

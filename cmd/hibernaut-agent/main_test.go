@@ -699,7 +699,7 @@ func TestV0010KubeletSkipRestartPrestopHMACAndControllerProxy(t *testing.T) {
 		}
 	})
 
-	t.Run("S-02: installHostSeccompProfiles writes RuntimeDefault + block-iouring JSON", func(t *testing.T) {
+	t.Run("installHostSeccompProfiles writes RuntimeDefault + block-iouring JSON", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := installHostSeccompProfiles(dir, logr.Discard()); err != nil {
 			t.Fatalf("installHostSeccompProfiles failed: %v", err)
@@ -716,7 +716,7 @@ func TestV0010KubeletSkipRestartPrestopHMACAndControllerProxy(t *testing.T) {
 		}
 	})
 
-	t.Run("S-04: /prestop enforces loopback + per-pod HMAC-SHA256 token", func(t *testing.T) {
+	t.Run("/prestop enforces loopback + per-pod HMAC-SHA256 token", func(t *testing.T) {
 		hmacKey := []byte("0123456789abcdef0123456789abcdef")
 		nonce := "aabbccddeeff00112233445566778899"
 		validTok := internalauth.ComputePrestopToken(hmacKey, "default", "train-job", nonce)
@@ -812,7 +812,7 @@ func TestV0010KubeletSkipRestartPrestopHMACAndControllerProxy(t *testing.T) {
 		}
 	})
 
-	t.Run("S-01: agent routes node/pod/hibernaut mutations via controller proxy with Bearer SA token", func(t *testing.T) {
+	t.Run("agent routes node/pod/hibernaut mutations via controller proxy with Bearer SA token", func(t *testing.T) {
 		var mu sync.Mutex
 		var received []internalauth.AgentActionRequest
 		var gotAuth string
@@ -2647,32 +2647,32 @@ func TestMilestone2REL5DeadlinesUnlatchAndActiveRestoreLease(t *testing.T) {
 	})
 }
 
-func TestMilestone2REL6CommitVerificationRetryAndPromotion(t *testing.T) {
+func TestCommitVerificationRetryAndPromotion(t *testing.T) {
 	ctx := context.Background()
 	gcsClient, gcsSrv := newFakeAgentGCS(t, "test-bkt", "hibernaut")
-	snapCommitted := workload.FormatShardedSnapshotID("rel6-pod", time.Unix(1790300100, 0))
-	snapPrior := workload.FormatShardedSnapshotID("rel6-pod", time.Unix(1790300000, 0))
+	snapCommitted := workload.FormatShardedSnapshotID("commit-verify-pod", time.Unix(1790300100, 0))
+	snapPrior := workload.FormatShardedSnapshotID("commit-verify-pod", time.Unix(1790300000, 0))
 	seedAgentCommittedSnapshot(t, gcsClient, "default", snapCommitted, "trainer", 1024)
 	seedAgentCommittedSnapshot(t, gcsClient, "default", snapPrior, "trainer", 1024)
 
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "rel6-pod-0",
+			Name:      "commit-verify-pod-0",
 			Namespace: "default",
-			UID:       "uid-rel6-0",
+			UID:       "uid-commit-verify-0",
 			Labels: map[string]string{
 				workload.LabelEnabled:          "true",
-				"batch.kubernetes.io/job-name": "rel6-job",
+				"batch.kubernetes.io/job-name": "commit-verify-job",
 			},
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: "batch/v1",
 				Kind:       "Job",
-				Name:       "rel6-job",
-				UID:        "uid-rel6-job",
+				Name:       "commit-verify-job",
+				UID:        "uid-commit-verify-job",
 				Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
 			}},
 			Annotations: map[string]string{
-				annMigrationName: "rel6-job",
+				annMigrationName: "commit-verify-job",
 			},
 		},
 		Spec: corev1.PodSpec{
@@ -2684,11 +2684,11 @@ func TestMilestone2REL6CommitVerificationRetryAndPromotion(t *testing.T) {
 		Object: map[string]interface{}{
 			"apiVersion": "hibernaut.gke.io/v1alpha1",
 			"kind":       "Hibernaut",
-			"metadata":   map[string]interface{}{"name": "rel6-job", "namespace": "default"},
+			"metadata":   map[string]interface{}{"name": "commit-verify-job", "namespace": "default"},
 			"spec": map[string]interface{}{
 				"workloadKind": "Job",
-				"workloadName": "rel6-job",
-				"logicalKey":   "default/rel6-job",
+				"workloadName": "commit-verify-job",
+				"logicalKey":   "default/commit-verify-job",
 			},
 			"status": map[string]interface{}{
 				"phase":                "Snapshotting",
@@ -2732,7 +2732,7 @@ func TestMilestone2REL6CommitVerificationRetryAndPromotion(t *testing.T) {
 		captureIntent{shouldCapture: true, postPhase: "Migrating", reasonLabel: "GCESpotPreemption"},
 		context.DeadlineExceeded,
 	)
-	curSM, _ := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "rel6-job", metav1.GetOptions{})
+	curSM, _ := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "commit-verify-job", metav1.GetOptions{})
 	gotLast, _, _ := unstructured.NestedString(curSM.Object, "status", "lastSnapshotID")
 	gotPrev, _, _ := unstructured.NestedString(curSM.Object, "status", "previousSnapshotID")
 	gotPhase, _, _ := unstructured.NestedString(curSM.Object, "status", "phase")
@@ -2746,7 +2746,7 @@ func TestMilestone2REL6CommitVerificationRetryAndPromotion(t *testing.T) {
 
 	// 3. When an uncommitted snapshot times out (context.DeadlineExceeded), handleFailedCheckpointOrUpload
 	//    skips synchronous DeleteSnapshot so preemption budget goes to rolling back to snapCommitted!
-	snapUncommitted := workload.FormatShardedSnapshotID("rel6-pod", time.Unix(1790300200, 0))
+	snapUncommitted := workload.FormatShardedSnapshotID("commit-verify-pod", time.Unix(1790300200, 0))
 	sess, sErr := gcsClient.WithNamespace("default").StartPipelinedUpload(ctx, t.TempDir(), snapUncommitted, "trainer", logr.Discard())
 	if sErr != nil {
 		t.Fatal(sErr)
@@ -2767,7 +2767,7 @@ func TestMilestone2REL6CommitVerificationRetryAndPromotion(t *testing.T) {
 	if gcsSrv.getDeleteCalls() != 0 {
 		t.Fatalf("expected 0 synchronous GCS DELETE calls on capture timeout, got %d", gcsSrv.getDeleteCalls())
 	}
-	curSM, _ = dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "rel6-job", metav1.GetOptions{})
+	curSM, _ = dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "commit-verify-job", metav1.GetOptions{})
 	gotAfterTimeout, _, _ := unstructured.NestedString(curSM.Object, "status", "lastSnapshotID")
 	if gotAfterTimeout != snapCommitted {
 		t.Fatalf("expected rollback to %s after timed-out uncommitted snapshot, got %q", snapCommitted, gotAfterTimeout)
@@ -2799,14 +2799,14 @@ func (s *testCaptureLogSink) joined() string {
 	return strings.Join(s.msgs, "\n")
 }
 
-func TestMilestone3CKPT2EntrypointTmpfsHugeAlways(t *testing.T) {
+func TestEntrypointTmpfsHugeAlways(t *testing.T) {
 	scriptBytes, err := os.ReadFile(filepath.Join("entrypoint", "hibernaut-agent-entrypoint.sh"))
 	if err != nil {
 		t.Fatalf("read entrypoint script: %v", err)
 	}
 	scriptText := string(scriptBytes)
 	if !strings.Contains(scriptText, `TMPFS_HUGE_MODE="${TMPFS_HUGE_MODE:-always}"`) {
-		t.Fatalf("expected CKPT-2 default TMPFS_HUGE_MODE=always in entrypoint script:\n%s", scriptText)
+		t.Fatalf("expected default TMPFS_HUGE_MODE=always in entrypoint script:\n%s", scriptText)
 	}
 
 	runEntrypoint := func(t *testing.T, alreadyTmpfs bool, extraEnv ...string) string {
@@ -3067,7 +3067,7 @@ func TestMilestone3CKPT5ConcurrentPreDumpMetadataAndZeroDisownSleep(t *testing.T
 			t.Fatalf("missing expected lifecycle markers in order: %s", joinedOrder)
 		}
 		if !(idxExec < idxSnap && idxSnap < idxTerm && idxDisown < idxTerm && idxTerm < idxMigrating) {
-			t.Fatalf("invalid CKPT-5 barrier ordering (got %s)", joinedOrder)
+			t.Fatalf("invalid pre-dump barrier ordering (got %s)", joinedOrder)
 		}
 
 		finalSM, err := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "overlap-job", metav1.GetOptions{})
@@ -3368,14 +3368,14 @@ func TestMilestone3NODE3AsyncStartupWarmupAndKubeletActivePodGuard(t *testing.T)
 		}
 	})
 
-	t.Run("handlePreStop blocks on in-flight capture after CKPT-5 early disown strips labelEnabled", func(t *testing.T) {
+	t.Run("handlePreStop blocks on in-flight capture after early disown strips labelEnabled", func(t *testing.T) {
 		key := []byte("0123456789abcdef0123456789abcdef")
 		nonce := "deadbeef01020304"
 		smName := "a3-b1a-noncoop-memcg-trainer-0"
 		tok := internalauth.ComputePrestopToken(key, "default", smName, nonce)
 
 		// Simulate a pod whose hibernaut.gke.io/enabled=true label and ownerReferences were
-		// already stripped in the API server by pre-dump disownPodMetadataOnly (CKPT-5),
+		// already stripped in the API server by pre-dump disownPodMetadataOnly,
 		// while capturePodOnce is still actively running in the agent.
 		disownedPodInAPI := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -4055,7 +4055,7 @@ func TestWave3AgentRestoreWaveQueueAndFailOpenGuard(t *testing.T) {
 		}
 	})
 
-	t.Run("X-agent-1 refuses fail-open on 403 Forbidden and fails open only after transient 503 retries", func(t *testing.T) {
+	t.Run("refuses fail-open on 403 Forbidden and fails open only after transient 503 retries", func(t *testing.T) {
 		var statusToReturn atomic.Int32
 		var calls atomic.Int32
 		ctrlSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -4289,7 +4289,7 @@ func TestWave3AgentPreStopRaceColdRestartAtomicWriteAndCAPinning(t *testing.T) {
 		}
 	})
 
-	t.Run("S-10 writeFileAtomicSameDir and configureAgentRestConfig", func(t *testing.T) {
+	t.Run("writeFileAtomicSameDir and configureAgentRestConfig", func(t *testing.T) {
 		dir := t.TempDir()
 		target := filepath.Join(dir, "99-hibernaut-120s.conf")
 		if err := writeFileAtomicSameDir(target, []byte("first-v1\n"), 0o644); err != nil {
@@ -4326,7 +4326,7 @@ func TestWave3AgentPreStopRaceColdRestartAtomicWriteAndCAPinning(t *testing.T) {
 		}
 	})
 
-	t.Run("S-6 and X-agent-2 strict CA pinning and transport rotation", func(t *testing.T) {
+	t.Run("strict CA pinning and transport rotation", func(t *testing.T) {
 		ca1PEM, tlsCert1 := generateWave3TestCACertAndServerTLS(t, "hibernaut-ca-1")
 		ca2PEM, tlsCert2 := generateWave3TestCACertAndServerTLS(t, "hibernaut-ca-2")
 
@@ -4379,10 +4379,10 @@ func TestWave3AgentPreStopRaceColdRestartAtomicWriteAndCAPinning(t *testing.T) {
 		}
 		if resp, err := client1.Get(srv2.URL); err == nil {
 			_ = resp.Body.Close()
-			t.Fatal("S-6 regression: client1 pinned to CA1 trusted certificate signed by untrusted CA2")
+			t.Fatal("CA pinning regression: client1 pinned to CA1 trusted certificate signed by untrusted CA2")
 		}
 
-		// Rotate Secret ca.crt to CA2 and verify X-agent-2 rebuilds controllerTransport.
+		// Rotate Secret ca.crt to CA2 and verify transport rotation rebuilds controllerTransport.
 		authSec.Data[internalauth.SecretKeyCACert] = ca2PEM
 		if _, err := kubeClient.CoreV1().Secrets("hibernaut-system").Update(ctx, authSec, metav1.UpdateOptions{}); err != nil {
 			t.Fatal(err)
@@ -4398,7 +4398,7 @@ func TestWave3AgentPreStopRaceColdRestartAtomicWriteAndCAPinning(t *testing.T) {
 		tr2 := agent.controllerTransport
 		agent.authMu.RUnlock()
 		if tr2 == nil || tr2 == tr1 {
-			t.Fatal("X-agent-2 regression: expected controllerTransport to be replaced upon CA bundle rotation")
+			t.Fatal("transport rotation regression: expected controllerTransport to be replaced upon CA bundle rotation")
 		}
 		if resp, err := client2.Get(srv2.URL); err != nil {
 			t.Fatalf("expected rotated client2 pinned to CA2 to trust srv2, got: %v", err)

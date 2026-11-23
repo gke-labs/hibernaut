@@ -450,9 +450,12 @@ static const struct BackendAbi *backend(void) {
 
 // Checking complete function pointer types against the generated Rust table catches ABI
 // mismatches that call compatibility would allow through implicit integer casts.
+// Only cuInit() loads libcuinterpose_core.so so processes that preload the frontend and
+// query driver entry points (for example Python import torch or NVML discovery) without
+// initializing CUDA never map libcuinterpose_core.so without a control socket.
 #define WRAPPER(name, parameters, arguments) \
     API CUresult name parameters { \
-        const struct BackendAbi *api = backend(); \
+        const struct BackendAbi *api = atomic_load(&backend_api); \
         return api ? api->name arguments : CUDA_ERROR_NOT_INITIALIZED; \
     } \
     _Static_assert(__builtin_types_compatible_p(__typeof__(&name), __typeof__(((struct BackendAbi *)0)->name)), \
@@ -460,7 +463,7 @@ static const struct BackendAbi *backend(void) {
 MEMORY_API(WRAPPER)
 #undef WRAPPER
 
-static bool is_optional_rel13c_hook(const char *name) {
+static bool is_optional_driver_hook(const char *name) {
     return name && (strcmp(name, "cuDeviceGetAttribute") == 0 ||
                     strncmp(name, "cuGraphInstantiate", 18) == 0);
 }
@@ -488,7 +491,7 @@ static void *resolve_passthrough(const char *name) {
 
 API CUresult cuDeviceGetAttribute(int *out, CUdevice_attribute attribute, CUdevice device);
 API CUresult cuDeviceGetAttribute(int *out, CUdevice_attribute attribute, CUdevice device) {
-    const struct BackendAbi *api = backend();
+    const struct BackendAbi *api = atomic_load(&backend_api);
     if (api)
         return api->cuDeviceGetAttribute(out, attribute, device);
     CUresult (*function)(int *, CUdevice_attribute, CUdevice) = resolve("cuDeviceGetAttribute");
@@ -509,7 +512,7 @@ _Static_assert(
             function = resolve_passthrough(#name); \
         if (!function) \
             return CUDA_ERROR_NOT_INITIALIZED; \
-        const struct BackendAbi *api = backend(); \
+        const struct BackendAbi *api = atomic_load(&backend_api); \
         if (api) \
             api->notify_cuda_graph_instantiated(); \
         return function arguments; \
@@ -556,8 +559,8 @@ static void *dlsym_handle(void *handle, const char *name) {
     if (retained == CUDA_OUT_OF_SCOPE)
         return address;
     if (retained == CUDA_UNAVAILABLE || atomic_load(&failed))
-        return is_optional_rel13c_hook(name) ? address : NULL;
-    if (is_optional_rel13c_hook(name) && !backend())
+        return is_optional_driver_hook(name) ? address : NULL;
+    if (is_optional_driver_hook(name) && atomic_load(&backend_unavailable))
         return address;
     void *wrapper = replacement(name);
     return wrapper ? wrapper : address;
@@ -601,7 +604,7 @@ static const struct {
 };
 
 static bool query_intercepted(const char *name) {
-    if (replacement(name) || is_optional_rel13c_hook(name))
+    if (replacement(name) || is_optional_driver_hook(name))
         return true;
     for (size_t i = 0; i < LENGTH(QUERY_ALIASES); ++i)
         if (strcmp(name, QUERY_ALIASES[i].requested) == 0)
@@ -626,8 +629,8 @@ static bool same_entry_point(const char *requested, const char *returned) {
 static bool finish_query(const char *name, void **output) {
     if (!name || !output || !*output || !query_intercepted(name))
         return true;
-    bool optional_rel13c = is_optional_rel13c_hook(name);
-    if (optional_rel13c && !backend())
+    bool optional_hook = is_optional_driver_hook(name);
+    if (optional_hook && atomic_load(&backend_unavailable))
         return true;
     Dl_info info;
     void *wrapper = NULL;
@@ -636,7 +639,7 @@ static bool finish_query(const char *name, void **output) {
         wrapper = replacement(info.dli_sname);
     if (!wrapper || (*output != wrapper &&
                      retain_cuda_library(RTLD_DEFAULT, *output) != CUDA_RETAINED)) {
-        if (optional_rel13c)
+        if (optional_hook)
             return true;
         *output = NULL;
         return false;

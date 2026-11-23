@@ -26,7 +26,11 @@
 {{- $pauseNvml = (ternary "always" "off" .Values.agent.pauseNvmlCollectors) -}}
 {{- else if not (kindIs "invalid" .Values.agent.pauseNvmlCollectors) -}}
 {{- $pauseNvmlRaw := (.Values.agent.pauseNvmlCollectors | toString | trim) -}}
-{{- if ne $pauseNvmlRaw "" -}}
+{{- if eq (lower $pauseNvmlRaw) "true" -}}
+{{- $pauseNvml = "always" -}}
+{{- else if eq (lower $pauseNvmlRaw) "false" -}}
+{{- $pauseNvml = "off" -}}
+{{- else if ne $pauseNvmlRaw "" -}}
 {{- $pauseNvml = $pauseNvmlRaw -}}
 {{- end -}}
 {{- end -}}
@@ -66,7 +70,7 @@ spec:
         {{ $k }}: {{ $v | toString | quote }}
         {{- end }}
       {{- end }}
-      {{- if .Values.agent.gpuNodesOnly }}
+      {{- if (include "gke-hibernaut.bool" .Values.agent.gpuNodesOnly) }}
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -120,9 +124,9 @@ spec:
         - name: GCS_PREFIX
           value: {{ .Values.gcs.prefix | quote }}
         - name: GCS_NAMESPACE_ISOLATION
-          value: {{ ternary "true" "false" .Values.gcs.namespaceIsolation | quote }}
+          value: {{ include "gke-hibernaut.boolStr" .Values.gcs.namespaceIsolation }}
         - name: GCS_REQUIRE_SIGNED_MANIFESTS
-          value: {{ ternary "true" "false" .Values.gcs.requireSignedManifests | quote }}
+          value: {{ include "gke-hibernaut.boolStr" .Values.gcs.requireSignedManifests }}
         {{- if .Values.gcs.manifestHmacSecretRef.name }}
         - name: HIBERNAUT_MANIFEST_HMAC_SECRET_NAME
           value: {{ .Values.gcs.manifestHmacSecretRef.name | quote }}
@@ -169,13 +173,13 @@ spec:
           value: {{ int .Values.gcs.maxCompressedInflightMiB | quote }}
         {{- end }}
         - name: HIBERNAUT_LIVE_CHUNK_TAILING
-          value: {{ ternary "true" "false" .Values.gcs.liveChunkTailing | quote }}
+          value: {{ include "gke-hibernaut.boolStr" .Values.gcs.liveChunkTailing }}
         - name: HIBERNAUT_PRESTAGE_ON_SCHEDULE
-          value: {{ ternary "true" "false" .Values.agent.prestageOnSchedule | quote }}
+          value: {{ include "gke-hibernaut.boolStr" .Values.agent.prestageOnSchedule }}
         - name: HIBERNAUT_CRIU_AUTO_DEDUP
-          value: {{ ternary "true" "false" .Values.agent.criuAutoDedup | quote }}
+          value: {{ include "gke-hibernaut.boolStr" .Values.agent.criuAutoDedup }}
         - name: HIBERNAUT_RELAX_MEMCG_ON_EVACUATE
-          value: {{ if hasKey .Values.agent "relaxMemcgOnEvacuate" }}{{ ternary "true" "false" .Values.agent.relaxMemcgOnEvacuate | quote }}{{ else }}"true"{{ end }}
+          value: {{ if hasKey .Values.agent "relaxMemcgOnEvacuate" }}{{ include "gke-hibernaut.boolStr" .Values.agent.relaxMemcgOnEvacuate }}{{ else }}"true"{{ end }}
         - name: HIBERNAUT_MIN_HOST_AVAILABLE_MIB
           value: {{ .Values.agent.minHostAvailableMiB | default 4096 | quote }}
         - name: HIBERNAUT_MAX_RESTORE_ATTEMPTS_PER_SNAPSHOT
@@ -185,7 +189,7 @@ spec:
         - name: HIBERNAUT_RESTORE_TIMEOUT_SECONDS
           value: {{ .Values.agent.restoreTimeoutSeconds | default 300 | quote }}
         - name: HIBERNAUT_RESTORE_TIMEOUT_STRICT
-          value: {{ ternary "true" "false" (.Values.agent.restoreTimeoutStrict | default false) | quote }}
+          value: {{ include "gke-hibernaut.boolStr" (.Values.agent.restoreTimeoutStrict | default false) }}
         - name: HIBERNAUT_DEFER_SOURCE_KILL
           value: {{ $deferKill | quote }}
         - name: HIBERNAUT_PAUSE_NVML_COLLECTORS
@@ -203,23 +207,23 @@ spec:
           value: {{ int .Values.agent.nodeMemoryBudgetMiB | quote }}
         {{- end }}
         - name: HIBERNAUT_AUTO_PATCH_KUBELET
-          value: {{ ternary "true" "false" .Values.agent.autoPatchKubelet | quote }}
+          value: {{ include "gke-hibernaut.boolStr" .Values.agent.autoPatchKubelet }}
         - name: HIBERNAUT_TMPFS_HUGEPAGES
-          value: {{ ternary "true" "false" .Values.agent.tmpfsHugepages | quote }}
+          value: {{ include "gke-hibernaut.boolStr" .Values.agent.tmpfsHugepages }}
         - name: TMPFS_HUGE_MODE
           value: {{ .Values.agent.tmpfsHugeMode | default "always" | quote }}
         - name: TMPFS_SIZE_PERCENT
           value: {{ .Values.agent.tmpfsSizePercent | quote }}
-        {{- if .Values.agent.ephemeralStaging.enabled }}
+        {{- if (include "gke-hibernaut.bool" .Values.agent.ephemeralStaging.enabled) }}
         - name: HIBERNAUT_EPHEMERAL_STAGING_DIR
           value: {{ .Values.agent.ephemeralStaging.mountPath | default "/ephemeral-staging" | quote }}
         {{- end }}
-        {{- if .Values.metrics.enabled }}
+        {{- if (include "gke-hibernaut.bool" .Values.metrics.enabled) }}
         - name: METRICS_ADDR
-          value: {{ if or .Values.metrics.bindAllInterfaces .Values.metrics.podMonitoring.enabled }}{{ printf ":%d" (int .Values.metrics.agentPort) | quote }}{{ else }}{{ printf "127.0.0.1:%d" (int .Values.metrics.agentPort) | quote }}{{ end }}
+          value: {{ if or (include "gke-hibernaut.bool" .Values.metrics.bindAllInterfaces) (include "gke-hibernaut.bool" .Values.metrics.podMonitoring.enabled) }}{{ printf ":%d" (int .Values.metrics.agentPort) | quote }}{{ else }}{{ printf "127.0.0.1:%d" (int .Values.metrics.agentPort) | quote }}{{ end }}
         {{- end }}
         - name: GCP_REQUIRE_WORKLOAD_IDENTITY
-          value: {{ ternary "true" "false" .Values.workloadIdentity.requireWorkloadIdentity | quote }}
+          value: {{ include "gke-hibernaut.boolStr" .Values.workloadIdentity.requireWorkloadIdentity }}
         {{- if .Values.workloadIdentity.gcpServiceAccount }}
         - name: GCP_SERVICE_ACCOUNT
           value: {{ .Values.workloadIdentity.gcpServiceAccount | quote }}
@@ -238,7 +242,7 @@ spec:
           value: /usr/local/nvidia/lib64
         - name: PATH
           value: /usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-        {{- if .Values.metrics.enabled }}
+        {{- if (include "gke-hibernaut.bool" .Values.metrics.enabled) }}
         ports:
         - name: metrics
           containerPort: {{ .Values.metrics.agentPort }}
@@ -298,7 +302,7 @@ spec:
           mountPath: /var/criu-work
         - name: tmp
           mountPath: /tmp
-        {{- if .Values.agent.ephemeralStaging.enabled }}
+        {{- if (include "gke-hibernaut.bool" .Values.agent.ephemeralStaging.enabled) }}
         - name: ephemeral-staging
           mountPath: {{ .Values.agent.ephemeralStaging.mountPath | default "/ephemeral-staging" }}
         {{- end }}
@@ -349,7 +353,7 @@ spec:
         emptyDir: {}
       - name: tmp
         emptyDir: {}
-      {{- if .Values.agent.ephemeralStaging.enabled }}
+      {{- if (include "gke-hibernaut.bool" .Values.agent.ephemeralStaging.enabled) }}
       - name: ephemeral-staging
         {{- if .Values.agent.ephemeralStaging.sizeLimit }}
         emptyDir:

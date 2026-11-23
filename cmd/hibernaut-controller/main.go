@@ -123,6 +123,8 @@ const (
 	pendingRecreateWarnAfterFailures            = 3
 	defaultCrossClusterStockoutEvictAfter       = 10 * time.Minute
 	defaultMultiKueueStockoutHoldDuration       = 45 * time.Second
+	minMultiKueueStockoutHoldDuration           = 5 * time.Second
+	maxMultiKueueStockoutHoldDuration           = 5 * time.Minute
 	optionalCRDReprobeInterval                  = 60 * time.Second
 	defaultInformerResyncPeriod                 = 30 * time.Minute
 	webhookCAReverifyInterval                   = 5 * time.Minute
@@ -1360,6 +1362,19 @@ func parsePositiveDurationEnv(key string, fallback time.Duration) time.Duration 
 	return fallback
 }
 
+func clampMultiKueueStockoutHoldDuration(dur time.Duration) (time.Duration, bool) {
+	if dur <= 0 {
+		return defaultMultiKueueStockoutHoldDuration, false
+	}
+	if dur < minMultiKueueStockoutHoldDuration {
+		return minMultiKueueStockoutHoldDuration, true
+	}
+	if dur > maxMultiKueueStockoutHoldDuration {
+		return maxMultiKueueStockoutHoldDuration, true
+	}
+	return dur, false
+}
+
 func main() {
 	if slices.Contains(os.Args[1:], "--version") {
 		fmt.Println(buildinfo.Summary("hibernaut-controller"))
@@ -1448,6 +1463,13 @@ func main() {
 	defaultCrossClusterStockout, defaultCrossClusterStockoutDisabled := parseDefaultCrossClusterStockoutEnv()
 	mkStockoutHoldEnabled := parseControllerBoolEnv("HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED", false)
 	mkStockoutHoldDur := parsePositiveDurationEnv("HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_DURATION", defaultMultiKueueStockoutHoldDuration)
+	if clampedHoldDur, clamped := clampMultiKueueStockoutHoldDuration(mkStockoutHoldDur); clamped {
+		log.Info("WARNING: Clamped HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_DURATION to [5s, 5m] safety bounds",
+			"configured", mkStockoutHoldDur.String(),
+			"effective", clampedHoldDur.String(),
+		)
+		mkStockoutHoldDur = clampedHoldDur
+	}
 	regionalBudgetGbps := parsePositiveFloatEnv("HIBERNAUT_REGIONAL_EGRESS_BUDGET_GBPS", defaultRegionalBudgetGbps)
 	nodeRestoreGbps := parsePositiveFloatEnv("HIBERNAUT_ESTIMATED_NODE_RESTORE_GBPS", defaultNodeRestoreGbps)
 	capAdvEnabled := !strings.EqualFold(strings.TrimSpace(os.Getenv("ENABLE_CAPACITY_ADVISOR")), "false")
@@ -5936,6 +5958,7 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 		if err != nil {
 			c.log.Error(err, "Skipping workload reconciliation and GC due to incomplete cluster resource listing")
 		}
+		c.releaseExpiredLocalQueueStockoutHolds(ctx)
 		return
 	}
 
@@ -6822,6 +6845,11 @@ func (c *Controller) applyLocalQueueStockoutHold(ctx context.Context, dm desired
 	if c == nil || !c.multiKueueStockoutHoldEnabled || c.dynClient == nil {
 		return nil
 	}
+	isMultiKueue := isCrossClusterOrMultiKueueMigration(dm) ||
+		(wl != nil && strings.TrimSpace(wl.GetLabels()[workload.LabelKueueMultiKueueOrigin]) != "")
+	if !isMultiKueue {
+		return nil
+	}
 	var queueName string
 	if wl != nil {
 		queueName, _, _ = unstructured.NestedString(wl.Object, "spec", "queueName")
@@ -6830,10 +6858,7 @@ func (c *Controller) applyLocalQueueStockoutHold(ctx context.Context, dm desired
 	if queueName == "" {
 		return nil
 	}
-	holdDur := c.multiKueueStockoutHoldDuration
-	if holdDur <= 0 {
-		holdDur = defaultMultiKueueStockoutHoldDuration
-	}
+	holdDur, _ := clampMultiKueueStockoutHoldDuration(c.multiKueueStockoutHoldDuration)
 	holdUntil := c.now().UTC().Add(holdDur).Format(time.RFC3339)
 
 	for _, gvr := range []schema.GroupVersionResource{kueueLocalQueueV1Beta2GVR, kueueLocalQueueV1Beta1GVR} {
@@ -6950,9 +6975,10 @@ func (c *Controller) releaseExpiredLocalQueueStockoutHolds(ctx context.Context) 
 			} else {
 				lqCopy.SetAnnotations(copyAnns)
 			}
+			trimmedCurStop := strings.TrimSpace(curStop)
 			restored := prev
-			if strings.TrimSpace(curStop) == "HoldAndDrain" {
-				restored = "HoldAndDrain"
+			if trimmedCurStop != "Hold" {
+				restored = cmp.Or(trimmedCurStop, "None")
 			} else {
 				_ = unstructured.SetNestedField(lqCopy.Object, prev, "spec", "stopPolicy")
 			}
@@ -6965,6 +6991,30 @@ func (c *Controller) releaseExpiredLocalQueueStockoutHolds(ctx context.Context) 
 				)
 			} else {
 				anyPendingOrFailed = true
+				remediationCmd := fmt.Sprintf(
+					`kubectl patch localqueue -n %s %s --type=merge -p '{"metadata":{"annotations":{"%s":null,"%s":null}},"spec":{"stopPolicy":%q}}'`,
+					lqCopy.GetNamespace(), lqCopy.GetName(), annStockoutHoldUntil, annStockoutPrevStopPolicy, restored,
+				)
+				warnKey := "stockout-hold-release:" + lqCopy.GetNamespace() + "/" + lqCopy.GetName()
+				if c.allowRateLimitedWarning(warnKey, 5*time.Minute) {
+					c.log.Error(uErr, "Failed to release expired LocalQueue stockout hold; remediate manually if LocalQueue update permission was removed",
+						"localQueue", lqCopy.GetName(),
+						"namespace", lqCopy.GetNamespace(),
+						"remediation", remediationCmd,
+					)
+					if c.canEmitEvents() {
+						baseCtx := ctx
+						if baseCtx == nil {
+							baseCtx = context.Background()
+						}
+						evCtx, cancelEv := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+						msg := fmt.Sprintf("Failed to release expired stockout hold on LocalQueue %s/%s (%v); remediate with: %s",
+							lqCopy.GetNamespace(), lqCopy.GetName(), uErr, remediationCmd)
+						c.emitEvent(evCtx, corev1.EventTypeWarning, events.ReasonStockoutHoldReleaseFailed, msg,
+							events.RefFromUnstructured(lq, gvr.Group+"/"+gvr.Version, "LocalQueue"))
+						cancelEv()
+					}
+				}
 			}
 		}
 		if len(list.Items) > 0 && gvr == kueueLocalQueueV1Beta2GVR {
@@ -8713,7 +8763,7 @@ func (c *Controller) deleteSnapshotAcrossBucketsWithNS(ctx context.Context, ns, 
 
 // deleteSnapshotAcrossBucketsForMigration deletes snapID across candidateBuckets, treating
 // only this cluster's owned buckets ({effectiveBucket, localBucket}) as blocking GC targets
-//Peer allowedBuckets are read-only MultiKueue reference sources: best-effort cleanup
+// Peer allowedBuckets are read-only MultiKueue reference sources: best-effort cleanup
 // is attempted, and any error on a peer bucket (such as 403 Forbidden or 404 Not Found on a
 // decommissioned peer bucket) logs and emits a rate-limited GCSCleanupPeerBucketSkipped
 // Warning Event without failing GC or masking owned-bucket errors.
@@ -8914,8 +8964,14 @@ func (c *Controller) syncWorkloadStateToGCS(ctx context.Context, sm *unstructure
 			"bucket", gcs.Bucket,
 		)
 		if c.canEmitEvents() && c.allowRateLimitedWarning("workload-state-sync:"+sm.GetNamespace()+"/"+sm.GetName(), 10*time.Minute) {
+			baseCtx := ctx
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			evCtx, cancelEv := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
 			msg := fmt.Sprintf("Failed to sync WorkloadState (%s) to gs://%s: %v", logicalKey, gcs.Bucket, err)
-			c.emitEvent(ctx, corev1.EventTypeWarning, events.ReasonWorkloadStateSyncFailed, msg, events.RefFromUnstructured(sm, "hibernaut.gke.io/v1alpha1", "Hibernaut"))
+			c.emitEvent(evCtx, corev1.EventTypeWarning, events.ReasonWorkloadStateSyncFailed, msg, events.RefFromUnstructured(sm, "hibernaut.gke.io/v1alpha1", "Hibernaut"))
+			cancelEv()
 		}
 	}
 }
@@ -9206,7 +9262,7 @@ func (c *Controller) reconcileInterruptedOrSupersededSnapshots(ctx context.Conte
 			strings.TrimSpace(currentNode) != "" &&
 			strings.TrimSpace(currentNode) == strings.TrimSpace(preemptedNode) &&
 			c.clientset != nil {
-			// S-01 declarative fallback: cordon ONLY confirmed Spot-preempted nodes (never healthy
+			// Declarative fallback: cordon ONLY confirmed Spot-preempted nodes (never healthy
 			// nodes during Kueue/API evictions where preemptedNode is empty), stamping reboot-recovery metadata.
 			_ = c.cordonPreemptedNode(ctx, strings.TrimSpace(currentNode))
 		}
@@ -10776,12 +10832,13 @@ func (c *Controller) sweepOrphanSnapshots(ctx context.Context, baseReferenced ma
 	// protected. Peer regional buckets in GCS_ALLOWED_BUCKETS are queried as reference sources only and
 	// are never swept or deleted by this cluster's orphan GC.
 	stateTTL := max(24*time.Hour, c.effectiveFailedSnapshotTTL())
+	refNow := c.now()
 	effectiveBucket := cmp.Or(strings.TrimSpace(gcs.Bucket), parseBucketFromStorageURI(c.storageURI))
 	localBucket := cmp.Or(strings.TrimSpace(c.localBucket), strings.TrimSpace(os.Getenv("GCS_LOCAL_BUCKET")))
 	buckets := c.candidateBuckets()
 
 	if effectiveBucket != "" {
-		stateRefs, rErr := gcs.WithBucket(effectiveBucket).ReferencedWorkloadSnapshots(sweepCtx, stateTTL)
+		stateRefs, rErr := gcs.WithBucket(effectiveBucket).ReferencedWorkloadSnapshotsAt(sweepCtx, refNow, stateTTL)
 		if rErr != nil {
 			metrics.RecordOrphanSweepError()
 			c.emitOrphanSweepFailedOnce(ctx, "effective-bucket:"+effectiveBucket, fmt.Sprintf("Skipping orphan snapshot sweep across all buckets: ReferencedWorkloadSnapshots failed on authoritative state bucket gs://%s: %v", effectiveBucket, rErr), rErr)
@@ -10792,7 +10849,7 @@ func (c *Controller) sweepOrphanSnapshots(ctx context.Context, baseReferenced ma
 		}
 	}
 	if localBucket != "" && localBucket != effectiveBucket {
-		localRefs, rErr := gcs.WithBucket(localBucket).ReferencedWorkloadSnapshots(sweepCtx, stateTTL)
+		localRefs, rErr := gcs.WithBucket(localBucket).ReferencedWorkloadSnapshotsAt(sweepCtx, refNow, stateTTL)
 		if rErr != nil {
 			metrics.RecordOrphanSweepError()
 			c.emitOrphanSweepFailedOnce(ctx, "local-bucket:"+localBucket, fmt.Sprintf("Skipping orphan snapshot sweep across all buckets: ReferencedWorkloadSnapshots failed on local bucket gs://%s: %v", localBucket, rErr), rErr)
@@ -10806,7 +10863,7 @@ func (c *Controller) sweepOrphanSnapshots(ctx context.Context, baseReferenced ma
 		if bkt == "" || bkt == effectiveBucket || bkt == localBucket {
 			continue
 		}
-		peerRefs, rErr := gcs.WithBucket(bkt).ReferencedWorkloadSnapshots(sweepCtx, stateTTL)
+		peerRefs, rErr := gcs.WithBucket(bkt).ReferencedWorkloadSnapshotsAt(sweepCtx, refNow, stateTTL)
 		if rErr != nil {
 			metrics.RecordOrphanSweepError()
 			c.emitOrphanSweepFailedOnce(ctx, "peer-bucket:"+bkt, fmt.Sprintf("Skipping orphan snapshot sweep across all buckets: ReferencedWorkloadSnapshots failed on peer allowed bucket gs://%s: %v", bkt, rErr), rErr)

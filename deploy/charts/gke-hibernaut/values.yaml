@@ -16,7 +16,7 @@ image:
   # Required container image repository in your Artifact Registry (for example:
   # "us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut").
   repository: ""
-  tag: v0.1.0
+  tag: v0.1.1
   # Required immutable image digest (for example: "sha256:abcdef..."). Renders <repo>:<tag>@<digest>.
   # Set allowTagOnly=true only when intentionally deploying by mutable tag without a digest.
   digest: ""
@@ -93,11 +93,12 @@ controller:
   # Default stockout-evict-after timeout automatically applied to MultiKueue / cross-cluster workloads
   # when hibernaut.gke.io/stockout-evict-after is omitted ("0" disables automatic cross-cluster timeout).
   defaultCrossClusterStockoutEvictAfter: "10m"
-  # Optional LocalQueue stopPolicy=Hold cooldown on MultiKueue worker stockout eviction to prevent
-  # sub-millisecond same-region re-admission ping-pong; off by default so zero LocalQueue write RBAC
-  # (update/patch) is granted unless enabled (read-only get/list/watch remains enabled).
+  # LocalQueue stopPolicy=Hold cooldown on MultiKueue worker stockout eviction to prevent
+  # lowest-RTT same-region re-admission ping-pong; enabled by default (45s holdDuration,
+  # valid range 5s..5m) and gated strictly to MultiKueue / cross-cluster Kueue workloads.
+  # Set enabled=false if you want read-only get/list/watch RBAC on LocalQueues without update.
   multiKueueStockoutHold:
-    enabled: false
+    enabled: true
     holdDuration: "45s"
   cuInterposeCarriersForAll: true
   capacityAdvisor:
@@ -119,7 +120,7 @@ controller:
 
 agent:
   # Restrict hibernaut-agent DaemonSet scheduling to nodes with cloud.google.com/gke-accelerator.
-  # CPU-only workloads are unsupported in v0.1.0; keep gpuNodesOnly set to true.
+  # CPU-only workloads are unsupported in v0.1.1; keep gpuNodesOnly set to true.
   gpuNodesOnly: true
   # Optional nodeSelector scoping hibernaut-agent to dedicated Hibernaut GPU node pools on shared clusters
   # (for example: {"hibernaut-enabled": "true"}). Propagates to ComputeClass spec.nodePoolConfig.nodeLabels
