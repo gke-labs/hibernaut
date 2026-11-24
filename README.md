@@ -269,7 +269,7 @@ spec:
 | `a3-ultragpu-8g` (`8x H200 141GB`, `2-node`) | `969.73` | **`66.33 s`** | `67.19 s` (`21.15 s`) | `91.35 s` (`21.86 s`) | Full VRAM + `<= 450 GiB` RAM on Spot (`2.24 TiB` eviction-only) |
 | `a4-highgpu-8g` (`8x B200 180GB`, `1-node`) | `1,232.58` | **`84.80 s`** | `85.83 s` (`26.82 s`) | `94.37 s` (`28.15 s`) | Full VRAM + `<= 250 GiB` RAM on Spot (`3.01 TiB` eviction-only) |
 
-See [`docs/benchmarks.md`](./docs/benchmarks.md) for full `VRAM+RAM-Max` and sub-phase breakdowns plus multi-day organic GCE Spot soak results, including the `48.02 h` `v0.1.0` `Gemma 2` (`2B`/`9B`/`27B` `FSDP`/`DDP`) soak and the `15.1 h+` `v0.1.1` high-churn multi-GPU `FSDP` `Gemma 2` organic Spot soak across `7` Spot GPU machine types / `6` accelerator families (`3/3` homogeneous warm restores, `0` unexpected homogeneous cold restarts, `0` tensor corruptions).
+See [`docs/benchmarks.md`](./docs/benchmarks.md) for full `VRAM+RAM-Max` and sub-phase breakdowns plus multi-day organic GCE Spot soak results, including the `48.02 h` `v0.1.0` `Gemma 2` (`2B`/`9B`/`27B` `FSDP`/`DDP`) soak and the `48.11 h` `v0.1.1` high-churn multi-GPU `FSDP` `Gemma 2` organic Spot soak across `52` Spot GPUs / `7` machine types / `6` accelerator families (`19/19` organic Spot preemptions saved cleanly, `16/16` homogeneous warm restores including `8` consecutive `8x A100` NVLink hops and trans-Pacific `MultiKueue` failover, `0` unexpected homogeneous cold restarts, `0` tensor corruptions, and `0` daemon memory/FD leaks).
 
 ---
 
