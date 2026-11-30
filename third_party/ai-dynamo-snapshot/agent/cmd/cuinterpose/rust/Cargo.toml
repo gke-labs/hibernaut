@@ -15,7 +15,7 @@ rust-version = "1.95"
 # cudarc supplies only generated driver definitions because CUDA calls resolve through
 # FrontendAbi.resolve. Its dynamic-loading feature avoids a libcuda dependency at link
 # time.
-cudarc = { version = "=0.19.9", default-features = false, features = ["std", "driver", "cuda-13010", "dynamic-loading"] }
+cudarc = { version = "=0.19.10", default-features = false, features = ["std", "driver", "cuda-13010", "dynamic-loading"] }
 libc = "0.2"
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
