@@ -1,12 +1,8 @@
 # Shared-Cluster Administration & Multi-Tenant Isolation Guide
 
-This guide explains how to install and operate **GKE Hibernaut** (`v0.1.1`) safely on a shared GKE cluster where cooperative engineering teams or non-Hibernaut GPU workloads coexist.
+This guide explains how to install and operate GKE Hibernaut on a shared GKE cluster, where several cooperative teams, or non-Hibernaut GPU workloads, use the same cluster.
 
-> [!IMPORTANT]
-> **Cluster/Bucket Blast Radius & Cooperative vs. Hostile Trust Boundaries (`v0.1.1`):**
-> `v0.1.1` (`hibernaut.gke.io/v1alpha1`) is scoped for **single-trust-domain clusters and cooperative engineering teams**. [`hack/setup-tester-namespace.sh`](../hack/setup-tester-namespace.sh) (`--email <user@domain>` required) enforces per-team namespace isolation, RBAC (omitting `pods/ephemeralcontainers` while keeping `patch` on `hibernauts` fenced by `ValidatingAdmissionPolicy` `hibernaut-spec-guard`), Pod Security Admission (`baseline` at `v1.33`; note the `KEP-4940` kubelet host-netns blind SSRF residual below), optional `--with-kueue` `LocalQueue` onboarding, GCS prefix/HMAC, and `ResourceQuota` isolation across cooperative teams. However, because `hibernaut-agent` holds bucket-wide GCS `roles/storage.objectAdmin` and the cluster-wide `manifest-hmac-key`, **compromising one GPU node compromises all snapshots in that cluster/bucket**:
-> - **Hostile or compliance-separated trust domains MUST use separate GKE clusters, separate GCS buckets, and separate HMAC Secrets** (`agent.nodeSelector` + node taints within one cluster isolate cooperative teams and protect neighbor non-Hibernaut GPU pools, **not** hostile tenants).
-> - **GPU node pools and NAP defaults MUST use a dedicated minimal node Service Account with `GKE_METADATA` enabled** (`--workload-metadata=GKE_METADATA`, never the GCE `default` Service Account; see [`docs/security-model.md`](./security-model.md)).
+One Hibernaut installation is one trust domain. Cooperative teams can share a cluster with the per-team isolation described here, but mutually untrusted tenants need separate clusters, snapshot buckets, and HMAC Secrets. For the reasoning, see [`security-model.md`](./security-model.md#1-blast-radius-trust-domains--node-iam-requirements).
 
 ---
 
@@ -14,7 +10,7 @@ This guide explains how to install and operate **GKE Hibernaut** (`v0.1.1`) safe
 
 `gke-hibernaut` is a **cluster-scoped control-plane and node-level runtime installation**, not a per-namespace library. A single Helm release in `hibernaut-system` owns:
 - Cluster-scoped `CustomResourceDefinition` (`hibernauts.hibernaut.gke.io`, [`deploy/charts/gke-hibernaut/crds/hibernauts.yaml`](../deploy/charts/gke-hibernaut/crds/hibernauts.yaml)).
-- Cluster-scoped `MutatingWebhookConfiguration` (`hibernaut-webhook`, intercepting Pods labeled `hibernaut.gke.io/enabled: "true"` across all non-system namespaces).
+- Cluster-scoped `MutatingWebhookConfiguration` (`z-hibernaut-webhook`, ordered after `kueue-mutating-webhook-configuration`). It intercepts Pods labeled `hibernaut.gke.io/enabled: "true"` in every namespace, because it has no namespace selector; unlabeled Pods never reach it.
 - Cluster-scoped `ValidatingAdmissionPolicy` + `ValidatingAdmissionPolicyBinding` objects:
   - `hibernaut-agent-node-scope-status` / `hibernaut-agent-node-scope-status-binding`
   - `hibernaut-pod-annotation-guard` / `hibernaut-pod-annotation-guard-binding`
@@ -48,7 +44,7 @@ Store your shared-cluster configuration in `my-values.yaml` so subsequent Helm u
 # my-values.yaml
 image:
   repository: "us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut"
-  tag: "v0.1.1"
+  tag: "v0.1.2"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 gcs:
   bucket: "<YOUR_GCS_SNAPSHOT_BUCKET>"
@@ -76,7 +72,7 @@ helm upgrade --install gke-hibernaut ./deploy/charts/gke-hibernaut \
 ### 2.2 How End-to-End Node Scoping Works Automatically
 
 Setting `agent.nodeSelector` (`hibernaut-enabled: "true"`) aligns all three layers without manual Pod spec boilerplate:
-1. **`hibernaut-agent` DaemonSet Scoping:** `hibernaut-agent` schedules **only** onto GPU nodes carrying both `cloud.google.com/gke-accelerator` (`agent.gpuNodesOnly: true`) and `hibernaut-enabled: "true"`. Neighbor GPU nodes never receive `hibernaut-agent`, `/checkpoints` `tmpfs` mounts, `/var/lib/kubelet/seccomp/profiles/hibernaut-*.json` files, or `/etc/systemd/logind.conf.d/99-zz-hibernaut.conf` (`InhibitDelayMaxSec=150s`).
+1. **`hibernaut-agent` DaemonSet Scoping:** `hibernaut-agent` schedules **only** onto GPU nodes carrying both a GPU node label (`cloud.google.com/gke-accelerator`, or `nvidia.com/gpu.present: "true"` on non-GKE clusters; `agent.gpuNodesOnly: true`) and `hibernaut-enabled: "true"`. Neighbor GPU nodes never receive `hibernaut-agent`, `/checkpoints` `tmpfs` mounts, `/var/lib/kubelet/seccomp/profiles/hibernaut-*.json` files, or `/etc/systemd/logind.conf.d/99-zz-hibernaut.conf` (`InhibitDelayMaxSec=150s`).
 2. **Automatic `ComputeClass` Node Pool Labeling, Bottom-Up `1g -> 2g -> 4g -> 8g` Priority Order & Zone Alignment:**
    - Helm automatically propagates non-reserved keys in `agent.nodeSelector` into `spec.nodePoolConfig.nodeLabels` on all chart-rendered `ComputeClass` objects (`hibernaut-spot-*` and optional `hibernaut-flex-start-*`), so any node auto-provisioned by a Hibernaut `ComputeClass` comes up pre-labeled with `hibernaut-enabled: "true"`.
    - Multi-shape `ComputeClass`es order priorities **bottom-up (`1g -> 2g -> 4g -> 8g`)** so sub-node `1-GPU`, `2-GPU`, and `4-GPU` workloads provision the smallest fitting VM shape rather than over-provisioning `8-GPU` hosts, while `8-GPU` pods match `8g` automatically.
@@ -84,72 +80,58 @@ Setting `agent.nodeSelector` (`hibernaut-enabled: "true"`) aligns all three laye
 3. **Automatic Mutating Webhook Pod Steering:** When an opted-in Pod (`hibernaut.gke.io/enabled: "true"`) is admitted, `hibernaut-controller` automatically injects `RequiredDuringSchedulingIgnoredDuringExecution` `nodeAffinity` matching `agent.nodeSelector`, preventing opted-in Pods from landing on non-agent GPU nodes.
 
 ### 2.3 Provisioning Manual Node Pools (Without `ComputeClass` Auto-Creation)
-If you manage GKE Spot GPU node pools manually via `gcloud` or Terraform instead of `ComputeClass` node-pool auto-creation, pass both the matching `--node-labels`, a dedicated minimal node Service Account (`--service-account`), and [`deploy/cluster/system-config.yaml`](../deploy/cluster/system-config.yaml) (`120 s` kubelet shutdown grace / `5 s` critical-pod grace):
+
+If you manage Spot GPU node pools yourself with `gcloud` or Terraform instead of ComputeClasses, pass the label that matches `agent.nodeSelector` (`--node-labels`), the dedicated minimal node service account (`--service-account`), and [`deploy/cluster/system-config.yaml`](../deploy/cluster/system-config.yaml), which sets a 120 s kubelet shutdown grace with 5 s for critical Pods. Without that file, the capture budget drops to 13 s. Start the pool at zero nodes; on a regional cluster, `--num-nodes` otherwise defaults to 3 nodes per zone:
 
 ```bash
 gcloud container node-pools create hibernaut-spot-l4-pool \
   --cluster="${CLUSTER_NAME}" \
   --project="${PROJECT_ID}" \
   --region="${REGION}" \
-  --service-account="${MINIMAL_NODE_SA}" \
+  --service-account="${NODE_SA}" \
   --workload-metadata=GKE_METADATA \
   --image-type=UBUNTU_CONTAINERD \
   --machine-type=g2-standard-96 \
   --accelerator=type=nvidia-l4,count=8,gpu-driver-version=default \
   --spot \
   --enable-gvnic \
+  --num-nodes=0 \
   --enable-autoscaling --min-nodes=0 --max-nodes=4 \
   --node-labels=hibernaut-enabled=true \
   --system-config-from-file=./deploy/cluster/system-config.yaml
 ```
 
+For a 1-GPU walkthrough with a runnable Job, verification, and cleanup, see [Spot VM preemption on manual node pools](./preemption.md#spot-vm-preemption-on-manual-node-pools).
+
 ### 2.4 What Happens If `agent.nodeSelector` Is Left Empty (`{}`)?
 - Helm `NOTES.txt` prints an explicit shared-cluster advisory: `agent.gpuNodesOnly: true` scopes the agent to GPU nodes on dedicated clusters, whereas shared multi-team clusters with non-Hibernaut GPU pools **MUST** set `agent.nodeSelector` (`--set agent.nodeSelector.hibernaut-enabled=true`).
-- `hibernaut-agent` schedules onto **every** node carrying `cloud.google.com/gke-accelerator` (`agent.gpuNodesOnly: true` default), writes `/var/lib/kubelet/seccomp/profiles/{hibernaut-runtime-default.json,hibernaut-criu.json,criu-seccomp.json,block-iouring.json}`, bind-mounts `/var/lib/hibernaut/bin` (`exec,nosuid,nodev`), and writes `/etc/systemd/logind.conf.d/99-zz-hibernaut.conf` (`InhibitDelayMaxSec=150s`).
+- `hibernaut-agent` schedules onto **every** GPU node carrying `cloud.google.com/gke-accelerator` or `nvidia.com/gpu.present: "true"` (`agent.gpuNodesOnly: true` default), writes `/var/lib/kubelet/seccomp/profiles/{hibernaut-runtime-default.json,hibernaut-criu.json,criu-seccomp.json,block-iouring.json}`, bind-mounts `/var/lib/hibernaut/bin` (`exec,nosuid,nodev`), and writes `/etc/systemd/logind.conf.d/99-zz-hibernaut.conf` (`InhibitDelayMaxSec=150s`).
 - Existing neighbor workloads are **not** disrupted or restarted because `agent.autoPatchKubelet` defaults to `false` (kubelet config on pre-existing nodes is never rewritten or restarted), and unlabeled Pods bypass the webhook cleanly. However, `agent.nodeSelector` is mandatory on any multi-team cluster with non-Hibernaut GPU pools.
 
 ### 2.5 Safe Helm Upgrade Recipe (`Avoid --reuse-values`)
-1. **Apply the updated CRD before running `helm upgrade`** (Helm 3 does not upgrade `crds/`; skipping this causes `kube-apiserver` to prune new status fields and triggers `Warning StaleHibernautCRDSchema` Events on `hibernaut-controller`):
-   ```bash
-   kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml
-   ```
-2. **Upgrade with `-f my-values.yaml` (Primary Recommended) or `--reset-then-reuse-values` (Secondary Alternative, Helm `>= 3.14`):**
-   - **Never rely on `--reuse-values` across version upgrades:** `--reuse-values` preserves the old `image.tag` and `image.digest` from the previous release and silently keeps old controller/agent pods running!
-   - **Primary Recommended Command (`-f my-values.yaml`):** Update `image.repository`, `image.tag` (`v0.1.1`), and `image.digest` in `my-values.yaml`, then run:
-     ```bash
-     helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut -n hibernaut-system -f my-values.yaml
-     ```
-   - **Secondary Inline-Values Alternative (`--reset-then-reuse-values`, Requires Helm `>= 3.14`):**
-     ```bash
-     helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut -n hibernaut-system \
-       --reset-then-reuse-values \
-       --set image.repository="us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut" \
-       --set image.tag=v0.1.1 \
-       --set image.digest="sha256:<YOUR_BUILT_IMAGE_DIGEST>"
-     ```
-3. **Verify Post-Upgrade Pod `imageID` Digests:**
-   ```bash
-   kubectl get pods -n hibernaut-system -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.containerStatuses[0].imageID}{"\n"}{end}'
-   ```
-4. **In-Place Upgrades Changing `CuInterpose` (`CuInterposeVersionSkew`):**
-   - Any in-place upgrade across releases that changes `CuInterpose` (`libcuinterpose.so` / `libcuinterpose_core.so`, such as `v0.1.0 -> v0.1.1` or rolling back `v0.1.1 -> v0.1.0`) emits a **`CuInterposeVersionSkew` `Warning` `Event`** on already-running GPU pods and recovers via a fast (`< 0.5s` `4 KiB` `manifest.yaml` preflight) **one-time `ColdRestartFallback`** on their next preemption (with **`0` wasted snapshot chunk downloads**), resuming from their latest application-level checkpoint. Upgrade all MultiKueue worker clusters together before cross-cluster failover.
+
+Follow [Upgrade GKE Hibernaut](./upgrading.md) for every upgrade. In short:
+
+- Apply the new CRD before `helm upgrade`.
+- Upgrade with `-f my-values.yaml`, never with `--reuse-values`, which keeps the old image running.
+- Verify the image digest of every Hibernaut Pod afterward, and upgrade between restore waves.
 
 ---
 
 ## 3. Provisioning Isolated Team Namespaces & Kueue Shared-Cluster Setup (`hack/setup-tester-namespace.sh`)
 
-To onboard evaluators onto a shared evaluation cluster without granting `cluster-admin` or cross-namespace access, run [`hack/setup-tester-namespace.sh`](../hack/setup-tester-namespace.sh) once per evaluator (`--ldap <id>` sets the short namespace suffix `tester-<id>`, and `--email <user@domain>` or `--user-principal <user@domain>` is required on every invocation and never defaults silently; pass `--with-kueue` with optional `--cluster-queue <name>`, default `cq-hibernaut`, and `--local-queue <name>`, default `lq-hibernaut` to grant Kueue `workloads` delete/list/watch RBAC and create `LocalQueue` `lq-hibernaut` in the namespace):
+To onboard evaluators onto a shared evaluation cluster without granting `cluster-admin` or cross-namespace access, run [`hack/setup-tester-namespace.sh`](../hack/setup-tester-namespace.sh) once per evaluator (`--principal <id>` sets the short namespace suffix `tester-<id>`, and `--iam-member <user@domain>` is required on every invocation and never defaults silently; pass `--with-kueue` with optional `--cluster-queue <name>`, default `cq-hibernaut`, and `--local-queue <name>`, default `lq-hibernaut` to grant Kueue `workloads` delete/list/watch RBAC and create `LocalQueue` `lq-hibernaut` in the namespace):
 
 ```bash
 # Inspect generated Namespace, Role, RoleBinding, ResourceQuota, and optional LocalQueue YAML first:
-bash ./hack/setup-tester-namespace.sh --ldap alice --email alice@example.com --max-gpus 16 --max-pods 16 --with-kueue --dry-run
+bash ./hack/setup-tester-namespace.sh --principal alice --iam-member alice@example.com --max-gpus 16 --max-pods 16 --with-kueue --dry-run
 
-# Apply to the active cluster (--email is always required; --budget-owner sets optional budget attribution):
-bash ./hack/setup-tester-namespace.sh --ldap alice --email alice@example.com --max-gpus 16 --max-pods 16 --with-kueue
+# Apply to the active cluster (--iam-member is always required; --budget-owner sets optional budget attribution):
+bash ./hack/setup-tester-namespace.sh --principal alice --iam-member alice@example.com --max-gpus 16 --max-pods 16 --with-kueue
 ```
 
 > **Shared-Cluster Kueue (`v1beta2`) & Plain `PriorityClass` Configuration Notes:**
-> - **Enable `kubeflow.org/pytorchjob` in `kueue-manager-config`:** Ensure `kubeflow.org/pytorchjob` is enabled under `integrations.frameworks` in `ConfigMap/kueue-manager-config` (`kueue-system`, followed by `kubectl rollout restart deploy/kueue-controller-manager -n kueue-system`) so Kueue admits single-Pod `PyTorchJob`s alongside `Job` and `JobSet`.
+> - **Enable `"pod"` & `kubeflow.org/pytorchjob` in `kueue-manager-config`:** Ensure `"pod"` (for Kueue `Pod` / `PodGroup` workloads) and `kubeflow.org/pytorchjob` are enabled under `integrations.frameworks` in `ConfigMap/kueue-manager-config` (`kueue-system`, followed by `kubectl rollout restart deploy/kueue-controller-manager -n kueue-system`) so Kueue admits Kueue `Pod`s and single-Pod `PyTorchJob`s alongside `Job` and `JobSet`.
 > - **Set Kueue `waitForPodsReady.timeout >= 30m` for Large `8-GPU` Shapes:** When `waitForPodsReady` is enabled in `kueue-manager-config`, configure `waitForPodsReady.timeout >= 30m` so cold Spot VM provisioning plus Hibernaut's up to `30m` (`1800 s`) auto-scaled warm-restore budget never causes premature `PodsReadyTimeout` eviction.
 > - **Scheduler Preemption Support:** Kueue `WorkloadPriorityClass` preemption (`withinClusterQueue: LowerPriority`) is the **`Supported`** preemption path, while plain `kube-scheduler` `PriorityClass` (`scheduling.k8s.io/v1`) preemption is supported as **`Experimental`**.
 
@@ -157,8 +139,26 @@ What `hack/setup-tester-namespace.sh` enforces:
 1. **Per-Team Namespace (`tester-<id>`) with Pod Security Admission `baseline` (`v1.33`) & `KEP-4940` Blind SSRF Residual:**
    - Labels the namespace with `hibernaut.gke.io/tester: <id>`, `hibernaut.gke.io/budget-owner: <owner>`, and Kubernetes Pod Security Admission `pod-security.kubernetes.io/enforce: baseline` + `pod-security.kubernetes.io/enforce-version: v1.33` (with `warn: restricted` and `audit: restricted`). Pinning `enforce-version: v1.33` enforces every `baseline` container/host isolation check (`privileged`, `hostNetwork`/`hostPID`/`hostIPC`, `hostPath`, `hostPorts`, capabilities, `procMount`, `seccompProfile`, and `sysctls`) while remaining compatible with Hibernaut's webhook-injected `emptyDir` volumes, non-root `initContainer`s, and node-local `lifecycle.preStop.httpGet.host: "127.0.0.1"` hook.
    - **Why `KEP-4940` Matters (`enforce-version: v1.33` Residual):** Kubernetes `1.34` (`KEP-4940`) restricted `httpGet.host` and `tcpSocket.host` on probes and lifecycle hooks because **`kubelet` originates `httpGet`/`tcpSocket` probes from the node host network namespace**. Consequently, pinning `enforce-version: v1.33` permits Pods in that namespace to trigger node-originated blind SSRF requests and bypass Pod `NetworkPolicy` egress rules via probe/hook `host` fields unless restricted by a `ValidatingAdmissionPolicy` (see [`docs/security-model.md` Section 4.1](./security-model.md#41-why-prestophttpget-12700118443--psa-enforce-version-v133-are-used-and-kep-4940-ssrf-risk)).
-2. **Least-Privilege Namespace `Role` + `RoleBinding` (Omitting `pods/ephemeralcontainers` & Fenced by `hibernaut-spec-guard`):** Grants workload management (`pods`, `pods/log`, `events`, `jobs`, `jobsets`, `pytorchjobs`, `statefulsets`) plus `get`, `list`, `watch`, `delete`, `patch`, and `update` on `hibernauts.hibernaut.gke.io` **strictly inside `tester-<id>`** (allowing `kubectl annotate hibernaut <name> hibernaut.gke.io/trigger-preemption=true` testing and cleanup, while `ValidatingAdmissionPolicy` `hibernaut-spec-guard` and root `required: ["spec"]` + CRD CEL validation rules block any non-controller creation of `Hibernaut` CRs or mutation/removal of `Hibernaut.spec`, and RBAC grants zero access to `hibernaut-system`, `Secrets`, `Nodes`, or other namespaces). **Do not grant `pods/ephemeralcontainers` (`kubectl debug`) to untrusted user roles** as defense in depth alongside pod-slice sibling/ephemeral leaf cgroup freeze.
+2. **Least-Privilege Namespace `Role` + `RoleBinding` (Omitting `pods/ephemeralcontainers` & Fenced by `hibernaut-spec-guard`):** Grants workload management (`pods`, `pods/log`, `events`, `jobs`, `jobsets`, `pytorchjobs`, `statefulsets`) plus `get`, `list`, `watch`, `delete`, `patch`, and `update` on `hibernauts.hibernaut.gke.io` **strictly inside `tester-<id>`** (allowing `kubectl annotate hibernaut <name> hibernaut.gke.io/trigger-preemption=true` and `hibernaut.gke.io/purge-on-delete=true` testing and cleanup, while `ValidatingAdmissionPolicy` `hibernaut-spec-guard`'s two CEL rules plus root `required: ["spec"]` and CRD CEL validation rules block any non-controller creation of `Hibernaut` CRs, mutation/removal of `Hibernaut.spec`, or modification of controller-owned `hibernaut.gke.io/*` / `kueue.x-k8s.io/*` annotations and labels on `Hibernaut` CRs - protecting controller-locked GC/retention annotations `authorized-gc`, `recorded-gc-snapshots`, `expired-snapshot-id`, `owner-uid`, and mirrored retention overrides alongside `Hibernaut.status` - and RBAC grants zero access to `hibernaut-system`, `Secrets`, `Nodes`, or other namespaces). **Do not grant `pods/ephemeralcontainers` (`kubectl debug`) to untrusted user roles** as defense in depth alongside pod-slice sibling/ephemeral leaf cgroup freeze.
 3. **Hard GPU & Pod `ResourceQuota` (`--max-gpus 16` Default):** Caps `requests.nvidia.com/gpu`, `limits.nvidia.com/gpu`, and `pods` inside `tester-<id>` so a runaway test cannot starve shared Spot quota. `--max-gpus` defaults to `16` so one active 8-GPU job can pre-stage its overlapping `pending:<snapID>` replacement Pod in parallel without hitting `ResourceQuota`; `16`-GPU (`a2-megagpu-16g`) or multi-job workloads require `--max-gpus 32`.
+
+### Verify the namespace
+
+Confirm that the script created the namespace with its Pod Security labels, RBAC, quota, and optional `LocalQueue`:
+
+```bash
+kubectl get namespace tester-alice --show-labels
+kubectl get role,rolebinding,resourcequota -n tester-alice
+kubectl get localqueues -n tester-alice 2>/dev/null || true
+```
+
+### Clean up a team namespace
+
+Delete the team's workloads with `--wait=true` first, so that Hibernaut removes their snapshots (see [Step 1 of the uninstall runbook](./troubleshooting-and-uninstall.md#3-ordered-clean-uninstall-runbook)). Then delete the namespace:
+
+```bash
+kubectl delete namespace tester-alice
+```
 
 ---
 
@@ -170,6 +170,6 @@ Even when cooperative namespaces on a cluster share a single regional `gcs.bucke
 - **`ValidatingAdmissionPolicy` Fencing:**
   - `hibernaut-pod-annotation-guard` (`hibernaut-pod-annotation-guard-binding`) prevents namespace users from spoofing internal `hibernaut.gke.io/restore-from`, `hibernaut.gke.io/migration`, or `hibernaut.gke.io/injected` metadata on `Pod` objects.
   - `hibernaut-agent-node-scope-status` (`hibernaut-agent-node-scope-status-binding`) restricts `hibernaut-agent-sa` `hibernauts/status` updates strictly to `Hibernaut` CRs whose `status.currentNode` or `status.targetNode` matches the caller's bound `authentication.kubernetes.io/node-name`.
-  - `hibernaut-spec-guard` (`hibernaut-spec-guard-binding`) blocks non-controller principals from creating `Hibernaut` CRs or modifying/removing `Hibernaut.spec`.
-- **Fail-Open Bypass of `PodRequiresSecurityBypass`, Slurm & Unsupported Multi-Pod Workloads:**
-  - Pods matching `workload.PodRequiresSecurityBypass`, Slinky `NodeSet` / `slurmd` workers (`Warning SlurmUnsupported`), multi-Pod `PyTorchJob`s, and `NonIndexed` multi-pod `Job`s with `independent-tasks: "true"` are bypassed fail-open at admission (`hibernaut.gke.io/bypassed: "true"`, `hibernaut_webhook_bypassed_total{reason}`) with zero `Hibernaut` CR creation, while GPU pods with `readOnlyRootFilesystem: true` are **supported** and same-namespace parent references enforce `blockOwnerDeletion: true` + `SpecFingerprint` anti-hijack verification (see [`docs/security-model.md`](./security-model.md)).
+  - `hibernaut-spec-guard` (`hibernaut-spec-guard-binding`) blocks non-controller principals from creating `Hibernaut` CRs, modifying/removing `Hibernaut.spec`, or adding/modifying/deleting controller-owned `hibernaut.gke.io/*` annotations (except `hibernaut.gke.io/trigger-preemption` and `hibernaut.gke.io/purge-on-delete`), `kueue.x-k8s.io/*` annotations, or `hibernaut.gke.io/*` / `kueue.x-k8s.io/*` labels on `Hibernaut` CRs (protecting controller-locked GC/retention metadata such as `authorized-gc`, `recorded-gc-snapshots`, `expired-snapshot-id`, `owner-uid`, and mirrored retention overrides alongside `Hibernaut.status`).
+- **Fail-Open Bypass of Unsafe, Slurm & Unsupported Multi-Pod Workloads:**
+  - Pods with unsafe security settings, Slinky `NodeSet` / `slurmd` workers (`Warning SlurmUnsupported`), multi-Pod `PyTorchJob`s, and `NonIndexed` multi-pod `Job`s with `independent-tasks: "true"` are bypassed fail-open at admission (`hibernaut.gke.io/bypassed: "true"`, `hibernaut_webhook_bypassed_total{reason}`) with zero `Hibernaut` CR creation, while GPU pods with `readOnlyRootFilesystem: true` are **supported** and same-namespace parent references enforce `blockOwnerDeletion: true` + `SpecFingerprint` anti-hijack verification (see [`docs/security-model.md`](./security-model.md)).

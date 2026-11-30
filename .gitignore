@@ -6,10 +6,10 @@
 /.agent-bundle/
 __pycache__/
 *.py[cod]
-agent/bin/
-agent/cmd/cuda-checkpoint-helper/bin/
-agent/cmd/cuinterpose/build/
-agent/cmd/cuinterpose/rust/target/
+third_party/ai-dynamo-snapshot/agent/bin/
+third_party/ai-dynamo-snapshot/agent/cmd/cuda-checkpoint-helper/bin/
+third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/build/
+third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/target/
 
 # Archives and temporary artifacts
 *.tar.gz

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sys/unix"
 )
 
 func createFakePodLeafScope(t *testing.T, podSliceDir, scopeName, freezeVal, procs string) string {
@@ -91,12 +92,12 @@ func TestRC13RT6FixupRestoredProcWithOptionsHostCgroupFDRevertSensitive(t *testi
 		openMountInfo:          func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(mountInfoDoc)), nil },
 		isolateProcPropagation: func() error { return nil },
 		tryOffTreeAssemble: func(specs []ProcSubmountSpec) (int, []ExpectedProcSubmount, error) {
-			r, w, pErr := os.Pipe()
-			if pErr != nil {
+			var p [2]int
+			if pErr := unix.Pipe2(p[:], unix.O_CLOEXEC); pErr != nil {
 				return -1, nil, pErr
 			}
-			_ = w.Close()
-			return int(r.Fd()), nil, nil
+			_ = unix.Close(p[1])
+			return p[0], nil, nil
 		},
 		detachOldProc: func() error {
 			if got := readTrimmedFile(t, filepath.Join(sidecarDir, "cgroup.freeze")); got != "1" {

@@ -1,138 +1,153 @@
-# Performance & Benchmark Reference (`v0.1.1`)
+# Performance and benchmark reference
 
-> **Sibling Lineage Note:** **GKE Hibernaut** (`hibernaut.gke.io/v1alpha1`) is a complementary GPU-training sibling to GKE Labs [`pod-migration`](https://github.com/gke-labs/pod-migration), sharing the pod-level evacuation and replacement model (using `CuInterpose` + `CRIU` rather than gVisor) with potential long-term convergence.
+This page reports measured checkpoint and restore times for GKE Hibernaut on GKE Standard Spot GPU machine types, and explains how they were measured. Use it with the [sizing guide](./known-issues.md#2-9-sku-state-sizing-guide-against-the-107-s-gce-spot-preemption-budget) to check whether your workload state fits the GCE Spot preemption budget.
 
-**Tested Platform:** `GKE Standard 1.37.1` (`UBUNTU_CONTAINERD` Linux `6.8` and `COS_CONTAINERD` Linux `6.18`, GKE-managed NVIDIA `R580+` drivers, upstream CRIU development snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b`, post-`v4.2.1`)  
-**Benchmark Regions:** `us-central1`, `us-east1`, `us-east5`, `us-east7`, `us-west4`, `europe-west1`, `europe-west2`, `europe-west4`, `europe-north1`, and `asia-southeast1` across all `9` GKE Standard multi-GPU Spot machine families (`8x L4`, `8x RTX PRO 6000 Blackwell`, `8x A100 40GB`, `16x A100 40GB`, `8x A100 80GB`, `8x H100`, `8x H100 Mega`, `8x H200`, `8x B200`).
-
----
-
-## 1. Executive Summary & Benchmark Methodology
-
-### 1.1 Key Performance Highlights (`v0.1.1`)
-
-- **`9/9` Multi-GPU Spot Machine Families Verified Under Real GCE Spot Preemption (`<= 107 s`):**
-  - Across all `9` GKE Standard multi-GPU Spot machine families, `v0.1.1` completed `54/54` multi-hop warm checkpoint/restore cycles (`18/18` profiles: `VRAM-Max` at `~86%` physical GPU VRAM + baseline host RAM, and `VRAM+RAM-Max` at `~86%` physical GPU VRAM + `79%` host `MemTotal`), **`9/9` real GCE Spot `simulate-maintenance-event --with-extended-notifications=False` checkpoint saves (`28.38 s` on `8x L4` to `96.60 s` on `16x A100` and `84.80 s` on `8x B200` `1.20 TiB`)**, and controlled bounce-window, CPU-limit, and `1.42 TiB` `N-1` rollback checks (`71/71` total verified restore cycles with `0` GPU/CPU bit errors and `0` NVIDIA Xid errors).
-  - Parallel `4`-thread `write_parallel` sidecar saves (`256 MiB` stripes with `2 MiB` `MADV_POPULATE_WRITE`-prefaulted `MAP_SHARED` `tmpfs` copies) accelerated pure GPU `DtoH` capture by **`1.36x - 2.64x` across all `9` multi-GPU SKUs** compared to `v0.1.0` (including `2.41x - 2.64x` on `~563-565 GiB` `8x H100`, reducing `VRAM-Max` `DtoH` from `37.96-41.68 s` to `15.72-15.78 s` and end-to-end real Spot save to `44.05-47.81 s`).
-- **`8x H100` (`1.42 TiB`) Regional GCS Upload-Bound Envelope & Multi-TiB Eviction Scope:**
-  - Full `1.42 TiB` (`1,454.8 GiB` `VRAM+RAM-Max`) on `8x H100` (`a3-highgpu-8g` / `a3-megagpu-8g`) requires `>= 13.7 GiB/s` sustained regional GCS upload bandwidth: runs in peak GCS cells commit inside `98-104 s <= 107 s`, whereas `13.7-14.0 GiB/s` regional cells extend total save to `112.14-112.95 s`, cleanly aborting at `spotCaptureTimeoutSeconds=110` and rolling back to `N-1` (`3/3` consecutive real GCE Spot `N-1` rollbacks verified with `0` corrupt manifests or bit errors). **Keep `8x H100` host RAM `<= 650 GiB` (`~1.2 TiB` total) for reliable GCE Spot margin**, and treat `> 650 GiB` host RAM (`1.42 TiB`) as best-effort on Spot (or Kueue / API eviction-backed with `terminationGracePeriodSeconds >= 330`).
-  - Combined `79% MemTotal` stress profiles exceeding `~107 s` (`142.87 s` to `204.23 s` on `a2-megagpu-16g`, `a2-ultragpu-8g`, `a3-ultragpu-8g` `2.24 TiB`, and `a4-highgpu-8g` `3.01 TiB`) apply **strictly to Kubernetes API / Kueue evictions (`terminationGracePeriodSeconds >= 330`), never to `120 s` GCE Spot VM preemption**.
-- **Negligible Steady-State Training Overhead (`CuInterpose` `500`-Step A/B):**
-  - Compute-bound `500`-step single-GPU training benchmarks measured **`-0.0544%` throughput delta** on `g2-standard-8` (`1x NVIDIA L4`: `37.6877` vs `37.6672 steps/s`) and **`-0.0475%` to `-0.1957%` throughput delta** on `g4-standard-48` (`1x NVIDIA RTX PRO 6000 Blackwell`: `212.6198` vs `212.5189 steps/s`), within single-run GPU thermal noise with bit-identical `final_loss = 0.414062`.
-- **Multi-Day Organic GCE Spot Soak Validation (`96+` Cumulative Soak Hours):**
-  - Verified across a **`48.02 h` `v0.1.0` `Gemma 2` (`2B`/`9B`/`27B` `FSDP`/`DDP`) organic GCE Spot soak** across direct Kubernetes, single-cluster Kueue, and MultiKueue workloads (`0` false triggers, flat `~13-15 MiB` agent RSS, `49.41 s` save / `64.78 s` cross-zone restore on `g4-standard-384`) and a **`48.11 h` `v0.1.1` high-churn multi-GPU `FSDP` `Gemma 2` organic GCE Spot soak** (`8` sharded `4-GPU` and `8-GPU` `FSDP` workloads across `52` Spot GPUs / `7` Spot GPU machine types / `6` accelerator families, **`19/19` real organic GCE Spot preemptions saved cleanly**, **`16/16` homogeneous multi-GPU warm restores** + `2` saves right at the `48 h` cutoff + `1` cross-patch-wave `GatePreflight` `ColdRestart`, `0` unexpected homogeneous cold restarts, `0` `NaN`/checksum errors, and `0` memory/FD leaks with `VmRSS == VmHWM` at `12.61-14.66 MiB`).
-
-### 1.2 Capture Budget, Restore Latency & Streaming Scope Definitions
-
-1. **Effective GCE Spot Capture Budget (`~107 s`) & `/dev/shm` Sizing:**
-   - On Hibernaut `ComputeClass` or [`deploy/cluster/system-config.yaml`](../deploy/cluster/system-config.yaml) nodes (`120 s` kubelet total shutdown grace, `5 s` critical-pod grace = `115 s` non-critical grace), the effective GCE Spot capture budget is **`min(110 s, 115 s - 8 s) = 107 s` minus GCE preemption detection lag** (`500 ms` metadata polling).
-   - Because CRIU `tmpfs` capture compresses `/dev/shm` via single-threaded `gzip` (`~8-21 MB/s`) inside GCE's `120 s` window, **keep `/dev/shm` dense and `< 512 MiB` on Spot workloads**.
-2. **`Post-Start Restore` (`lastRestoreDuration`) vs. `Local Exec` vs. `Cold Est` Non-Prestaged Equivalent:**
-   - `Hibernaut.status.lastRestoreDuration` (and `hibernaut_restore_duration_seconds`, reported as **`Post-Start Restore`** below) measures **post-container-start restore latency** inside `restorePodOnce`: any wait for in-flight source `LiveTail` commit plus remaining GCS chunk download after the replacement container starts, plus **`Local Exec`** (`Prepare + Mount + CRIU Restore + CUDA + CuInterpose Reload`).
-   - It excludes `LiveTail` / pre-staged GCS chunks already downloaded into `/checkpoints` while the replacement Pod/container was initializing (`57.8 GiB` to `284.7 GiB` on 2-node pools). On 1-node pools (`LiveTail = 0.0 GiB`), `Post-Start Restore` equals the full non-prestaged **`Cold Est`** (`Download + Local Exec`) duration; on 2-node pools, **`Cold Est`** explicitly reports the estimated cold non-prestaged download + local restore equivalent alongside `Post-Start Restore`.
-3. **Zero-`tar` Bulk Streaming vs. Confined Capture-Only `tar` Scope:**
-   - Host process RAM (`pages-*.img` via `PE_DIRECT_PROC_VM` `process_vm_readv` page-server) and GPU VRAM (`carriers/*.bin` via `CuInterpose` sidecar carrier streaming) stream directly to and from sharded GCS chunks with **zero `tar` involvement**.
-   - `/snapshot-binaries/tar` is absent from the runtime bundle: on **restore**, writable container overlay and verified `emptyDir` diffs (`rootfs-diff.tar`) extract in pure Go via `archive/tar` + `openat2`, and CRIU `tmpfs` archives (`/dev/shm`) extract via static `nsrestore --extract-criu-tmpfs-fd` over `fexecve` (`0` `tar` invocations on restore). Standard Ubuntu `/bin/tar` inside `hibernaut-agent` is invoked strictly during **capture** at arm's length against an `openat2`-pinned `upperDir` FD (`/proc/self/fd/3`), with `Keep` entries appended in-process in Go.
+**Test platform:** GKE Standard 1.37 (Ubuntu and Container-Optimized OS containerd node images), GKE-managed NVIDIA R580 or later drivers, CRIU built from upstream development snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b` (after v4.2.1), and the `v0.1.2-rc.1` release candidate build for all `v0.1.2` results.
 
 ---
 
-## 2. 9-SKU Checkpoint & Restore Benchmarks (`v0.1.1`)
+## 1. Summary and methodology
 
-### 2.1 Multi-Hop Warm Cycle & `v0.1.0` Comparison Across All 9 Multi-GPU SKUs (`18` Profiles, `54` Warm Cycles)
+### 1.1 Key results (v0.1.2)
 
-| # | SKU (`GPUs`, Pool) | Profile | Stored (`GiB`) | `v0.1.0` Save (`DtoH`) / Restore | `v0.1.1` Save (`DtoH`, `<=107s`) / Post-Start Restore (`Local Exec` \| `Cold Est`) | `DtoH` Speedup (`v0.1.1` vs `v0.1.0`) | Upload (`MiB/s`) |
-| :- | :--- | :--- | :---: | :--- | :--- | :-: | :---: |
-| 1 | `g2-standard-96` (`8x L4`, `1n`) | `VRAM-Max` | `169.31` | `27.38 s` (`15.72 s`) / `35.95 s` | **`29.03 s`** (`9.93 s`, `3/3`, `+78.0 s`) / **`36.05 s`** (`10.81 s` \| `36.05 s`) | **`1.58x`** | `6,292` |
-| 2 | `g2-standard-96` (`8x L4`, `1n`) | `VRAM+RAM-Max` | `297.31` | `48.90 s` (`16.05 s`) / `64.20 s` | **`47.40 s`** (`10.18 s`, `3/3`, `+59.6 s`) / **`67.39 s`** (`21.22 s` \| `67.39 s`) | **`1.58x`** | `6,737` |
-| 3 | `g4-standard-384` (`8x RTX PRO 6000`, `2n`) | `VRAM-Max` | `665.00` | `67.77 s` (`14.41 s`) / `45.87 s` | **`61.22 s`** (`5.92 s`, `3/3`, `+45.8 s`) / **`71.74 s`** (`9.73 s` \| `82.38 s`) | **`2.43x`** | `11,221` |
-| 4 | `g4-standard-384` (`8x RTX PRO 6000`, `2n`) | `VRAM+RAM-Max` | `1,119.00` | `109.57 s` (`14.67 s`) / `80.95 s` | **`98.10 s`** (`5.95 s`, `3/3`, `+8.9 s`) / **`89.91 s`** (`21.93 s` \| `100.88 s`) | **`2.46x`** | `12,123` |
-| 5 | `a2-highgpu-8g` (`8x A100 40GB`, `2n`) | `VRAM-Max` | `292.27` | `46.29 s` (`31.70 s`) / `73.48 s` | **`60.10 s`** (`16.16 s`, `3/3`, `+46.9 s`) / **`68.85 s`** (`17.54 s` \| `79.01 s`) | **`1.96x`** | `5,229` |
-| 6 | `a2-highgpu-8g` (`8x A100 40GB`, `2n`) | `VRAM+RAM-Max` | `528.27` | `80.54 s` (`31.15 s`) / `121.92 s` | **`106.17 s`** (`15.60 s`, `3/3`, `+0.8 s`) / **`131.35 s`** (`35.75 s` \| `149.98 s`) | **`2.00x`** | `5,274` |
-| 7 | `a2-megagpu-16g` (`16x A100 40GB`, `2n`) | `VRAM-Max` | `582.36` | `81.72 s` (`47.60 s`) / `143.57 s` | **`89.98 s`** (`34.90 s`, `3/3`, `+17.0 s`) / **`144.96 s`** (`43.61 s` \| `164.16 s`) | **`1.36x`** | `6,734` |
-| 8 | `a2-megagpu-16g` (`16x A100 40GB`, `1n`) | `VRAM+RAM-Max` | `1,054.37` | `141.00 s` (`50.07 s`) / `222.68 s` | **`147.05 s`** (`36.30 s`, eviction-only) / **`249.80 s`** (`64.78 s` \| `249.80 s`) | **`1.38x`** | `7,693` |
-| 9 | `a2-ultragpu-8g` (`8x A100 80GB`, `1n`, *Experimental*) | `VRAM-Max` | `558.31` | `75.84 s` (`62.64 s`) / `119.17 s` | **`80.79 s`** (`37.10 s`, `3/3`, `+26.2 s`) / **`117.65 s`** (`22.24 s` \| `117.65 s`) | **`1.69x`** | `7,152` |
-| 10 | `a2-ultragpu-8g` (`8x A100 80GB`, `1n`, *Experimental*) | `VRAM+RAM-Max` | `1,056.32` | `137.76 s` (`64.47 s`) / `243.58 s` | **`142.87 s`** (`35.10 s`, eviction-only) / **`223.40 s`** (`63.83 s` \| `223.40 s`) | **`1.84x`** | `7,967` |
-| 11 | `a3-highgpu-8g` (`8x H100 80GB`, `2n`) | `VRAM-Max` | `564.74` | `48.71 s` (`41.68 s`) / `57.81 s` | **`47.01 s`** (`15.78 s`, `3/3`, `+60.0 s`) / **`61.32 s`** (`17.32 s` \| `70.02 s`) | **`2.64x`** | `12,623` |
-| 12 | `a3-highgpu-8g` (`8x H100 80GB`, `2n`) | `VRAM+RAM-Max` | `1,454.76` | `117.68 s` (`39.21 s`) / `181.69 s` | **`112.14 s`** (`15.72 s`, upload-bound) / **`185.51 s`** (`73.20 s` \| `207.15 s`) | **`2.49x`** | `14,289` |
-| 13 | `a3-megagpu-8g` (`8x H100 Mega 80GB`, `2n`) | `VRAM-Max` | `562.74` | `49.75 s` (`37.96 s`) / `58.69 s` | **`46.30 s`** (`15.72 s`, `3/3`, `+60.7 s`) / **`71.12 s`** (`16.60 s` \| `78.24 s`) | **`2.41x`** | `12,714` |
-| 14 | `a3-megagpu-8g` (`8x H100 Mega 80GB`, `2n`) | `VRAM+RAM-Max` | `1,454.76` | `130.63 s` (`25.80 s`) / `179.73 s` | **`112.95 s`** (`15.29 s`, upload-bound) / **`183.00 s`** (`71.12 s` \| `196.67 s`) | **`1.69x`** | `14,026` |
-| 15 | `a3-ultragpu-8g` (`8x H200 141GB`, `2n`) | `VRAM-Max` | `969.73` | `62.81 s` (`30.49 s`) / `67.70 s` | **`67.19 s`** (`21.15 s`, `3/3`, `+39.8 s`) / **`91.35 s`** (`21.86 s` \| `99.65 s`) | **`1.44x`** | `14,904` |
-| 16 | `a3-ultragpu-8g` (`8x H200 141GB`, `2n`) | `VRAM+RAM-Max` | `2,295.75` | `146.75 s` (`31.92 s`) / `214.84 s` | **`149.09 s`** (`21.20 s`, eviction-only) / **`227.07 s`** (`101.29 s` \| `242.20 s`) | **`1.51x`** | `16,799` |
-| 17 | `a4-highgpu-8g` (`8x B200 180GB`, `1n`) | `VRAM-Max` | `1,232.58` | `80.16 s` (`39.32 s`) / `90.23 s` | **`85.83 s`** (`26.82 s`, `3/3`, `+21.2 s`) / **`94.37 s`** (`28.15 s` \| `94.37 s`) | **`1.47x`** | `14,802` |
-| 18 | `a4-highgpu-8g` (`8x B200 180GB`, `1n`) | `VRAM+RAM-Max` | `3,084.61` | `196.57 s` (`39.80 s`) / `295.06 s` | **`204.23 s`** (`26.86 s`, eviction-only) / **`299.17 s`** (`139.28 s` \| `299.17 s`) | **`1.48x`** | `16,286` |
+- **Real Spot preemptions:** All 8 machine types measured in `v0.1.2` committed a VRAM-Max checkpoint under a real GCE Spot preemption within the 107 s budget, from 26.86 s on 8x L4 to 94.97 s on 16x A100 40GB. On 8x B200, a 1.2 TiB checkpoint committed in 87.57 s.
+- **Integrity:** Across 58 benchmark cycles (48 multi-hop warm cycles, 8 real Spot preemptions, and 2 LiveTail cycles), Hibernaut recorded 0 checksum errors and 0 NVIDIA Xid errors. 56 cycles committed; 2 cycles at the largest 3.01 TiB envelope rolled back cleanly to the previous snapshot. 13 additional Zonal Rapid Storage cycles also had 0 errors.
+- **Zonal Rapid Storage:** On most machine types, saves and restores on a Zonal Rapid bucket were within a few seconds of a regional Standard bucket in the same zone. See [section 2.4](#24-regional-standard-and-zonal-rapid-storage).
+- **Training overhead:** With CuInterpose loaded, compute-bound training throughput changed by -0.05% on 1x L4 and by -0.05% to -0.20% on 1x RTX PRO 6000, within run-to-run noise. See [section 3](#3-steady-state-training-throughput-overhead-cuinterpose-ab).
+- **Operational resilience:** A forced controller leader failover and a rolling `hibernaut-agent` upgrade both completed without disrupting a running workload or a later warm restore. See [section 2.5](#25-operational-fault-checks).
+- **48 h organic soak:** 48.22 h across 8 sharded multi-GPU FSDP workloads on 5 GPU SKUs (278,280 training steps, 20 organic GCE Spot preemptions, 19 warm restores including 4 cross-continent MultiKueue warm failovers, 0 SnapshotSuperseded events, 0 NaN or checksum errors, and flat daemon memory and FDs across 238 samples). See [section 4](#4-multi-day-organic-gce-spot-soak-validation).
 
-*(Note: Pure local GPU `DtoH` accelerated by `1.36x - 2.64x` across all `18/18` profiles; small differences in end-to-end save duration across regions reflect regional GCS cell bandwidth, such as `a2-highgpu-8g` running in `asia-southeast1` at `5.2 GiB/s` GCS vs `us-central1` in `v0.1.0`.)*
+### 1.2 Methodology and definitions
 
-### 2.2 Real GCE Spot VM Preemption Verification (`simulate-maintenance-event`) & Micro-Benchmarks
+The `v0.1.2` results use the following method:
 
-| Verification Check | Machine Type & Zone (`Pool`) | Footprint (`GiB`) | Save (`Local` / `DtoH`) | `107s` Spot Margin | Replacement Restore (`Cold Est`) | Continuity & Verification Outcome |
-| :--- | :--- | :---: | :--- | :-: | :--- | :--- |
-| **Real Spot `8x L4`** | `g2-standard-96` (`asia-southeast1-c`, `1n`) | `169.31` (`VRAM-Max`) | **`28.38 s`** (`18.94 s`) | **`+78.62 s`** | *MIG post-save stockout* (`36.05 s` in `3/3` warm cycles) | Real Spot checkpoint committed `<= 107 s`, `0` errs |
-| **Real Spot `8x RTX PRO 6000`** | `g4-standard-384` (`europe-north1-b`, `2n`) | `664.98` (`VRAM-Max`) | **`62.31 s`** (`12.76 s` / `8.29 s`) | **`+44.69 s`** | **`45.48 s`** (`51.44 s`) | Step `13 -> 14`, `0` VRAM/CPU/Xid/mount errs |
-| **Real Spot `8x A100-40GB`** | `a2-highgpu-8g` (`asia-southeast1-a`, `2n`) | `292.26` (`VRAM-Max`) | **`63.02 s`** (`25.26 s` / `15.80 s`) | **`+43.98 s`** | **`58.59 s`** (`67.39 s`) | Step `14 -> 15`, `0` VRAM/CPU/Xid/mount errs |
-| **Real Spot `16x A100-40GB`** | `a2-megagpu-16g` (`us-central1-f`, `1n`) | `582.33` (`VRAM-Max`) | **`96.60 s`** (`85.71 s` / `38.26 s`) | **`+10.40 s`** | **`142.86 s`** (`142.86 s`) | Step `29 -> 30`, `16` peers, `0` VRAM/CPU/Xid/mount errs |
-| **Real Spot `8x A100-80GB`** | `a2-ultragpu-8g` (`us-central1-a`, `1n`) | `558.29` (`VRAM-Max`) | **`93.47 s`** (`71.16 s` / `47.20 s`) | **`+13.53 s`** | **`110.19 s`** (`110.19 s`) | Step `16 -> 17`, `pauseNvmlCollectors=auto` active, `0` Xids |
-| **Real Spot `8x H100`** | `a3-highgpu-8g` (`europe-west2-c`, `2n`) | `564.72` (`VRAM-Max`) | **`47.81 s`** (`19.43 s` / `14.02 s`) | **`+59.19 s`** | **`72.12 s`** (`84.59 s`) | Step `11 -> 12`, `0` VRAM/CPU/Xid/mount errs |
-| **Real Spot `8x H100 Mega`** | `a3-megagpu-8g` (`asia-southeast1-b`, `2n`) | `562.72` (`VRAM-Max`) | **`44.05 s`** (`20.58 s` / `15.56 s`) | **`+62.95 s`** | **`79.67 s`** (`87.01 s`) | Step `19 -> 20`, `0` VRAM/CPU/Xid/mount errs |
-| **Real Spot `8x H200`** | `a3-ultragpu-8g` (`europe-west1-b`, `2n`) | `969.72` (`VRAM-Max`) | **`66.33 s`** (`25.65 s` / `20.43 s`) | **`+40.67 s`** | **`87.81 s`** (`95.92 s`) | Step `10 -> 11`, `0` VRAM/CPU/Xid/mount errs |
-| **Real Spot `8x B200`** | `a4-highgpu-8g` (`europe-west1-b`, `1n`) | `1,232.54` (`VRAM-Max`) | **`84.80 s`** (`31.99 s`) | **`+22.20 s`** | *MIG post-save stockout* (`94.37 s` in `3/3` warm cycles) | Real Spot `1.20 TiB` checkpoint committed `<= 107 s`, `0` errs |
-| **`3x` Real Spot `1.42 TiB` `N-1` Rollback** | `a3-megagpu-8g` (`asia-southeast1-b`, `2n`, `3` runs) | `1,454.7` (`VRAM+RAM-Max`) | `110 s` cap enforced (`114.66 s` seed) | `-7.7 s` vs `107 s` | **`178.42 - 182.58 s`** | `3/3` clean `N-1` rollbacks to prior snapshot (`0` corrupt manifests, `0` bit errs) |
-| **Bounce Window A/B (`512` vs `2048 MiB`/rank)** | `a3-megagpu-8g` (`asia-southeast1-b`, `2n`, `2+2` cycles) | `562.7` (`VRAM-Max`) | `512 MiB`: **`44.55 s`** (`16.28 s` `DtoH`)<br/>`2048 MiB`: **`46.16 s`** (`15.81 s` `DtoH`) | `+60.8 - 62.5 s` | `77.40 s` / `76.10 s` | `512 MiB`/rank (`4 GiB` agg) already saturates `97%` of `2,048 MiB`/rank `DtoH` speed |
-| **CPU-Limited Pod (`limits.cpu: 16` vs `96` vCPUs)** | `g2-standard-96` (`asia-southeast1-c`, `1n`, `2+3` cycles) | `169.3` (`VRAM-Max`) | `16` vCPU: **`27.57 s`** (`12.73 s` `DtoH`)<br/>`96` vCPU: **`29.04 s`** (`9.93 s` `DtoH`) | `+78.0 - 79.4 s` | `38.65 s` / `36.05 s` | `2` vCPUs/GPU adds only `+2.80 s` `DtoH` (`0` errors) |
+- **Profiles:** VRAM-Max fills 81% to 85% of physical GPU memory, with 25 GiB to 51 GiB of host process memory. VRAM+RAM-Max adds host-memory tensors until GPU plus host state reaches about 79% of the host's total memory.
+- **Non-overlapping cycles:** Each cycle captures, commits, and then restores. LiveTail is off (`hibernaut.gke.io/live-chunk-tailing: "false"`), so the restore time includes the full download plus the local restore. In `v0.1.1`, restores on 2-node pools overlapped with the capture through LiveTail, so restore times are not directly comparable across releases.
+- **Capture trigger:** Warm cycles use a simulated eviction, which runs under the API eviction budget `min(300 s, terminationGracePeriodSeconds - 10 s)`. The real Spot column uses `gcloud compute instances simulate-maintenance-event`, which runs under the 107 s Spot budget.
+- **Placement:** Tests ran in regions with high regional Cloud Storage bandwidth: europe-west4, europe-west1, us-east7, and us-central1. On 2-node pools, the workload restores on the peer node; a2-megagpu-16g and a4-highgpu-8g restore on the same node.
+- **Integrity checks:** Every restore verifies GPU and host tensor checksums, cross-GPU parameter norms, and NVIDIA Xid counters.
+- **Kubelet grace:** All benchmark nodes reported 115 s of non-critical shutdown grace, with no `KubeletShutdownGraceTooShort` warnings.
 
-### 2.3 Checkpoint & Restore Sub-Phase Anatomy Across Machine Families (`v0.1.1`, `3-Cycle Mean`)
+These definitions apply to all results on this page:
 
-The tables below break down the `v0.1.1` 3-cycle mean checkpoint and warm-restore durations from Section 2.1 across thread quiesce, parallel `write_parallel` GPU `DtoH` sidecar evacuation, `cuda-checkpoint` driver serialization, CRIU `PE_DIRECT_PROC_VM` host-RAM streaming (`86.3% - 99.0%` of chunks streamed live to GCS before `criu dump` exits), post-dump GCS tail upload, `LiveTail` pre-staging, CRIU `--auto-dedup` restore, and parallel `CuInterpose` reload:
+- **Spot capture budget:** On Hibernaut ComputeClass nodes, or manual node pools created with [`deploy/cluster/system-config.yaml`](../deploy/cluster/system-config.yaml), the kubelet shutdown grace is 120 s with 5 s reserved for critical Pods. The effective capture budget is `min(110 s, 115 s - 8 s) = 107 s`, minus the GCE preemption detection lag (metadata polling every 500 ms). CRIU compresses `/dev/shm` with single-threaded `gzip` (about 8 to 21 MB/s), so keep `/dev/shm` dense and below 512 MiB on Spot workloads.
+- **Save:** Time from preemption detection to the committed snapshot, including the GPU device-to-host copy (DtoH), the CRIU dump, the remaining upload, and the signed manifest commit.
+- **Restore (`lastRestoreDuration`):** `Hibernaut.status.lastRestoreDuration`, also exported as `hibernaut_restore_duration_seconds`. It measures restore time after the replacement container starts: any remaining download, plus local execution (prepare and mount, CRIU restore, CUDA restore, and CuInterpose reload).
+- **Local Exec and Cold Est:** The `v0.1.1` baseline tables also report Local Exec, the local part of the restore, and Cold Est, the estimated restore time without LiveTail pre-staging.
+- **Streaming:** Host process memory and GPU memory stream directly to and from sharded Cloud Storage chunks. Archive tools are used only during capture, for the writable container layer.
 
-#### Checkpoint (Save) Sub-Phases (`v0.1.1`, `3-Cycle Mean`)
+---
 
-| Machine Type (`Profile`, Pool) | Stored (`GiB`) | Thread Quiesce | GPU `DtoH` (`write_parallel`) | `cuda-checkpoint` | CRIU + `process_vm_readv` | Local Dump Total (`% Streamed Live`) | Post-Dump GCS Tail | **Total Save** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `g2-standard-96` (`VRAM-Max`, `1n`) | `169.31` | `143.7 ms` | `9.93 s` | `2.47 s` | `6.18 s` | `18.94 s` (`86.3%`) | `8.67 s` | **`29.03 s`** |
-| `g2-standard-96` (`VRAM+RAM-Max`, `1n`) | `297.31` | `572.0 ms` | `10.18 s` | `2.42 s` | `29.92 s` | `43.29 s` (`91.6%`) | `1.99 s` | **`47.40 s`** |
-| `g4-standard-384` (`VRAM-Max`, `2n`) | `665.00` | `65.7 ms` | `5.92 s` | `1.78 s` | `1.91 s` | `9.80 s` (`95.6%`) | `50.95 s` | **`61.22 s`** |
-| `g4-standard-384` (`VRAM+RAM-Max`, `2n`) | `1,119.00` | `76.0 ms` | `5.95 s` | `1.78 s` | `39.55 s` | `47.49 s` (`97.4%`) | `47.70 s` | **`98.10 s`** |
-| `a2-highgpu-8g` (`VRAM-Max`, `2n`) | `292.27` | `193.7 ms` | `16.16 s` | `3.18 s` | `6.62 s` | `26.35 s` (`91.4%`) | `30.95 s` | **`60.10 s`** |
-| `a2-highgpu-8g` (`VRAM+RAM-Max`, `2n`) | `528.27` | `140.0 ms` | `15.60 s` | `2.95 s` | `62.33 s` | `81.18 s` (`95.0%`) | `21.46 s` | **`106.17 s`** |
-| `a2-megagpu-16g` (`VRAM-Max`, `2n`) | `582.36` | `244.0 ms` | `34.90 s` | `19.07 s` | `26.10 s` | `80.69 s` (`91.5%`) | `7.92 s` | **`89.98 s`** |
-| `a2-megagpu-16g` (`VRAM+RAM-Max`, `1n`) | `1,054.37` | `260.0 ms` | `36.30 s` | `19.89 s` | `76.32 s` | `133.61 s` (`95.0%`) | `6.79 s` | **`147.05 s`** |
-| `a2-ultragpu-8g` (`VRAM-Max`, `1n`) | `558.31` | `443.7 ms` | `37.10 s` | `4.64 s` | `18.03 s` | `60.51 s` (`95.3%`) | `19.49 s` | **`80.79 s`** |
-| `a2-ultragpu-8g` (`VRAM+RAM-Max`, `1n`) | `1,056.32` | `147.0 ms` | `35.10 s` | `4.72 s` | `65.60 s` | `105.94 s` (`97.4%`) | `29.87 s` | **`142.87 s`** |
-| `a3-highgpu-8g` (`VRAM-Max`, `2n`) | `564.74` | `72.0 ms` | `15.78 s` | `2.53 s` | `2.87 s` | `21.45 s` (`94.9%`) | `24.69 s` | **`47.01 s`** |
-| `a3-highgpu-8g` (`VRAM+RAM-Max`, `2n`) | `1,454.76` | `68.7 ms` | `15.72 s` | `2.44 s` | `62.39 s` | `80.92 s` (`98.0%`) | `23.68 s` | **`112.14 s`** |
-| `a3-megagpu-8g` (`VRAM-Max`, `2n`) | `562.74` | `351.7 ms` | `15.72 s` | `2.34 s` | `2.66 s` | `21.26 s` (`95.0%`) | `24.15 s` | **`46.30 s`** |
-| `a3-megagpu-8g` (`VRAM+RAM-Max`, `2n`) | `1,454.76` | `67.7 ms` | `15.29 s` | `2.38 s` | `65.09 s` | `82.99 s` (`98.0%`) | `23.35 s` | **`112.95 s`** |
-| `a3-ultragpu-8g` (`VRAM-Max`, `2n`) | `969.73` | `67.3 ms` | `21.15 s` | `2.34 s` | `2.40 s` | `26.11 s` (`97.0%`) | `40.57 s` | **`67.19 s`** |
-| `a3-ultragpu-8g` (`VRAM+RAM-Max`, `2n`) | `2,295.75` | `65.7 ms` | `21.20 s` | `2.38 s` | `78.90 s` | `102.71 s` (`98.7%`) | `37.28 s` | **`149.09 s`** |
-| `a4-highgpu-8g` (`VRAM-Max`, `1n`) | `1,232.58` | `68.7 ms` | `26.82 s` | `3.67 s` | `2.40 s` | `33.10 s` (`97.6%`) | `52.22 s` | **`85.83 s`** |
-| `a4-highgpu-8g` (`VRAM+RAM-Max`, `1n`) | `3,084.61` | `66.0 ms` | `26.86 s` | `3.68 s` | `113.61 s` | `144.49 s` (`99.0%`) | `49.61 s` | **`204.23 s`** |
+## 2. Checkpoint and restore results (v0.1.2)
 
-*(Note: `Total Save` also includes final manifest HMAC commit, `Hibernaut.status` CAS promotion, `WorkloadState` persistence, and source cgroup termination after `Post-Dump GCS Tail` finishes.)*
+### 2.1 Results by machine type
 
-#### Warm Restore Sub-Phases (`v0.1.1`, `3-Cycle Mean`)
+The following table lists `v0.1.2` mean save and restore times for each machine type. Means include committed cycles only:
 
-| Machine Type (`Profile`, Pool) | `LiveTail` Reused (`Chunks`) | Remaining GCS Download | Prepare + Mount | CRIU Restore (`LeaveStopped`) | CUDA + `CuInterpose` Reload | **Local Exec Total** | **Post-Start Restore (`lastRestoreDuration`)** | **Cold Est (`Non-Prestaged`)** |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `g2-standard-96` (`VRAM-Max`, `1n`) | `0.0 GiB` (`0`) | `27.29 s` | `334.3 ms` | `2.24 s` | `8.34 s` | **`10.81 s`** | **`36.05 s`** | **`36.05 s`** |
-| `g2-standard-96` (`VRAM+RAM-Max`, `1n`) | `0.0 GiB` (`0`) | `47.58 s` | `196.3 ms` | `12.47 s` | `8.56 s` | **`21.22 s`** | **`67.39 s`** | **`67.39 s`** |
-| `g4-standard-384` (`VRAM-Max`, `2n`) | `165.7 GiB` (`2,671`) | `32.16 s` | `125.3 ms` | `1.11 s` | `8.43 s` | **`9.73 s`** | **`71.74 s`** | **`82.38 s`** |
-| `g4-standard-384` (`VRAM+RAM-Max`, `2n`) | `178.7 GiB` (`2,868`) | `57.89 s` | `121.3 ms` | `14.02 s` | `7.74 s` | **`21.93 s`** | **`89.91 s`** | **`100.88 s`** |
-| `a2-highgpu-8g` (`VRAM-Max`, `2n`) | `57.8 GiB` (`924`) | `41.75 s` | `318.3 ms` | `2.64 s` | `14.59 s` | **`17.54 s`** | **`68.85 s`** | **`79.01 s`** |
-| `a2-highgpu-8g` (`VRAM+RAM-Max`, `2n`) | `104.2 GiB` (`1,671`) | `76.09 s` | `250.0 ms` | `21.39 s` | `14.09 s` | **`35.75 s`** | **`131.35 s`** | **`149.98 s`** |
-| `a2-megagpu-16g` (`VRAM-Max`, `2n`) | `93.6 GiB` (`1,498`) | `100.84 s` | `414.3 ms` | `2.82 s` | `40.44 s` | **`43.61 s`** | **`144.96 s`** | **`164.16 s`** |
-| `a2-megagpu-16g` (`VRAM+RAM-Max`, `1n`) | `0.0 GiB` (`0`) | `187.10 s` | `729.7 ms` | `22.68 s` | `41.64 s` | **`64.78 s`** | **`249.80 s`** | **`249.80 s`** |
-| `a2-ultragpu-8g` (`VRAM-Max`, `1n`) | `0.0 GiB` (`0`) | `97.23 s` | `310.0 ms` | `2.60 s` | `19.30 s` | **`22.24 s`** | **`117.65 s`** | **`117.65 s`** |
-| `a2-ultragpu-8g` (`VRAM+RAM-Max`, `1n`) | `0.0 GiB` (`0`) | `160.63 s` | `490.3 ms` | `43.56 s` | `19.81 s` | **`63.83 s`** | **`223.40 s`** | **`223.40 s`** |
-| `a3-highgpu-8g` (`VRAM-Max`, `2n`) | `105.8 GiB` (`1,693`) | `37.73 s` | `180.0 ms` | `2.30 s` | `14.84 s` | **`17.32 s`** | **`61.32 s`** | **`70.02 s`** |
-| `a3-highgpu-8g` (`VRAM+RAM-Max`, `2n`) | `264.7 GiB` (`4,240`) | `97.49 s` | `175.3 ms` | `58.17 s` | `14.86 s` | **`73.20 s`** | **`185.51 s`** | **`207.15 s`** |
-| `a3-megagpu-8g` (`VRAM-Max`, `2n`) | `91.0 GiB` (`1,456`) | `36.91 s` | `174.3 ms` | `2.07 s` | `14.33 s` | **`16.60 s`** | **`71.12 s`** | **`78.24 s`** |
-| `a3-megagpu-8g` (`VRAM+RAM-Max`, `2n`) | `177.2 GiB` (`2,837`) | `98.76 s` | `170.7 ms` | `56.72 s` | `14.24 s` | **`71.12 s`** | **`183.00 s`** | **`196.67 s`** |
-| `a3-ultragpu-8g` (`VRAM-Max`, `2n`) | `153.9 GiB` (`2,462`) | `44.24 s` | `195.3 ms` | `2.11 s` | `19.56 s` | **`21.86 s`** | **`91.35 s`** | **`99.65 s`** |
-| `a3-ultragpu-8g` (`VRAM+RAM-Max`, `2n`) | `284.7 GiB` (`4,559`) | `107.11 s` | `175.0 ms` | `81.24 s` | `19.88 s` | **`101.29 s`** | **`227.07 s`** | **`242.20 s`** |
-| `a4-highgpu-8g` (`VRAM-Max`, `1n`) | `0.0 GiB` (`0`) | `67.53 s` | `225.3 ms` | `2.19 s` | `25.77 s` | **`28.15 s`** | **`94.37 s`** | **`94.37 s`** |
-| `a4-highgpu-8g` (`VRAM+RAM-Max`, `1n`) | `0.0 GiB` (`0`) | `160.68 s` | `207.0 ms` | `113.37 s` | `25.74 s` | **`139.28 s`** | **`299.17 s`** | **`299.17 s`** |
+| Machine type (GPUs) | Zone (nodes) | VRAM-Max stored | VRAM-Max save (DtoH) / restore | Real Spot save (107 s margin) / restore | VRAM+RAM-Max stored | VRAM+RAM-Max save / restore |
+| :--- | :--- | ---: | :--- | :--- | ---: | :--- |
+| g2-standard-96 (8x L4) | europe-west4-a (2) | 169.3 GiB | 27.75 s (10.47 s) / 33.68 s | 26.86 s (+80.1 s) / 38.96 s | 297.3 GiB | 45.81 s / 64.87 s |
+| g4-standard-384 (8x RTX PRO 6000) | europe-west4-b (2) | 665.0 GiB | 56.33 s (5.98 s) / 49.48 s | 67.80 s (+39.2 s) / 50.00 s | 1,119.0 GiB | 96.25 s / 90.31 s |
+| a2-highgpu-8g (8x A100 40GB) | europe-west4-a (2) | 292.3 GiB | 46.60 s (18.08 s) / 60.85 s | 44.41 s (+62.6 s) / 63.54 s | 528.3 GiB | 76.33 s / 116.24 s |
+| a2-megagpu-16g (16x A100 40GB) | us-central1-f (2, same-node restore) | 582.4 GiB | 91.97 s (35.31 s) / 152.45 s | 94.97 s (+12.0 s) / 143.37 s (europe-west4-a, 1 node) | 1,054.4 GiB | 155.21 s / 255.08 s (eviction only) |
+| a2-ultragpu-8g (8x A100 80GB, Experimental) | v0.1.1 baseline (Spot unavailable in v0.1.2) | 558.3 GiB (v0.1.1) | v0.1.1 baseline: 80.79 s (37.10 s) / 117.65 s | v0.1.1 baseline: 93.47 s (+13.5 s) / 110.19 s | 1,056.3 GiB (v0.1.1) | v0.1.1 baseline: 142.87 s / 223.40 s (eviction only) |
+| a3-highgpu-8g (8x H100) | us-east7-b (2) | 564.7 GiB | 48.05 s (15.09 s) / 58.22 s | 51.90 s (+55.1 s) / 61.58 s | 1,454.8 GiB | 112.47 s / 177.50 s (europe-west4-c; eviction only) |
+| a3-megagpu-8g (8x H100 Mega) | europe-west1-c (2) | 562.7 GiB | 50.68 s (15.59 s) / 57.16 s | 47.51 s (+59.5 s) / 61.41 s | 1,454.8 GiB | 113.60 s / 179.03 s (europe-west4-c; eviction only) |
+| a3-ultragpu-8g (8x H200) | europe-west1-b (2) | 969.7 GiB | 66.59 s (20.99 s) / 69.85 s | 66.29 s (+40.7 s) / 71.26 s | 2,293.8 GiB | 150.68 s / 215.61 s (eviction only) |
+| a4-highgpu-8g (8x B200) | us-east7-b (1) | 1,232.6 GiB | 89.01 s (26.91 s) / 105.58 s | 87.57 s (+19.4 s) / 95.79 s | 3,084.6 GiB | 203.45 s / 301.03 s (eviction only; 1 of 3 cycles committed) |
 
-*(Note: On `2n` warm pools, the replacement container starts on the peer node while the source node is still completing `Post-Dump GCS Tail`, so `Post-Start Restore` includes `LiveTail` overlap waiting for source `SnapshotSaved` commit before `Remaining GCS Download` runs; on `1n` pools, `Prestage` begins downloading as soon as `spec.nodeName` is bound slightly ahead of container start.)*
+Notes:
+
+1. "Eviction only" means that the profile exceeds the 107 s Spot budget. It applies only to API and Kueue evictions with `terminationGracePeriodSeconds` of at least 330 (360 on a4-highgpu-8g).
+2. 1.42 TiB VRAM+RAM-Max in europe-west4-c: a3-highgpu-8g committed 3 of 3 cycles (mean 112.47 s save / 177.50 s restore, mean upload 14,021 MiB/s; 1 of 3 within 107 s at 106.43 s; an earlier us-east7-b run measured 119.15 s save and 181.64 s restore at 13,281 MiB/s). a3-megagpu-8g committed 3 of 3 cycles, none within 107 s (best 108.88 s, mean 113.60 s / 179.03 s, mean upload 14,012 MiB/s; an earlier europe-west1-c run measured 113.03 s save and 181.31 s restore, with 2 of 3 cycles committed and 1 rolled back to the previous snapshot).
+3. a4-highgpu-8g VRAM+RAM-Max (3.01 TiB, 3,084.6 GiB): cycle 1 committed (203.45 s save, 301.03 s restore). Cycles 2 and 3 failed during the CUDA checkpoint step and rolled back cleanly to the cycle 1 snapshot, with 0 checksum errors. Treat this profile as best effort, even for API evictions.
+4. Mean upload throughput, VRAM-Max / VRAM+RAM-Max, in MiB/s: g2-standard-96 6,511 / 6,978; g4-standard-384 12,274 / 12,286; a2-highgpu-8g 6,813 / 7,439; a2-megagpu-16g 6,585 / 7,260; a3-highgpu-8g 12,277 / 14,021; a3-megagpu-8g 11,555 / 14,012; a3-ultragpu-8g 15,022 / 16,682; a4-highgpu-8g 14,265 / 16,340.
+
+### 2.2 Release comparison
+
+The following table compares mean save and restore times across releases. Regions and restore methodology differ between releases (see [section 1.2](#12-methodology-and-definitions)), so compare save times, and treat restore differences as indicative only:
+
+| Machine type | Profile | Stored | v0.1.0 save / restore | v0.1.1 save / restore | v0.1.2 save / restore |
+| :--- | :--- | ---: | :--- | :--- | :--- |
+| g2-standard-96 | VRAM-Max | 169.3 GiB | 27.38 s / 35.95 s | 29.03 s / 36.05 s | 27.75 s / 33.68 s |
+| g2-standard-96 | VRAM+RAM-Max | 297.3 GiB | 48.90 s / 64.20 s | 47.40 s / 67.39 s | 45.81 s / 64.87 s |
+| g4-standard-384 | VRAM-Max | 665.0 GiB | 67.77 s / 45.87 s | 61.22 s / 71.74 s | 56.33 s / 49.48 s |
+| g4-standard-384 | VRAM+RAM-Max | 1,119.0 GiB | 109.57 s / 80.95 s | 98.10 s / 89.91 s | 96.25 s / 90.31 s |
+| a2-highgpu-8g | VRAM-Max | 292.3 GiB | 46.29 s / 73.48 s | 60.10 s / 68.85 s | 46.60 s / 60.85 s |
+| a2-highgpu-8g | VRAM+RAM-Max | 528.3 GiB | 80.54 s / 121.92 s | 106.17 s / 131.35 s | 76.33 s / 116.24 s |
+| a2-megagpu-16g | VRAM-Max | 582.4 GiB | 81.72 s / 143.57 s | 89.98 s / 144.96 s | 91.97 s / 152.45 s |
+| a2-megagpu-16g | VRAM+RAM-Max | 1,054.4 GiB | 141.00 s / 222.68 s | 147.05 s / 249.80 s | 155.21 s / 255.08 s |
+| a2-ultragpu-8g | VRAM-Max | 558.3 GiB | 75.84 s / 119.17 s | 80.79 s / 117.65 s | Not measured (Spot unavailable; see v0.1.1) |
+| a2-ultragpu-8g | VRAM+RAM-Max | 1,056.3 GiB | 137.76 s / 243.58 s | 142.87 s / 223.40 s | Not measured (Spot unavailable; see v0.1.1) |
+| a3-highgpu-8g | VRAM-Max | 564.7 GiB | 48.71 s / 57.81 s | 47.01 s / 61.32 s | 48.05 s / 58.22 s |
+| a3-highgpu-8g | VRAM+RAM-Max | 1,454.8 GiB | 117.68 s / 181.69 s | 112.14 s / 185.51 s | 112.47 s / 177.50 s |
+| a3-megagpu-8g | VRAM-Max | 562.7 GiB | 49.75 s / 58.69 s | 46.30 s / 71.12 s | 50.68 s / 57.16 s |
+| a3-megagpu-8g | VRAM+RAM-Max | 1,454.8 GiB | 130.63 s / 179.73 s | 112.95 s / 183.00 s | 113.60 s / 179.03 s |
+| a3-ultragpu-8g | VRAM-Max | 969.7 GiB | 62.81 s / 67.70 s | 67.19 s / 91.35 s | 66.59 s / 69.85 s |
+| a3-ultragpu-8g | VRAM+RAM-Max | 2,293.8 GiB | 146.75 s / 214.84 s | 149.09 s / 227.07 s | 150.68 s / 215.61 s |
+| a4-highgpu-8g | VRAM-Max | 1,232.6 GiB | 80.16 s / 90.23 s | 85.83 s / 94.37 s | 89.01 s / 105.58 s |
+| a4-highgpu-8g | VRAM+RAM-Max | 3,084.6 GiB | 196.57 s / 295.06 s | 204.23 s / 299.17 s | 203.45 s / 301.03 s |
+
+### 2.3 LiveTail with a warm spare node
+
+With LiveTail on, a replacement node with spare capacity downloads chunks while the source node is still uploading. The following table compares both modes on a3-megagpu-8g in europe-west1-c with a 562.7 GiB snapshot:
+
+| Mode | Save | Upload | `lastRestoreDuration` | Measured save-to-restore | Chunks pre-staged |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| LiveTail off (non-overlapping) | 50.68 s | 11,555 MiB/s | 57.16 s | 58.87 s | 0 GiB |
+| LiveTail on, warm spare node | 50.74 s | 11,681 MiB/s | 55.06 s | 53.94 s | 80.0 GiB |
+
+With a warm spare node, LiveTail pre-staged 80.0 GiB and shortened the measured save-to-restore interval by about 5 s.
+
+### 2.4 Regional Standard and Zonal Rapid Storage
+
+The following table compares the same profile on a regional Standard bucket and on a Zonal Rapid bucket in the same zone. Hibernaut used `gcs.protocol: "auto"`, which switched to the XML API for the zonal bucket automatically:
+
+| Machine type | Profile (stored) | Zone | Regional: save / upload / restore | Zonal Rapid: save / upload / restore | Difference (save / restore) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| g2-standard-96 | VRAM-Max (169.3 GiB) | europe-west4-a | 27.75 s / 6,511 MiB/s / 33.68 s | 29.05 s / 6,094 MiB/s / 36.47 s | +1.30 s / +2.79 s |
+| a2-highgpu-8g | VRAM-Max (292.3 GiB) | europe-west4-a | 46.60 s / 6,813 MiB/s / 60.85 s | 49.42 s / 6,163 MiB/s / 61.09 s | +2.82 s / +0.24 s |
+| a2-megagpu-16g | VRAM-Max (582.3 GiB) | us-central1-f | 91.97 s / 6,585 MiB/s / 152.45 s | 123.29 s / 4,883 MiB/s / 142.63 s (1 of 2 cycles committed) | +31.32 s / -9.82 s |
+| a3-megagpu-8g | VRAM-Max (562.7 GiB) | europe-west1-c | 50.68 s / 11,555 MiB/s / 57.16 s | 50.52 s / 11,568 MiB/s / 57.74 s | -0.16 s / +0.58 s |
+| a3-megagpu-8g | VRAM plus host memory (790.8 GiB) | europe-west1-c | 63.71 s / 13,213 MiB/s / 89.27 s | 67.86 s / 12,383 MiB/s / 88.51 s | +4.15 s / -0.76 s |
+| a3-megagpu-8g | VRAM plus host memory (790.8 GiB), real Spot | europe-west1-c | Not measured | 65.75 s / 12,348 MiB/s / 90.31 s | Not applicable |
+| a3-ultragpu-8g | VRAM plus host memory (750.7 GiB) | europe-west1-b | 52.17 s / 14,881 MiB/s / 56.57 s | 51.91 s / 14,946 MiB/s / 54.75 s | -0.26 s / -1.82 s |
+
+Excluding a2-megagpu-16g, Zonal Rapid saves were within -0.26 s to +4.15 s, and restores within -1.82 s to +2.79 s, of regional Standard. On a2-megagpu-16g in us-central1-f, uploads to the zonal bucket were 26% slower (4,883 vs 6,585 MiB/s), and one of two cycles rolled back to the previous snapshot. With the default `maxFallbackSnapshots: 1`, a workload of this size keeps a 582 GiB fallback snapshot while the next one uploads, which approaches the default 1 TiB `rapid_zonal_bytes` quota; see [Size the Zonal Rapid quota](./storage.md#size-the-zonal-rapid-quota).
+
+Zonal Rapid bucket creation failed in europe-west4-b (g4-standard-384) and us-east7-b (a4-highgpu-8g) because the test project had insufficient Rapid quota there, so those machine types have no comparison. All comparison cycles had 0 checksum and 0 Xid errors.
+
+#### Single-run transport comparison (a2-highgpu-2g)
+
+The following single-run measurements compare Zonal Rapid, regional Standard, and S3-compatible storage (in-cluster MinIO) cross-node on a2-highgpu-2g (2x A100 40GB, asia-southeast1-a), with LiveTail on:
+
+| Backend and protocol | Logical / stored size | Chunks (streamed during dump) | Upload throughput | Save (upload tail) | Cross-node warm restore | Notes |
+| :--- | :---: | :---: | :---: | :--- | :--- | :--- |
+| Zonal Rapid (`gcs.protocol: "auto"`, XML API) | 14.00 GB / 12.97 GB | 292 (222) | 1,825.9 MiB/s | 7.598 s (3.864 s) | 10.479 s (1.56 s CuInterpose load) | Only `roles/storage.objectAdmin` needed (no `storage.buckets.get`); automatic XML switch verified; 0 bit errors. |
+| Regional Standard (`gcs.protocol: "auto"`, JSON API) | 14.00 GB / 12.97 GB | 292 (222) | 1,925.8 MiB/s | 7.193 s (2.222 s) | 12.804 s (1.55 s CuInterpose load) | Baseline on the same node pool; 0 bit errors. |
+| S3-compatible, in-cluster MinIO (`storage.provider: "s3"`, AWS SigV4) | 9.70 GB / 8.68 GB | 219 (160) | 141.9 MiB/s upload; 624.9 MiB/s pre-staged download | 65.29 s (62.27 s) | 2.822 s after container start (1.21 s CuInterpose load) | Static Kubernetes Secret; 0 Cloud Storage or metadata server calls; endpoint SSRF checks fail closed; 0 bit errors. |
+
+A single MinIO Pod's CPU and ephemeral disk limit the MinIO upload throughput, so do not read the S3 row as an S3 performance result. LiveTail pre-staged the S3 download ahead of the container restore, which explains the short post-start restore.
+
+### 2.5 Operational fault checks
+
+The following checks ran on g2-standard-96 in europe-west4-a before the soak:
+
+| Check | Result |
+| :--- | :--- |
+| Forced `hibernaut-controller` leader failover | A new leader took over in 16.83 s. A warm restore across the failover saved in 27.77 s and restored in 35.76 s, with 0 errors. |
+| `hibernaut-agent` DaemonSet rolling upgrade under a running workload | The rollout finished in 24.9 s without disrupting training (steps 6 to 23 continued, 0 container restarts). The next preemption saved in 27.94 s and restored in 37.64 s, with 0 errors. |
+
+### 2.6 Daemon memory and file descriptors
+
+`v0.1.2` samples daemon memory by process name (`hibernaut-agent` and `hibernaut-controller`). Earlier `v0.1.0` and `v0.1.1` reports quoted 12.6 MiB to 15 MiB of agent RSS. Those samples read host PID 1 (`systemd`) through `hostPID: true` and are withdrawn. The following measurements replace them:
+
+- **Idle agent:** 67 MiB to 144 MiB RSS, with 12 to 46 open file descriptors.
+- **Agent during and after large captures:** RSS grows with the transfer buffer pool and stays within the auto-scaled `agent.nodeMemoryBudgetMiB` and `agent.goMemLimitMiB` limits. During multi-TiB benchmark captures, high-water marks reached about 41 GiB to 54 GiB on hosts with at least 1 TiB of memory, and about 11 GiB on g2-standard-96 (377 GiB).
+- **Controller:** about 57 MiB to 419 MiB RSS, with a high-water mark of up to 590 MiB.
+- **48 h organic soak:** Across 238 15-minute samples on 7 active GPU nodes, `hibernaut-agent` stayed at 68.9 MiB to 3,899.3 MiB RSS (including post-restore spikes that reclaimed cleanly) and 12 to 402 open FDs, and `hibernaut-controller` stayed at 48.9 MiB to 335.9 MiB RSS and 9 to 138 open FDs, with 0 memory or FD leaks.
+
+To size node allocatable memory, plan for these values in addition to your workload. Do not set a memory limit on `hibernaut-agent`; see [`configuration.md`](./configuration.md).
 
 ---
 
@@ -158,18 +173,28 @@ Because `libcuinterpose.so` intercepts only virtual-memory allocation, mapping, 
 
 ---
 
+---
+
 ## 4. Multi-Day Organic GCE Spot Soak Validation
 
-1. **`48.02 h` `Gemma 2` (`2B` / `9B` / `27B` `FSDP` / `DDP`) Organic GCE Spot Soak (`v0.1.0`):**
-   - Submitted `6` `8-GPU` workloads across direct Kubernetes (`Job` on `a3-megagpu-8g`, `JobSet` on `g4-standard-384`, `PyTorchJob` on `a2-ultragpu-8g`), single-cluster Kueue (`a3-megagpu-8g`), and MultiKueue (`g2-standard-96` and `a3-ultragpu-8g`): `5` workloads ran on active `8-GPU` Spot hosts (`a2-ultragpu-8g` Spot was stocked out; MultiKueue workloads failed over cleanly across initial regional stockouts and ran `46+ h`).
-   - Recorded **`0` false triggers, flat `~13-15 MiB` `hibernaut-agent` RSS, and `1` organic `8-GPU` GCE Spot preemption + cross-zone warm restore on `g4-standard-384`** (`774.9 GiB` compressed state saved in **`49.408 s`**, restored in **`64.780 s`** with `11.036 s` local `CRIU`+`CuInterpose` execution across `us-east1-d -> us-east1-b` at step `434`, `0` `NaN`/`Inf` errors).
-2. **`48.11 h` High-Churn Multi-GPU `FSDP` `Gemma 2` (`2B` / `9B` / `27B` `FULL_SHARD` & `SHARD_GRAD_OP`) Organic GCE Spot Soak (`v0.1.1`):**
-   - Deployed `8` sharded multi-GPU `FSDP` workloads across `52` Spot GPUs spanning `7` Spot GPU machine types across `6` accelerator families (`a3-megagpu-8g`, `a3-highgpu-8g`, `a3-ultragpu-8g` on `COS`, `g4-standard-384`, `g4-standard-192` `4x RTX PRO 6000`, `a2-highgpu-8g` `8x A100-40GB`, and `g2-standard-48` `4x L4`), with static sharded VRAM `1.6x - 5.2x` single-GPU capacity in `85% - 98.8%` saturated GCE Spot zones.
-   - Observed **`19` real organic GCE hypervisor Spot preemptions (`0` synthetic triggers, `19/19` [`100%`] checkpoint saves committed cleanly, `16/16` [`100%`] homogeneous multi-GPU warm restores + `2` saves right at the `48 h` cutoff + `1` cross-patch-wave `GatePreflight` `ColdRestart`, `0` unexpected homogeneous cold restarts, `0` post-restore `NaN`/Inf/checksum errors, `13` superseded multi-hop snapshots auto-pruned by `N-1` GC, and byte-for-byte `VmRSS == VmHWM` [`12.61 - 14.66 MiB` / `12,912 - 15,012 KiB`, `101 - 163` FDs, `0` restarts] at `T=48.1h`)**:
-     - **`8` Consecutive Multi-Hop NVLink Warm Restores on `8x A100-40GB` (`a2-highgpu-8g`, `Gemma 2 9B` `FULL_SHARD`, `~304.7 GiB` snapshot / `145.65 GiB` static sharded VRAM):** `9/9` real organic Spot preemptions saved in **`72.68 s - 95.49 s`** (`14.74 s - 16.09 s` `DtoH`, `28.78 s - 37.60 s` local dump, `peers=8`) and `8/8` warm-restored in **`21.71 s - 23.21 s`** local (`11.41 s - 11.73 s` `HtoD`, `60.22 s - 66.28 s` GCS pre-stage download; `+1` saved right at the `48 h` cutoff) across `2.44 TiB` cumulative restored state (`step 39,207+`, `loss 2.515 -> 0.230`, `0` cold restarts, `0` latency drift).
-     - **`651.7 GiB` `8x RTX PRO 6000` (`g4-standard-384`, `Gemma 2 27B` `FULL_SHARD`, `413.66 GiB` static / `515.08 GiB` peak VRAM) & `228.6 GiB` `4x RTX PRO 6000` (`g4-standard-192`, `Gemma 2 9B` `FULL_SHARD`) `JobSet`s:** Organic Spot preemptions saved in **`56.80 s`** (`10.11 s` `DtoH`, `17.96 s` dump, `11,770 MiB/s` = `94.2 Gbps` upload) and **`26.13 s`** (`4.07 s` `DtoH`, `7.31 s` dump, `8,985 MiB/s` = `71.9 Gbps` upload), warm-restoring in **`56.53 s`** (`8.92 s` `HtoD`, `44.63 s` / `14,945 MiB/s` = `119.6 Gbps` pre-stage download, step `7,051 -> 7,052`) and **`16.92 s`** (`3.34 s` `HtoD`, `16.80 s` / `13,929 MiB/s` = `111.4 Gbps` pre-stage download, step `16,619 -> 16,620`).
-     - **`4`-Hop `mp.spawn` (`LOCAL_WORLD_SIZE` Unset, incl. `15 h` GCS Hibernation) & Trans-Pacific `MultiKueue` Warm Restore on `4x L4` (`g2-standard-48`, `Gemma 2 2B` `FULL_SHARD`, `71.1 - 94.1 GiB` snapshot):** `8/8` real organic Spot preemptions saved in **`27.11 s - 45.16 s`** (`6.41 s - 7.99 s` `DtoH`, `peers=4` auto-discovered), completing `4` intra-region `PyTorchJob` + `mp.spawn` warm restores in **`9.33 s - 10.45 s`** local (including seamless recovery after a `15 h` zonal Spot stockout hibernation) plus `2` `MultiKueue` warm restores including a **trans-Pacific cross-cluster failover (`asia-southeast1-c -> us-east7-b`) restored in `14.68 s` local (`3.93 s` `HtoD`, `72.60 s` trans-Pacific GCS download, step `5,609 -> 5,610`, `all_same_step=True`, `NaN=0`)**.
-     - **Cross-Pacific `MultiKueue` Compatibility Preflight Across Staggered GKE `RAPID` Patch Waves (`4x L4` `us-west4-c -> asia-southeast1-b`):** Earlier on that `MultiKueue` workload, an organic Spot preemption saved cleanly in **`43.813 s`** (`7.68 s` `DtoH`) and failed over across stocked-out regions to `asia-southeast1-b`, where `GatePreflight` detected staggered GKE `RAPID` node patch versions (`kernel 6.8.0-1062-gke / driver 580.65.06` vs `kernel 6.8.0-1066-gke / driver 580.178.04`) in **`5.635 s`** (`0` wasted chunk downloads across the Pacific), cleanly executed `fallbackPolicy=ColdRestart`, and subsequently warm-restored twice across aligned `1.37.1-gke.3020000` worker pools (`ase1-b -> ase1-c -> use7-b`).
+Organic soaks run real training workloads on Spot capacity for at least 48 hours and count every preemption that GCE triggers on its own:
+
+1. **48.22 h high-churn organic Spot soak (`v0.1.2`):** 8 sharded multi-GPU FSDP Gemma 2 workloads (2B, 9B, and 27B) ran across 5 GPU SKUs (a3-megagpu-8g, a3-highgpu-8g, g4-standard-384, g4-standard-192, g2-standard-48, and a2-highgpu-8g) on GKE 1.37 Spot clusters. 7 workloads ran through T=48 h (278,280 training steps); 1 Kueue PodGroup workload (4x RTX PRO 6000) was parked at Hour 19 after isolating a webhook-ordering `kueue.x-k8s.io/role-hash` mismatch that is fixed in `v0.1.2` via the default `z-hibernaut-webhook` name (live-verified on Kueue `v0.19.10`).
+   - GCE triggered 20 organic Spot preemptions, with 19 warm restores, 0 `SnapshotSuperseded` events, 0 NaN or checksum errors after restore, and flat daemon RSS and FDs across 238 15-minute samples.
+   - On 8x RTX PRO 6000 (g4-standard-384, Gemma 2 27B JobSet using GCS Zonal Rapid Storage XML with `roles/storage.objectAdmin` only), 10 organic preemptions completed 10 of 10 warm restores (peak 16,865 MiB/s, 53.97 s to 58.62 s restores), including 2 mid-restore organic preemptions with 0 cold restarts and clean N-1 rollback when a 651.8 GiB fallback snapshot plus new upload hit the default 1 TiB `rapid_zonal_bytes` quota.
+   - On 8x H100 (a3-highgpu-8g, Gemma 2 27B single-cluster Kueue Job), 2 of 2 organic preemptions warm-restored (612.7 GiB to 620.8 GiB, peak 12,487 MiB/s), including recovery after a 2.2 h regional Spot stockout.
+   - On 4x L4 (g2-standard-48, Gemma 2 2B), a custom CRD workload (`hibernaut.gke.io/workload-key` with `max-fallback-snapshots: "0"`) warm-restored in 10.34 s and kept 0 leftover GCS objects for 44 h; a MultiKueue workload completed a 3-cluster trans-continental round-trip (us-west4 to europe-west2 to us-east1) with 0 cold restarts and 77.1 GiB of cross-region GC.
+   - On 4x RTX PRO 6000 (g4-standard-192, Gemma 2 9B MultiKueue), 4 organic preemptions completed 2 cross-continent warm failovers (including recovering a 4.66 h-old 228.7 GiB snapshot across the Atlantic in 71.97 s) and 3 root-caused cold restarts: 1 from multi-rank quiesce cleanup timeout at Hour 4, and 2 when a dying physical GCE GPU raised hardware `Xid 79` twice on us-east5 before GKE cordoned the host (fixes for both are planned for `v0.1.3`).
+   - Direct Job (a3-megagpu-8g, 124,770 steps) and PyTorchJob `mp.spawn` (a2-highgpu-8g, 50,540 steps) ran continuously for 48 h with 0 organic preemptions.
+2. **48.11 h high-churn multi-GPU FSDP soak (`v0.1.1`):** 8 sharded multi-GPU FSDP Gemma 2 workloads (2B, 9B, and 27B) ran on 52 Spot GPUs across 7 machine types and 6 accelerator families (a3-megagpu-8g, a3-highgpu-8g, a3-ultragpu-8g on COS, g4-standard-384, g4-standard-192 with 4x RTX PRO 6000, a2-highgpu-8g, and g2-standard-48 with 4x L4), in Spot zones that were 85% to 98.8% saturated.
+   - GCE triggered 19 organic Spot preemptions. All 19 checkpoints committed. All 16 homogeneous multi-GPU restores were warm; 2 saves happened at the 48 h cutoff, and 1 cross-region move cold-restarted because the source and target nodes ran different GKE node patch versions. There were 0 unexpected cold restarts, 0 NaN or checksum errors after restore, and 0 daemon restarts.
+   - On 8x A100 40GB (a2-highgpu-8g, Gemma 2 9B, about 304.7 GiB snapshots), 9 preemptions saved in 72.68 s to 95.49 s, and 8 warm restores completed locally in 21.71 s to 23.21 s, covering 2.44 TiB of cumulative restored state.
+   - On 8x RTX PRO 6000 (g4-standard-384, Gemma 2 27B, 651.7 GiB) and 4x RTX PRO 6000 (g4-standard-192, Gemma 2 9B, 228.6 GiB) JobSets, preemptions saved in 56.80 s and 26.13 s and warm-restored in 56.53 s and 16.92 s.
+   - On 4x L4 (g2-standard-48, Gemma 2 2B, 71.1 GiB to 94.1 GiB), a PyTorchJob using `mp.spawn` without `LOCAL_WORLD_SIZE` saved 8 preemptions in 27.11 s to 45.16 s. It completed 4 in-region warm restores in 9.33 s to 10.45 s, including one after a 15 h zonal Spot stockout, and 2 MultiKueue warm restores, including a cross-Pacific move from asia-southeast1-c to us-east7-b that restored locally in 14.68 s.
+   - Earlier on the same MultiKueue workload, a move from us-west4-c to asia-southeast1-b reached nodes on a different GKE node patch version (kernel 6.8.0-1062-gke with driver 580.65.06, versus kernel 6.8.0-1066-gke with driver 580.178.04). The compatibility preflight refused the warm restore in 5.635 s without downloading any snapshot data, and the workload cold-restarted as configured. Later moves between aligned node versions restored warm.
+3. **48.02 h Gemma 2 soak (`v0.1.0`):** 6 8-GPU workloads ran across direct Job (a3-megagpu-8g), JobSet (g4-standard-384), PyTorchJob (a2-ultragpu-8g), single-cluster Kueue (a3-megagpu-8g), and MultiKueue (g2-standard-96 and a3-ultragpu-8g). Five ran on Spot hosts; a2-ultragpu-8g Spot capacity was unavailable, and the MultiKueue workloads failed over across initial regional stockouts and ran for more than 46 h. The soak recorded 0 false triggers and 1 organic 8-GPU preemption on g4-standard-384, which saved 774.9 GiB of compressed state in 49.408 s and restored across zones, from us-east1-d to us-east1-b, in 64.780 s, with 0 NaN or Inf errors.
+
+For daemon memory measured during these soaks, see [section 2.6](#26-daemon-memory-and-file-descriptors).
 
 ---
 
@@ -190,3 +215,107 @@ Allocating `72.00 GiB` per GPU (`576.00 GiB` total tensor VRAM across `8x H100 8
 
 - **Zero-Chunk Elision & Adaptive `zstd`:** `gcsstore` elides all-zero memory chunks (`0` wire bytes) and applies adaptive `zstd` compression to compressible host-RAM pages while passing incompressible high-entropy fp16/bf16 GPU tensor chunks straight through without wasted CPU cycles. On CPU-RAM-heavy DataLoader workloads (`~176 GiB` CPU heap + `84.6 GiB` GPU VRAM on `g4-standard-384`), zero-elision and `zstd` reduce GCS wire bytes by **`51.7% - 54.7%`** (`287.6 GiB -> 132.7 GiB` and `62.3 GiB -> 30.1 GiB`) with `0` checksum errors.
 - **`2 MiB` PMD Hugepage Staging & Disk Spillover:** Mounting `/checkpoints` `tmpfs` with `huge=always` (`agent.tmpfsHugepages: true`) backs `99.98% - 99.99%` of staged pages with `2 MiB` PMD hugepages for multi-GiB/s `process_vm_readv` and `mmap`/`pread64` throughput, while `agent.ephemeralStaging.enabled: true` spills excess chunks onto `/ephemeral-staging` automatically when `/checkpoints` `tmpfs` is constrained.
+
+---
+
+<a id="2-9-sku-checkpoint--restore-benchmarks-v011"></a>
+
+## 6. Previous release baseline (v0.1.1)
+
+These results were measured with v0.1.1 in different regions, including asia-southeast1 and europe-north1, with LiveTail overlapping capture and restore on 2-node pools (see [section 1.2](#12-methodology-and-definitions)). They remain the reference for a2-ultragpu-8g and for the detailed sub-phase breakdown.
+
+### 6.1 Multi-hop warm cycles and v0.1.0 comparison (18 profiles, 54 warm cycles)
+
+| # | SKU (GPUs, Pool) | Profile | Stored (GiB) | v0.1.0 Save (DtoH) / Restore | v0.1.1 Save (DtoH, 3/3 within 107 s, Spot margin) / Post-Start Restore (Local Exec \| Cold Est) | DtoH Speedup (v0.1.1 vs v0.1.0) | Upload (MiB/s) |
+| :- | :--- | :--- | :---: | :--- | :--- | :-: | :---: |
+| 1 | g2-standard-96 (8x L4, 1n) | VRAM-Max | 169.31 | 27.38 s (15.72 s) / 35.95 s | 29.03 s (9.93 s, 3/3, +78.0 s) / 36.05 s (10.81 s \| 36.05 s) | 1.58x | 6,292 |
+| 2 | g2-standard-96 (8x L4, 1n) | VRAM+RAM-Max | 297.31 | 48.90 s (16.05 s) / 64.20 s | 47.40 s (10.18 s, 3/3, +59.6 s) / 67.39 s (21.22 s \| 67.39 s) | 1.58x | 6,737 |
+| 3 | g4-standard-384 (8x RTX PRO 6000, 2n) | VRAM-Max | 665.00 | 67.77 s (14.41 s) / 45.87 s | 61.22 s (5.92 s, 3/3, +45.8 s) / 71.74 s (9.73 s \| 82.38 s) | 2.43x | 11,221 |
+| 4 | g4-standard-384 (8x RTX PRO 6000, 2n) | VRAM+RAM-Max | 1,119.00 | 109.57 s (14.67 s) / 80.95 s | 98.10 s (5.95 s, 3/3, +8.9 s) / 89.91 s (21.93 s \| 100.88 s) | 2.46x | 12,123 |
+| 5 | a2-highgpu-8g (8x A100 40GB, 2n) | VRAM-Max | 292.27 | 46.29 s (31.70 s) / 73.48 s | 60.10 s (16.16 s, 3/3, +46.9 s) / 68.85 s (17.54 s \| 79.01 s) | 1.96x | 5,229 |
+| 6 | a2-highgpu-8g (8x A100 40GB, 2n) | VRAM+RAM-Max | 528.27 | 80.54 s (31.15 s) / 121.92 s | 106.17 s (15.60 s, 3/3, +0.8 s) / 131.35 s (35.75 s \| 149.98 s) | 2.00x | 5,274 |
+| 7 | a2-megagpu-16g (16x A100 40GB, 2n) | VRAM-Max | 582.36 | 81.72 s (47.60 s) / 143.57 s | 89.98 s (34.90 s, 3/3, +17.0 s) / 144.96 s (43.61 s \| 164.16 s) | 1.36x | 6,734 |
+| 8 | a2-megagpu-16g (16x A100 40GB, 1n) | VRAM+RAM-Max | 1,054.37 | 141.00 s (50.07 s) / 222.68 s | 147.05 s (36.30 s, eviction-only) / 249.80 s (64.78 s \| 249.80 s) | 1.38x | 7,693 |
+| 9 | a2-ultragpu-8g (8x A100 80GB, 1n, *Experimental*) | VRAM-Max | 558.31 | 75.84 s (62.64 s) / 119.17 s | 80.79 s (37.10 s, 3/3, +26.2 s) / 117.65 s (22.24 s \| 117.65 s) | 1.69x | 7,152 |
+| 10 | a2-ultragpu-8g (8x A100 80GB, 1n, *Experimental*) | VRAM+RAM-Max | 1,056.32 | 137.76 s (64.47 s) / 243.58 s | 142.87 s (35.10 s, eviction-only) / 223.40 s (63.83 s \| 223.40 s) | 1.84x | 7,967 |
+| 11 | a3-highgpu-8g (8x H100 80GB, 2n) | VRAM-Max | 564.74 | 48.71 s (41.68 s) / 57.81 s | 47.01 s (15.78 s, 3/3, +60.0 s) / 61.32 s (17.32 s \| 70.02 s) | 2.64x | 12,623 |
+| 12 | a3-highgpu-8g (8x H100 80GB, 2n) | VRAM+RAM-Max | 1,454.76 | 117.68 s (39.21 s) / 181.69 s | 112.14 s (15.72 s, upload-bound) / 185.51 s (73.20 s \| 207.15 s) | 2.49x | 14,289 |
+| 13 | a3-megagpu-8g (8x H100 Mega 80GB, 2n) | VRAM-Max | 562.74 | 49.75 s (37.96 s) / 58.69 s | 46.30 s (15.72 s, 3/3, +60.7 s) / 71.12 s (16.60 s \| 78.24 s) | 2.41x | 12,714 |
+| 14 | a3-megagpu-8g (8x H100 Mega 80GB, 2n) | VRAM+RAM-Max | 1,454.76 | 130.63 s (25.80 s) / 179.73 s | 112.95 s (15.29 s, upload-bound) / 183.00 s (71.12 s \| 196.67 s) | 1.69x | 14,026 |
+| 15 | a3-ultragpu-8g (8x H200 141GB, 2n) | VRAM-Max | 969.73 | 62.81 s (30.49 s) / 67.70 s | 67.19 s (21.15 s, 3/3, +39.8 s) / 91.35 s (21.86 s \| 99.65 s) | 1.44x | 14,904 |
+| 16 | a3-ultragpu-8g (8x H200 141GB, 2n) | VRAM+RAM-Max | 2,295.75 | 146.75 s (31.92 s) / 214.84 s | 149.09 s (21.20 s, eviction-only) / 227.07 s (101.29 s \| 242.20 s) | 1.51x | 16,799 |
+| 17 | a4-highgpu-8g (8x B200 180GB, 1n) | VRAM-Max | 1,232.58 | 80.16 s (39.32 s) / 90.23 s | 85.83 s (26.82 s, 3/3, +21.2 s) / 94.37 s (28.15 s \| 94.37 s) | 1.47x | 14,802 |
+| 18 | a4-highgpu-8g (8x B200 180GB, 1n) | VRAM+RAM-Max | 3,084.61 | 196.57 s (39.80 s) / 295.06 s | 204.23 s (26.86 s, eviction-only) / 299.17 s (139.28 s \| 299.17 s) | 1.48x | 16,286 |
+
+*(Note: Pure local GPU DtoH accelerated by 1.36x - 2.64x across all 18/18 profiles; small differences in end-to-end save duration across regions reflect regional GCS cell bandwidth, such as a2-highgpu-8g running in asia-southeast1 at 5.2 GiB/s GCS vs us-central1 in v0.1.0.)*
+
+### 6.2 Real GCE Spot preemption checks and micro-benchmarks
+
+| Verification Check | Machine Type & Zone (Pool) | Footprint (GiB) | Save (Local / DtoH) | 107s Spot Margin | Replacement Restore (Cold Est) | Continuity & Verification Outcome |
+| :--- | :--- | :---: | :--- | :-: | :--- | :--- |
+| Real Spot 8x L4 | g2-standard-96 (asia-southeast1-c, 1n) | 169.31 (VRAM-Max) | 28.38 s (18.94 s) | +78.62 s | *MIG post-save stockout* (36.05 s in 3/3 warm cycles) | Real Spot checkpoint committed `<= 107 s`, 0 errs |
+| Real Spot 8x RTX PRO 6000 | g4-standard-384 (europe-north1-b, 2n) | 664.98 (VRAM-Max) | 62.31 s (12.76 s / 8.29 s) | +44.69 s | 45.48 s (51.44 s) | Step `13 -> 14`, 0 VRAM/CPU/Xid/mount errs |
+| Real Spot 8x A100-40GB | a2-highgpu-8g (asia-southeast1-a, 2n) | 292.26 (VRAM-Max) | 63.02 s (25.26 s / 15.80 s) | +43.98 s | 58.59 s (67.39 s) | Step `14 -> 15`, 0 VRAM/CPU/Xid/mount errs |
+| Real Spot 16x A100-40GB | a2-megagpu-16g (us-central1-f, 1n) | 582.33 (VRAM-Max) | 96.60 s (85.71 s / 38.26 s) | +10.40 s | 142.86 s (142.86 s) | Step `29 -> 30`, 16 peers, 0 VRAM/CPU/Xid/mount errs |
+| Real Spot 8x A100-80GB | a2-ultragpu-8g (us-central1-a, 1n) | 558.29 (VRAM-Max) | 93.47 s (71.16 s / 47.20 s) | +13.53 s | 110.19 s (110.19 s) | Step `16 -> 17`, `pauseNvmlCollectors=auto` active, 0 Xids |
+| Real Spot 8x H100 | a3-highgpu-8g (europe-west2-c, 2n) | 564.72 (VRAM-Max) | 47.81 s (19.43 s / 14.02 s) | +59.19 s | 72.12 s (84.59 s) | Step `11 -> 12`, 0 VRAM/CPU/Xid/mount errs |
+| Real Spot 8x H100 Mega | a3-megagpu-8g (asia-southeast1-b, 2n) | 562.72 (VRAM-Max) | 44.05 s (20.58 s / 15.56 s) | +62.95 s | 79.67 s (87.01 s) | Step `19 -> 20`, 0 VRAM/CPU/Xid/mount errs |
+| Real Spot 8x H200 | a3-ultragpu-8g (europe-west1-b, 2n) | 969.72 (VRAM-Max) | 66.33 s (25.65 s / 20.43 s) | +40.67 s | 87.81 s (95.92 s) | Step `10 -> 11`, 0 VRAM/CPU/Xid/mount errs |
+| Real Spot 8x B200 | a4-highgpu-8g (europe-west1-b, 1n) | 1,232.54 (VRAM-Max) | 84.80 s (31.99 s) | +22.20 s | *MIG post-save stockout* (94.37 s in 3/3 warm cycles) | Real Spot 1.20 TiB checkpoint committed `<= 107 s`, 0 errs |
+| 3x Real Spot 1.42 TiB N-1 Rollback | a3-megagpu-8g (asia-southeast1-b, 2n, 3 runs) | 1,454.7 (VRAM+RAM-Max) | 110 s cap enforced (114.66 s seed) | -7.7 s vs 107 s | 178.42 - 182.58 s | 3/3 clean N-1 rollbacks to prior snapshot (0 corrupt manifests, 0 bit errs) |
+| Bounce Window A/B (512 vs 2048 MiB/rank) | a3-megagpu-8g (asia-southeast1-b, 2n, 2+2 cycles) | 562.7 (VRAM-Max) | 512 MiB: 44.55 s (16.28 s DtoH)<br/>2048 MiB: 46.16 s (15.81 s DtoH) | +60.8 - 62.5 s | 77.40 s / 76.10 s | 512 MiB/rank (4 GiB agg) already saturates 97% of 2,048 MiB/rank DtoH speed |
+| CPU-Limited Pod (`limits.cpu: 16` vs 96 vCPUs) | g2-standard-96 (asia-southeast1-c, 1n, 2+3 cycles) | 169.3 (VRAM-Max) | 16 vCPU: 27.57 s (12.73 s DtoH)<br/>96 vCPU: 29.04 s (9.93 s DtoH) | +78.0 - 79.4 s | 38.65 s / 36.05 s | 2 vCPUs/GPU adds only +2.80 s DtoH (0 errors) |
+
+### 6.3 Checkpoint and restore sub-phases (3-cycle means)
+
+The tables below break down the v0.1.1 3-cycle mean checkpoint and warm-restore durations from section 6.1 across thread quiesce, parallel `write_parallel` GPU `DtoH` sidecar evacuation, `cuda-checkpoint` driver serialization, CRIU `PE_DIRECT_PROC_VM` host-RAM streaming (`86.3% - 99.0%` of chunks streamed live to GCS before `criu dump` exits), post-dump GCS tail upload, `LiveTail` pre-staging, CRIU `--auto-dedup` restore, and parallel `CuInterpose` reload:
+
+#### Checkpoint (save) sub-phases
+
+| Machine Type (Profile, Pool) | Stored (GiB) | Thread Quiesce | GPU DtoH (`write_parallel`) | cuda-checkpoint | CRIU + `process_vm_readv` | Local Dump Total (% Streamed Live) | Post-Dump GCS Tail | Total Save |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| g2-standard-96 (VRAM-Max, 1n) | 169.31 | 143.7 ms | 9.93 s | 2.47 s | 6.18 s | 18.94 s (86.3%) | 8.67 s | 29.03 s |
+| g2-standard-96 (VRAM+RAM-Max, 1n) | 297.31 | 572.0 ms | 10.18 s | 2.42 s | 29.92 s | 43.29 s (91.6%) | 1.99 s | 47.40 s |
+| g4-standard-384 (VRAM-Max, 2n) | 665.00 | 65.7 ms | 5.92 s | 1.78 s | 1.91 s | 9.80 s (95.6%) | 50.95 s | 61.22 s |
+| g4-standard-384 (VRAM+RAM-Max, 2n) | 1,119.00 | 76.0 ms | 5.95 s | 1.78 s | 39.55 s | 47.49 s (97.4%) | 47.70 s | 98.10 s |
+| a2-highgpu-8g (VRAM-Max, 2n) | 292.27 | 193.7 ms | 16.16 s | 3.18 s | 6.62 s | 26.35 s (91.4%) | 30.95 s | 60.10 s |
+| a2-highgpu-8g (VRAM+RAM-Max, 2n) | 528.27 | 140.0 ms | 15.60 s | 2.95 s | 62.33 s | 81.18 s (95.0%) | 21.46 s | 106.17 s |
+| a2-megagpu-16g (VRAM-Max, 2n) | 582.36 | 244.0 ms | 34.90 s | 19.07 s | 26.10 s | 80.69 s (91.5%) | 7.92 s | 89.98 s |
+| a2-megagpu-16g (VRAM+RAM-Max, 1n) | 1,054.37 | 260.0 ms | 36.30 s | 19.89 s | 76.32 s | 133.61 s (95.0%) | 6.79 s | 147.05 s |
+| a2-ultragpu-8g (VRAM-Max, 1n) | 558.31 | 443.7 ms | 37.10 s | 4.64 s | 18.03 s | 60.51 s (95.3%) | 19.49 s | 80.79 s |
+| a2-ultragpu-8g (VRAM+RAM-Max, 1n) | 1,056.32 | 147.0 ms | 35.10 s | 4.72 s | 65.60 s | 105.94 s (97.4%) | 29.87 s | 142.87 s |
+| a3-highgpu-8g (VRAM-Max, 2n) | 564.74 | 72.0 ms | 15.78 s | 2.53 s | 2.87 s | 21.45 s (94.9%) | 24.69 s | 47.01 s |
+| a3-highgpu-8g (VRAM+RAM-Max, 2n) | 1,454.76 | 68.7 ms | 15.72 s | 2.44 s | 62.39 s | 80.92 s (98.0%) | 23.68 s | 112.14 s |
+| a3-megagpu-8g (VRAM-Max, 2n) | 562.74 | 351.7 ms | 15.72 s | 2.34 s | 2.66 s | 21.26 s (95.0%) | 24.15 s | 46.30 s |
+| a3-megagpu-8g (VRAM+RAM-Max, 2n) | 1,454.76 | 67.7 ms | 15.29 s | 2.38 s | 65.09 s | 82.99 s (98.0%) | 23.35 s | 112.95 s |
+| a3-ultragpu-8g (VRAM-Max, 2n) | 969.73 | 67.3 ms | 21.15 s | 2.34 s | 2.40 s | 26.11 s (97.0%) | 40.57 s | 67.19 s |
+| a3-ultragpu-8g (VRAM+RAM-Max, 2n) | 2,295.75 | 65.7 ms | 21.20 s | 2.38 s | 78.90 s | 102.71 s (98.7%) | 37.28 s | 149.09 s |
+| a4-highgpu-8g (VRAM-Max, 1n) | 1,232.58 | 68.7 ms | 26.82 s | 3.67 s | 2.40 s | 33.10 s (97.6%) | 52.22 s | 85.83 s |
+| a4-highgpu-8g (VRAM+RAM-Max, 1n) | 3,084.61 | 66.0 ms | 26.86 s | 3.68 s | 113.61 s | 144.49 s (99.0%) | 49.61 s | 204.23 s |
+
+*(Note: Total Save also includes final manifest HMAC commit, Hibernaut.status CAS promotion, WorkloadState persistence, and source cgroup termination after Post-Dump GCS Tail finishes.)*
+
+#### Warm restore sub-phases
+
+| Machine Type (Profile, Pool) | LiveTail Reused (Chunks) | Remaining GCS Download | Prepare + Mount | CRIU Restore (LeaveStopped) | CUDA + CuInterpose Reload | Local Exec Total | Post-Start Restore (lastRestoreDuration) | Cold Est (Non-Prestaged) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| g2-standard-96 (VRAM-Max, 1n) | 0.0 GiB (0) | 27.29 s | 334.3 ms | 2.24 s | 8.34 s | 10.81 s | 36.05 s | 36.05 s |
+| g2-standard-96 (VRAM+RAM-Max, 1n) | 0.0 GiB (0) | 47.58 s | 196.3 ms | 12.47 s | 8.56 s | 21.22 s | 67.39 s | 67.39 s |
+| g4-standard-384 (VRAM-Max, 2n) | 165.7 GiB (2,671) | 32.16 s | 125.3 ms | 1.11 s | 8.43 s | 9.73 s | 71.74 s | 82.38 s |
+| g4-standard-384 (VRAM+RAM-Max, 2n) | 178.7 GiB (2,868) | 57.89 s | 121.3 ms | 14.02 s | 7.74 s | 21.93 s | 89.91 s | 100.88 s |
+| a2-highgpu-8g (VRAM-Max, 2n) | 57.8 GiB (924) | 41.75 s | 318.3 ms | 2.64 s | 14.59 s | 17.54 s | 68.85 s | 79.01 s |
+| a2-highgpu-8g (VRAM+RAM-Max, 2n) | 104.2 GiB (1,671) | 76.09 s | 250.0 ms | 21.39 s | 14.09 s | 35.75 s | 131.35 s | 149.98 s |
+| a2-megagpu-16g (VRAM-Max, 2n) | 93.6 GiB (1,498) | 100.84 s | 414.3 ms | 2.82 s | 40.44 s | 43.61 s | 144.96 s | 164.16 s |
+| a2-megagpu-16g (VRAM+RAM-Max, 1n) | 0.0 GiB (0) | 187.10 s | 729.7 ms | 22.68 s | 41.64 s | 64.78 s | 249.80 s | 249.80 s |
+| a2-ultragpu-8g (VRAM-Max, 1n) | 0.0 GiB (0) | 97.23 s | 310.0 ms | 2.60 s | 19.30 s | 22.24 s | 117.65 s | 117.65 s |
+| a2-ultragpu-8g (VRAM+RAM-Max, 1n) | 0.0 GiB (0) | 160.63 s | 490.3 ms | 43.56 s | 19.81 s | 63.83 s | 223.40 s | 223.40 s |
+| a3-highgpu-8g (VRAM-Max, 2n) | 105.8 GiB (1,693) | 37.73 s | 180.0 ms | 2.30 s | 14.84 s | 17.32 s | 61.32 s | 70.02 s |
+| a3-highgpu-8g (VRAM+RAM-Max, 2n) | 264.7 GiB (4,240) | 97.49 s | 175.3 ms | 58.17 s | 14.86 s | 73.20 s | 185.51 s | 207.15 s |
+| a3-megagpu-8g (VRAM-Max, 2n) | 91.0 GiB (1,456) | 36.91 s | 174.3 ms | 2.07 s | 14.33 s | 16.60 s | 71.12 s | 78.24 s |
+| a3-megagpu-8g (VRAM+RAM-Max, 2n) | 177.2 GiB (2,837) | 98.76 s | 170.7 ms | 56.72 s | 14.24 s | 71.12 s | 183.00 s | 196.67 s |
+| a3-ultragpu-8g (VRAM-Max, 2n) | 153.9 GiB (2,462) | 44.24 s | 195.3 ms | 2.11 s | 19.56 s | 21.86 s | 91.35 s | 99.65 s |
+| a3-ultragpu-8g (VRAM+RAM-Max, 2n) | 284.7 GiB (4,559) | 107.11 s | 175.0 ms | 81.24 s | 19.88 s | 101.29 s | 227.07 s | 242.20 s |
+| a4-highgpu-8g (VRAM-Max, 1n) | 0.0 GiB (0) | 67.53 s | 225.3 ms | 2.19 s | 25.77 s | 28.15 s | 94.37 s | 94.37 s |
+| a4-highgpu-8g (VRAM+RAM-Max, 1n) | 0.0 GiB (0) | 160.68 s | 207.0 ms | 113.37 s | 25.74 s | 139.28 s | 299.17 s | 299.17 s |
+
+*(Note: On 2n warm pools, the replacement container starts on the peer node while the source node is still completing Post-Dump GCS Tail, so Post-Start Restore includes LiveTail overlap waiting for source SnapshotSaved commit before Remaining GCS Download runs; on 1n pools, Prestage begins downloading as soon as spec.nodeName is bound slightly ahead of container start.)*

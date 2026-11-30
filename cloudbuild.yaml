@@ -16,7 +16,7 @@
 # build provenance and SPDX + CycloneDX SBOM generation. Supports building both
 # from a Git checkout and from the .git-free Customer PoC archive (using the
 # stamped SOURCE_COMMIT file). Pass _VERSION without a leading "v" (for example
-# _VERSION=0.1.1, matching the VERSION file).
+# _VERSION=0.1.2, matching the VERSION file).
 #
 # Example invocation:
 #   gcloud builds submit --config=cloudbuild.yaml \
@@ -31,7 +31,7 @@
 
 substitutions:
   _IMAGE_REPO: us-central1-docker.pkg.dev/${PROJECT_ID}/gke-hibernaut/gke-hibernaut
-  _VERSION: "0.1.1"
+  _VERSION: "0.1.2"
   _GIT_COMMIT: ""
   _SBOM_GCS_URI: ""
 
@@ -61,7 +61,7 @@ steps:
         fi
         case "$${VER}" in
           v*)
-            echo "ERROR: _VERSION='$${VER}' must omit a leading 'v' (for example '0.1.1') because images: prepends 'v'." >&2
+            echo "ERROR: _VERSION='$${VER}' must omit a leading 'v' (for example '0.1.2') because images: prepends 'v'." >&2
             exit 1
             ;;
         esac

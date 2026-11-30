@@ -1,0 +1,93 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Indexed hyperparameter sweep (Experimental): two independent 1-GPU tasks that run
+# in parallel on Spot L4 nodes. Requires Spot quota for 2 L4 GPUs.
+#
+# - completionMode: Indexed plus hibernaut.gke.io/independent-tasks: "true" gives
+#   each index its own Hibernaut resource, so each task is checkpointed, restored,
+#   and failed independently. Without the annotation, Hibernaut bypasses Jobs with
+#   parallelism above 1 (MultiNodeUnsupported).
+# - Hibernaut resource names: indexed-sweep (index 0) and indexed-sweep-1 (index 1).
+# - Each task reads its learning rate from JOB_COMPLETION_INDEX, which Kubernetes
+#   sets for Indexed Jobs. Do not set multi-node variables such as NNODES.
+#
+# Usage:
+#   kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/indexed-sweep-job.yaml
+#   kubectl get hibernauts,pods -n "${WORKLOAD_NS}" -w
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: indexed-sweep
+  labels:
+    hibernaut.gke.io/enabled: "true"
+  annotations:
+    hibernaut.gke.io/independent-tasks: "true"
+spec:
+  completionMode: Indexed
+  completions: 2
+  parallelism: 2
+  podReplacementPolicy: Failed
+  backoffLimit: 6
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/independent-tasks: "true"
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 180
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        command: ["python3", "-u", "-c"]
+        args:
+        - |
+          import os, time, torch
+          index = int(os.environ.get("JOB_COMPLETION_INDEX", "0"))
+          learning_rates = [1e-4, 3e-4]
+          lr = learning_rates[index % len(learning_rates)]
+          device = torch.device("cuda:0")
+          torch.manual_seed(42 + index)
+          model = torch.nn.Sequential(
+              torch.nn.Linear(4096, 4096),
+              torch.nn.GELU(),
+              torch.nn.Linear(4096, 4096),
+          ).to(device)
+          opt = torch.optim.AdamW(model.parameters(), lr=lr)
+          total_steps = 300
+          for step in range(1, total_steps + 1):
+              x = torch.randn(32, 4096, device=device)
+              loss = model(x).pow(2).mean()
+              opt.zero_grad()
+              loss.backward()
+              opt.step()
+              torch.cuda.synchronize()
+              print(f"[Sweep index={index} lr={lr:g} Step {step:03d}/{total_steps}] loss={loss.item():.6f}", flush=True)
+              time.sleep(2.0)
+          print(f"[Complete] Sweep index {index} finished all steps", flush=True)
+        resources:
+          requests:
+            cpu: "4"
+            memory: "4Gi"
+            nvidia.com/gpu: "1"
+          limits:
+            memory: "28Gi"
+            nvidia.com/gpu: "1"

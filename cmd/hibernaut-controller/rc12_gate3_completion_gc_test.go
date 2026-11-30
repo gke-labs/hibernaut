@@ -603,7 +603,10 @@ func TestRC12Gate3SucceededPodSignalIsRestricted(t *testing.T) {
 			p.OwnerReferences = nil
 			p.DeletionTimestamp, p.DeletionGracePeriodSeconds = nil, nil
 			delete(p.Labels, workload.LabelBatchJobName)
-			p.Annotations = map[string]string{workload.AnnotationWorkloadKey: f.smName}
+			p.Annotations = map[string]string{
+				workload.AnnotationWorkloadKey: f.smName,
+				"hibernaut.gke.io/injected":    "true",
+			}
 			return p
 		}
 		f := newGate3Fixture(t, "Suspended", evicted)

@@ -1,0 +1,92 @@
+# Hibernaut runnable examples
+
+This directory contains Kubernetes manifests and Helm values files that show Hibernaut checkpointing and warm-restoring GPU workloads without application changes. Each file starts with comments that explain its purpose and how to run it.
+
+## Prerequisites
+
+- Hibernaut v0.1.2 installed in the `hibernaut-system` namespace. See [`docs/quickstart.md`](../docs/quickstart.md).
+- A workload namespace with Pod Security Admission `baseline` pinned to `v1.33`, which Kubernetes 1.34 and later need for the Hibernaut `preStop` hook:
+
+  ```bash
+  export WORKLOAD_NS="ml-spot"
+  kubectl create namespace "${WORKLOAD_NS}" --dry-run=client -o yaml | kubectl apply -f -
+  kubectl label namespace "${WORKLOAD_NS}" \
+    pod-security.kubernetes.io/enforce=baseline \
+    pod-security.kubernetes.io/enforce-version=v1.33 \
+    --overwrite
+  ```
+
+- Spot quota for the GPUs that each example requests. Most examples use the turnkey `hibernaut-spot-l4` ComputeClass and NVIDIA L4 GPUs.
+- For Kueue examples: Kueue 0.19.10 or later with the `kueue.x-k8s.io/v1beta2` API, a `LocalQueue` named `lq-hibernaut`, and the frameworks you use (`batch/job`, `pod`, `kubeflow.org/pytorchjob`) enabled under `integrations.frameworks`. See [Kueue priority preemption](../docs/preemption.md#kueue-priority-preemption).
+
+## Helm values files
+
+Apply these files on top of your own values file with an extra `-f` flag:
+
+| File | Use it to | Guide |
+| :--- | :--- | :--- |
+| [`gcs-zonal-rapid-values.yaml`](./gcs-zonal-rapid-values.yaml) | Store snapshots in a Cloud Storage Zonal Rapid Storage bucket | [Checkpoint storage](../docs/storage.md#use-a-zonal-rapid-storage-bucket) |
+| [`multikueue-worker-values.yaml`](./multikueue-worker-values.yaml) | Configure one MultiKueue worker cluster: shared, regional, and peer buckets, the shared HMAC Secret, and stockout timing | [Run Hibernaut with MultiKueue](../docs/multikueue.md) |
+| [`s3-minio-values.yaml`](./s3-minio-values.yaml) | Store snapshots in S3-compatible storage, such as in-cluster MinIO | [Checkpoint storage](../docs/storage.md#use-s3-compatible-storage) |
+
+## Spot and preemption workloads
+
+The following examples show each preemption path:
+
+| File | Scenario | GPUs | Guide |
+| :--- | :--- | :--- | :--- |
+| [`workloads/pytorch-spot-1gpu-job.yaml`](./workloads/pytorch-spot-1gpu-job.yaml) | Spot Job on the `hibernaut-spot-l4` ComputeClass; the quickstart default | 1 L4 | [Spot VM with ComputeClasses](../docs/preemption.md#spot-vm-preemption-with-computeclasses) |
+| [`workloads/pytorch-generic-gpu-job.yaml`](./workloads/pytorch-generic-gpu-job.yaml) | Cloud-neutral 1-GPU Job with no GKE ComputeClass or cloud-specific selectors (for `storage.provider: "s3"` or generic Kubernetes) | 1 GPU | [Generic Kubernetes + S3 / MinIO](../docs/quickstart.md#9-alternative-setup-generic-kubernetes--s3--minio) |
+| [`workloads/pytorch-spot-nodepool-job.yaml`](./workloads/pytorch-spot-nodepool-job.yaml) | Spot Job on a manual GKE node pool, without a ComputeClass | 1 L4 | [Spot VM on manual node pools](../docs/preemption.md#spot-vm-preemption-on-manual-node-pools) |
+| [`spot-pytorch-fsdp-job.yaml`](./spot-pytorch-fsdp-job.yaml) | `torchrun` FSDP training on Spot | 2 L4 | [Spot VM with ComputeClasses](../docs/preemption.md#spot-vm-preemption-with-computeclasses) |
+| [`workloads/pytorch-spot-job.yaml`](./workloads/pytorch-spot-job.yaml) | `torchrun` DDP training on Spot | 2 L4 | [Spot VM with ComputeClasses](../docs/preemption.md#spot-vm-preemption-with-computeclasses) |
+| [`workloads/kueue-priority-preemption.yaml`](./workloads/kueue-priority-preemption.yaml) | Kueue `WorkloadPriorityClass` preemption, checkpointed in place without a node cordon | 2 L4 | [Kueue priority preemption](../docs/preemption.md#kueue-priority-preemption) |
+| [`workloads/priorityclass-preemption.yaml`](./workloads/priorityclass-preemption.yaml) | Plain kube-scheduler `PriorityClass` preemption (Experimental) | 1 L4 | [PriorityClass preemption](../docs/preemption.md#priorityclass-preemption-experimental) |
+| [`multikueue-spot-job.yaml`](./multikueue-spot-job.yaml) | MultiKueue cross-region Spot Job with stockout eviction | 1 L4 | [Run Hibernaut with MultiKueue](../docs/multikueue.md) |
+
+## Workload types
+
+The following examples cover each supported workload type:
+
+| File | Workload type | Status | Guide |
+| :--- | :--- | :--- | :--- |
+| [`workloads/jobset-spot.yaml`](./workloads/jobset-spot.yaml) | Single-node JobSet (`jobset.x-k8s.io/v1alpha2`) | Supported | [JobSet](../docs/workloads.md#jobset) |
+| [`workloads/pytorchjob-spot.yaml`](./workloads/pytorchjob-spot.yaml) | Single-Pod Kubeflow PyTorchJob (`kubeflow.org/v1`) | Supported | [Kubeflow PyTorchJob](../docs/workloads.md#kubeflow-pytorchjob) |
+| [`kueue-pod-job.yaml`](./kueue-pod-job.yaml) | Kueue Pod and PodGroup with `max-fallback-snapshots: "0"`, `max-snapshot-age: "4h"`, and queue-wait retention beyond the 60 s standalone GC floor (`orphan-grace-period: "12h"`) | Supported | [Kueue Pod and PodGroup](../docs/workloads.md#kueue-pod-and-podgroup) |
+| [`workloads/workload-key-pod.yaml`](./workloads/workload-key-pod.yaml) | Standalone or custom-controller Pod with `workload-key` and `replica-index` | Supported | [Custom controllers and standalone Pods](../docs/workloads.md#custom-controllers-and-standalone-pods) |
+| [`workloads/statefulset-spot.yaml`](./workloads/statefulset-spot.yaml) | Opted-in StatefulSet | Experimental | [StatefulSet](../docs/workloads.md#statefulset-experimental) |
+| [`workloads/indexed-sweep-job.yaml`](./workloads/indexed-sweep-job.yaml) | Indexed Job sweep with `independent-tasks` | Experimental | [Indexed sweeps](../docs/workloads.md#indexed-job-and-jobset-sweeps-experimental) |
+
+The `batch/v1` Job examples use `restartPolicy: Never` with `podReplacementPolicy: Failed`, so the Job controller creates a replacement Pod only after the preempted Pod has terminated. The JobSet and PyTorchJob examples use `restartPolicy: OnFailure`, and the StatefulSet example uses the StatefulSet default, `Always`.
+
+## Benchmark and soak manifests
+
+The [`benchmarks/`](./benchmarks) directory contains larger manifests that need multi-GPU Spot quota:
+
+| File | Purpose |
+| :--- | :--- |
+| [`benchmarks/pytorch-8gpu-bench.yaml`](./benchmarks/pytorch-8gpu-bench.yaml) | 8-GPU DDP multi-hop benchmark on `hibernaut-spot-l4` |
+| [`benchmarks/a3-highgpu-8g-training-job.yaml`](./benchmarks/a3-highgpu-8g-training-job.yaml) | 8-GPU training job on `hibernaut-spot-h100` |
+| [`benchmarks/pytorch-16gpu-a2mega-bench.yaml`](./benchmarks/pytorch-16gpu-a2mega-bench.yaml) | 16-GPU DDP benchmark on `a2-megagpu-16g` |
+| [`benchmarks/busy-noncoop-consistency-job.yaml`](./benchmarks/busy-noncoop-consistency-job.yaml) | 8-GPU consistency stress test with busy asynchronous GPU work |
+| [`benchmarks/soak-test-12h.yaml`](./benchmarks/soak-test-12h.yaml) and [`benchmarks/soak-fleet-6workloads.yaml`](./benchmarks/soak-fleet-6workloads.yaml) | Multi-hour Spot soak workloads that upload telemetry to `GCS_BUCKET` |
+
+The soak manifests upload small status objects with the workload's Kubernetes service account, which needs access to the bucket. See the comments at the top of each file.
+
+## Verify and clean up
+
+After you apply an example, watch its `Hibernaut` resource and trigger a capture with a [simulated preemption](../docs/preemption.md#simulated-preemption-for-testing):
+
+```bash
+kubectl get hibernauts -n "${WORKLOAD_NS}" -w
+```
+
+A successful run shows the events `SnapshotSaved` and `RestoreSucceeded`, the phase `Resumed`, and training logs that continue from the step after the checkpoint.
+
+Delete each example with `--wait=true`, so that Hibernaut removes its snapshots before the `Hibernaut` resource goes away:
+
+```bash
+kubectl delete -n "${WORKLOAD_NS}" -f <EXAMPLE_FILE> --wait=true
+```
+
+The standalone Pod example uses `generateName` and has its own cleanup commands in its header.

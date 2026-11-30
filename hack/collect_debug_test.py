@@ -324,6 +324,95 @@ exit 0
                 stop_ev.set()
                 srv.shutdown()
 
+    def test_round12_s3_aws_sigv4_userinfo_and_v012_safe_env_redactions(self) -> None:
+        raw_log_and_headers = "\n".join(
+            [
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261127/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024",
+                "X-Amz-Security-Token: FwoGZXIvYXdzEBYaD_session_tok_secret_01",
+                "X-Amz-Signature: sigv4_header_sig_secret_02",
+                "X-Amz-Credential: AKIAHEADERCRED02/20261127/us-west-2/s3/aws4_request",
+                "s3_presigned=https://s3.us-east-1.amazonaws.com/bkt/key?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAQUERYCRED%2F20261127&X-Amz-Security-Token=query_sec_tok_03&X-Amz-Signature=query_sig_04&continuation-token=cont_tok_secret_05",
+                "endpoint=http://minioadmin:miniosecretpass06@minio.minio.svc:9000/hibernaut/state.json",
+                "endpoint_at_in_pass=http://minioadmin:p@ssw0rdAtSecret15@minio.minio.svc:9000/hibernaut/state.json",
+                '{"level":"error","Authorization":"AWS4-HMAC-SHA256 Credential=AKIALOGJSON16/20261127/us-east-1/s3/aws4_request, Signature=logjsonsig17"}',
+                "<ListBucketResult><NextContinuationToken>xml_next_cont_secret_18</NextContinuationToken></ListBucketResult>",
+                "AWS_ACCESS_KEY_ID=AKIAINLINEKEY07",
+                'AWS_SECRET_ACCESS_KEY="wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY08"',
+                "AWS_SESSION_TOKEN=IQoJb3JpZ2luX2VjE_inline_sess_09",
+                "continuation-token: header_cont_tok_10",
+            ]
+        )
+        redacted_text = run_redact(raw_log_and_headers)
+        for secret in (
+            "AKIAIOSFODNN7EXAMPLE",
+            "fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024",
+            "FwoGZXIvYXdzEBYaD_session_tok_secret_01",
+            "sigv4_header_sig_secret_02",
+            "AKIAHEADERCRED02",
+            "AKIAQUERYCRED",
+            "query_sec_tok_03",
+            "query_sig_04",
+            "cont_tok_secret_05",
+            "minioadmin:miniosecretpass06",
+            "miniosecretpass06",
+            "ssw0rdAtSecret15",
+            "AKIALOGJSON16",
+            "logjsonsig17",
+            "xml_next_cont_secret_18",
+            "AKIAINLINEKEY07",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY08",
+            "IQoJb3JpZ2luX2VjE_inline_sess_09",
+            "header_cont_tok_10",
+        ):
+            self.assertNotIn(secret, redacted_text, f"Leaked S3/AWS secret in text mode: {secret}")
+
+        json_payload = json.dumps(
+            {
+                "headers": {
+                    "Authorization": "AWS4-HMAC-SHA256 Credential=AKIAJSONCRED/20261127/us-east-1/s3/aws4_request, Signature=abcdef012345",
+                    "X-Amz-Security-Token": "json-amz-sec-tok-11",
+                    "continuation-token": "json-cont-tok-12",
+                },
+                "AWS_SECRET_ACCESS_KEY": "json-aws-secret-13",
+                "controller": {
+                    "env": [
+                        {"name": "HIBERNAUT_STORAGE_PROVIDER", "value": "s3"},
+                        {"name": "S3_BUCKET", "value": "prod-s3-bkt"},
+                        {"name": "S3_REGION", "value": "eu-west-1"},
+                        {"name": "S3_FORCE_PATH_STYLE", "value": "true"},
+                        {"name": "S3_ALLOW_INSECURE_HTTP", "value": "false"},
+                        {"name": "S3_ALLOWED_BUCKETS", "value": "peer-s3-1,peer-s3-2"},
+                        {"name": "GCS_PROTOCOL", "value": "auto"},
+                        {"name": "HIBERNAUT_DEFAULT_MAX_FALLBACK_SNAPSHOTS", "value": "0"},
+                        {"name": "HIBERNAUT_DEFAULT_MAX_SNAPSHOT_AGE", "value": "4h"},
+                        {"name": "HIBERNAUT_SUSPENDED_POD_RETENTION_SECONDS", "value": "86400"},
+                        {"name": "AWS_SECRET_ACCESS_KEY", "value": "env-aws-secret-14"},
+                    ]
+                },
+            }
+        )
+        redacted_json = run_redact(json_payload)
+        for secret in ("AKIAJSONCRED", "json-amz-sec-tok-11", "json-cont-tok-12", "json-aws-secret-13", "env-aws-secret-14"):
+            self.assertNotIn(secret, redacted_json, f"Leaked S3/AWS secret in JSON mode: {secret}")
+        parsed_out = json.loads(redacted_json)
+        env_map = {item["name"]: item["value"] for item in parsed_out["controller"]["env"]}
+        self.assertEqual(
+            env_map,
+            {
+                "HIBERNAUT_STORAGE_PROVIDER": "s3",
+                "S3_BUCKET": "prod-s3-bkt",
+                "S3_REGION": "eu-west-1",
+                "S3_FORCE_PATH_STYLE": "true",
+                "S3_ALLOW_INSECURE_HTTP": "false",
+                "S3_ALLOWED_BUCKETS": "peer-s3-1,peer-s3-2",
+                "GCS_PROTOCOL": "auto",
+                "HIBERNAUT_DEFAULT_MAX_FALLBACK_SNAPSHOTS": "0",
+                "HIBERNAUT_DEFAULT_MAX_SNAPSHOT_AGE": "4h",
+                "HIBERNAUT_SUSPENDED_POD_RETENTION_SECONDS": "86400",
+                "AWS_SECRET_ACCESS_KEY": "[REDACTED]",
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

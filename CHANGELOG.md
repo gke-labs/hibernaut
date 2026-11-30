@@ -5,16 +5,63 @@ All notable changes to **GKE Hibernaut** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.1.2] - 2026-11-30
+
+S3-compatible checkpoint storage, GCS Zonal Rapid Storage support, configurable snapshot retention and maximum snapshot age, upstream Kueue Pod and PodGroup support, custom controller owners, and MultiKueue stockout hold backoff. This release adds no new Go, Rust, or OS package dependencies relative to `v0.1.1`.
+
+### Upgrade notes
+
+1. Apply the updated CRD before you run `helm upgrade`, so that the API server accepts the new `status.lastSnapshotCreatedAt` and `status.previousSnapshotCreatedAt` fields:
+   `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml`
+2. Set `image.tag: "v0.1.2"` and the matching `image.digest` in `my-values.yaml`, and upgrade with `-f my-values.yaml`. Do not use `--reuse-values`. Existing GKE and Cloud Storage installations keep the same defaults (`storage.provider: "gcs"`, `gcs.protocol: "auto"`, `controller.maxFallbackSnapshots: 1`, `controller.maxSnapshotAge: ""`).
+3. The default `controller.webhookName` is now `z-hibernaut-webhook`. `helm upgrade` replaces the old `hibernaut-webhook` object automatically. If you installed from `deploy/manifests/install.yaml`, delete the old object:
+   `kubectl delete mutatingwebhookconfiguration hibernaut-webhook --ignore-not-found`
+
+For the full procedure, see [Upgrade GKE Hibernaut](docs/upgrading.md).
+
+### Added
+
+- S3-compatible checkpoint storage (`storage.provider: "s3"`), with AWS Signature Version 4 signing implemented on the Go standard library, static credentials from a Kubernetes Secret (`storage.s3.credentialsSecretRef`), and conditional writes with `If-None-Match` and `If-Match`. Conditional deletes fall back to an ETag check with `HEAD` on stores that return HTTP 501. Verified end to end with in-cluster MinIO on GKE GPU nodes; S3 mode makes no Google Cloud API calls. `agent.nvidiaDriverHostPath` (default `/home/kubernetes/bin/nvidia`) allows overriding the host NVIDIA driver mount path on non-GKE nodes whose workload containers expose `/usr/local/nvidia`.
+- GCS Zonal Rapid Storage support through `gcs.protocol`. With `"auto"` (the default), regional and multi-regional buckets keep the JSON API, and buckets that reject JSON media operations switch to the XML API without needing the `storage.buckets.get` permission. `"json"` and `"xml"` force a protocol.
+- Snapshot retention and expiry: `controller.maxFallbackSnapshots` (`0` or `1`) and `controller.maxSnapshotAge`, with the per-Pod overrides `hibernaut.gke.io/max-fallback-snapshots` and `hibernaut.gke.io/max-snapshot-age`, the `SnapshotExpired` event, and the `status.lastSnapshotCreatedAt` and `status.previousSnapshotCreatedAt` fields. Helm validates both values.
+- Upstream Kueue Pod and PodGroup workloads (`kueue.x-k8s.io/pod-group-name`), and Pods owned by custom controllers through `hibernaut.gke.io/workload-key` and `hibernaut.gke.io/replica-index`.
+- Queue-wait retention for suspended Kueue Pods: `controller.suspendedPodRetentionSeconds` (24 hours by default) and the per-Pod `hibernaut.gke.io/orphan-grace-period` annotation.
+- Geometric MultiKueue stockout hold backoff: `controller.multiKueueStockoutHold.maxHoldDuration` (`15m` by default) and `backoffFactor` (`2.0` by default; set `1.0` for constant holds).
+- `computeClasses.forceRender`, which renders the turnkey ComputeClasses even when `storage.provider` is `"s3"`.
+- Recognition of the `karpenter.sh/disrupted` taint as an eviction signal.
+- Guides for preemption scenarios, workload types, MultiKueue, checkpoint storage, and upgrades, and examples for manual node pools, PriorityClass preemption, custom controllers, StatefulSets, Indexed sweeps, Zonal Rapid Storage, and MultiKueue workers.
+
+### Changed
+
+- The default `controller.webhookName` is `z-hibernaut-webhook`, so that Kubernetes runs Hibernaut's webhook after Kueue's webhook. This keeps the `kueue.x-k8s.io/role-hash` annotation identical on cold-start and warm-restore PodGroup Pods.
+- The ceiling for `controller.multiKueueStockoutHold.holdDuration` is now `60m` (was `5m`). The default stays `45s`.
+- With `storage.provider: "s3"`, the chart skips the ComputeClasses and their `cloud.google.com` RBAC rule, turns off Workload Identity enforcement and the Spot Capacity Advisor, and also schedules `hibernaut-agent` on nodes labeled `nvidia.com/gpu.present=true`.
+- `hack/setup-tester-namespace.sh` takes `--principal` and `--iam-member`. The previous flag names still work.
+- Restructured the documentation: a shorter README and quickstart, and task guides in `docs/`.
+
+### Fixed
+
+- Setting `controller.failedSnapshotTTLHours`, `controller.defaultCrossClusterStockoutEvictAfter`, or `agent.minHostAvailableMiB` to `0` (or `controller.defaultCrossClusterStockoutEvictAfter` to `false`) no longer reverts silently to the chart default. Helm now rejects invalid values for these settings.
+- `controller.failedSnapshotTTLHours` now also applies to `hibernaut-agent`. Previously, the agent always used the default of 24 hours.
+
+### Security
+
+- Node-scoped controller actions, such as restore claims, restore slot checks, and Pod annotation patches, reject cross-node requests and forged snapshot IDs, and fail closed on transient API server errors.
+- S3 endpoints must use HTTPS unless `storage.s3.allowInsecureHTTP` is `true`. Hibernaut rejects endpoints that resolve to link-local, cloud metadata, loopback, unspecified, or multicast addresses, and checks the address again when it connects. `hack/collect-debug.sh` redacts S3 credentials and Signature Version 4 headers.
+
 ## [0.1.1] - 2026-11-23
 
 Performance, multi-GPU collective quiesce reliability, zero-config multi-process peer discovery, MultiKueue-only stockout hold scoping, and onboarding improvements (`hibernaut.gke.io/v1alpha1` API) with zero third-party dependency changes relative to `v0.1.0`.
 
-> **Mandatory Upgrade Steps (`v0.1.0` -> `v0.1.1`):**
-> 1. **Apply the updated CRD first:** Always run `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml` **before** running `helm upgrade` (Helm 3 does not upgrade files in `crds/`).
-> 2. **Do not use `--reuse-values`:** Both `image.repository` and `image.digest` (`sha256:<64-hex>`) are required by default in Helm (`image.allowTagOnly: true` opts into mutable tag-only local dev installs). Update `image.repository`, `image.tag` (`v0.1.1`), and `image.digest` in `my-values.yaml` (or pass all three `--set image.repository=... --set image.tag=v0.1.1 --set image.digest=sha256:...` with `--reset-then-reuse-values`).
-> 3. **One-time `CuInterposeVersionSkew` cold restart for already-running GPU Pods:** Because `v0.1.1` updates `libcuinterpose.so` and `libcuinterpose_core.so`, GPU Pods that were already running before `helm upgrade` continue training uninterrupted across the upgrade, emit `Warning CuInterposeVersionSkew`, and perform a fast (`< 0.5 s` `4 KiB` `manifest.yaml` preflight, `0` chunk downloads) one-time `ColdRestartFallback` on their next preemption before warm-restoring on all subsequent hops. Upgrade all MultiKueue worker clusters together before cross-cluster failover.
+### Upgrade notes
 
-### Added, Changed & Fixed
+1. **Apply the updated CRD first:** Always run `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml` **before** running `helm upgrade` (Helm 3 does not upgrade files in `crds/`).
+2. **Do not use `--reuse-values`:** Both `image.repository` and `image.digest` (`sha256:<64-hex>`) are required by default in Helm (`image.allowTagOnly: true` opts into mutable tag-only local dev installs). Update `image.repository`, `image.tag` (`v0.1.1`), and `image.digest` in `my-values.yaml` (or pass all three `--set image.repository=... --set image.tag=v0.1.1 --set image.digest=sha256:...` with `--reset-then-reuse-values`).
+3. **One-time `CuInterposeVersionSkew` cold restart for already-running GPU Pods:** Because `v0.1.1` updates `libcuinterpose.so` and `libcuinterpose_core.so`, GPU Pods that were already running before `helm upgrade` continue training uninterrupted across the upgrade, emit `Warning CuInterposeVersionSkew`, and perform a fast (`< 0.5 s` `4 KiB` `manifest.yaml` preflight, `0` chunk downloads) one-time `ColdRestartFallback` on their next preemption before warm-restoring on all subsequent hops. Upgrade all MultiKueue worker clusters together before cross-cluster failover.
+
+### Added
 
 - **Parallel Multi-Thread Sidecar Carrier Save (`write_parallel`) & Elastic Bounce Window (`CuInterpose`):**
   - Added multi-threaded parallel sidecar carrier evacuation (`CUINTERPOSE_SIDECAR_WRITE_THREADS`, default `4` pre-spawned worker threads per GPU rank across `256 MiB` stripes, `CUINTERPOSE_SIDECAR_WRITE_STRIPE_MIB` clamped `16..256`) using a lock-free `ftruncate` + `mmap(MAP_SHARED)` `tmpfs` fast path (`CUINTERPOSE_SIDECAR_WRITE_MMAP=1`) with `2 MiB` `madvise(MADV_POPULATE_WRITE)` sub-chunk pre-faulting, monotonic post-join `.wm` watermark updates, torn-free double-`Pread` reads in `hibernaut-agent`, and automatic `pwrite64` fallback (with clean `N -> N-1` snapshot rollback if staging `tmpfs` fills).
@@ -23,6 +70,9 @@ Performance, multi-GPU collective quiesce reliability, zero-config multi-process
 - **Zero-Config Multi-Process Peer Discovery (`mp.spawn`, Single-Node `Ray` & Fractional GPUs up to `64` Ranks):**
   - `cuinterpose-coordinator` now counts active carrier-bearing CUDA processes (`active_peers`, up to `64` local ranks) dynamically on every checkpoint and restore pass and enforces a `max(explicit_env, active_peers)` safety floor, enabling `torch.multiprocessing.spawn` (`mp.spawn`), single-node `Ray` (`ray.init(num_gpus=N)`), and custom Python `multiprocessing` launchers to size per-rank bounce buffers automatically without setting `LOCAL_WORLD_SIZE`.
   - Deferred `dlopen("libcuinterpose_core.so")` inside `libcuinterpose.so` until `cuInit` succeeds so non-CUDA helper processes (`raylet`, `gcs_server`, CPU data-loader workers) remain untouched.
+
+### Changed
+
 - **Mid-Collective Multi-Rank Quiesce Catch-Up & Bounded `WorkloadState` Persistence:**
   - Improved multi-GPU split-collective quiesce (`QuiesceProcessTreeForCuInterpose`) to selectively reopen and re-pause `CuInterpose` futex hook gates on lagging ranks across up to `6` catch-up sub-rounds (`HIBERNAUT_QUIESCE_CATCHUP_R1_MS`..`R6_MS`) with immediate busy-rank collective drain detection and fail-closed abort if any rank remains partially locked before `ptrace` detach.
   - Isolated `SaveWorkloadState` inside a dedicated bounded `context.WithoutCancel` budget (`30 s` nominal, clamped within remaining host shutdown / Pod termination / `SIGTERM` grace) with detached `5 s` `WorkloadStateSyncFailed` `Event` reporting and unified reference-clock orphan-sweep evaluation.
@@ -45,3 +95,8 @@ Initial experimental release (`hibernaut.gke.io/v1alpha1` API) of **GKE Hibernau
 - **Agent-Rooted Confinement, Admission Fencing & Supply-Chain Provenance:**
   - Agent-rooted `criu restore` (`criu-agent-nsenter` + `criu-pinned-exec`), `fexecve`-based `nsrestore --extract-criu-tmpfs-fd` `/dev/shm` extraction, `openat2`-confined `(st_dev, st_ino)` overlay/`emptyDir` capture and restore with `setuid`/`setgid`/`security.capability` stripping, permanent `MS_RDONLY` `/proc/sys` confinement, pod-slice frozen-cgroup `/proc` alignment, and two-layer `workload.PodRequiresSecurityBypass` admission/runtime refusal.
   - Keyless GKE Workload Identity Federation, namespace-bound `HMAC-SHA256` manifest signing with live zero-restart `Secret` rotation, `TokenReview`-authenticated `/internal/agent-action` proxy, three chart-managed CEL `ValidatingAdmissionPolicy` guards (`hibernaut-agent-node-scope-status`, `hibernaut-pod-annotation-guard`, `hibernaut-spec-guard`), immutable Helm `@sha256` image digest validation, Cloud Build SLSA provenance + SPDX/CycloneDX SBOM generation (`cloudbuild.yaml`), `hack/setup-tester-namespace.sh`, and `hack/collect-debug.sh`.
+
+[Unreleased]: https://github.com/gke-labs/hibernaut/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/gke-labs/hibernaut/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/gke-labs/hibernaut/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/gke-labs/hibernaut/releases/tag/v0.1.0

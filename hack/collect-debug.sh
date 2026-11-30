@@ -38,7 +38,7 @@ Options:
   -h, --help                    Show this help message and exit
 
 Examples:
-  hack/collect-debug.sh --namespace tester-alice --workload pytorch-ddp-2gpu-spot
+  hack/collect-debug.sh --namespace tester-alice --workload spot-pytorch-fsdp-2gpu
   hack/collect-debug.sh --namespace tester-alice --output /tmp/hb-debug.tar.gz
   hack/collect-debug.sh --dry-run --namespace tester-alice --workload demo
 EOF
@@ -138,9 +138,10 @@ if [[ "${DRY_RUN}" == "true" ]]; then
   9. logs/<agent>.log, metrics/<agent>-metrics.txt <- pods -n ${SYSTEM_NS} -l app=hibernaut-agent (--tail=${TAIL_LINES}) & :2113/metrics (proxy/port-forward/exec loopback fallback)
 
 [dry-run] Mandatory redaction filters & owner-only file permissions (umask 077) applied before archiving:
-  - Authorization: Bearer <token>                      -> Authorization: Bearer [REDACTED]
+  - Authorization: Bearer / AWS4-HMAC-SHA256           -> Authorization: <scheme> [REDACTED]
   - Bearer JWT / OAuth2 (eyJ*, ya29.*) & bare ya29.*   -> [REDACTED]
-  - URL query tokens & GCS V4 signed-URL params        -> <param>=[REDACTED]
+  - URL userinfo & GCS/S3 signed-URL/pagination params -> [REDACTED]
+  - AWS_* static keys & X-Amz-{Security-Token,Signature,Credential} -> [REDACTED]
   - All httpHeaders[].value entries (incl. prestop)    -> [REDACTED]
   - {prestop,manifest}-hmac-key (incl. previous-*)     -> [REDACTED]
   - kubectl.kubernetes.io/last-applied-configuration   -> [REDACTED_LAST_APPLIED_CONFIGURATION]
@@ -178,10 +179,20 @@ EXACT_SAFE_ENV_NAMES = {
     "HIBERNAUT_DEFER_SOURCE_KILL",
     "HIBERNAUT_PAUSE_NVML_COLLECTORS",
     "HIBERNAUT_RESTORE_INTERRUPTION_BACKOFF_FLOOR",
+    "HIBERNAUT_STORAGE_PROVIDER",
+    "HIBERNAUT_DEFAULT_MAX_FALLBACK_SNAPSHOTS",
+    "HIBERNAUT_DEFAULT_MAX_SNAPSHOT_AGE",
+    "HIBERNAUT_SUSPENDED_POD_RETENTION_SECONDS",
+    "GCS_PROTOCOL",
     "GCS_BUCKET",
     "GCS_LOCAL_BUCKET",
     "GCS_ALLOWED_BUCKETS",
     "GCS_PREFIX",
+    "S3_BUCKET",
+    "S3_REGION",
+    "S3_FORCE_PATH_STYLE",
+    "S3_ALLOW_INSECURE_HTTP",
+    "S3_ALLOWED_BUCKETS",
     "NVIDIA_VISIBLE_DEVICES",
     "NVIDIA_DRIVER_CAPABILITIES",
     "CUDA_VISIBLE_DEVICES",
@@ -204,16 +215,21 @@ EXACT_SAFE_ENV_NAMES = {
 
 LAST_APPLIED_KEY = "kubectl.kubernetes.io/last-applied-configuration"
 SENSITIVE_KEY_RE = re.compile(
-    r"(?i)^((?:previous-)?(?:prestop|manifest)-hmac-key|hibernaut_(?:previous_)?(?:prestop|manifest)_hmac_key|access_token|x-hibernaut-prestop-token|authorization|x-goog-signature|x-goog-credential)$"
+    r"(?i)^((?:previous-)?(?:prestop|manifest)-hmac-key|hibernaut_(?:previous_)?(?:prestop|manifest)_hmac_key|access_token|x-hibernaut-prestop-token|authorization|x-goog-signature|x-goog-credential|x-amz-security-token|x-amz-signature|x-amz-credential|continuation-token|aws_access_key_id|aws_secret_access_key|aws_session_token|accesskeyid|secretaccesskey|sessiontoken)$"
 )
 
 INLINE_SUBS = [
     (re.compile(r"([Aa]uthorization:\s*[Bb]earer\s+)[^\"'\''\s,}]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(authorization[\"'\'']?\s*[:=]\s*[\"'\'']?aws4-hmac-sha256\s+)[^\"'\''\r\n\]}]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(\baws4-hmac-sha256\s+credential=)[^\"'\''\r\n\]}]+"), r"\1[REDACTED]"),
     (re.compile(r"([Bb]earer\s+)(?:eyJ|ya29\.)[A-Za-z0-9._-]+"), r"\1[REDACTED]"),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
-    (re.compile(r"(?i)([?&](?:access_token|x-goog-signature|x-goog-credential|sig|signature|upload_id|pagetoken)=)[^&\"'\''\s,}]+"), r"\1[REDACTED]"),
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/?#\s\"'\'',;<>()\[\]{}]+)@"), r"\1[REDACTED]@"),
+    (re.compile(r"(?i)([?&](?:access_token|x-goog-signature|x-goog-credential|x-amz-security-token|x-amz-signature|x-amz-credential|awsaccesskeyid|continuation-token|sig|signature|upload_id|pagetoken)=)[^&\"'\''\s,}]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(<(?:Next)?ContinuationToken>)[^<]+(</(?:Next)?ContinuationToken>)"), r"\1[REDACTED]\2"),
     (re.compile(r"\bya29\.[A-Za-z0-9._-]+"), "[REDACTED]"),
     (re.compile(r"(?i)(x-hibernaut-prestop-token[\"'\'']?\s*[:=]\s*[\"'\'']?)[^\"'\''\s,&}]+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)\b((?:x-amz-security-token|x-amz-signature|x-amz-credential|continuation-token|aws_access_key_id|aws_secret_access_key|aws_session_token)[\"'\'']?\s*[:=]\s*[\"'\'']?)[^\"'\''\s,&}]+"), r"\1[REDACTED]"),
     (re.compile(r"(\"access_token\"\s*:\s*\")[^\"]+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)((?:(?:previous-)?(?:prestop|manifest)-hmac-key|hibernaut_(?:previous_)?(?:prestop|manifest)_hmac_key)[\"'\'']?\s*[:=]\s*[\"'\'']?)[^\"'\''\s,&}]+"), r"\1[REDACTED]"),
 ]

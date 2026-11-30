@@ -1,0 +1,87 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Multi-GPU single-node PyTorch torchrun FSDP Spot training Job.
+# Demonstrates zero-code GPU VRAM + NCCL communicator + FSDP optimizer state warm restore.
+#
+# Usage:
+#   kubectl apply -n "${WORKLOAD_NS}" -f examples/spot-pytorch-fsdp-job.yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: spot-pytorch-fsdp-2gpu
+spec:
+  podReplacementPolicy: Failed
+  backoffLimit: 6
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 180
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        command: ["bash", "-c"]
+        args:
+        - |
+          cat <<'EOF' > /tmp/train_fsdp.py
+          import os, time, torch
+          import torch.distributed as dist
+          from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+
+          dist.init_process_group(backend="nccl")
+          local_rank = int(os.environ["LOCAL_RANK"])
+          torch.cuda.set_device(local_rank)
+          torch.manual_seed(42)
+
+          base = torch.nn.Sequential(
+              torch.nn.Linear(4096, 4096),
+              torch.nn.GELU(),
+              torch.nn.Linear(4096, 4096),
+              torch.nn.GELU(),
+              torch.nn.Linear(4096, 4096),
+          ).cuda(local_rank)
+          model = FSDP(base, device_id=local_rank)
+          opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+
+          for step in range(1, 181):
+              x = torch.randn(16, 4096, device=f"cuda:{local_rank}")
+              loss = model(x).pow(2).mean()
+              opt.zero_grad()
+              loss.backward()
+              opt.step()
+              torch.cuda.synchronize()
+              if local_rank == 0 and (step % 5 == 0 or step == 1):
+                  print(f"[FSDP 2-GPU Step {step:03d}/180] loss={loss.item():.6f}", flush=True)
+              time.sleep(1.5)
+          dist.destroy_process_group()
+          EOF
+          exec torchrun --standalone --nproc_per_node=2 /tmp/train_fsdp.py
+        resources:
+          requests:
+            cpu: "8"
+            memory: "32Gi"
+            nvidia.com/gpu: "2"
+          limits:
+            cpu: "16"
+            memory: "64Gi"
+            nvidia.com/gpu: "2"

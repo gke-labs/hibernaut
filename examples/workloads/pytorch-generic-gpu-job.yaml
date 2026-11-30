@@ -1,0 +1,135 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Cloud-neutral 1-GPU PyTorch Job for generic Kubernetes clusters (for example
+# clusters using storage.provider: "s3" without GKE ComputeClasses). Uses only
+# standard Kubernetes nvidia.com/gpu requests and the Hibernaut opt-in label.
+# Add a nodeSelector or tolerations if your GPU nodes require them.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pytorch-generic-gpu
+  labels:
+    hibernaut.gke.io/enabled: "true"
+spec:
+  podReplacementPolicy: Failed
+  completions: 1
+  parallelism: 1
+  backoffLimit: 6
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 180
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -euo pipefail
+          cat << 'EOF' > /tmp/train_1gpu.py
+          import glob
+          import os
+          import time
+          import torch
+          import torch.nn as nn
+
+          def host_fingerprint() -> str:
+              boot_id = "unknown"
+              try:
+                  with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as f:
+                      boot_id = f.read().strip()[:12]
+              except OSError:
+                  pass
+              gpu_buses = []
+              for p in sorted(glob.glob("/proc/driver/nvidia/gpus/*/information")):
+                  gpu_buses.append(os.path.basename(os.path.dirname(p)))
+              return f"host_boot={boot_id} gpu_pci={','.join(gpu_buses)}"
+
+          def main() -> None:
+              if not torch.cuda.is_available():
+                  raise RuntimeError("CUDA GPU device is required")
+              device = torch.device("cuda:0")
+              torch.cuda.set_device(device)
+
+              print(
+                  f"[Init 1-GPU] PyTorch {torch.__version__} | "
+                  f"device={torch.cuda.get_device_name(0)} | {host_fingerprint()}",
+                  flush=True,
+              )
+
+              torch.manual_seed(42)
+              model = nn.Sequential(
+                  nn.Linear(4096, 4096),
+                  nn.GELU(),
+                  nn.Linear(4096, 4096),
+                  nn.GELU(),
+                  nn.Linear(4096, 1024),
+              ).to(device)
+              optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+              criterion = nn.MSELoss()
+
+              anchor = torch.randn(64 * 1024 * 1024, dtype=torch.float32, device=device)
+              init_csum = int(anchor[::4096].view(torch.int32).to(torch.int64).sum().item()) & 0xFFFFFFFF
+
+              x = torch.randn(256, 4096, device=device)
+              target = torch.zeros(256, 1024, device=device)
+
+              total_steps = 120
+              for step in range(1, total_steps + 1):
+                  optimizer.zero_grad()
+                  out = model(x)
+                  loss = criterion(out, target)
+                  loss.backward()
+                  optimizer.step()
+                  torch.cuda.synchronize(device)
+
+                  with torch.no_grad():
+                      cur_csum = int(anchor[::4096].view(torch.int32).to(torch.int64).sum().item()) & 0xFFFFFFFF
+                  if cur_csum != init_csum:
+                      raise RuntimeError(
+                          f"VRAM checksum mismatch at step {step}: got=0x{cur_csum:08x} want=0x{init_csum:08x}"
+                      )
+
+                  first_state = next(iter(optimizer.state.values()))
+                  mom_norm = first_state["exp_avg"].norm().item()
+                  vram_mb = torch.cuda.memory_allocated(0) / (1024 * 1024)
+                  print(
+                      f"[Step {step:03d}/{total_steps}] "
+                      f"loss={loss.item():.6f} | adam_m_norm={mom_norm:.4f} | "
+                      f"vram_mb={vram_mb:.1f} | {host_fingerprint()}",
+                      flush=True,
+                  )
+                  time.sleep(2.0)
+
+              print(f"[Complete] Finished all {total_steps} steps cleanly! ({host_fingerprint()})", flush=True)
+
+          if __name__ == "__main__":
+              main()
+          EOF
+          python3 -u /tmp/train_1gpu.py
+        resources:
+          limits:
+            nvidia.com/gpu: "1"
+            memory: "28Gi"
+          requests:
+            nvidia.com/gpu: "1"
+            cpu: "4"
+            memory: "4Gi"

@@ -1,0 +1,91 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Opted-in StatefulSet (Experimental) with one 1-GPU Spot L4 replica.
+#
+# - Hibernaut checkpoints each StatefulSet Pod as an independent single-node
+#   workload. The Pod template needs both the hibernaut.gke.io/enabled label and the
+#   hibernaut.gke.io/allow-statefulset: "true" annotation.
+# - podManagementPolicy: Parallel keeps a restoring ordinal from blocking the others.
+# - The Hibernaut resource is named sts-<pod>: sts-statefulset-spot-0.
+# - This example uses no volumes. If you add volumeClaimTemplates, prefer
+#   ReadWriteMany storage such as Filestore. A ReadWriteOnce Persistent Disk must
+#   detach from the preempted VM first, which delays the restore
+#   (StatefulSetPVCWarning, RWOPVCAttachDelayWarning).
+# - StatefulSet Pods always restart, so the trainer sleeps after its last step.
+# - The trainer does not need stable DNS names, so this example does not create the
+#   headless Service named in serviceName. Create one if your workload needs it.
+#
+# Usage:
+#   kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/statefulset-spot.yaml
+#   kubectl get hibernauts,statefulsets,pods -n "${WORKLOAD_NS}" -w
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: statefulset-spot
+spec:
+  serviceName: statefulset-spot
+  replicas: 1
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: statefulset-spot
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: statefulset-spot
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/allow-statefulset: "true"
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+    spec:
+      terminationGracePeriodSeconds: 180
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        command: ["python3", "-u", "-c"]
+        args:
+        - |
+          import socket, time, torch
+          device = torch.device("cuda:0")
+          torch.manual_seed(42)
+          model = torch.nn.Sequential(
+              torch.nn.Linear(4096, 4096),
+              torch.nn.GELU(),
+              torch.nn.Linear(4096, 4096),
+          ).to(device)
+          opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+          total_steps = 300
+          for step in range(1, total_steps + 1):
+              x = torch.randn(32, 4096, device=device)
+              loss = model(x).pow(2).mean()
+              opt.zero_grad()
+              loss.backward()
+              opt.step()
+              torch.cuda.synchronize()
+              print(f"[StatefulSet host={socket.gethostname()} Step {step:03d}/{total_steps}] loss={loss.item():.6f}", flush=True)
+              time.sleep(2.0)
+          print("[Complete] Training finished; sleeping so the Pod does not restart", flush=True)
+          while True:
+              time.sleep(3600)
+        resources:
+          requests:
+            cpu: "4"
+            memory: "4Gi"
+            nvidia.com/gpu: "1"
+          limits:
+            memory: "28Gi"
+            nvidia.com/gpu: "1"

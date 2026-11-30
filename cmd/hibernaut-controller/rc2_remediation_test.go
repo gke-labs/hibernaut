@@ -1400,8 +1400,11 @@ func TestMultiKueueOnlyStockoutHoldStrictBooleansAndL4Shapes(t *testing.T) {
 		if d, clamped := clampMultiKueueStockoutHoldDuration(45 * time.Second); d != 45*time.Second || clamped {
 			t.Fatalf("expected 45s unclamped, got %v clamped=%v", d, clamped)
 		}
-		if d, clamped := clampMultiKueueStockoutHoldDuration(10 * time.Minute); d != 5*time.Minute || !clamped {
-			t.Fatalf("expected 10m clamped to 5m, got %v clamped=%v", d, clamped)
+		if d, clamped := clampMultiKueueStockoutHoldDuration(10 * time.Minute); d != 10*time.Minute || clamped {
+			t.Fatalf("expected 10m unclamped under 60m ceiling, got %v clamped=%v", d, clamped)
+		}
+		if d, clamped := clampMultiKueueStockoutHoldDuration(90 * time.Minute); d != 60*time.Minute || !clamped {
+			t.Fatalf("expected 90m clamped to 60m, got %v clamped=%v", d, clamped)
 		}
 
 		curNow := time.Date(2026, 4, 20, 13, 0, 0, 0, time.UTC)
@@ -1439,7 +1442,7 @@ func TestMultiKueueOnlyStockoutHoldStrictBooleansAndL4Shapes(t *testing.T) {
 			clientset:                      k8s,
 			dynClient:                      dyn,
 			multiKueueStockoutHoldEnabled:  true,
-			multiKueueStockoutHoldDuration: 30 * time.Minute, // also tests runtime clamping to 5m
+			multiKueueStockoutHoldDuration: 90 * time.Minute, // also tests runtime clamping to 60m
 			nowFn:                          getNow,
 			log:                            logr.Discard(),
 		}
@@ -1464,14 +1467,14 @@ func TestMultiKueueOnlyStockoutHoldStrictBooleansAndL4Shapes(t *testing.T) {
 		heldOp, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Get(ctx, "lq-op-none", metav1.GetOptions{})
 		_ = unstructured.SetNestedField(heldOp.Object, "HoldAndDrain", "spec", "stopPolicy")
 		_, _ = dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Update(ctx, heldOp, metav1.UpdateOptions{})
-		setNow(getNow().Add(6 * time.Minute))
+		setNow(getNow().Add(61 * time.Minute))
 		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
 		afterOp, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Get(ctx, "lq-op-none", metav1.GetOptions{})
 		if sp, _, _ := unstructured.NestedString(afterOp.Object, "spec", "stopPolicy"); sp != "HoldAndDrain" || len(afterOp.GetAnnotations()) != 0 {
 			t.Fatalf("expected operator mid-hold HoldAndDrain preserved and annotations cleared, got stopPolicy=%q anns=%v", sp, afterOp.GetAnnotations())
 		}
 
-		// Set Hibernaut hold on lq-partial and verify runtime clamping to 5m:
+		// Set Hibernaut hold on lq-partial and verify runtime clamping to 60m:
 		ctrl.applyLocalQueueStockoutHold(ctx, desiredMigration{
 			Namespace:    "default",
 			CrossCluster: true,
@@ -1479,12 +1482,12 @@ func TestMultiKueueOnlyStockoutHoldStrictBooleansAndL4Shapes(t *testing.T) {
 		}, nil)
 		heldPartial, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Get(ctx, "lq-partial", metav1.GetOptions{})
 		untilTS, err := time.Parse(time.RFC3339, heldPartial.GetAnnotations()[annStockoutHoldUntil])
-		if err != nil || untilTS.Sub(getNow()) != 5*time.Minute {
-			t.Fatalf("expected holdUntil clamped to +5m, got %q (err=%v)", heldPartial.GetAnnotations()[annStockoutHoldUntil], err)
+		if err != nil || untilTS.Sub(getNow()) != 60*time.Minute {
+			t.Fatalf("expected holdUntil clamped to +60m, got %q (err=%v)", heldPartial.GetAnnotations()[annStockoutHoldUntil], err)
 		}
 
 		// Inject a transient JobSet list failure so collectDesiredMigrations returns complete=false,
-		// advance clock past +5m, and verify reconcileWorkloads STILL releases lq-partial!
+		// advance clock past +60m, and verify reconcileWorkloads STILL releases lq-partial!
 		var failJobSets atomic.Bool
 		failJobSets.Store(true)
 		dyn.PrependReactor("list", "jobsets", func(action k8stesting.Action) (bool, runtime.Object, error) {
@@ -1493,7 +1496,7 @@ func TestMultiKueueOnlyStockoutHoldStrictBooleansAndL4Shapes(t *testing.T) {
 			}
 			return false, nil, nil
 		})
-		setNow(getNow().Add(6 * time.Minute))
+		setNow(getNow().Add(61 * time.Minute))
 		ctrl.reconcileWorkloads(ctx)
 		releasedPartial, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Get(ctx, "lq-partial", metav1.GetOptions{})
 		if sp, _, _ := unstructured.NestedString(releasedPartial.Object, "spec", "stopPolicy"); sp != "None" || len(releasedPartial.GetAnnotations()) != 0 {
@@ -1512,7 +1515,7 @@ func TestMultiKueueOnlyStockoutHoldStrictBooleansAndL4Shapes(t *testing.T) {
 		dyn.PrependReactor("update", "localqueues", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "localqueues"}, "lq-403", fmt.Errorf("RBAC update removed"))
 		})
-		setNow(getNow().Add(6 * time.Minute))
+		setNow(getNow().Add(61 * time.Minute))
 		expiredCtx, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 		cancelExpired()
 		// Note: list uses ctx so pass a live ctx for list while testing Sync/Event; also verify syncWorkloadStateToGCS with expired ctx below.
@@ -1672,8 +1675,8 @@ func TestMultiKueueOnlyStockoutHoldStrictBooleansAndL4Shapes(t *testing.T) {
 			t.Fatalf("string 'false' on ephemeralStaging.enabled and gpuNodesOnly must omit both in DaemonSet:\n%s", agentDoc)
 		}
 
-		// holdDuration outside [5s, 5m] must fail helm template!
-		for _, badDur := range []string{"4s", "10m", "0s", "invalid"} {
+		// holdDuration outside [5s, 60m] must fail helm template!
+		for _, badDur := range []string{"4s", "61m", "0s", "invalid"} {
 			cmd := exec.Command(helmBin, "template", "hibernaut", chartDir,
 				"--set", "image.repository=example.pkg.dev/p/r/gke-hibernaut",
 				"--set", "image.digest="+dig,

@@ -937,6 +937,13 @@ func (a *HibernautAgent) markPodColdRestarted(ctx context.Context, pod *corev1.P
 	if pod == nil {
 		return false
 	}
+	clearInMem := func() {
+		if uid := string(pod.UID); uid != "" {
+			a.mu.Lock()
+			delete(a.restoredContainers, uid)
+			a.mu.Unlock()
+		}
+	}
 	if a.useControllerProxy() {
 		if _, err := a.callControllerAgentAction(ctx, internalauth.AgentActionRequest{
 			Action:         internalauth.ActionMarkPodColdRestarted,
@@ -948,9 +955,11 @@ func (a *HibernautAgent) markPodColdRestarted(ctx context.Context, pod *corev1.P
 			a.log.Error(err, "Controller proxy markPodColdRestarted failed", "pod", pod.Name)
 			return false
 		}
+		clearInMem()
 		return true
 	}
 	if a.clientset == nil {
+		clearInMem()
 		return true
 	}
 	for attempt := 0; attempt < 3; attempt++ {
@@ -965,9 +974,13 @@ func (a *HibernautAgent) markPodColdRestarted(ctx context.Context, pod *corev1.P
 			pCopy.Annotations = map[string]string{}
 		}
 		delete(pCopy.Annotations, annRestoreFrom)
+		delete(pCopy.Annotations, annRestoreDone)
+		delete(pCopy.Annotations, workload.AnnotationRestoredAt)
+		delete(pCopy.Annotations, workload.AnnotationRestoredContainer)
 		pCopy.Annotations["hibernaut.gke.io/cold-restarted"] = "true"
 		pCopy.Annotations["hibernaut.gke.io/cold-restart-reason"] = reason
 		if _, uErr := a.clientset.CoreV1().Pods(pod.Namespace).Update(ctx, pCopy, metav1.UpdateOptions{}); uErr == nil {
+			clearInMem()
 			return true
 		}
 		time.Sleep(50 * time.Millisecond)

@@ -12,13 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Single-node JobSet (S1 Supported) on GKE Spot L4 GPUs.
+# Single-node JobSet on GKE Spot L4 GPUs (see docs/workloads.md).
 # Namespace-agnostic and Pod Security Admission `baseline` (`enforce-version: v1.33`)
 # compliant (`replicas: 1`, `parallelism: 1`, `completions: 1`).
 #
 # Usage:
-#   kubectl apply -n "${TESTER_NS}" -f ./examples/workloads/jobset-spot.yaml
-#   kubectl get hibernauts,jobsets,pods -n "${TESTER_NS}" -w
+#   kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/jobset-spot.yaml
+#   kubectl get hibernauts,jobsets,pods -n "${WORKLOAD_NS}" -w
 apiVersion: jobset.x-k8s.io/v1alpha2
 kind: JobSet
 metadata:

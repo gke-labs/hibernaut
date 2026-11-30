@@ -77,6 +77,7 @@ const (
 	ReasonRWOPVCAttachDelayWarning     = "RWOPVCAttachDelayWarning"
 	ReasonStaleHibernautCRDSchema      = "StaleHibernautCRDSchema"
 	ReasonStockoutHoldReleaseFailed    = "StockoutHoldReleaseFailed"
+	ReasonSnapshotExpired              = "SnapshotExpired"
 )
 
 // ObjectRef identifies a Kubernetes object to attach an Event to.

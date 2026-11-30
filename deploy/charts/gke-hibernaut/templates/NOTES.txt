@@ -1,13 +1,20 @@
+{{- $storageProvider := include "gke-hibernaut.storageProvider" . -}}
 {{- $explicitBucket := (.Values.gcs.bucket | default "" | trim) -}}
 {{- $localBucket := (.Values.gcs.localBucket | default "" | trim) -}}
 {{- $effectiveBucket := coalesce $explicitBucket $localBucket -}}
-GKE Hibernaut ({{ .Chart.AppVersion }}) has been installed into namespace {{ .Release.Namespace }}.
+{{- if eq $storageProvider "s3" -}}
+{{- $effectiveBucket = (.Values.storage.s3.bucket | default "" | trim) -}}
+{{- end -}}
+Hibernaut ({{ .Chart.AppVersion }}) has been installed into namespace {{ .Release.Namespace }}.
 
 UPGRADE NOTE: Helm v3 does not automatically update CustomResourceDefinitions in crds/ during
-`helm upgrade`. Whenever upgrading an existing GKE Hibernaut installation, always apply the
+`helm upgrade`. Whenever upgrading an existing Hibernaut installation, always apply the
 current CRD before (or immediately alongside) running `helm upgrade`:
   kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml
 
+{{- if eq $storageProvider "s3" }}
+Checkpoint S3 Bucket: s3://{{ $effectiveBucket }}/{{ .Values.gcs.prefix }}
+{{- else }}
 Checkpoint GCS Bucket: gs://{{ $effectiveBucket }}/{{ .Values.gcs.prefix }}
 {{- if eq $explicitBucket "" }}
 
@@ -16,6 +23,7 @@ Cross-cluster MultiKueue continuation is disabled in this configuration because 
 do not share a common WorkloadState bucket. To enable MultiKueue cross-cluster continuation,
 configure a shared gcs.bucket across all peer clusters:
   --set gcs.bucket=<shared-state-bucket> --set gcs.localBucket={{ $localBucket }}
+{{- end }}
 {{- end }}
 {{- if not .Values.agent.nodeSelector }}
 {{- if (include "gke-hibernaut.bool" .Values.agent.gpuNodesOnly) }}
@@ -36,7 +44,8 @@ in the cluster. Set agent.gpuNodesOnly=true or scope the agent to dedicated node
 {{- end }}
 
 To enable zero-code GPU workload checkpoint/restore on any single-node GPU Job, JobSet, PyTorchJob,
-or opted-in StatefulSet Pod template, add the single Pod label:
+Kueue Pod/PodGroup, custom-CRD-owned Pod (with hibernaut.gke.io/workload-key), or opted-in
+StatefulSet Pod template, add the Pod label:
 
   labels:
     hibernaut.gke.io/enabled: "true"

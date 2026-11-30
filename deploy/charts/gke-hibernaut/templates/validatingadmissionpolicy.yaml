@@ -104,6 +104,43 @@ spec:
         object.spec == oldObject.spec
       )
     message: "Only hibernaut-controller-sa may create Hibernaut resources or modify Hibernaut.spec."
+  - expression: >-
+      request.userInfo.username == {{ printf "system:serviceaccount:%s:hibernaut-controller-sa" .Release.Namespace | quote }} ||
+      request.operation != "UPDATE" ||
+      oldObject == null ||
+      (
+        (
+          !has(object.metadata.annotations) ||
+          object.metadata.annotations.all(k,
+            (!k.startsWith("hibernaut.gke.io/") && !k.startsWith("kueue.x-k8s.io/")) ||
+            k in ["hibernaut.gke.io/trigger-preemption", "hibernaut.gke.io/purge-on-delete"] ||
+            (has(oldObject.metadata.annotations) && k in oldObject.metadata.annotations && object.metadata.annotations[k] == oldObject.metadata.annotations[k])
+          )
+        ) &&
+        (
+          !has(oldObject.metadata.annotations) ||
+          oldObject.metadata.annotations.all(k,
+            (!k.startsWith("hibernaut.gke.io/") && !k.startsWith("kueue.x-k8s.io/")) ||
+            k in ["hibernaut.gke.io/trigger-preemption", "hibernaut.gke.io/purge-on-delete"] ||
+            (has(object.metadata.annotations) && k in object.metadata.annotations && oldObject.metadata.annotations[k] == object.metadata.annotations[k])
+          )
+        ) &&
+        (
+          !has(object.metadata.labels) ||
+          object.metadata.labels.all(k,
+            (!k.startsWith("hibernaut.gke.io/") && !k.startsWith("kueue.x-k8s.io/")) ||
+            (has(oldObject.metadata.labels) && k in oldObject.metadata.labels && object.metadata.labels[k] == oldObject.metadata.labels[k])
+          )
+        ) &&
+        (
+          !has(oldObject.metadata.labels) ||
+          oldObject.metadata.labels.all(k,
+            (!k.startsWith("hibernaut.gke.io/") && !k.startsWith("kueue.x-k8s.io/")) ||
+            (has(object.metadata.labels) && k in object.metadata.labels && oldObject.metadata.labels[k] == object.metadata.labels[k])
+          )
+        )
+      )
+    message: "Only hibernaut-controller-sa may add, modify, or delete controller-owned hibernaut.gke.io/* annotations (except hibernaut.gke.io/trigger-preemption and hibernaut.gke.io/purge-on-delete), kueue.x-k8s.io/* annotations, or hibernaut.gke.io/* / kueue.x-k8s.io/* labels on Hibernaut resources."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -180,7 +217,8 @@ spec:
             "hibernaut.gke.io/migration",
             "hibernaut.gke.io/allow-statefulset",
             "hibernaut.gke.io/workload-key",
-            "hibernaut.gke.io/cross-cluster"
+            "hibernaut.gke.io/cross-cluster",
+            "hibernaut.gke.io/replica-index"
           ]
         ) &&
         object.metadata.annotations.all(k,
@@ -212,7 +250,11 @@ spec:
               "hibernaut.gke.io/prestage-on-schedule",
               "hibernaut.gke.io/live-chunk-tailing",
               "hibernaut.gke.io/criu-auto-dedup",
-              "hibernaut.gke.io/cuinterpose-carriers-for-all"
+              "hibernaut.gke.io/cuinterpose-carriers-for-all",
+              "hibernaut.gke.io/max-fallback-snapshots",
+              "hibernaut.gke.io/max-snapshot-age",
+              "hibernaut.gke.io/replica-index",
+              "hibernaut.gke.io/orphan-grace-period"
             ]
           )
         )
@@ -232,7 +274,8 @@ spec:
             k in [
               "hibernaut.gke.io/allow-statefulset",
               "hibernaut.gke.io/workload-key",
-              "hibernaut.gke.io/cross-cluster"
+              "hibernaut.gke.io/cross-cluster",
+              "hibernaut.gke.io/replica-index"
             ]
           )
         ) &&
@@ -266,7 +309,11 @@ spec:
                 "hibernaut.gke.io/prestage-on-schedule",
                 "hibernaut.gke.io/live-chunk-tailing",
                 "hibernaut.gke.io/criu-auto-dedup",
-                "hibernaut.gke.io/cuinterpose-carriers-for-all"
+                "hibernaut.gke.io/cuinterpose-carriers-for-all",
+                "hibernaut.gke.io/max-fallback-snapshots",
+                "hibernaut.gke.io/max-snapshot-age",
+                "hibernaut.gke.io/replica-index",
+                "hibernaut.gke.io/orphan-grace-period"
               ]
             )
           )
