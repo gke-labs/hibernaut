@@ -16,12 +16,28 @@ image:
   # Required container image repository in your Artifact Registry (for example:
   # "us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut").
   repository: ""
-  tag: v0.1.1
+  tag: v0.1.2
   # Required immutable image digest (for example: "sha256:abcdef..."). Renders <repo>:<tag>@<digest>.
   # Set allowTagOnly=true only when intentionally deploying by mutable tag without a digest.
   digest: ""
   allowTagOnly: false
   pullPolicy: IfNotPresent
+
+storage:
+  # Object storage backend: "gcs" (Google Cloud Storage) or "s3" (AWS S3 / MinIO / S3-compatible).
+  provider: "gcs"
+  s3:
+    bucket: ""
+    region: "us-east-1"
+    # Optional custom S3 endpoint URL (for example "https://s3.us-west-2.amazonaws.com" or "http://minio.minio.svc:9000").
+    endpoint: ""
+    forcePathStyle: false
+    allowInsecureHTTP: false
+    credentialsSecretRef:
+      name: ""
+      accessKeyIdKey: "AWS_ACCESS_KEY_ID"
+      secretAccessKeyKey: "AWS_SECRET_ACCESS_KEY"
+      sessionTokenKey: ""
 
 gcs:
   # GCS bucket used for cross-cluster WorkloadState and checkpoints (falls back to gcs.localBucket
@@ -33,6 +49,9 @@ gcs:
   # Optional explicit bucket allowlist beyond gcs.bucket and gcs.localBucket (for example MultiKueue peer regional buckets).
   allowedBuckets: []
   prefix: "hibernaut"
+  # GCS wire protocol: "auto" (JSON for Regional/Multi-Regional buckets with transparent XML API
+  # fallback for Zonal Rapid Storage buckets), "json", or "xml".
+  protocol: "auto"
   # Isolate snapshot object paths by Kubernetes namespace (<prefix>/ns/<namespace>/<snapID>).
   namespaceIsolation: true
   # Require HMAC-SHA256 signature verification on SnapshotIndex (gcs-index.json).
@@ -85,9 +104,19 @@ controller:
   pdb:
     enabled: true
     minAvailable: 1
-  webhookName: "hibernaut-webhook"
+  # Prefixed with "z-" so Kubernetes invokes Hibernaut's mutating webhook after
+  # kueue-mutating-webhook-configuration (reinvocationPolicy: Never), ensuring Kueue
+  # computes identical PodGroup role-hash values across cold start and warm restore.
+  webhookName: "z-hibernaut-webhook"
   orphanSweepGraceSeconds: 1800
   failedSnapshotTTLHours: 24
+  # Number of fallback snapshots retained in object storage after warm restore completes (0 or 1).
+  # 1 retains the last restored snapshot as an N-1 fallback; 0 deletes it after healthy Resumed verification.
+  maxFallbackSnapshots: 1
+  # Optional maximum snapshot staleness age before restore (Go duration >= 1m, or "" for unlimited).
+  maxSnapshotAge: ""
+  # Queue-wait retention grace period in seconds for Kueue-evicted or suspended standalone/PodGroup Pods.
+  suspendedPodRetentionSeconds: 86400
   regionalEgressBudgetGbps: 200
   estimatedNodeRestoreGbps: 80
   # Default stockout-evict-after timeout automatically applied to MultiKueue / cross-cluster workloads
@@ -95,11 +124,14 @@ controller:
   defaultCrossClusterStockoutEvictAfter: "10m"
   # LocalQueue stopPolicy=Hold cooldown on MultiKueue worker stockout eviction to prevent
   # lowest-RTT same-region re-admission ping-pong; enabled by default (45s holdDuration,
-  # valid range 5s..5m) and gated strictly to MultiKueue / cross-cluster Kueue workloads.
+  # valid range 5s..60m, optional geometric backoff up to maxHoldDuration) and gated strictly
+  # to MultiKueue / cross-cluster Kueue workloads.
   # Set enabled=false if you want read-only get/list/watch RBAC on LocalQueues without update.
   multiKueueStockoutHold:
     enabled: true
     holdDuration: "45s"
+    maxHoldDuration: "15m"
+    backoffFactor: 2.0
   cuInterposeCarriersForAll: true
   capacityAdvisor:
     enabled: true
@@ -119,14 +151,19 @@ controller:
       memory: 2Gi
 
 agent:
-  # Restrict hibernaut-agent DaemonSet scheduling to nodes with cloud.google.com/gke-accelerator.
-  # CPU-only workloads are unsupported in v0.1.1; keep gpuNodesOnly set to true.
+  # Restrict hibernaut-agent DaemonSet scheduling to GPU nodes (GKE cloud.google.com/gke-accelerator
+  # or generic Kubernetes NVIDIA GPU Operator / NFD nvidia.com/gpu.present=true).
+  # CPU-only workloads are unsupported; keep gpuNodesOnly set to true.
   gpuNodesOnly: true
   # Optional nodeSelector scoping hibernaut-agent to dedicated Hibernaut GPU node pools on shared clusters
   # (for example: {"hibernaut-enabled": "true"}). Propagates to ComputeClass spec.nodePoolConfig.nodeLabels
   # and webhook-injected Pod nodeAffinity; avoid reserved gke.io / kubernetes.io / k8s.io / cloud.google.com
   # substrings rejected by GKE Warden custom-compute-class-limitation on ComputeClass nodeLabels.
   nodeSelector: {}
+  # Host directory containing the NVIDIA driver installation (lib64/libcuda.so.1 and bin/nvidia-smi),
+  # mounted read-only into hibernaut-agent at /usr/local/nvidia. Defaults to the GKE layout; override
+  # on other Kubernetes nodes whose host driver exposes that layout elsewhere (for example /opt/nvidia).
+  nvidiaDriverHostPath: "/home/kubernetes/bin/nvidia"
   # DEPRECATED: Guest-only kubelet-config.yaml edits do not enable GCE's 120s hypervisor preemption
   # notice window and are disabled by default. Configure 120s / 5s GracefulNodeShutdown declaratively
   # via Hibernaut ComputeClasses or --system-config-from-file=deploy/cluster/system-config.yaml.
@@ -197,7 +234,7 @@ rbac:
     # Enforces node-scoped hibernauts/status updates via Kubernetes CEL ValidatingAdmissionPolicy (Kubernetes/GKE 1.30+).
     enabled: true
   specValidatingAdmissionPolicy:
-    # Restricts Hibernaut CR creation and Hibernaut.spec mutations to hibernaut-controller-sa while allowing user/tester annotation patches.
+    # Restricts Hibernaut CR creation, Hibernaut.spec mutations, and controller-owned hibernaut.gke.io/* or kueue.x-k8s.io/* annotation/label changes (including GC/retention metadata) to hibernaut-controller-sa while allowing hibernaut.gke.io/trigger-preemption and hibernaut.gke.io/purge-on-delete patches.
     enabled: true
   podValidatingAdmissionPolicy:
     # Locks privileged hibernaut.gke.io/* Pod annotations against post-admission tampering or unmutated spoofing.
@@ -205,6 +242,8 @@ rbac:
 
 computeClasses:
   enabled: true
+  # Force rendering GKE cloud.google.com/v1 ComputeClasses even when storage.provider=s3.
+  forceRender: false
   # Enable Google Virtual NIC (gVNIC) on auto-created Spot GPU node pools so G2/A2/G4 shapes unlock 32-100+ Gbps egress/ingress.
   gvnic: true
   # Mount bundled zero-extra-quota NVMe Local SSDs as kubelet ephemeral storage on A2 Ultra, A3, and A4 shapes.

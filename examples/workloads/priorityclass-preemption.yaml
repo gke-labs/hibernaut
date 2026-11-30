@@ -1,0 +1,150 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Plain kube-scheduler PriorityClass preemption (Experimental), without Kueue.
+#
+# The first Job (hibernaut-pc-low) is opted in to Hibernaut and runs at low priority
+# on a 1-GPU Spot L4 node. The second Job (hibernaut-pc-high) is not opted in, runs
+# at high priority, and is pinned to the same node. kube-scheduler preempts the
+# low-priority Pod; Hibernaut checkpoints it in place without cordoning the node,
+# and the replacement Pod warm-restores when a GPU is free again.
+#
+# Prerequisite (cluster-scoped, created once by a cluster administrator; kept in
+# comments so that namespace-scoped `kubectl apply -n` never fails):
+#
+#   apiVersion: scheduling.k8s.io/v1
+#   kind: PriorityClass
+#   metadata:
+#     name: hibernaut-low-priority
+#   value: 1000
+#   globalDefault: false
+#   description: "Preemptible GPU training jobs checkpointed by Hibernaut"
+#   ---
+#   apiVersion: scheduling.k8s.io/v1
+#   kind: PriorityClass
+#   metadata:
+#     name: hibernaut-high-priority
+#   value: 100000
+#   globalDefault: false
+#   description: "Urgent GPU jobs that preempt lower-priority Pods"
+#
+# Staged steps (see docs/preemption.md for verification and cleanup):
+#   1. Submit only the low-priority Job:
+#        sed '/^---$/,$d' ./examples/workloads/priorityclass-preemption.yaml \
+#          | kubectl apply -n "${WORKLOAD_NS}" -f -
+#   2. When `kubectl logs -n "${WORKLOAD_NS}" job/hibernaut-pc-low` shows training steps:
+#        NODE_NAME="$(kubectl get pods -n "${WORKLOAD_NS}" -l job-name=hibernaut-pc-low \
+#          -o jsonpath='{.items[0].spec.nodeName}')"
+#   3. Submit the high-priority Job pinned to that node:
+#        sed -n '/^---$/,$p' ./examples/workloads/priorityclass-preemption.yaml \
+#          | sed "s/REPLACE_WITH_NODE_NAME/${NODE_NAME}/" \
+#          | kubectl apply -n "${WORKLOAD_NS}" -f -
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hibernaut-pc-low
+  labels:
+    hibernaut.gke.io/enabled: "true"
+spec:
+  podReplacementPolicy: Failed
+  completions: 1
+  parallelism: 1
+  backoffLimit: 6
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+    spec:
+      priorityClassName: hibernaut-low-priority
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 180
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+      containers:
+      - name: trainer
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        command: ["python3", "-u", "-c"]
+        args:
+        - |
+          import time, torch
+          device = torch.device("cuda:0")
+          torch.manual_seed(42)
+          model = torch.nn.Sequential(
+              torch.nn.Linear(4096, 4096),
+              torch.nn.GELU(),
+              torch.nn.Linear(4096, 4096),
+          ).to(device)
+          opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+          total_steps = 300
+          for step in range(1, total_steps + 1):
+              x = torch.randn(32, 4096, device=device)
+              loss = model(x).pow(2).mean()
+              opt.zero_grad()
+              loss.backward()
+              opt.step()
+              torch.cuda.synchronize()
+              print(f"[Low-Prio Step {step:03d}/{total_steps}] loss={loss.item():.6f}", flush=True)
+              time.sleep(2.0)
+          print("[Complete] Low-priority Job finished all steps", flush=True)
+        resources:
+          requests:
+            cpu: "4"
+            memory: "4Gi"
+            nvidia.com/gpu: "1"
+          limits:
+            memory: "28Gi"
+            nvidia.com/gpu: "1"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: hibernaut-pc-high
+spec:
+  completions: 1
+  parallelism: 1
+  backoffLimit: 0
+  activeDeadlineSeconds: 1800
+  ttlSecondsAfterFinished: 600
+  template:
+    spec:
+      priorityClassName: hibernaut-high-priority
+      restartPolicy: Never
+      # The ComputeClass selector lets this Pod tolerate the ComputeClass node taint;
+      # the hostname selector pins it to the node that runs hibernaut-pc-low.
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+        kubernetes.io/hostname: REPLACE_WITH_NODE_NAME
+      containers:
+      - name: urgent
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        command: ["python3", "-u", "-c"]
+        args:
+        - |
+          import time, torch
+          torch.ones(1, device="cuda:0")
+          print("[High-Prio] Running on the preempted GPU for 120 s", flush=True)
+          time.sleep(120)
+          print("[Complete] High-priority Job finished; GPU released", flush=True)
+        resources:
+          requests:
+            cpu: "2"
+            memory: "4Gi"
+            nvidia.com/gpu: "1"
+          limits:
+            memory: "28Gi"
+            nvidia.com/gpu: "1"

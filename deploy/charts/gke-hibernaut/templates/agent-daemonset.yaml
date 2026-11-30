@@ -11,9 +11,28 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+{{- $storageProvider := include "gke-hibernaut.storageProvider" . -}}
+{{- $nvidiaDriverHostPath := include "gke-hibernaut.nvidiaDriverHostPath" . -}}
 {{- $explicitBucket := (.Values.gcs.bucket | default "" | trim) -}}
 {{- $localBucket := (.Values.gcs.localBucket | default "" | trim) -}}
-{{- $effectiveBucket := required "Either gcs.bucket or gcs.localBucket is required (for example: --set gcs.bucket=my-hibernaut-checkpoints)" (coalesce $explicitBucket $localBucket) }}
+{{- $effectiveBucket := "" -}}
+{{- $gcsProtocol := "auto" -}}
+{{- $s3Bucket := "" -}}
+{{- $s3CredSecret := "" -}}
+{{- $s3Map := dict -}}
+{{- if and (hasKey .Values "storage") (kindIs "map" .Values.storage) (hasKey .Values.storage "s3") (kindIs "map" .Values.storage.s3) -}}
+{{- $s3Map = .Values.storage.s3 -}}
+{{- end -}}
+{{- $s3ForcePathStyle := include "gke-hibernaut.boolStrOrDefault" (dict "map" $s3Map "key" "forcePathStyle" "default" false) -}}
+{{- $s3AllowInsecureHTTP := include "gke-hibernaut.boolStrOrDefault" (dict "map" $s3Map "key" "allowInsecureHTTP" "default" false) -}}
+{{- if eq $storageProvider "s3" -}}
+{{- $s3Bucket = required "storage.s3.bucket is required when storage.provider=s3 (for example: --set storage.s3.bucket=my-hibernaut-checkpoints)" (.Values.storage.s3.bucket | default "" | trim) -}}
+{{- $s3CredSecret = required "storage.s3.credentialsSecretRef.name is required when storage.provider=s3" (.Values.storage.s3.credentialsSecretRef.name | default "" | trim) -}}
+{{- $effectiveBucket = $s3Bucket -}}
+{{- else -}}
+{{- $effectiveBucket = required "Either gcs.bucket or gcs.localBucket is required (for example: --set gcs.bucket=my-hibernaut-checkpoints)" (coalesce $explicitBucket $localBucket) -}}
+{{- $gcsProtocol = include "gke-hibernaut.gcsProtocol" . -}}
+{{- end }}
 {{- $deferKill := "commit" -}}
 {{- if not (kindIs "invalid" .Values.agent.deferSourceKill) -}}
 {{- $deferKillRaw := (.Values.agent.deferSourceKill | toString | trim) -}}
@@ -35,6 +54,8 @@
 {{- end -}}
 {{- end -}}
 {{- include "gke-hibernaut.validateExtraEnv" (dict "scope" "agent" "extraEnv" .Values.agent.extraEnv) }}
+{{- include "gke-hibernaut.validateMaxSnapshotAge" .Values.controller.maxSnapshotAge }}
+{{- include "gke-hibernaut.validateFailedSnapshotTTLHours" .Values.controller.failedSnapshotTTLHours }}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -78,6 +99,10 @@ spec:
             - matchExpressions:
               - key: cloud.google.com/gke-accelerator
                 operator: Exists
+            - matchExpressions:
+              - key: nvidia.com/gpu.present
+                operator: In
+                values: ["true"]
       {{- end }}
       tolerations:
       - operator: Exists
@@ -111,8 +136,48 @@ spec:
           value: containerd
         - name: RUNTIME_SOCKET
           value: /run/containerd/containerd.sock
+        - name: HIBERNAUT_STORAGE_PROVIDER
+          value: {{ $storageProvider | quote }}
+        {{- if eq $storageProvider "s3" }}
+        - name: S3_BUCKET
+          value: {{ $s3Bucket | quote }}
+        - name: S3_REGION
+          value: {{ .Values.storage.s3.region | default "us-east-1" | quote }}
+        {{- if .Values.storage.s3.endpoint }}
+        - name: S3_ENDPOINT
+          value: {{ .Values.storage.s3.endpoint | quote }}
+        {{- end }}
+        - name: S3_FORCE_PATH_STYLE
+          value: {{ $s3ForcePathStyle }}
+        - name: S3_ALLOW_INSECURE_HTTP
+          value: {{ $s3AllowInsecureHTTP }}
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: {{ $s3CredSecret | quote }}
+              key: {{ .Values.storage.s3.credentialsSecretRef.accessKeyIdKey | default "AWS_ACCESS_KEY_ID" | quote }}
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ $s3CredSecret | quote }}
+              key: {{ .Values.storage.s3.credentialsSecretRef.secretAccessKeyKey | default "AWS_SECRET_ACCESS_KEY" | quote }}
+        {{- if .Values.storage.s3.credentialsSecretRef.sessionTokenKey }}
+        - name: AWS_SESSION_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: {{ $s3CredSecret | quote }}
+              key: {{ .Values.storage.s3.credentialsSecretRef.sessionTokenKey | quote }}
+              optional: true
+        {{- end }}
+        {{- if .Values.gcs.allowedBuckets }}
+        - name: S3_ALLOWED_BUCKETS
+          value: {{ join "," .Values.gcs.allowedBuckets | quote }}
+        {{- end }}
+        {{- else }}
         - name: GCS_BUCKET
           value: {{ $effectiveBucket | quote }}
+        - name: GCS_PROTOCOL
+          value: {{ $gcsProtocol | quote }}
         {{- if $localBucket }}
         - name: GCS_LOCAL_BUCKET
           value: {{ $localBucket | quote }}
@@ -121,12 +186,30 @@ spec:
         - name: GCS_ALLOWED_BUCKETS
           value: {{ join "," .Values.gcs.allowedBuckets | quote }}
         {{- end }}
+        {{- end }}
         - name: GCS_PREFIX
           value: {{ .Values.gcs.prefix | quote }}
         - name: GCS_NAMESPACE_ISOLATION
           value: {{ include "gke-hibernaut.boolStr" .Values.gcs.namespaceIsolation }}
         - name: GCS_REQUIRE_SIGNED_MANIFESTS
           value: {{ include "gke-hibernaut.boolStr" .Values.gcs.requireSignedManifests }}
+        {{- $failedSnapTTL := "24" -}}
+        {{- if and (hasKey .Values.controller "failedSnapshotTTLHours") (not (kindIs "invalid" .Values.controller.failedSnapshotTTLHours)) -}}
+        {{- $rawTTL := trim (toString .Values.controller.failedSnapshotTTLHours) -}}
+        {{- if ne $rawTTL "" -}}
+        {{- $failedSnapTTL = $rawTTL -}}
+        {{- end -}}
+        {{- end }}
+        - name: HIBERNAUT_FAILED_SNAPSHOT_TTL_HOURS
+          value: {{ $failedSnapTTL | quote }}
+        {{- $maxSnapAge := "" -}}
+        {{- if and (hasKey .Values.controller "maxSnapshotAge") (not (kindIs "invalid" .Values.controller.maxSnapshotAge)) -}}
+        {{- $maxSnapAge = trim (toString .Values.controller.maxSnapshotAge) -}}
+        {{- end }}
+        {{- if ne $maxSnapAge "" }}
+        - name: HIBERNAUT_DEFAULT_MAX_SNAPSHOT_AGE
+          value: {{ $maxSnapAge | quote }}
+        {{- end }}
         {{- if .Values.gcs.manifestHmacSecretRef.name }}
         - name: HIBERNAUT_MANIFEST_HMAC_SECRET_NAME
           value: {{ .Values.gcs.manifestHmacSecretRef.name | quote }}
@@ -180,8 +263,12 @@ spec:
           value: {{ include "gke-hibernaut.boolStr" .Values.agent.criuAutoDedup }}
         - name: HIBERNAUT_RELAX_MEMCG_ON_EVACUATE
           value: {{ if hasKey .Values.agent "relaxMemcgOnEvacuate" }}{{ include "gke-hibernaut.boolStr" .Values.agent.relaxMemcgOnEvacuate }}{{ else }}"true"{{ end }}
+        {{- $minHostAvailMiB := 4096 -}}
+        {{- if and (hasKey .Values.agent "minHostAvailableMiB") (not (kindIs "invalid" .Values.agent.minHostAvailableMiB)) (ne (trim (toString .Values.agent.minHostAvailableMiB)) "") -}}
+        {{- $minHostAvailMiB = int .Values.agent.minHostAvailableMiB -}}
+        {{- end }}
         - name: HIBERNAUT_MIN_HOST_AVAILABLE_MIB
-          value: {{ .Values.agent.minHostAvailableMiB | default 4096 | quote }}
+          value: {{ $minHostAvailMiB | quote }}
         - name: HIBERNAUT_MAX_RESTORE_ATTEMPTS_PER_SNAPSHOT
           value: {{ .Values.agent.maxRestoreAttemptsPerSnapshot | default 2 | quote }}
         - name: HIBERNAUT_SPOT_CAPTURE_TIMEOUT_SECONDS
@@ -189,7 +276,7 @@ spec:
         - name: HIBERNAUT_RESTORE_TIMEOUT_SECONDS
           value: {{ .Values.agent.restoreTimeoutSeconds | default 300 | quote }}
         - name: HIBERNAUT_RESTORE_TIMEOUT_STRICT
-          value: {{ include "gke-hibernaut.boolStr" (.Values.agent.restoreTimeoutStrict | default false) }}
+          value: {{ include "gke-hibernaut.boolStrOrDefault" (dict "map" .Values.agent "key" "restoreTimeoutStrict" "default" false) }}
         - name: HIBERNAUT_DEFER_SOURCE_KILL
           value: {{ $deferKill | quote }}
         - name: HIBERNAUT_PAUSE_NVML_COLLECTORS
@@ -223,18 +310,18 @@ spec:
           value: {{ if or (include "gke-hibernaut.bool" .Values.metrics.bindAllInterfaces) (include "gke-hibernaut.bool" .Values.metrics.podMonitoring.enabled) }}{{ printf ":%d" (int .Values.metrics.agentPort) | quote }}{{ else }}{{ printf "127.0.0.1:%d" (int .Values.metrics.agentPort) | quote }}{{ end }}
         {{- end }}
         - name: GCP_REQUIRE_WORKLOAD_IDENTITY
-          value: {{ include "gke-hibernaut.boolStr" .Values.workloadIdentity.requireWorkloadIdentity }}
-        {{- if .Values.workloadIdentity.gcpServiceAccount }}
+          value: {{ if eq $storageProvider "s3" }}"false"{{ else }}{{ include "gke-hibernaut.boolStr" .Values.workloadIdentity.requireWorkloadIdentity }}{{ end }}
+        {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.gcpServiceAccount }}
         - name: GCP_SERVICE_ACCOUNT
           value: {{ .Values.workloadIdentity.gcpServiceAccount | quote }}
         {{- end }}
-        {{- if .Values.workloadIdentity.workloadIdentityPool }}
+        {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.workloadIdentityPool }}
         - name: GCP_WORKLOAD_IDENTITY_POOL
           value: {{ .Values.workloadIdentity.workloadIdentityPool | quote }}
         - name: GCP_KSA_TOKEN_FILE
           value: "/run/secrets/hibernaut.gke.io/wi/token"
         {{- end }}
-        {{- if .Values.workloadIdentity.workloadIdentityProvider }}
+        {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.workloadIdentityProvider }}
         - name: GCP_WORKLOAD_IDENTITY_PROVIDER
           value: {{ .Values.workloadIdentity.workloadIdentityProvider | quote }}
         {{- end }}
@@ -308,7 +395,7 @@ spec:
         {{- end }}
         - name: dshm
           mountPath: /dev/shm
-        {{- if .Values.workloadIdentity.workloadIdentityPool }}
+        {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.workloadIdentityPool }}
         - name: wi-ksa-token
           mountPath: /run/secrets/hibernaut.gke.io/wi
           readOnly: true
@@ -323,7 +410,7 @@ spec:
           type: DirectoryOrCreate
       - name: nvidia-install-dir-host
         hostPath:
-          path: /home/kubernetes/bin/nvidia
+          path: {{ $nvidiaDriverHostPath }}
       - name: host-proc
         hostPath:
           path: /proc
@@ -365,7 +452,7 @@ spec:
       - name: dshm
         emptyDir:
           medium: Memory
-      {{- if .Values.workloadIdentity.workloadIdentityPool }}
+      {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.workloadIdentityPool }}
       - name: wi-ksa-token
         projected:
           sources:

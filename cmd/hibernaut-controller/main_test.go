@@ -1843,7 +1843,13 @@ func TestMilestone2REL7RegionalRestoreBandwidthBudget(t *testing.T) {
 	curNow := time.Unix(1790050000, 0).UTC()
 	makeSlotPod := func(name, uid, node string, gpus int64) *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: types.UID(uid)},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        name,
+				Namespace:   "default",
+				UID:         types.UID(uid),
+				Labels:      map[string]string{labelEnabled: "true"},
+				Annotations: map[string]string{annRestoreFrom: "a1b2-snap-" + name},
+			},
 			Spec: corev1.PodSpec{
 				NodeName: node,
 				Containers: []corev1.Container{{
@@ -2742,7 +2748,13 @@ func TestWave3FIFOAndHARestoreSlots(t *testing.T) {
 	curNow := time.Unix(1790500000, 0).UTC()
 	makeHAPod := func(name, uid, node string, gpus int64) *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: types.UID(uid)},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        name,
+				Namespace:   "default",
+				UID:         types.UID(uid),
+				Labels:      map[string]string{labelEnabled: "true"},
+				Annotations: map[string]string{annRestoreFrom: "a1b2-snap-" + name},
+			},
 			Spec: corev1.PodSpec{
 				NodeName: node,
 				Containers: []corev1.Container{{
@@ -3472,7 +3484,13 @@ func TestWave2AuthRotationMintWITokenAndContainerSeccompReadOnlyRoot(t *testing.
 
 	// Spoofed EstimatedGbps: 0.001 is ignored; server charges full 80 Gbps for 8-GPU pod!
 	_, _ = k8sClient.CoreV1().Pods("default").Create(ctx, &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "spoof-pod", Namespace: "default", UID: "uid-spoof"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "spoof-pod",
+			Namespace:   "default",
+			UID:         "uid-spoof",
+			Labels:      map[string]string{labelEnabled: "true"},
+			Annotations: map[string]string{annRestoreFrom: "abcd-snap-1"},
+		},
 		Spec: corev1.PodSpec{
 			NodeName: "gpu-node-1",
 			Containers: []corev1.Container{{
@@ -4028,7 +4046,7 @@ func TestWave4TokenReviewCacheZeroGPUSlotClaimTargetOrphanRefsAndDeadNodeCleanup
 			Namespace:   "default",
 			UID:         "uid-cpu-0",
 			Labels:      map[string]string{labelEnabled: "true", "batch.kubernetes.io/job-name": "cpu-job"},
-			Annotations: map[string]string{annRestoreFrom: "abcd-live-pod-ref-snap"},
+			Annotations: map[string]string{annRestoreFrom: "abcd-snap-live-pod-ref"},
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: "batch/v1", Kind: "Job", Name: "cpu-job", UID: "uid-cpu-job", Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
 			}},
@@ -4131,7 +4149,7 @@ func TestWave4TokenReviewCacheZeroGPUSlotClaimTargetOrphanRefsAndDeadNodeCleanup
 		PodNamespace: "default",
 		PodName:      "cpu-worker-0",
 		PodUID:       "uid-cpu-0",
-		SnapshotID:   "abcd-live-pod-ref-snap",
+		SnapshotID:   "abcd-snap-live-pod-ref",
 		GPUCount:     8, // spoofed non-zero GPUCount overridden by live 0-GPU pod spec!
 	})
 	if !slotResp.Granted || slotResp.UsedGbps != 0 {
@@ -4153,8 +4171,8 @@ func TestWave4TokenReviewCacheZeroGPUSlotClaimTargetOrphanRefsAndDeadNodeCleanup
 
 	// 4. collectAllLivePodRestoreRefs protects live Pod restore-from snapshots during orphan sweep.
 	liveRefs, err := ctrl.collectAllLivePodRestoreRefs(ctx)
-	if err != nil || !liveRefs["abcd-live-pod-ref-snap"] {
-		t.Fatalf("expected collectAllLivePodRestoreRefs to protect abcd-live-pod-ref-snap, got refs=%v err=%v", liveRefs, err)
+	if err != nil || !liveRefs["abcd-snap-live-pod-ref"] {
+		t.Fatalf("expected collectAllLivePodRestoreRefs to protect abcd-snap-live-pod-ref, got refs=%v err=%v", liveRefs, err)
 	}
 
 	// 5. reconcileDeadNodePods deletes lingering FixedPodIdentity StatefulSet pod on unreachable dead Spot VM.

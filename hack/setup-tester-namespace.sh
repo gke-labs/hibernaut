@@ -18,18 +18,19 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage:
-  hack/setup-tester-namespace.sh [--ldap] <ldap> --email <user@domain> [options]
+  hack/setup-tester-namespace.sh --principal <id> --iam-member <user@domain> [options]
 
-Provisions an isolated Kubernetes namespace (tester-<ldap>) for colleague or customer PoC
-testing on a shared GKE Hibernaut evaluation cluster, with namespace-scoped RBAC (zero
+Provisions an isolated Kubernetes namespace (tester-<id>) for team or evaluation
+testing on a shared Kubernetes cluster, with namespace-scoped RBAC (zero
 cluster-admin or cross-namespace access) and a hard GPU/Pod ResourceQuota.
 
 Options:
-      --ldap <ldap>             Tester username / short ID (or pass as first positional arg)
-      --email <email>           Required tester IAM User principal email for Kubernetes RoleBinding
-                                (for example: --email alice@example.com; alias: --user-principal)
-      --user-principal <email>  Alias for --email <email>
-      --budget-owner <owner>    Spot GPU budget owner label (default: <ldap>)
+      --principal <id>          Short lowercase namespace/team ID (or pass as first positional arg)
+      --iam-member <email>      Required IAM user principal email for Kubernetes RoleBinding
+                                (for example: --iam-member alice@example.com; aliases: --email, --user-principal)
+      --email <email>           Alias for --iam-member <email>
+      --user-principal <email>  Alias for --iam-member <email>
+      --budget-owner <owner>    Spot GPU budget owner label (default: <id>)
       --max-gpus <N>            Hard nvidia.com/gpu request & limit quota in namespace
                                 (default: 16, sized so an 8-GPU job can pre-stage its overlapping replacement Pod in parallel)
       --max-pods <M>            Hard Pod count quota in namespace (default: 16)
@@ -41,13 +42,13 @@ Options:
   -h, --help                    Show this help message and exit
 
 Examples:
-  hack/setup-tester-namespace.sh --ldap alice --email alice@example.com --max-gpus 16
-  hack/setup-tester-namespace.sh --ldap alice --email alice@example.com --with-kueue --cluster-queue cq-hibernaut
-  hack/setup-tester-namespace.sh --ldap alice --email alice@example.com --max-gpus 16 --dry-run
+  hack/setup-tester-namespace.sh --principal alice --iam-member alice@example.com --max-gpus 16
+  hack/setup-tester-namespace.sh --principal alice --iam-member alice@example.com --with-kueue --cluster-queue cq-hibernaut
+  hack/setup-tester-namespace.sh --principal alice --iam-member alice@example.com --max-gpus 16 --dry-run
 EOF
 }
 
-LDAP=""
+PRINCIPAL_ID=""
 EMAIL=""
 BUDGET_OWNER=""
 MAX_GPUS="16"
@@ -60,12 +61,12 @@ DRY_RUN="false"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --ldap)
-      [[ $# -ge 2 ]] || { echo "Error: --ldap requires an argument" >&2; exit 1; }
-      LDAP="$2"
+    --principal|--ldap)
+      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
+      PRINCIPAL_ID="$2"
       shift 2
       ;;
-    --email|--user-principal)
+    --iam-member|--email|--user-principal)
       [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
       EMAIL="$2"
       shift 2
@@ -114,8 +115,8 @@ while [[ $# -gt 0 ]]; do
       exit 1
       ;;
     *)
-      if [[ -z "${LDAP}" ]]; then
-        LDAP="$1"
+      if [[ -z "${PRINCIPAL_ID}" ]]; then
+        PRINCIPAL_ID="$1"
         shift
       else
         echo "Error: unexpected positional argument: $1" >&2
@@ -126,19 +127,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "${LDAP}" ]]; then
-  echo "Error: <ldap> is required (pass --ldap <ldap> or positional <ldap>)" >&2
+if [[ -z "${PRINCIPAL_ID}" ]]; then
+  echo "Error: <id> is required (pass --principal <id> or positional <id>)" >&2
   usage >&2
   exit 1
 fi
 
-if [[ ! "${LDAP}" =~ ^[a-z0-9]([a-z0-9-]{0,48}[a-z0-9])?$ ]]; then
-  echo "Error: invalid --ldap '${LDAP}' (must be lowercase alphanumeric / hyphens, <= 50 chars)" >&2
+if [[ ! "${PRINCIPAL_ID}" =~ ^[a-z0-9]([a-z0-9-]{0,48}[a-z0-9])?$ ]]; then
+  echo "Error: invalid --principal '${PRINCIPAL_ID}' (must be lowercase alphanumeric / hyphens, <= 50 chars)" >&2
   exit 1
 fi
 
 if [[ -z "${BUDGET_OWNER}" ]]; then
-  BUDGET_OWNER="${LDAP}"
+  BUDGET_OWNER="${PRINCIPAL_ID}"
 fi
 
 if [[ ! "${BUDGET_OWNER}" =~ ^[a-z0-9]([a-z0-9-]{0,48}[a-z0-9])?$ ]]; then
@@ -157,13 +158,13 @@ if [[ ! "${MAX_PODS}" =~ ^[1-9][0-9]*$ ]]; then
 fi
 
 if [[ -z "${EMAIL}" ]]; then
-  echo "Error: --email <user@domain> (or --user-principal <user@domain>) is required for RoleBinding subject" >&2
+  echo "Error: --iam-member <user@domain> is required for RoleBinding subject" >&2
   usage >&2
   exit 1
 fi
 
 if [[ ! "${EMAIL}" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]]; then
-  echo "Error: invalid --email '${EMAIL}' (must be a valid email address)" >&2
+  echo "Error: invalid --iam-member '${EMAIL}' (must be a valid email address)" >&2
   exit 1
 fi
 
@@ -184,7 +185,7 @@ if [[ "${WITH_KUEUE}" == "true" ]]; then
   fi
 fi
 
-TESTER_NS="tester-${LDAP}"
+TESTER_NS="tester-${PRINCIPAL_ID}"
 KUEUE_API_VERSION="kueue.x-k8s.io/v1beta2"
 if [[ "${DRY_RUN}" != "true" && "${WITH_KUEUE}" == "true" && -n "${CLUSTER_QUEUE}" ]] && command -v kubectl >/dev/null 2>&1; then
   if ! kubectl get --raw /apis/kueue.x-k8s.io/v1beta2 >/dev/null 2>&1 && kubectl get --raw /apis/kueue.x-k8s.io/v1beta1 >/dev/null 2>&1; then
@@ -214,7 +215,7 @@ metadata:
   labels:
     app.kubernetes.io/part-of: gke-hibernaut
     app.kubernetes.io/managed-by: setup-tester-namespace
-    hibernaut.gke.io/tester: "${LDAP}"
+    hibernaut.gke.io/tester: "${PRINCIPAL_ID}"
     # Pin PSA baseline to v1.33: Kubernetes v1.34+ (KEP-4940) forbids probe/lifecycle
     # httpGet.host and tcpSocket.host in baseline:latest because kubelet originates
     # httpGet and tcpSocket probes from the node host network namespace (meaning an
@@ -240,7 +241,7 @@ metadata:
   namespace: ${TESTER_NS}
   labels:
     app.kubernetes.io/part-of: gke-hibernaut
-    hibernaut.gke.io/tester: "${LDAP}"
+    hibernaut.gke.io/tester: "${PRINCIPAL_ID}"
 rules:
 - apiGroups: [""]
   resources:
@@ -302,7 +303,7 @@ metadata:
   namespace: ${TESTER_NS}
   labels:
     app.kubernetes.io/part-of: gke-hibernaut
-    hibernaut.gke.io/tester: "${LDAP}"
+    hibernaut.gke.io/tester: "${PRINCIPAL_ID}"
 subjects:
 - kind: User
   name: "${EMAIL}"
@@ -319,7 +320,7 @@ metadata:
   namespace: ${TESTER_NS}
   labels:
     app.kubernetes.io/part-of: gke-hibernaut
-    hibernaut.gke.io/tester: "${LDAP}"
+    hibernaut.gke.io/tester: "${PRINCIPAL_ID}"
     hibernaut.gke.io/budget-owner: "${BUDGET_OWNER}"
 spec:
   hard:
@@ -337,7 +338,7 @@ metadata:
   namespace: ${TESTER_NS}
   labels:
     app.kubernetes.io/part-of: gke-hibernaut
-    hibernaut.gke.io/tester: "${LDAP}"
+    hibernaut.gke.io/tester: "${PRINCIPAL_ID}"
 spec:
   clusterQueue: ${CLUSTER_QUEUE}
 EOF

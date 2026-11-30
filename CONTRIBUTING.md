@@ -1,8 +1,8 @@
 # How to Contribute
 
-> **Early Evaluation Notice:** This is not an officially supported Google product. GKE Hibernaut (`v0.1.1`) is an experimental open-source project intended for evaluation and non-production-critical workloads; it is not intended for production-critical use and is provided "AS IS" without warranties or SLAs under the Apache 2.0 License. External pull requests are closed during this initial evaluation phase. Send bug reports and technical questions to Adam Galczynski (`adamgalczynski@google.com`), attaching sanitized [`hack/collect-debug.sh`](./hack/collect-debug.sh) bundles only (never raw snapshots, memory dumps, or credentials), and report suspected security vulnerabilities exclusively via <https://g.co/vulnz> as described in [`SECURITY.md`](./SECURITY.md).
+This is not an officially supported Google product.
 
-Once the repository opens for external pull requests, contributions will follow the standard Google Open Source process below.
+We welcome bug reports, documentation fixes, and code contributions. This guide explains how to report issues, set up a development environment, verify a change locally, and submit it for review.
 
 ## Before You Begin
 
@@ -25,18 +25,42 @@ sign a new one.
 This project follows
 [Google's Open Source Community Guidelines](https://opensource.google/conduct/).
 
+## Ways to Contribute
+
+- **Report a bug or ask a question:** Open a [GitHub issue](https://github.com/gke-labs/hibernaut/issues). Attach a sanitized [`hack/collect-debug.sh`](./hack/collect-debug.sh) bundle if it helps, and never attach raw snapshots, memory dumps, or credentials.
+- **Report a security vulnerability:** Use <https://g.co/vulnz>, not GitHub issues. See [`SECURITY.md`](./SECURITY.md).
+- **Propose a change:** For a larger change, open an issue first to discuss the approach. Then send a pull request.
+
+## Development Environment
+
+- Go 1.27.3, as declared in `go.mod`. With `GOTOOLCHAIN=auto`, the `go` command downloads the matching toolchain.
+- Helm 3.14 or later.
+- Python 3 with PyYAML, for the chart tests and repository checks in `hack/`.
+- GNU `make`.
+- Optional: a Rust toolchain (`cargo`) for the `CuInterpose` unit tests, Docker 24 or later with BuildKit for `make docker-build`, and a GPU host with an NVIDIA R580 or later driver for `make gpu-tests`.
+
 ## Contribution Process
 
 ### Code Reviews
 
-All submissions, including submissions by project members, require review. Prior
-to opening a change or pull request, run the local verification suite:
+All submissions, including submissions by project members, require review. We
+use GitHub pull requests for this purpose. Consult
+[GitHub Help](https://docs.github.com/articles/about-pull-requests) for more
+information on using pull requests.
+
+### Local Verification
+
+Before you open a pull request, run the local verification suite:
 
 ```bash
-make check
+GOTOOLCHAIN=auto make check
 ```
 
-This runs unit tests with the race detector across root packages (`./cmd/...`,
-`./pkg/...`) and `./third_party/ai-dynamo-snapshot/...`, lints
-`./deploy/charts/gke-hibernaut`, verifies that `./deploy/manifests/` is in sync
-with the Helm chart, and validates license headers and repository hygiene.
+This runs the Go unit tests with the race detector across `./cmd/...`, `./pkg/...`, and `./third_party/ai-dynamo-snapshot/...`, the `CuInterpose` tests when `cargo` is installed, `go vet`, `helm lint` on `./deploy/charts/gke-hibernaut`, a check that `./deploy/manifests/` matches the Helm chart, and the license header and repository hygiene checks in [`hack/verify-compliance.sh`](./hack/verify-compliance.sh).
+
+### Documentation Changes
+
+- Use ASCII hyphens only. The compliance check rejects em dashes and en dashes.
+- Start every YAML file with the Apache 2.0 license header.
+- Keep the version strings that `hack/set-version.sh` updates, such as the `image.tag` examples and versioned headings in `README.md` and `docs/quickstart.md`. Run `make check` to confirm that they still match.
+- Use relative links between documents, and keep existing section headings stable so that links to them keep working.

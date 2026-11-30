@@ -48,6 +48,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sys/unix"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -971,10 +972,15 @@ func (m *fakeTestRestoreMounter) MountPageBroker(context.Context, nsmount.MountP
 type fakeTestRuntime struct {
 	pid         int
 	err         error
+	deadCID     string
+	nextCID     string
 	onTerminate func(string) error
 }
 
-func (r *fakeTestRuntime) ResolveContainer(context.Context, string) (int, *specs.Spec, error) {
+func (r *fakeTestRuntime) ResolveContainer(_ context.Context, cid string) (int, *specs.Spec, error) {
+	if r.deadCID != "" && snapshotruntime.StripCRIScheme(cid) == snapshotruntime.StripCRIScheme(r.deadCID) {
+		return 0, nil, fmt.Errorf("container %s stopped after failed GPU restore", cid)
+	}
 	if r.err != nil {
 		return 0, nil, r.err
 	}
@@ -982,6 +988,9 @@ func (r *fakeTestRuntime) ResolveContainer(context.Context, string) (int, *specs
 }
 
 func (r *fakeTestRuntime) ResolveContainerIDByPod(context.Context, string, string, string) (string, error) {
+	if r.nextCID != "" {
+		return r.nextCID, nil
+	}
 	return "containerd://ctr-placeholder-1", nil
 }
 
@@ -1551,6 +1560,7 @@ type fakeAgentGCSServer struct {
 	buckets            map[string]map[string]fakeAgentGCSObj
 	deleteCalls        int
 	transientGet503Rem atomic.Int32
+	onUpload           func(bucket, name string, body []byte)
 }
 
 func newFakeAgentGCS(t *testing.T, bucket, prefix string) (*gcsstore.Client, *fakeAgentGCSServer) {
@@ -1592,7 +1602,11 @@ func newFakeAgentGCS(t *testing.T, bucket, prefix string) (*gcsstore.Client, *fa
 				st.buckets[bkt] = make(map[string]fakeAgentGCSObj)
 			}
 			st.buckets[bkt][name] = fakeAgentGCSObj{data: body, crc32c: crcB64, created: now}
+			cb := st.onUpload
 			st.mu.Unlock()
+			if cb != nil {
+				cb(bkt, name, body)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Goog-Hash", "crc32c="+crcB64)
 			_ = json.NewEncoder(w).Encode(map[string]string{
@@ -6681,6 +6695,4051 @@ func TestWave2BAgentHardening(t *testing.T) {
 		})
 		if outcome != promoteSucceeded || promotedSM == nil {
 			t.Fatalf("expected Hop 1 KueuePreemption promotion to succeed when curInProg matches and phase is Suspended, got %v", outcome)
+		}
+	})
+}
+
+func TestV012KindPodKueueTerminationTargetAndCustomCRDCaptureIntent(t *testing.T) {
+	origMeta := gceMetadataBaseURL
+	gceMetadataBaseURL = ""
+	t.Cleanup(func() { gceMetadataBaseURL = origMeta })
+
+	now := metav1.Now()
+	// 1. Real upstream Kueue PodGroup Pod preempted with TerminationTarget=True (WorkloadEvictedDueToPreempted) -> capture as Suspended!
+	pgPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "pg-worker-0",
+			Namespace:         "ml",
+			DeletionTimestamp: &now,
+			Labels: map[string]string{
+				workload.LabelEnabled:           "true",
+				workload.LabelKueuePodGroupName: "my-pg",
+				workload.LabelReplicaIndex:      "0",
+			},
+			Annotations: map[string]string{
+				workload.LabelKueuePodGroupTotalCount: "1",
+			},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{
+				Type:   corev1.PodConditionType("TerminationTarget"),
+				Status: corev1.ConditionTrue,
+				Reason: "WorkloadEvictedDueToPreempted",
+			}},
+		},
+	}
+
+	// 2. Custom CRD OwnerReference Pod with explicit workload-key -> capture as Suspended on eviction/delete!
+	isCtrl := true
+	crdPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "custom-worker-0",
+			Namespace:         "ml",
+			DeletionTimestamp: &now,
+			Labels: map[string]string{
+				workload.LabelEnabled: "true",
+			},
+			Annotations: map[string]string{
+				workload.AnnotationWorkloadKey:  "custom-run",
+				workload.AnnotationReplicaIndex: "0",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "example.com/v1alpha1",
+				Kind:       "CustomTrainingJob",
+				Name:       "run-1",
+				UID:        "uid-custom-1",
+				Controller: &isCtrl,
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// 3. Ownerless standalone Pod without DisruptionTarget/TerminationTarget -> skip on direct kubectl delete pod!
+	standalonePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "standalone-0",
+			Namespace:         "ml",
+			DeletionTimestamp: &now,
+			Labels: map[string]string{
+				workload.LabelEnabled: "true",
+			},
+			Annotations: map[string]string{
+				workload.AnnotationWorkloadKey: "standalone-key",
+			},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	agent := &HibernautAgent{
+		cfg:       &types.AgentConfig{NodeName: "node-1"},
+		nodeName:  "node-1",
+		clientset: k8sfake.NewSimpleClientset(pgPod, crdPod, standalonePod),
+		log:       logr.Discard(),
+	}
+
+	ctx := context.Background()
+	if intent := agent.classifyCaptureIntent(ctx, pgPod, "KubeletPreStopHook"); !intent.shouldCapture || intent.postPhase != "Suspended" {
+		t.Fatalf("expected Kueue PodGroup TerminationTarget preemption to capture as Suspended, got %+v", intent)
+	}
+	if intent := agent.classifyCaptureIntent(ctx, crdPod, "KubeletPreStopHook"); !intent.shouldCapture || intent.postPhase != "Suspended" {
+		t.Fatalf("expected Custom CRD owned Pod eviction to capture as Suspended, got %+v", intent)
+	}
+	if intent := agent.classifyCaptureIntent(ctx, standalonePod, "KubeletPreStopHook"); intent.shouldCapture {
+		t.Fatalf("expected ownerless standalone Pod unmarked delete to skip capture, got %+v", intent)
+	}
+
+	// 4. verifyAuthorizedRestoreSnapshot MUST allow custom CRD OwnerReference Pods with explicit
+	// workload-key while continuing to reject built-in unsupported controllers (ReplicaSet/Deployment).
+	customSM := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata": map[string]interface{}{
+				"name":      "custom-run-0",
+				"namespace": "ml",
+			},
+			"spec": map[string]interface{}{
+				"workloadKind": workload.KindPod,
+				"logicalKey":   "ml/custom-run-0",
+			},
+			"status": map[string]interface{}{
+				"lastSnapshotID": "1234-snap-custom-0",
+			},
+		},
+	}
+	listKinds := map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}
+	crdDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, customSM)
+	crdRestorePod := crdPod.DeepCopy()
+	crdRestorePod.DeletionTimestamp = nil
+	crdRestorePod.Annotations[annRestoreFrom] = "1234-snap-custom-0"
+	agentAuth := &HibernautAgent{
+		cfg:       &types.AgentConfig{NodeName: "node-2"},
+		nodeName:  "node-2",
+		clientset: k8sfake.NewSimpleClientset(crdRestorePod),
+		dynClient: crdDyn,
+		log:       logr.Discard(),
+	}
+	if err := agentAuth.verifyAuthorizedRestoreSnapshot(ctx, crdRestorePod, "1234-snap-custom-0"); err != nil {
+		t.Fatalf("expected custom CRD OwnerReference Pod to be authorized to restore its snapshot, got: %v", err)
+	}
+	blockedRS := crdRestorePod.DeepCopy()
+	blockedRS.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: "apps/v1",
+		Kind:       "ReplicaSet",
+		Name:       "evil-rs",
+		UID:        "uid-rs-1",
+		Controller: &isCtrl,
+	}}
+	if err := agentAuth.verifyAuthorizedRestoreSnapshot(ctx, blockedRS, "1234-snap-custom-0"); err == nil {
+		t.Fatal("expected ReplicaSet-owned Pod to remain rejected by verifyAuthorizedRestoreSnapshot")
+	}
+
+	// 5. Controller-expired snapshot under ColdRestart returns expiredRestoreSnapshotError
+	// (allowing clean in-place ColdRestart), while Fail policy or mismatched snapshot ID
+	// still returns unauthorizedRestoreSnapshotError!
+	expiredSM := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata": map[string]interface{}{
+				"name":      "custom-run-0",
+				"namespace": "ml",
+				"annotations": map[string]interface{}{
+					annExpiredSnapshotID: "1234-snap-expired",
+				},
+			},
+			"spec": map[string]interface{}{
+				"workloadKind": workload.KindPod,
+				"logicalKey":   "ml/custom-run-0",
+			},
+			"status": map[string]interface{}{
+				"phase":          "Pending",
+				"lastSnapshotID": "",
+			},
+		},
+	}
+	expDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, expiredSM)
+	expAgent := &HibernautAgent{
+		cfg:       &types.AgentConfig{NodeName: "node-2"},
+		nodeName:  "node-2",
+		clientset: k8sfake.NewSimpleClientset(crdRestorePod),
+		dynClient: expDyn,
+		log:       logr.Discard(),
+	}
+	coldPod := crdRestorePod.DeepCopy()
+	coldPod.Annotations[workload.AnnotationFallbackPolicy] = workload.FallbackColdRestart
+	if err := expAgent.verifyAuthorizedRestoreSnapshot(ctx, coldPod, "1234-snap-expired"); !isExpiredRestoreSnapshotError(err) {
+		t.Fatalf("expected expiredRestoreSnapshotError for controller-expired snapshot under ColdRestart, got %v", err)
+	}
+	// Mismatched snapshot ID must still fail closed as unauthorized.
+	if err := expAgent.verifyAuthorizedRestoreSnapshot(ctx, coldPod, "9999-forged-snap"); !isUnauthorizedRestoreSnapshotError(err) {
+		t.Fatalf("expected unauthorizedRestoreSnapshotError for non-matching snapshot ID, got %v", err)
+	}
+	// Fail policy must still fail closed as unauthorized (never ColdRestart).
+	failPod := crdRestorePod.DeepCopy()
+	failPod.Annotations[workload.AnnotationFallbackPolicy] = workload.FallbackFail
+	if err := expAgent.verifyAuthorizedRestoreSnapshot(ctx, failPod, "1234-snap-expired"); !isUnauthorizedRestoreSnapshotError(err) {
+		t.Fatalf("expected unauthorizedRestoreSnapshotError for expired snapshot under Fail policy, got %v", err)
+	}
+
+	// 6. S3_ALLOWED_BUCKETS must be honored by agent.allowedBuckets().
+	t.Setenv("S3_ALLOWED_BUCKETS", "peer-s3-bucket-a, peer-s3-bucket-b")
+	allowed := expAgent.allowedBuckets()
+	if !allowed["peer-s3-bucket-a"] || !allowed["peer-s3-bucket-b"] {
+		t.Fatalf("expected S3_ALLOWED_BUCKETS in agent.allowedBuckets(), got %v", allowed)
+	}
+}
+
+func TestV012ReviewFixesMaxSnapshotAgeFallbackNoDoubleCountAndEntrypointExpiry(t *testing.T) {
+	ctx := context.Background()
+	origWrite := writeControlSentinelFn
+	origPollTimeout := restoreContainerPollTimeout
+	origPollInterval := restoreContainerPollInterval
+	var sentinels map[string]string
+	var sentinelMu sync.Mutex
+	sentinels = make(map[string]string)
+	writeControlSentinelFn = func(_ int, fileName string, content []byte) error {
+		sentinelMu.Lock()
+		sentinels[fileName] = string(content)
+		sentinelMu.Unlock()
+		return nil
+	}
+	restoreContainerPollTimeout = 500 * time.Millisecond
+	restoreContainerPollInterval = 10 * time.Millisecond
+	t.Cleanup(func() {
+		writeControlSentinelFn = origWrite
+		restoreContainerPollTimeout = origPollTimeout
+		restoreContainerPollInterval = origPollInterval
+	})
+
+	listKinds := map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}
+	isCtrl := true
+	makeJobPod := func(uid, name, jobName, policy string, entrypoint bool) *corev1.Pod {
+		anns := map[string]string{
+			annMigrationName:                  jobName,
+			workload.AnnotationFallbackPolicy: policy,
+		}
+		if entrypoint {
+			anns[annEntrypointContainer] = "true"
+		}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        name,
+				Namespace:   "default",
+				UID:         k8stypes.UID(uid),
+				Labels:      map[string]string{workload.LabelEnabled: "true", workload.LabelBatchJobName: jobName},
+				Annotations: anns,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "batch/v1", Kind: "Job", Name: jobName, UID: k8stypes.UID("uid-" + jobName), Controller: &isCtrl, BlockOwnerDeletion: &isCtrl,
+				}},
+			},
+			Spec: corev1.PodSpec{
+				NodeName: "node-gpu-1",
+				Containers: []corev1.Container{{
+					Name: "trainer",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+					},
+				}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:        "trainer",
+					ContainerID: "containerd://ctr-" + name,
+				}},
+			},
+		}
+	}
+
+	// 1. handlePendingCheckpointFailedFallback after maxSnapshotAge expiry under ColdRestart:
+	// MUST NOT double-increment coldRestartCount (stays 1) and MUST preserve maxSnapshotAge reason!
+	t.Run("expired_snapshot_coldrestart_preserves_reason_and_does_not_double_count", func(t *testing.T) {
+		pod1 := makeJobPod("uid-pod-exp-1", "age-job-pod-1", "age-job", workload.FallbackColdRestart, false)
+		pod2 := makeJobPod("uid-pod-int-2", "age-job-pod-2", "age-job", workload.FallbackColdRestart, false)
+		sm := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata": map[string]interface{}{
+					"name":      "age-job",
+					"namespace": "default",
+					"annotations": map[string]interface{}{
+						annExpiredSnapshotID: "snap-exp-1",
+					},
+				},
+				"status": map[string]interface{}{
+					"phase":                 "Pending",
+					"coldRestartCount":      int64(1),
+					"lastColdRestartReason": "Snapshot snap-exp-1 (age 2m0s) exceeds maxSnapshotAge (1m0s)",
+				},
+			},
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, sm)
+		agent := &HibernautAgent{
+			cfg:       &types.AgentConfig{NodeName: "node-gpu-1"},
+			nodeName:  "node-gpu-1",
+			rt:        &fakeTestRuntime{pid: 4242},
+			mounter:   &fakeTestRestoreMounter{},
+			clientset: k8sfake.NewSimpleClientset(pod1, pod2),
+			dynClient: dyn,
+			log:       logr.Discard(),
+		}
+
+		agent.handlePendingCheckpointFailedFallback(ctx, pod1, "snap-exp-1")
+		got1, err := dyn.Resource(hibernautGVR).Namespace("default").Get(ctx, "age-job", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotCount1, _, _ := unstructured.NestedInt64(got1.Object, "status", "coldRestartCount")
+		gotReason1, _, _ := unstructured.NestedString(got1.Object, "status", "lastColdRestartReason")
+		gotPhase1, _, _ := unstructured.NestedString(got1.Object, "status", "phase")
+		if gotCount1 != 1 {
+			t.Fatalf("expected coldRestartCount=1 (no double-count), got %d", gotCount1)
+		}
+		if !strings.Contains(gotReason1, "exceeds maxSnapshotAge") || strings.Contains(gotReason1, "did not commit before node termination") {
+			t.Fatalf("expected lastColdRestartReason to preserve maxSnapshotAge reason, got %q", gotReason1)
+		}
+		if gotPhase1 != "Running (ColdRestart)" {
+			t.Fatalf("expected phase=Running (ColdRestart), got %q", gotPhase1)
+		}
+
+		// Subsequent genuine interruption on a DIFFERENT snapshot (snap-int-2) after Hop 1 is
+		// preempted (phase transitions out of Running (ColdRestart) into Migrating) MUST still
+		// increment coldRestartCount to 2 and record the real interruption reason even though
+		// Hop 1's annExpiredSnapshotID and lastColdRestartReason remain on the CR!
+		smHop2, err := dyn.Resource(hibernautGVR).Namespace("default").Get(ctx, "age-job", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = unstructured.SetNestedField(smHop2.Object, "Migrating", "status", "phase")
+		_ = unstructured.SetNestedField(smHop2.Object, "", "status", "activePod")
+		_ = unstructured.SetNestedField(smHop2.Object, "", "status", "activePodUID")
+		if _, err := dyn.Resource(hibernautGVR).Namespace("default").UpdateStatus(ctx, smHop2, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		agent.handlePendingCheckpointFailedFallback(ctx, pod2, "snap-int-2")
+		got2, err := dyn.Resource(hibernautGVR).Namespace("default").Get(ctx, "age-job", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotCount2, _, _ := unstructured.NestedInt64(got2.Object, "status", "coldRestartCount")
+		gotReason2, _, _ := unstructured.NestedString(got2.Object, "status", "lastColdRestartReason")
+		if gotCount2 != 2 {
+			t.Fatalf("expected genuine interruption on snap-int-2 to increment coldRestartCount to 2, got %d", gotCount2)
+		}
+		if !strings.Contains(gotReason2, "did not commit before node termination") {
+			t.Fatalf("expected genuine interruption reason for snap-int-2, got %q", gotReason2)
+		}
+	})
+
+	// 2. Under fallback-policy=Fail, expired snapshot preserves expiry reason in status.message and sentinel.
+	t.Run("expired_snapshot_fail_policy_preserves_expiry_message", func(t *testing.T) {
+		podFail := makeJobPod("uid-pod-fail-1", "fail-age-pod-1", "fail-age-job", workload.FallbackFail, false)
+		smFail := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": "fail-age-job", "namespace": "default"},
+				"status": map[string]interface{}{
+					"phase":   "Failed",
+					"message": "Snapshot snap-fail-exp (age 2m0s) exceeds maxSnapshotAge (1m0s); refusing cold restart",
+				},
+			},
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, smFail)
+		agent := &HibernautAgent{
+			cfg:       &types.AgentConfig{NodeName: "node-gpu-1"},
+			nodeName:  "node-gpu-1",
+			rt:        &fakeTestRuntime{pid: 4242},
+			clientset: k8sfake.NewSimpleClientset(podFail),
+			dynClient: dyn,
+			log:       logr.Discard(),
+		}
+		agent.handlePendingCheckpointFailedFallback(ctx, podFail, "snap-fail-exp")
+		got, _ := dyn.Resource(hibernautGVR).Namespace("default").Get(ctx, "fail-age-job", metav1.GetOptions{})
+		gotMsg, _, _ := unstructured.NestedString(got.Object, "status", "message")
+		if !strings.Contains(gotMsg, "exceeds maxSnapshotAge") {
+			t.Fatalf("expected Fail-policy status.message to preserve maxSnapshotAge reason, got %q", gotMsg)
+		}
+	})
+
+	// 3. restorePodOnce hitting isExpiredRestoreSnapshotError on an ENTRYPOINT-only container
+	// disowns and deletes the Pod instead of calling prepareInPlaceColdRestart!
+	t.Run("restorePodOnce_expired_snapshot_entrypoint_container_recreates_pod", func(t *testing.T) {
+		var disowned atomic.Bool
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req internalauth.AgentActionRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.Action == internalauth.ActionDisownAndDeletePod {
+				disowned.Store(true)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(internalauth.AgentActionResponse{OK: true})
+		}))
+		defer srv.Close()
+		tokFile := filepath.Join(t.TempDir(), "sa-token")
+		if err := os.WriteFile(tokFile, []byte("test-sa-token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		epPod := makeJobPod("uid-ep-1", "ep-job-pod-1", "ep-job", workload.FallbackColdRestart, true)
+		epPod.Annotations[annRestoreFrom] = "1234-snap-ep-expired"
+		epJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ep-job",
+				Namespace: "default",
+				UID:       k8stypes.UID("uid-ep-job"),
+			},
+		}
+		smEP := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata": map[string]interface{}{
+					"name":        "ep-job",
+					"namespace":   "default",
+					"annotations": map[string]interface{}{annExpiredSnapshotID: "1234-snap-ep-expired"},
+				},
+				"spec": map[string]interface{}{
+					"workloadKind": workload.KindJob,
+					"workloadName": "ep-job",
+					"logicalKey":   "default/ep-job",
+				},
+				"status": map[string]interface{}{
+					"phase":            "Pending",
+					"coldRestartCount": int64(1),
+				},
+			},
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, smEP)
+		mounter := &fakeTestRestoreMounter{}
+		agent := &HibernautAgent{
+			cfg:                        &types.AgentConfig{NodeName: "node-gpu-1"},
+			nodeName:                   "node-gpu-1",
+			rt:                         &fakeTestRuntime{pid: 4242},
+			mounter:                    mounter,
+			clientset:                  k8sfake.NewSimpleClientset(epJob, epPod),
+			dynClient:                  dyn,
+			controllerServiceURL:       srv.URL,
+			saTokenPath:                tokFile,
+			customControllerHTTPClient: srv.Client(),
+			log:                        logr.Discard(),
+		}
+
+		agent.restorePodOnce(ctx, epPod, "1234-snap-ep-expired")
+		if !disowned.Load() {
+			t.Fatal("expected ENTRYPOINT-only Pod with expired restore-from snapshot to call ActionDisownAndDeletePod")
+		}
+		if mounter.cuInterposePIDCalled {
+			t.Fatal("expected prepareInPlaceColdRestart NOT to be invoked on ENTRYPOINT-only Pod")
+		}
+		got, _ := dyn.Resource(hibernautGVR).Namespace("default").Get(ctx, "ep-job", metav1.GetOptions{})
+		gotPhase, _, _ := unstructured.NestedString(got.Object, "status", "phase")
+		gotReason, _, _ := unstructured.NestedString(got.Object, "status", "lastColdRestartReason")
+		if gotPhase != "Migrating (ColdRestart)" || !strings.Contains(gotReason, "expired") {
+			t.Fatalf("expected Migrating (ColdRestart) with expiry reason, got phase=%q reason=%q", gotPhase, gotReason)
+		}
+	})
+
+	// 4. Direct restore-from Pod hitting expired snapshot preserves controller's exact lastColdRestartReason
+	// (including snapshot age and "exceeds maxSnapshotAge"), and Fail-policy Failed phase returns
+	// the true expiry reason instead of a misleading "unauthorized restore-from" message.
+	t.Run("verifyAuthorizedRestoreSnapshot_preserves_rich_maxSnapshotAge_reasons", func(t *testing.T) {
+		richReason := "Snapshot 1234-snap-direct-exp expired (age 1m15s exceeds maxSnapshotAge 1m0s)"
+		directPod := makeJobPod("uid-dir-1", "dir-job-pod-1", "dir-job", workload.FallbackColdRestart, false)
+		directPod.Annotations[annRestoreFrom] = "1234-snap-direct-exp"
+		dirJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "dir-job",
+				Namespace: "default",
+				UID:       k8stypes.UID("uid-dir-job"),
+			},
+		}
+		smDir := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata": map[string]interface{}{
+					"name":        "dir-job",
+					"namespace":   "default",
+					"annotations": map[string]interface{}{annExpiredSnapshotID: "1234-snap-direct-exp"},
+				},
+				"spec": map[string]interface{}{
+					"workloadKind": workload.KindJob,
+					"workloadName": "dir-job",
+					"logicalKey":   "default/dir-job",
+				},
+				"status": map[string]interface{}{
+					"phase":                 "Pending",
+					"coldRestartCount":      int64(1),
+					"lastColdRestartReason": richReason,
+				},
+			},
+		}
+
+		failMsg := "hibernaut default/fail-dir-job: Snapshot 5678-snap-fail-exp expired (age 2m0s exceeds maxSnapshotAge 1m0s) under fallback-policy=Fail; refusing step-0 cold restart"
+		failPod := makeJobPod("uid-fdir-1", "fail-dir-job-pod-1", "fail-dir-job", workload.FallbackFail, false)
+		failPod.Annotations[annRestoreFrom] = "5678-snap-fail-exp"
+		failJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "fail-dir-job",
+				Namespace: "default",
+				UID:       k8stypes.UID("uid-fail-dir-job"),
+			},
+		}
+		smFailDir := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": "fail-dir-job", "namespace": "default"},
+				"spec": map[string]interface{}{
+					"workloadKind": workload.KindJob,
+					"workloadName": "fail-dir-job",
+					"logicalKey":   "default/fail-dir-job",
+				},
+				"status": map[string]interface{}{
+					"phase":   "Failed",
+					"message": failMsg,
+				},
+			},
+		}
+
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, smDir, smFailDir)
+		agent := &HibernautAgent{
+			cfg:       &types.AgentConfig{NodeName: "node-gpu-1"},
+			nodeName:  "node-gpu-1",
+			clientset: k8sfake.NewSimpleClientset(dirJob, directPod, failJob, failPod),
+			dynClient: dyn,
+			log:       logr.Discard(),
+		}
+
+		errDir := agent.verifyAuthorizedRestoreSnapshot(ctx, directPod, "1234-snap-direct-exp")
+		if !isExpiredRestoreSnapshotError(errDir) {
+			t.Fatalf("expected expiredRestoreSnapshotError, got %v", errDir)
+		}
+		if errDir.Error() != richReason {
+			t.Fatalf("expected rich lastColdRestartReason %q preserved, got %q", richReason, errDir.Error())
+		}
+
+		errFail := agent.verifyAuthorizedRestoreSnapshot(ctx, failPod, "5678-snap-fail-exp")
+		if !isUnauthorizedRestoreSnapshotError(errFail) {
+			t.Fatalf("expected fail-closed unauthorizedRestoreSnapshotError, got %v", errFail)
+		}
+		if !strings.Contains(errFail.Error(), "exceeds maxSnapshotAge") || strings.Contains(errFail.Error(), "with no recorded checkpoints") {
+			t.Fatalf("expected fail-closed maxSnapshotAge reason, got %q", errFail.Error())
+		}
+	})
+
+	// 5. persistWorkloadState propagates annOwnerUID for custom-CRD KindPod Hibernaut CRs.
+	t.Run("persistWorkloadState_propagates_annOwnerUID_for_custom_CRD_KindPod", func(t *testing.T) {
+		var savedWS gcsstore.WorkloadState
+		var sawSave atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodHead:
+				w.WriteHeader(http.StatusNotFound)
+			case http.MethodPut:
+				body, _ := io.ReadAll(r.Body)
+				if err := json.Unmarshal(body, &savedWS); err == nil {
+					sawSave.Store(true)
+				}
+				w.Header().Set("ETag", `"etag-1"`)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		s3Cli := &gcsstore.Client{
+			Provider:                     gcsstore.StorageProviderS3,
+			Bucket:                       "s3-bkt",
+			Prefix:                       "hibernaut",
+			AllowLoopbackEndpointForTest: true,
+			S3: gcsstore.S3Config{
+				Region:            "us-east-1",
+				Endpoint:          srv.URL,
+				ForcePathStyle:    true,
+				AllowInsecureHTTP: true,
+				AccessKeyID:       "ak",
+				SecretAccessKey:   "sk",
+			},
+		}
+		ctrlTrue := true
+		customPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "custom-worker-0",
+				Namespace: "default",
+				UID:       k8stypes.UID("pod-uid-1"),
+				Labels: map[string]string{
+					"hibernaut.gke.io/enabled": "true",
+					workload.LabelReplicaIndex: "0",
+				},
+				Annotations: map[string]string{
+					workload.AnnotationWorkloadKey: "custom-job",
+				},
+				OwnerReferences: []metav1.OwnerReference{
+					{
+						APIVersion: "example.ai/v1",
+						Kind:       "CustomTrainingJob",
+						Name:       "custom-job",
+						UID:        k8stypes.UID("crd-uid-999"),
+						Controller: &ctrlTrue,
+					},
+				},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:latest"}},
+			},
+		}
+		smCustom := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata": map[string]interface{}{
+					"name":        "custom-job-0",
+					"namespace":   "default",
+					"uid":         "hib-uid-custom",
+					"annotations": map[string]interface{}{annOwnerUID: "crd-uid-999"},
+				},
+				"status": map[string]interface{}{
+					"preemptionCount": int64(1),
+				},
+			},
+		}
+		agent := &HibernautAgent{
+			cfg:       &types.AgentConfig{NodeName: "node-gpu-1"},
+			nodeName:  "node-gpu-1",
+			gcsClient: s3Cli,
+			log:       logr.Discard(),
+		}
+		agent.persistWorkloadState(ctx, customPod, smCustom, "trainer", "snap-crd-1", "s3-bkt", "", "", "Suspended")
+		if !sawSave.Load() {
+			t.Fatal("expected persistWorkloadState to write WorkloadState to S3")
+		}
+		if savedWS.OwnerUID != "crd-uid-999" {
+			t.Fatalf("expected WorkloadState.OwnerUID=crd-uid-999 from annOwnerUID, got %q", savedWS.OwnerUID)
+		}
+	})
+
+	// 6. restorePodOnce MUST persist Resumed WorkloadState BEFORE updating Hibernaut.status.phase="Resumed",
+	// preventing maxFallbackSnapshots=0 controller pruning from racing ahead and having its cleared state.json clobbered.
+	t.Run("restorePodOnce_persists_Resumed_WorkloadState_before_publishing_Resumed_status", func(t *testing.T) {
+		origExec := restoreExecutorFn
+		origSentinel := writeControlSentinelFn
+		defer func() {
+			restoreExecutorFn = origExec
+			writeControlSentinelFn = origSentinel
+		}()
+		restoreExecutorFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+			return executor.RestoreResult{RestoredPID: 42, PlaceholderHostPID: 4242}, nil
+		}
+		writeControlSentinelFn = func(int, string, []byte) error { return nil }
+
+		gcsClient, gcsSrv := newFakeAgentGCS(t, "order-bkt", "hibernaut")
+		snapN := workload.FormatShardedSnapshotID("order-pod", time.Unix(1790100500, 0))
+		seedAgentCommittedSnapshot(t, gcsClient, "default", snapN, "trainer", 1024)
+
+		var orderMu sync.Mutex
+		var order []string
+		recordStep := func(s string) {
+			orderMu.Lock()
+			order = append(order, s)
+			orderMu.Unlock()
+		}
+
+		// Observe WorkloadState Resumed writes in sequence against Hibernaut status updates.
+		gcsSrv.mu.Lock()
+		gcsSrv.onUpload = func(_, name string, body []byte) {
+			if strings.HasSuffix(name, "/state.json") || strings.Contains(name, "state.json") {
+				var ws gcsstore.WorkloadState
+				if json.Unmarshal(body, &ws) == nil && ws.Phase == "Resumed" {
+					recordStep("workloadState:Resumed")
+				}
+			}
+		}
+		gcsSrv.mu.Unlock()
+
+		ctrlSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(workload.RestoreSlotResponse{
+				AgentActionResponse: internalauth.AgentActionResponse{OK: true},
+				Granted:             true,
+			})
+		}))
+		defer ctrlSrv.Close()
+		tokFile := filepath.Join(t.TempDir(), "sa-token")
+		if err := os.WriteFile(tokFile, []byte("test-sa-token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		orderJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: "order-job", Namespace: "default", UID: "uid-order-job"},
+		}
+		orderPod := makeJobPod("uid-order-pod", "order-job-pod-2", "order-job", workload.FallbackColdRestart, false)
+		orderPod.Annotations[annRestoreFrom] = snapN
+		smOrder := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata": map[string]interface{}{
+					"name":      "order-job",
+					"namespace": "default",
+					"uid":       "uid-sm-order",
+					"ownerReferences": []interface{}{
+						map[string]interface{}{
+							"apiVersion": "batch/v1",
+							"kind":       "Job",
+							"name":       "order-job",
+							"uid":        "uid-order-job",
+							"controller": true,
+						},
+					},
+				},
+				"spec": map[string]interface{}{
+					"workloadKind":   workload.KindJob,
+					"workloadName":   "order-job",
+					"logicalKey":     "default/order-job",
+					"fallbackPolicy": workload.FallbackColdRestart,
+				},
+				"status": map[string]interface{}{
+					"phase":           "Migrating",
+					"lastSnapshotID":  snapN,
+					"snapshotBucket":  "order-bkt",
+					"containerName":   "trainer",
+					"preemptionCount": int64(1),
+				},
+			},
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, smOrder)
+		dyn.PrependReactor("update", "hibernauts", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if ua, ok := action.(k8stesting.UpdateAction); ok && ua.GetSubresource() == "status" {
+				if obj, ok := ua.GetObject().(*unstructured.Unstructured); ok {
+					if ph, _, _ := unstructured.NestedString(obj.Object, "status", "phase"); ph == "Resumed" {
+						recordStep("status:Resumed")
+					}
+				}
+			}
+			return false, nil, nil
+		})
+		agent := &HibernautAgent{
+			cfg: &types.AgentConfig{
+				NodeName: "node-gpu-1",
+				Storage:  types.StorageSpec{BasePath: t.TempDir()},
+				Restore:  types.RestoreSpec{RestoreTimeoutSeconds: 30, SkipCompatCheck: true},
+			},
+			nodeName:                   "node-gpu-1",
+			rt:                         &fakeTestRuntime{pid: 4242},
+			mounter:                    &fakeTestRestoreMounter{},
+			clientset:                  k8sfake.NewSimpleClientset(orderJob, orderPod),
+			dynClient:                  dyn,
+			gcsClient:                  gcsClient,
+			localBucket:                "order-bkt",
+			controllerServiceURL:       ctrlSrv.URL,
+			saTokenPath:                tokFile,
+			customControllerHTTPClient: ctrlSrv.Client(),
+			log:                        logr.Discard(),
+		}
+
+		agent.restorePodOnce(ctx, orderPod, snapN)
+
+		afterSM, _ := dyn.Resource(hibernautGVR).Namespace("default").Get(ctx, "order-job", metav1.GetOptions{})
+		gotPhase, _, _ := unstructured.NestedString(afterSM.Object, "status", "phase")
+		orderMu.Lock()
+		seq := strings.Join(order, " -> ")
+		orderMu.Unlock()
+		wsIdx := strings.Index(seq, "workloadState:Resumed")
+		stIdx := strings.Index(seq, "status:Resumed")
+		if gotPhase != "Resumed" || wsIdx < 0 || stIdx < 0 || wsIdx > stIdx {
+			t.Fatalf("expected phase=Resumed and workloadState:Resumed strictly before status:Resumed, got phase=%q sequence=%q status=%v", gotPhase, seq, afterSM.Object["status"])
+		}
+	})
+}
+
+func TestV012Round4ReviewAgentFixes(t *testing.T) {
+	ctx := context.Background()
+	ctrlTrue := true
+
+	// 1. resolvePodMigrationTarget MUST match workload.ResolvePodTarget.LogicalKey for KindPod with replica-index
+	// (no spurious "/0" appended onto already-indexed or mixed-case workload keys).
+	t.Run("resolvePodMigrationTarget_KindPod_LogicalKey_matches_controller", func(t *testing.T) {
+		unmutatedCustom := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "custom-worker-0",
+				Namespace: "default",
+				Labels: map[string]string{
+					"hibernaut.gke.io/enabled": "true",
+					workload.LabelReplicaIndex: "0",
+				},
+				Annotations: map[string]string{
+					workload.AnnotationWorkloadKey: "custom-job",
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "example.ai/v1",
+					Kind:       "CustomTrainingJob",
+					Name:       "custom-job",
+					UID:        k8stypes.UID("crd-uid-1"),
+					Controller: &ctrlTrue,
+				}},
+			},
+		}
+		ctrlTarget, ok := workload.ResolvePodTarget(unmutatedCustom)
+		if !ok {
+			t.Fatal("expected controller ResolvePodTarget to succeed")
+		}
+		agentTarget, okA := resolvePodMigrationTarget(unmutatedCustom)
+		if !okA {
+			t.Fatal("expected agent resolvePodMigrationTarget to succeed")
+		}
+		if agentTarget.LogicalKey != ctrlTarget.LogicalKey {
+			t.Fatalf("agent/controller LogicalKey mismatch on unmutated KindPod: agent=%q controller=%q", agentTarget.LogicalKey, ctrlTarget.LogicalKey)
+		}
+
+		mixedCaseCustom := unmutatedCustom.DeepCopy()
+		mixedCaseCustom.Annotations[workload.AnnotationWorkloadKey] = "default/My_Train_Run-0"
+		ctrlMixed, ok := workload.ResolvePodTarget(mixedCaseCustom)
+		if !ok {
+			t.Fatal("expected controller ResolvePodTarget to succeed on mixed-case key")
+		}
+		agentMixed, okA := resolvePodMigrationTarget(mixedCaseCustom)
+		if !okA {
+			t.Fatal("expected agent resolvePodMigrationTarget to succeed on mixed-case key")
+		}
+		if agentMixed.LogicalKey != ctrlMixed.LogicalKey {
+			t.Fatalf("agent/controller LogicalKey mismatch on mixed-case KindPod: agent=%q controller=%q", agentMixed.LogicalKey, ctrlMixed.LogicalKey)
+		}
+	})
+
+	// 2. persistWorkloadState MUST keep ExplicitWorkloadKey=true on webhook-injected standalone/custom-CRD KindPod.
+	t.Run("persistWorkloadState_preserves_ExplicitWorkloadKey_on_injected_custom_CRD_Pod", func(t *testing.T) {
+		var savedWS gcsstore.WorkloadState
+		var sawSave atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodHead:
+				w.WriteHeader(http.StatusNotFound)
+			case http.MethodPut:
+				body, _ := io.ReadAll(r.Body)
+				if err := json.Unmarshal(body, &savedWS); err == nil {
+					sawSave.Store(true)
+				}
+				w.Header().Set("ETag", `"etag-1"`)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		s3Cli := &gcsstore.Client{
+			Provider:                     gcsstore.StorageProviderS3,
+			Bucket:                       "s3-bkt",
+			Prefix:                       "hibernaut",
+			AllowLoopbackEndpointForTest: true,
+			S3: gcsstore.S3Config{
+				Region:            "us-east-1",
+				Endpoint:          srv.URL,
+				ForcePathStyle:    true,
+				AllowInsecureHTTP: true,
+				AccessKeyID:       "ak",
+				SecretAccessKey:   "sk",
+			},
+		}
+		injectedCustom := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "custom-worker-0",
+				Namespace: "default",
+				UID:       k8stypes.UID("pod-uid-injected"),
+				Labels: map[string]string{
+					"hibernaut.gke.io/enabled": "true",
+					workload.LabelReplicaIndex: "0",
+				},
+				Annotations: map[string]string{
+					"hibernaut.gke.io/injected":      "true",
+					workload.AnnotationMigrationName: "custom-job-0",
+					workload.AnnotationWorkloadKey:   "default/custom-job-0",
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "example.ai/v1",
+					Kind:       "CustomTrainingJob",
+					Name:       "custom-job",
+					UID:        k8stypes.UID("crd-uid-injected"),
+					Controller: &ctrlTrue,
+				}},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:latest"}},
+			},
+		}
+		smCustom := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata": map[string]interface{}{
+					"name":        "custom-job-0",
+					"namespace":   "default",
+					"uid":         "hib-uid-custom-injected",
+					"annotations": map[string]interface{}{annOwnerUID: "crd-uid-injected"},
+				},
+				"status": map[string]interface{}{"preemptionCount": int64(1)},
+			},
+		}
+		agent := &HibernautAgent{
+			cfg:       &types.AgentConfig{NodeName: "node-gpu-1"},
+			nodeName:  "node-gpu-1",
+			gcsClient: s3Cli,
+			log:       logr.Discard(),
+		}
+		agent.persistWorkloadState(ctx, injectedCustom, smCustom, "trainer", "snap-crd-2", "s3-bkt", "", "", "Suspended")
+		if !sawSave.Load() {
+			t.Fatal("expected persistWorkloadState to write WorkloadState")
+		}
+		if !savedWS.ExplicitWorkloadKey {
+			t.Fatalf("expected ExplicitWorkloadKey=true for webhook-injected custom-CRD KindPod, got false (logicalKey=%q)", savedWS.LogicalKey)
+		}
+		if savedWS.LogicalKey != "default/custom-job-0" {
+			t.Fatalf("expected LogicalKey=default/custom-job-0, got %q", savedWS.LogicalKey)
+		}
+	})
+
+	// 3. restorePodOnce MUST NOT prematurely latch unauthorized/expired-Fail rejections before the container starts.
+	t.Run("restorePodOnce_retries_RestoreFailed_sentinel_until_container_starts", func(t *testing.T) {
+		origSentinel := writeControlSentinelFn
+		defer func() { writeControlSentinelFn = origSentinel }()
+		var wroteFile, wroteData string
+		writeControlSentinelFn = func(_ int, filename string, data []byte) error {
+			wroteFile = filename
+			wroteData = string(data)
+			return nil
+		}
+
+		listKinds := map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}
+		failJob := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "fail-late-job",
+				Namespace: "default",
+				UID:       k8stypes.UID("job-uid-fail-late"),
+			},
+		}
+		failMsg := "hibernaut default/fail-late-job: Snapshot 5678-snap-fail-late expired (age 2m0s exceeds maxSnapshotAge 1m0s) under fallback-policy=Fail; refusing step-0 cold restart"
+		smFail := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": "fail-late-job", "namespace": "default"},
+				"spec": map[string]interface{}{
+					"workloadKind": workload.KindJob,
+					"workloadName": "fail-late-job",
+					"logicalKey":   "default/fail-late-job",
+				},
+				"status": map[string]interface{}{
+					"phase":   "Failed",
+					"message": failMsg,
+				},
+			},
+		}
+		creatingPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "fail-late-job-pod2",
+				Namespace: "default",
+				UID:       k8stypes.UID("pod-uid-fail-late"),
+				Labels: map[string]string{
+					"hibernaut.gke.io/enabled":     "true",
+					"batch.kubernetes.io/job-name": "fail-late-job",
+				},
+				Annotations: map[string]string{
+					annRestoreFrom:                    "5678-snap-fail-late",
+					workload.AnnotationFallbackPolicy: workload.FallbackFail,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion:         "batch/v1",
+					Kind:               "Job",
+					Name:               "fail-late-job",
+					UID:                failJob.UID,
+					Controller:         &ctrlTrue,
+					BlockOwnerDeletion: &ctrlTrue,
+				}},
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   "node-gpu-1",
+				Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:latest"}},
+			},
+			// ContainerStatuses intentionally empty on Call #1 (simulating ContainerCreating / image pull).
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, smFail)
+		fakeRT := &fakeTestRuntime{pid: 7777, err: errors.New("container not started yet")}
+		agent := &HibernautAgent{
+			cfg:       &types.AgentConfig{NodeName: "node-gpu-1"},
+			nodeName:  "node-gpu-1",
+			rt:        fakeRT,
+			clientset: k8sfake.NewSimpleClientset(failJob, creatingPod),
+			dynClient: dyn,
+			log:       logr.Discard(),
+		}
+
+		// Call #1: container not running yet -> must NOT latch, so Call #2 can write RestoreFailedFile.
+		agent.restorePodOnce(ctx, creatingPod, "5678-snap-fail-late")
+		if wroteFile != "" {
+			t.Fatalf("did not expect sentinel write while container not started, got %q", wroteFile)
+		}
+
+		// Call #2: container is now Running -> must write RestoreFailedFile and then latch.
+		fakeRT.err = nil
+		runningPod := creatingPod.DeepCopy()
+		runningPod.Status.Phase = corev1.PodRunning
+		runningPod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+			Name:        "trainer",
+			ContainerID: "containerd://cid-fail-late",
+			State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+		}}
+		agent.restorePodOnce(ctx, runningPod, "5678-snap-fail-late")
+		if wroteFile != podcontract.RestoreFailedFile || !strings.Contains(wroteData, "exceeds maxSnapshotAge") {
+			t.Fatalf("expected RestoreFailedFile with maxSnapshotAge message once container started, got file=%q data=%q", wroteFile, wroteData)
+		}
+	})
+}
+
+func TestV012Round6ReviewKindPodInPlaceRestartSkipsCapture(t *testing.T) {
+	origMeta := gceMetadataBaseURL
+	gceMetadataBaseURL = ""
+	origRepoll := prestopShutdownRepollDelay
+	prestopShutdownRepollDelay = 0
+	t.Cleanup(func() {
+		gceMetadataBaseURL = origMeta
+		prestopShutdownRepollDelay = origRepoll
+	})
+
+	isCtrl := true
+	// 1. Custom CRD OwnerReference Pod with DeletionTimestamp == nil (e.g. liveness probe
+	// failure / in-place container restart) must NOT trigger a bogus preemption capture.
+	crdInPlaceRestart := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "custom-worker-0",
+			Namespace: "ml",
+			Labels: map[string]string{
+				workload.LabelEnabled: "true",
+			},
+			Annotations: map[string]string{
+				workload.AnnotationWorkloadKey:  "custom-run",
+				workload.AnnotationReplicaIndex: "0",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "example.com/v1alpha1",
+				Kind:       "CustomTrainingJob",
+				Name:       "run-1",
+				UID:        "uid-custom-1",
+				Controller: &isCtrl,
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// 2. Cross-cluster standalone KindPod with DeletionTimestamp == nil must NOT trigger a
+	// bogus preemption capture on an in-place container restart either.
+	crossClusterInPlaceRestart := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "standalone-cc-0",
+			Namespace: "ml",
+			Labels: map[string]string{
+				workload.LabelEnabled: "true",
+			},
+			Annotations: map[string]string{
+				workload.AnnotationWorkloadKey:  "cc-run",
+				workload.AnnotationCrossCluster: "true",
+			},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	// 3. Same custom CRD Pod WITH DeletionTimestamp set must still capture as Suspended.
+	now := metav1.Now()
+	crdDeleted := crdInPlaceRestart.DeepCopy()
+	crdDeleted.Name = "custom-worker-deleted"
+	crdDeleted.DeletionTimestamp = &now
+
+	agent := &HibernautAgent{
+		cfg:       &types.AgentConfig{NodeName: "node-1"},
+		nodeName:  "node-1",
+		clientset: k8sfake.NewSimpleClientset(crdInPlaceRestart, crossClusterInPlaceRestart, crdDeleted),
+		log:       logr.Discard(),
+	}
+
+	ctx := context.Background()
+	if intent := agent.classifyCaptureIntent(ctx, crdInPlaceRestart, "KubeletPreStopHook"); intent.shouldCapture {
+		t.Fatalf("expected custom-CRD KindPod in-place restart (DeletionTimestamp==nil) to skip capture, got %+v", intent)
+	}
+	if intent := agent.classifyCaptureIntent(ctx, crossClusterInPlaceRestart, "KubeletPreStopHook"); intent.shouldCapture {
+		t.Fatalf("expected cross-cluster KindPod in-place restart (DeletionTimestamp==nil) to skip capture, got %+v", intent)
+	}
+	if intent := agent.classifyCaptureIntent(ctx, crdDeleted, "KubeletPreStopHook"); !intent.shouldCapture || intent.postPhase != "Suspended" {
+		t.Fatalf("expected deleted custom-CRD KindPod to capture as Suspended, got %+v", intent)
+	}
+}
+
+// TestV012Round9WorkloadStateSnapshotCreatedAtMatchesSnapshotIDs verifies that the
+// agent-written WorkloadState never stamps a snapshot with a timestamp recorded for a different
+// snapshot (a stale CR after promoteNotFound) or with an invented "now" (pre-v0.1.2 status or
+// a nil CR), so maxSnapshotAge hydration on another cluster measures the real snapshot age.
+func TestV012Round9WorkloadStateSnapshotCreatedAtMatchesSnapshotIDs(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	t1 := time.Date(2026, 11, 21, 8, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	t2 := time.Date(2026, 11, 22, 8, 0, 0, 0, time.UTC).Format(time.RFC3339)
+	newSM := func(status map[string]interface{}) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata":   map[string]interface{}{"name": "ws-created-job", "namespace": "default", "uid": "uid-hib-created"},
+			"status":     status,
+		}}
+	}
+
+	for _, tc := range []struct {
+		name               string
+		sm                 *unstructured.Unstructured
+		lastID, prevID     string
+		wantLast, wantPrev string
+	}{
+		{
+			name:     "promoted_cr_records_both_timestamps",
+			sm:       newSM(map[string]interface{}{"lastSnapshotID": "snap-x", "lastSnapshotCreatedAt": t2, "previousSnapshotID": "snap-w", "previousSnapshotCreatedAt": t1}),
+			lastID:   "snap-x",
+			prevID:   "snap-w",
+			wantLast: t2,
+			wantPrev: t1,
+		},
+		{
+			// promoteNotFound returns the last CR seen before the commit (lastSnapshotID still
+			// N), so the new snapshot N+1 must not inherit N's timestamp, while N (now the
+			// previous snapshot) keeps its own.
+			name:     "stale_cr_after_promote_not_found",
+			sm:       newSM(map[string]interface{}{"lastSnapshotID": "snap-n", "lastSnapshotCreatedAt": t1, "previousSnapshotID": "snap-n-1", "previousSnapshotCreatedAt": t0}),
+			lastID:   "snap-n-plus-1",
+			prevID:   "snap-n",
+			wantLast: "",
+			wantPrev: t1,
+		},
+		{
+			name:     "pre_v012_status_without_timestamps",
+			sm:       newSM(map[string]interface{}{"lastSnapshotID": "snap-old"}),
+			lastID:   "snap-old",
+			wantLast: "",
+		},
+		{
+			name:   "nil_cr",
+			lastID: "snap-orphan",
+		},
+		{
+			// Resumed from the N-1 fallback: the agent mirrors the promoted status onto the CR
+			// copy it persists, so the restored snapshot keeps its own timestamp.
+			name:     "resumed_from_previous_mirrored_status",
+			sm:       newSM(map[string]interface{}{"lastSnapshotID": "snap-prev", "lastSnapshotCreatedAt": t0, "previousSnapshotID": "", "previousSnapshotCreatedAt": ""}),
+			lastID:   "snap-prev",
+			wantLast: t0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotLast, gotPrev := snapshotCreatedAtsForState(tc.sm, tc.lastID, tc.prevID)
+			if gotLast != tc.wantLast || gotPrev != tc.wantPrev {
+				t.Fatalf("snapshotCreatedAtsForState(%q, %q) = (%q, %q), want (%q, %q)", tc.lastID, tc.prevID, gotLast, gotPrev, tc.wantLast, tc.wantPrev)
+			}
+
+			gcsClient, _ := newFakeAgentGCS(t, "state-bkt", "hibernaut")
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "ws-created-pod",
+					Namespace: "default",
+					UID:       "uid-ws-created-pod",
+					Labels:    map[string]string{workload.LabelEnabled: "true", "batch.kubernetes.io/job-name": "ws-created-job"},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: "batch/v1", Kind: "Job", Name: "ws-created-job", UID: "uid-ws-created-job", Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
+					}},
+				},
+			}
+			agent := &HibernautAgent{
+				nodeName:              "node-ws",
+				clientset:             k8sfake.NewSimpleClientset(pod),
+				dynClient:             dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}),
+				gcsClient:             gcsClient,
+				metrics:               metrics.NewRegistry(false),
+				lastWorkloadStateEvAt: make(map[string]time.Time),
+				log:                   logr.Discard(),
+			}
+			agent.persistWorkloadState(ctx, pod, tc.sm, "trainer", tc.lastID, "state-bkt", tc.prevID, "", "Suspended")
+			ws, err := gcsClient.WithNamespace("").LoadWorkloadState(ctx, "default/ws-created-job")
+			if err != nil || ws == nil || ws.LastSnapshotID != tc.lastID {
+				t.Fatalf("expected persisted WorkloadState for %q, got ws=%+v err=%v", tc.lastID, ws, err)
+			}
+			if ws.LastSnapshotCreatedAt != tc.wantLast || ws.PreviousSnapshotCreatedAt != tc.wantPrev {
+				t.Fatalf("WorkloadState createdAt = (last %q, previous %q), want (last %q, previous %q)",
+					ws.LastSnapshotCreatedAt, ws.PreviousSnapshotCreatedAt, tc.wantLast, tc.wantPrev)
+			}
+		})
+	}
+}
+
+// TestV012Round9AgentStatusMessagesNameS3Backend verifies that agent failure status messages
+// and Events name the configured object store instead of always saying GCS.
+func TestV012Round9AgentStatusMessagesNameS3Backend(t *testing.T) {
+	gcsClient := gcsstore.NewClient("label-bkt", "hibernaut")
+	s3Client := gcsstore.NewClient("label-bkt", "hibernaut")
+	s3Client.Provider = gcsstore.StorageProviderS3
+	for _, tc := range []struct {
+		name   string
+		client *gcsstore.Client
+		want   string
+	}{
+		{name: "nil", client: nil, want: "GCS"},
+		{name: "gcs", client: gcsClient, want: "GCS"},
+		{name: "s3", client: s3Client, want: "S3"},
+	} {
+		if got := storageLabelForClient(tc.client); got != tc.want {
+			t.Errorf("storageLabelForClient(%s) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	ctx := context.Background()
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "s3-label-pod", Namespace: "default", UID: "uid-s3-label-pod"}}
+	k8sClient := k8sfake.NewSimpleClientset(pod)
+	agent := &HibernautAgent{
+		nodeName:              "node-s3",
+		clientset:             k8sClient,
+		gcsClient:             s3Client,
+		metrics:               metrics.NewRegistry(false),
+		lastWorkloadStateEvAt: make(map[string]time.Time),
+		log:                   logr.Discard(),
+	}
+	agent.recordWorkloadStateSyncFailure(ctx, pod, nil, "default/s3-label-job", "snap-s3-label", errors.New("S3 upload hibernaut/workloads status 403"))
+	evList, err := k8sClient.CoreV1().Events("default").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	found := false
+	for _, ev := range evList.Items {
+		if ev.Reason != events.ReasonWorkloadStateSyncFailed {
+			continue
+		}
+		found = true
+		if !strings.Contains(ev.Message, "to S3 bucket label-bkt") || strings.Contains(ev.Message, "GCS bucket") {
+			t.Errorf("%s Event message = %q, want it to name the S3 bucket", events.ReasonWorkloadStateSyncFailed, ev.Message)
+		}
+	}
+	if !found {
+		t.Fatalf("expected a %s Event, got %d events", events.ReasonWorkloadStateSyncFailed, len(evList.Items))
+	}
+}
+
+// TestV012Round10CaptureSkipsContainerThatAlreadyCompleted verifies that a preemption signal
+// arriving just after the workload container exited 0 on its own does not disown the finished
+// Pod or cold-restart it, so the parent Job counts the completion instead of re-running it.
+func TestV012Round10CaptureSkipsContainerThatAlreadyCompleted(t *testing.T) {
+	origExec := checkpointExecutorFn
+	origWait := containerExitStatusWait
+	origMeta := gceMetadataBaseURL
+	t.Cleanup(func() {
+		checkpointExecutorFn = origExec
+		containerExitStatusWait = origWait
+		gceMetadataBaseURL = origMeta
+	})
+	gceMetadataBaseURL = ""
+	containerExitStatusWait = 2 * time.Second
+	var execCalls atomic.Int32
+	checkpointExecutorFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.CheckpointRequest, *types.AgentConfig) error {
+		execCalls.Add(1)
+		return errors.New("checkpoint must not start for a completed container")
+	}
+	taskGone := errors.New("failed to get task for container ctr-done-0: no running task found: task ctr-done-0 not found")
+
+	newPod := func() *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "done-job-0",
+				Namespace:   "default",
+				UID:         "uid-done-pod-0",
+				Labels:      map[string]string{workload.LabelEnabled: "true", "batch.kubernetes.io/job-name": "done-job"},
+				Annotations: map[string]string{annTriggerPreemption: "true"},
+				OwnerReferences: []metav1.OwnerReference{
+					{APIVersion: "batch/v1", Kind: "Job", Name: "done-job", UID: "uid-done-job", Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true)},
+				},
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   "node-1",
+				Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5.1"}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:        "trainer",
+					ContainerID: "containerd://ctr-done-0",
+					State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}},
+			},
+		}
+	}
+	terminated := func(code int32) corev1.ContainerState {
+		return corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: code}}
+	}
+
+	t.Run("capture of an exit-0 container neither disowns nor cold-restarts the Pod", func(t *testing.T) {
+		ctx := context.Background()
+		cachedPod := newPod()
+		livePod := cachedPod.DeepCopy()
+		livePod.Status.ContainerStatuses[0].State = terminated(0)
+		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "done-job", Namespace: "default", UID: "uid-done-job"}}
+		sm := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata":   map[string]interface{}{"name": "done-job", "namespace": "default"},
+			"status":     map[string]interface{}{"phase": "Running"},
+		}}
+		dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			hibernautGVR: "HibernautList",
+		}, sm)
+		var hibernautWrites atomic.Int32
+		dynClient.PrependReactor("update", "hibernauts", func(k8stesting.Action) (bool, runtime.Object, error) {
+			hibernautWrites.Add(1)
+			return false, nil, nil
+		})
+		k8sClient := k8sfake.NewSimpleClientset(job, livePod)
+		var podWrites atomic.Int32
+		k8sClient.PrependReactor("update", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			podWrites.Add(1)
+			return false, nil, nil
+		})
+		agent := &HibernautAgent{
+			cfg:                    &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+			nodeName:               "node-1",
+			rt:                     &fakeTestRuntime{err: taskGone},
+			clientset:              k8sClient,
+			dynClient:              dynClient,
+			log:                    logr.Discard(),
+			activeCaptures:         make(map[string]chan struct{}),
+			activeCaptureSnapshots: make(map[string]int),
+			capturedPods:           make(map[string]bool),
+			loggedTightHeadroom:    make(map[string]bool),
+		}
+
+		agent.capturePodOnce(ctx, cachedPod, "SimulatedPreemption")
+
+		if n := execCalls.Load(); n != 0 {
+			t.Fatalf("checkpoint executor ran %d times for a container that already exited 0", n)
+		}
+		if n := podWrites.Load(); n != 0 {
+			t.Fatalf("Pod was updated %d times (disowned) after its container already exited 0", n)
+		}
+		if n := hibernautWrites.Load(); n != 0 {
+			t.Fatalf("Hibernaut was updated %d times (Snapshotting/ColdRestart) after its container already exited 0", n)
+		}
+		got, err := k8sClient.CoreV1().Pods("default").Get(ctx, "done-job-0", metav1.GetOptions{})
+		if err != nil || len(got.OwnerReferences) != 1 {
+			t.Fatalf("completed Pod must stay owned by its Job, got pod=%v err=%v", got, err)
+		}
+		agent.mu.Lock()
+		latched := agent.capturedPods["uid-done-pod-0"]
+		agent.mu.Unlock()
+		if !latched {
+			t.Fatal("expected the completed Pod UID to be latched so the signal is not re-processed")
+		}
+	})
+
+	t.Run("only a confirmed exit 0 skips capture", func(t *testing.T) {
+		containerExitStatusWait = 300 * time.Millisecond
+		for _, tc := range []struct {
+			name     string
+			rtErr    error
+			mutate   func(*corev1.Pod)
+			want     bool
+			minDelay time.Duration
+			maxDelay time.Duration
+		}{
+			{name: "running task", rtErr: nil, mutate: func(*corev1.Pod) {}, want: false, maxDelay: 200 * time.Millisecond},
+			{name: "pod succeeded", rtErr: taskGone, mutate: func(p *corev1.Pod) { p.Status.Phase = corev1.PodSucceeded }, want: true, maxDelay: 200 * time.Millisecond},
+			{name: "exit 0", rtErr: taskGone, mutate: func(p *corev1.Pod) { p.Status.ContainerStatuses[0].State = terminated(0) }, want: true, maxDelay: 200 * time.Millisecond},
+			{name: "non-zero exit", rtErr: taskGone, mutate: func(p *corev1.Pod) { p.Status.ContainerStatuses[0].State = terminated(1) }, want: false, maxDelay: 200 * time.Millisecond},
+			{name: "restarted container", rtErr: taskGone, mutate: func(p *corev1.Pod) { p.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-done-1" }, want: false, maxDelay: 200 * time.Millisecond},
+			{name: "exit not yet reported", rtErr: taskGone, mutate: func(*corev1.Pod) {}, want: false, minDelay: 300 * time.Millisecond, maxDelay: 2 * time.Second},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				pod := newPod()
+				livePod := pod.DeepCopy()
+				tc.mutate(livePod)
+				agent := &HibernautAgent{
+					rt:        &fakeTestRuntime{pid: 4242, err: tc.rtErr},
+					clientset: k8sfake.NewSimpleClientset(livePod),
+					log:       logr.Discard(),
+				}
+				start := time.Now()
+				got := agent.containerCompletedBeforeCapture(context.Background(), pod, "ctr-done-0", "trainer")
+				elapsed := time.Since(start)
+				if got != tc.want {
+					t.Fatalf("containerCompletedBeforeCapture = %v, want %v", got, tc.want)
+				}
+				if elapsed < tc.minDelay || elapsed > tc.maxDelay {
+					t.Fatalf("containerCompletedBeforeCapture took %s, want between %s and %s", elapsed, tc.minDelay, tc.maxDelay)
+				}
+			})
+		}
+	})
+}
+
+// TestV012Round10AgentBucketConfigErrorsNameS3Bucket verifies that agent bucket configuration
+// errors name S3_BUCKET as well as the GCS variables, since storage.provider=s3 sets S3_BUCKET.
+func TestV012Round10AgentBucketConfigErrorsNameS3Bucket(t *testing.T) {
+	if _, _, err := resolveAgentBucketConfig("", ""); err == nil || !strings.Contains(err.Error(), "S3_BUCKET") {
+		t.Fatalf("resolveAgentBucketConfig(\"\", \"\") error = %v, want it to mention S3_BUCKET", err)
+	}
+	_, _, err := resolveAgentBucketConfig("<YOUR_S3_BUCKET>", "")
+	if err == nil || !strings.Contains(err.Error(), "S3_BUCKET") || strings.Contains(err.Error(), "real GCS bucket") {
+		t.Fatalf("resolveAgentBucketConfig(placeholder) error = %v, want a provider-neutral message naming S3_BUCKET", err)
+	}
+	if bkt, _, err := resolveAgentBucketConfig("minio-snapshots", ""); err != nil || bkt != "minio-snapshots" {
+		t.Fatalf("resolveAgentBucketConfig(minio-snapshots) = (%q, %v), want minio-snapshots", bkt, err)
+	}
+
+	// The startup log names the configured provider rather than implying GCS.
+	s3Client := gcsstore.NewClient("minio-snapshots", "hibernaut")
+	s3Client.Provider = gcsstore.StorageProviderS3
+	for _, tc := range []struct {
+		client *gcsstore.Client
+		want   string
+	}{
+		{client: gcsstore.NewClient("gcs-snapshots", "hibernaut"), want: gcsstore.StorageProviderGCS},
+		{client: s3Client, want: gcsstore.StorageProviderS3},
+	} {
+		kv := buildAgentGCSStartupLogKV(tc.client.Bucket, "", "hibernaut", tc.client)
+		if len(kv) < 2 || kv[0] != "provider" || kv[1] != tc.want {
+			t.Errorf("startup log KV = %v, want provider=%q first", kv, tc.want)
+		}
+	}
+}
+
+// TestV012Round11AgentMaxSnapshotAgeEnforcement reproduces and verifies that hibernaut-agent
+// enforces maxSnapshotAge across pending-restore resolution, failed-capture rollback, N-1 fallback,
+// direct restore authorization, and multi-ID annExpiredSnapshotID matching.
+func TestV012Round11AgentMaxSnapshotAgeEnforcement(t *testing.T) {
+	ctx := context.Background()
+	staleTime := time.Now().UTC().Add(-4 * time.Hour)
+	freshTime := time.Now().UTC().Add(-5 * time.Minute)
+
+	makeJobPod := func(jobName, podName, policy, maxAge string) *corev1.Pod {
+		anns := map[string]string{
+			workload.AnnotationFallbackPolicy: policy,
+		}
+		if maxAge != "" {
+			anns[workload.AnnotationMaxSnapshotAge] = maxAge
+		}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      podName,
+				Namespace: "default",
+				UID:       k8stypes.UID("uid-" + podName),
+				Labels: map[string]string{
+					workload.LabelEnabled:          "true",
+					"batch.kubernetes.io/job-name": jobName,
+				},
+				Annotations: anns,
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion:         "batch/v1",
+					Kind:               "Job",
+					Name:               jobName,
+					UID:                k8stypes.UID("uid-" + jobName),
+					Controller:         ptr.To(true),
+					BlockOwnerDeletion: ptr.To(true),
+				}},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "trainer"}},
+			},
+		}
+	}
+
+	makeJobObj := func(jobName string) *batchv1.Job {
+		return &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      jobName,
+				Namespace: "default",
+				UID:       k8stypes.UID("uid-" + jobName),
+			},
+		}
+	}
+
+	t.Run("resolvePendingRestoreInfo_refuses_expired_rollback_snapshot", func(t *testing.T) {
+		jobName := "pend-stale-job"
+		pod := makeJobPod(jobName, "pend-stale-pod-2", workload.FallbackColdRestart, "1h")
+		sm := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata": map[string]interface{}{
+				"name":      jobName,
+				"namespace": "default",
+				"uid":       "uid-hib-pend",
+				"annotations": map[string]interface{}{
+					workload.AnnotationMaxSnapshotAge: "1h",
+				},
+			},
+			"status": map[string]interface{}{
+				"phase":                 "Migrating",
+				"lastSnapshotID":        "snap-2wk-old",
+				"snapshotBucket":        "bkt",
+				"lastSnapshotCreatedAt": staleTime.Format(time.RFC3339),
+			},
+		}}
+		agent := &HibernautAgent{
+			nodeName:  "node-dest",
+			cfg:       &types.AgentConfig{NodeName: "node-dest"},
+			clientset: k8sfake.NewSimpleClientset(pod, makeJobObj(jobName)),
+			dynClient: dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}, sm),
+			log:       logr.Discard(),
+		}
+		resolvedID, _, _, _, ready, shouldCold := agent.resolvePendingRestoreInfo(ctx, pod, "pending:snap-failed-n1")
+		if !ready || !shouldCold || resolvedID != "" {
+			t.Fatalf("expected resolvePendingRestoreInfo to refuse expired lastSnapshotID and request ColdFallback, got resolvedID=%q ready=%v shouldCold=%v",
+				resolvedID, ready, shouldCold)
+		}
+	})
+
+	t.Run("canFallbackToPreviousSnapshot_rejects_expired_previous_snapshot", func(t *testing.T) {
+		jobName := "prev-stale-job"
+		pod := makeJobPod(jobName, "prev-stale-pod-2", workload.FallbackColdRestart, "1h")
+		sm := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata": map[string]interface{}{
+				"name":      jobName,
+				"namespace": "default",
+				"uid":       "uid-hib-prev",
+			},
+			"status": map[string]interface{}{
+				"phase":                     "Migrating",
+				"lastSnapshotID":            "snap-fresh-n",
+				"lastSnapshotCreatedAt":     freshTime.Format(time.RFC3339),
+				"previousSnapshotID":        "snap-expired-prev",
+				"previousSnapshotCreatedAt": staleTime.Format(time.RFC3339),
+			},
+		}}
+		agent := &HibernautAgent{
+			nodeName:  "node-dest",
+			clientset: k8sfake.NewSimpleClientset(pod, makeJobObj(jobName)),
+			dynClient: dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}, sm),
+			log:       logr.Discard(),
+		}
+		if bkt, ok := agent.canFallbackToPreviousSnapshot(ctx, pod, "snap-expired-prev", "bkt", "trainer"); ok {
+			t.Fatalf("expected canFallbackToPreviousSnapshot to reject expired previous snapshot, got ok=true bucket=%q", bkt)
+		}
+	})
+
+	t.Run("verifyAuthorizedRestoreSnapshot_matches_multi_id_expired_annotation_and_direct_expiry", func(t *testing.T) {
+		jobName := "multi-exp-job"
+		pod := makeJobPod(jobName, "multi-exp-pod-2", workload.FallbackColdRestart, "1h")
+		smMulti := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata": map[string]interface{}{
+				"name":      jobName,
+				"namespace": "default",
+				"uid":       "uid-hib-multi",
+				"annotations": map[string]interface{}{
+					annExpiredSnapshotID: "snap-stale-2,snap-stale-1",
+				},
+				"ownerReferences": []interface{}{
+					map[string]interface{}{"apiVersion": "batch/v1", "kind": "Job", "name": jobName, "uid": "uid-" + jobName, "controller": true, "blockOwnerDeletion": true},
+				},
+			},
+			"status": map[string]interface{}{
+				"phase":                 "Pending",
+				"lastColdRestartReason": "Snapshot snap-stale-1 expired (age 4h0m0s exceeds maxSnapshotAge 1h0m0s)",
+			},
+		}}
+		agent := &HibernautAgent{
+			nodeName:  "node-dest",
+			clientset: k8sfake.NewSimpleClientset(pod, makeJobObj(jobName)),
+			dynClient: dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}, smMulti),
+			log:       logr.Discard(),
+		}
+		err := agent.verifyAuthorizedRestoreSnapshot(ctx, pod, "snap-stale-1")
+		if !isExpiredRestoreSnapshotError(err) {
+			t.Fatalf("expected expiredRestoreSnapshotError for multi-ID annExpiredSnapshotID containing snap-stale-1, got %T: %v", err, err)
+		}
+
+		// Direct expiry before controller step 1c clears status.lastSnapshotID (also honoring HIBERNAUT_DEFAULT_MAX_SNAPSHOT_AGE env).
+		t.Setenv("HIBERNAUT_DEFAULT_MAX_SNAPSHOT_AGE", "1h")
+		podNoAnn := makeJobPod(jobName, "direct-exp-pod-2", workload.FallbackColdRestart, "")
+		smDirect := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata": map[string]interface{}{
+				"name":      jobName,
+				"namespace": "default",
+				"uid":       "uid-hib-direct",
+				"ownerReferences": []interface{}{
+					map[string]interface{}{"apiVersion": "batch/v1", "kind": "Job", "name": jobName, "uid": "uid-" + jobName, "controller": true, "blockOwnerDeletion": true},
+				},
+			},
+			"status": map[string]interface{}{
+				"phase":                 "Migrating",
+				"lastSnapshotID":        "snap-direct-stale",
+				"lastSnapshotCreatedAt": staleTime.Format(time.RFC3339),
+			},
+		}}
+		agentDirect := &HibernautAgent{
+			nodeName:  "node-dest",
+			clientset: k8sfake.NewSimpleClientset(podNoAnn, makeJobObj(jobName)),
+			dynClient: dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}, smDirect),
+			log:       logr.Discard(),
+		}
+		errDirect := agentDirect.verifyAuthorizedRestoreSnapshot(ctx, podNoAnn, "snap-direct-stale")
+		if !isExpiredRestoreSnapshotError(errDirect) {
+			t.Fatalf("expected expiredRestoreSnapshotError when snap-direct-stale exceeds HIBERNAUT_DEFAULT_MAX_SNAPSHOT_AGE, got %T: %v", errDirect, errDirect)
+		}
+	})
+
+	t.Run("handleFailedCheckpoint_refuses_rollback_to_expired_prior_snapshot", func(t *testing.T) {
+		jobName := "src-fail-stale-job"
+		pod := makeJobPod(jobName, "src-fail-pod-1", workload.FallbackColdRestart, "1h")
+		gcsClient, fakeGCS := newFakeAgentGCS(t, "src-bkt", "hibernaut")
+		gcsClient.RequireSignedManifests = false
+		sm := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata": map[string]interface{}{
+				"name":      jobName,
+				"namespace": "default",
+				"uid":       "uid-hib-src",
+				"annotations": map[string]interface{}{
+					workload.AnnotationMaxSnapshotAge: "1h",
+				},
+			},
+			"status": map[string]interface{}{
+				"phase":                 "Snapshotting",
+				"lastSnapshotID":        "snap-old-prior",
+				"snapshotBucket":        "src-bkt",
+				"lastSnapshotCreatedAt": staleTime.Format(time.RFC3339),
+				"inProgressSnapshotID":  "snap-new-failed",
+				"preemptionCount":       int64(1),
+			},
+		}}
+		if err := gcsClient.WithNamespace("").SaveWorkloadState(ctx, gcsstore.WorkloadState{
+			LogicalKey:            "default/" + jobName,
+			Namespace:             "default",
+			WorkloadKind:          workload.KindJob,
+			WorkloadName:          jobName,
+			LastSnapshotID:        "snap-old-prior",
+			SnapshotBucket:        "src-bkt",
+			LastSnapshotCreatedAt: staleTime.Format(time.RFC3339),
+			Phase:                 "Resumed",
+			PreemptionCount:       1,
+			UpdatedAt:             staleTime,
+		}); err != nil {
+			t.Fatalf("seed state: %v", err)
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}, sm)
+		k8s := k8sfake.NewSimpleClientset(pod, makeJobObj(jobName))
+		agent := &HibernautAgent{
+			nodeName:              "node-src",
+			cfg:                   &types.AgentConfig{NodeName: "node-src"},
+			clientset:             k8s,
+			dynClient:             dyn,
+			gcsClient:             gcsClient,
+			metrics:               metrics.NewRegistry(false),
+			lastWorkloadStateEvAt: make(map[string]time.Time),
+			log:                   logr.Discard(),
+		}
+		// Seed a committed index for snap-old-prior with stale CreatedAt.
+		idxBytes, err := json.Marshal(gcsstore.SnapshotIndex{
+			ContentUID:    "snap-old-prior",
+			Namespace:     "default",
+			ContainerName: "trainer",
+			ChunkSize:     64 * 1024,
+			TotalBytes:    16,
+			TotalChunks:   2,
+			CreatedAt:     staleTime,
+			Files: []gcsstore.FileEntry{
+				{RelPath: "manifest.yaml", Size: 8},
+				{RelPath: "pstree.img", Size: 8},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal index: %v", err)
+		}
+		var crcBuf [4]byte
+		binary.BigEndian.PutUint32(crcBuf[:], crc32.Checksum(idxBytes, crc32.MakeTable(crc32.Castagnoli)))
+		fakeGCS.mu.Lock()
+		if fakeGCS.buckets["src-bkt"] == nil {
+			fakeGCS.buckets["src-bkt"] = make(map[string]fakeAgentGCSObj)
+		}
+		fakeGCS.buckets["src-bkt"][gcsClient.WithNamespace("default").SnapshotIndexObjectName("snap-old-prior", "trainer")] = fakeAgentGCSObj{
+			data:    idxBytes,
+			crc32c:  base64.StdEncoding.EncodeToString(crcBuf[:]),
+			created: staleTime,
+		}
+		fakeGCS.mu.Unlock()
+
+		intent := captureIntent{shouldCapture: true, postPhase: "Migrating", preemptedNode: "node-src"}
+		agent.handleFailedCheckpointOrUploadWithEarlyStatus(ctx, pod, "snap-new-failed", "src-bkt", "snap-old-prior", "src-bkt", "", "", "", "trainer", time.Now(), intent, errors.New("checkpoint timed out"), nil, nil)
+
+		gotSM, err := dyn.Resource(hibernautGVR).Namespace("default").Get(ctx, jobName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get Hibernaut: %v", err)
+		}
+		gotPhase, _, _ := unstructured.NestedString(gotSM.Object, "status", "phase")
+		gotLast, _, _ := unstructured.NestedString(gotSM.Object, "status", "lastSnapshotID")
+		if gotPhase != "Migrating (ColdRestart)" || gotLast != "" {
+			t.Fatalf("expected failed capture to ColdRestart without rolling back to expired snap-old-prior, got phase=%q lastSnapshotID=%q", gotPhase, gotLast)
+		}
+		ws, err := gcsClient.WithNamespace("").LoadWorkloadState(ctx, "default/"+jobName)
+		if err != nil || ws == nil || ws.LastSnapshotID != "" {
+			t.Fatalf("expected WorkloadState.LastSnapshotID cleared after expired rollback refusal, got %+v err=%v", ws, err)
+		}
+	})
+
+	t.Run("verifyAuthorizedRestoreSnapshot_direct_expiry_fail_policy_and_partial_prev_expired_ann", func(t *testing.T) {
+		jobName := "fail-direct-exp-job"
+		podFail := makeJobPod(jobName, "fail-direct-pod-2", workload.FallbackFail, "1h")
+		gcsClient, _ := newFakeAgentGCS(t, "fail-bkt", "hibernaut")
+		gcsClient.RequireSignedManifests = false
+		if err := gcsClient.WithNamespace("").SaveWorkloadState(ctx, gcsstore.WorkloadState{
+			LogicalKey:            "default/" + jobName,
+			Namespace:             "default",
+			WorkloadKind:          workload.KindJob,
+			WorkloadName:          jobName,
+			LastSnapshotID:        "snap-fail-stale",
+			SnapshotBucket:        "fail-bkt",
+			LastSnapshotCreatedAt: staleTime.Format(time.RFC3339),
+			Phase:                 "Migrating",
+			PreemptionCount:       2,
+			UpdatedAt:             staleTime,
+		}); err != nil {
+			t.Fatalf("seed WorkloadState: %v", err)
+		}
+		smFail := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata": map[string]interface{}{
+				"name":      jobName,
+				"namespace": "default",
+				"uid":       "uid-hib-fail-direct",
+				"ownerReferences": []interface{}{
+					map[string]interface{}{"apiVersion": "batch/v1", "kind": "Job", "name": jobName, "uid": "uid-" + jobName, "controller": true, "blockOwnerDeletion": true},
+				},
+			},
+			"status": map[string]interface{}{
+				"phase":                 "Migrating",
+				"lastSnapshotID":        "snap-fail-stale",
+				"snapshotBucket":        "fail-bkt",
+				"lastSnapshotCreatedAt": staleTime.Format(time.RFC3339),
+				"preemptionCount":       int64(2),
+			},
+		}}
+		k8sFail := k8sfake.NewSimpleClientset(podFail, makeJobObj(jobName))
+		dynFail := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}, smFail)
+		agentFail := &HibernautAgent{
+			nodeName:              "node-dest",
+			cfg:                   &types.AgentConfig{NodeName: "node-dest"},
+			clientset:             k8sFail,
+			dynClient:             dynFail,
+			gcsClient:             gcsClient,
+			lastWorkloadStateEvAt: make(map[string]time.Time),
+			log:                   logr.Discard(),
+		}
+		errFail := agentFail.verifyAuthorizedRestoreSnapshot(ctx, podFail, "snap-fail-stale")
+		if !isUnauthorizedRestoreSnapshotError(errFail) || !strings.Contains(errFail.Error(), "exceeds maxSnapshotAge") {
+			t.Fatalf("expected unauthorizedRestoreSnapshotError mentioning exceeds maxSnapshotAge under fallbackPolicy=Fail, got %T: %v", errFail, errFail)
+		}
+		gotSM, err := dynFail.Resource(hibernautGVR).Namespace("default").Get(ctx, jobName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get Hibernaut: %v", err)
+		}
+		gotPhase, _, _ := unstructured.NestedString(gotSM.Object, "status", "phase")
+		gotLast, _, _ := unstructured.NestedString(gotSM.Object, "status", "lastSnapshotID")
+		if gotPhase != "Failed" || gotLast != "" {
+			t.Fatalf("expected Hibernaut phase=Failed and lastSnapshotID=\"\", got phase=%q last=%q", gotPhase, gotLast)
+		}
+		ws, err := gcsClient.WithNamespace("").LoadWorkloadState(ctx, "default/"+jobName)
+		if err != nil || ws == nil || ws.LastSnapshotID != "" || ws.PreemptionCount != 2 {
+			t.Fatalf("expected WorkloadState cleared with PreemptionCount=2 preserved, got %+v err=%v", ws, err)
+		}
+
+		// Even when a fresh lastSnapshotID remains in status (allowedIDs non-empty), a Pod admitted
+		// with an expired previousSnapshotID listed in annExpiredSnapshotID must get expiredRestoreSnapshotError.
+		jobPartial := "partial-prev-ann-job"
+		podPartial := makeJobPod(jobPartial, "partial-prev-pod-2", workload.FallbackColdRestart, "1h")
+		smPartial := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata": map[string]interface{}{
+				"name":      jobPartial,
+				"namespace": "default",
+				"uid":       "uid-hib-partial-ann",
+				"annotations": map[string]interface{}{
+					annExpiredSnapshotID: "snap-old-prev",
+				},
+				"ownerReferences": []interface{}{
+					map[string]interface{}{"apiVersion": "batch/v1", "kind": "Job", "name": jobPartial, "uid": "uid-" + jobPartial, "controller": true, "blockOwnerDeletion": true},
+				},
+			},
+			"status": map[string]interface{}{
+				"phase":                 "Migrating",
+				"lastSnapshotID":        "snap-fresh-still-present",
+				"lastSnapshotCreatedAt": freshTime.Format(time.RFC3339),
+			},
+		}}
+		agentPartial := &HibernautAgent{
+			nodeName:  "node-dest",
+			clientset: k8sfake.NewSimpleClientset(podPartial, makeJobObj(jobPartial)),
+			dynClient: dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}, smPartial),
+			log:       logr.Discard(),
+		}
+		errPartial := agentPartial.verifyAuthorizedRestoreSnapshot(ctx, podPartial, "snap-old-prev")
+		if !isExpiredRestoreSnapshotError(errPartial) {
+			t.Fatalf("expected expiredRestoreSnapshotError for annExpiredSnapshotID even when fresh lastSnapshotID remains in allowedIDs, got %T: %v", errPartial, errPartial)
+		}
+	})
+
+	t.Run("handlePendingCheckpointFailedFallback_agent_detected_expiry_increments_coldRestart_and_clears_state", func(t *testing.T) {
+		jobName := "pend-fb-exp-job"
+		pod := makeJobPod(jobName, "pend-fb-pod-2", workload.FallbackColdRestart, "1h")
+		pod.Annotations[annEntrypointContainer] = "true"
+		gcsClient, _ := newFakeAgentGCS(t, "pend-bkt", "hibernaut")
+		gcsClient.RequireSignedManifests = false
+		if err := gcsClient.WithNamespace("").SaveWorkloadState(ctx, gcsstore.WorkloadState{
+			LogicalKey:            "default/" + jobName,
+			Namespace:             "default",
+			WorkloadKind:          workload.KindJob,
+			WorkloadName:          jobName,
+			LastSnapshotID:        "snap-stale-retained",
+			SnapshotBucket:        "pend-bkt",
+			LastSnapshotCreatedAt: staleTime.Format(time.RFC3339),
+			Phase:                 "Migrating",
+			PreemptionCount:       2,
+			ColdRestartCount:      1,
+			UpdatedAt:             staleTime,
+		}); err != nil {
+			t.Fatalf("seed WorkloadState: %v", err)
+		}
+		sm := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata": map[string]interface{}{
+				"name":      jobName,
+				"namespace": "default",
+				"uid":       "uid-hib-pend-fb",
+			},
+			"status": map[string]interface{}{
+				"phase":                 "Migrating",
+				"lastSnapshotID":        "snap-stale-retained",
+				"snapshotBucket":        "pend-bkt",
+				"lastSnapshotCreatedAt": staleTime.Format(time.RFC3339),
+				"preemptionCount":       int64(2),
+				"coldRestartCount":      int64(1),
+			},
+		}}
+		k8s := k8sfake.NewSimpleClientset(pod, makeJobObj(jobName))
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}, sm)
+		agent := &HibernautAgent{
+			nodeName:              "node-dest",
+			cfg:                   &types.AgentConfig{NodeName: "node-dest"},
+			clientset:             k8s,
+			dynClient:             dyn,
+			gcsClient:             gcsClient,
+			lastWorkloadStateEvAt: make(map[string]time.Time),
+			log:                   logr.Discard(),
+		}
+		agent.handlePendingCheckpointFailedFallback(ctx, pod, "snap-failed-n1")
+
+		gotSM, err := dyn.Resource(hibernautGVR).Namespace("default").Get(ctx, jobName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get Hibernaut: %v", err)
+		}
+		gotPhase, _, _ := unstructured.NestedString(gotSM.Object, "status", "phase")
+		gotLast, _, _ := unstructured.NestedString(gotSM.Object, "status", "lastSnapshotID")
+		gotCold, _, _ := unstructured.NestedInt64(gotSM.Object, "status", "coldRestartCount")
+		gotReason, _, _ := unstructured.NestedString(gotSM.Object, "status", "lastColdRestartReason")
+		if gotPhase != "Migrating (ColdRestart)" || gotLast != "" || gotCold != 2 || !strings.Contains(gotReason, "exceeds maxSnapshotAge") {
+			t.Fatalf("expected Migrating (ColdRestart) with last=\"\" coldRestartCount=2 and maxSnapshotAge reason, got phase=%q last=%q cold=%d reason=%q",
+				gotPhase, gotLast, gotCold, gotReason)
+		}
+		ws, err := gcsClient.WithNamespace("").LoadWorkloadState(ctx, "default/"+jobName)
+		if err != nil || ws == nil || ws.LastSnapshotID != "" || ws.PreemptionCount != 2 || ws.ColdRestartCount != 2 {
+			t.Fatalf("expected WorkloadState cleared with PreemptionCount=2 ColdRestartCount=2, got %+v err=%v", ws, err)
+		}
+	})
+}
+
+func TestV012Round12DeleteSnapshotBucketConfinementAndPeerTolerance(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("S3_ALLOWED_BUCKETS", "peer-ro-bkt")
+
+	var evilHits atomic.Int64
+	var peerHits atomic.Int64
+	var ownedDeletes atomic.Int64
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		switch {
+		case strings.Contains(path, "/b/evil-bkt/"):
+			evilHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		case strings.Contains(path, "/b/peer-ro-bkt/"):
+			peerHits.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"code":403,"message":"read-only peer bucket"}}`))
+		case strings.HasPrefix(path, "/storage/v1/b/owned-bkt/o") && r.Method == http.MethodGet:
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{
+				"items": []map[string]string{
+					{"name": "hibernaut/ns/default/abcd-snap-del-1/trainer/gcs-index.json", "size": "1024"},
+				},
+			})
+		case strings.HasPrefix(path, "/storage/v1/b/owned-bkt/o/") && r.Method == http.MethodDelete:
+			ownedDeletes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("GCE_ACCESS_TOKEN", "fake-agent-tok")
+	gcsCli := gcsstore.NewClient("owned-bkt", "hibernaut")
+	gcsCli.BaseURL = srv.URL
+	gcsCli.AllowLoopbackEndpointForTest = true
+	gcsCli.RetryMaxAttempts = 1
+	gcsCli.RetryBaseDelay = time.Millisecond
+
+	agent := &HibernautAgent{
+		gcsClient: gcsCli,
+		log:       logr.Discard(),
+	}
+
+	stats, err := agent.deleteSnapshotFromBuckets(ctx, "default", "abcd-snap-del-1", "evil-bkt", "peer-ro-bkt")
+	if err != nil {
+		t.Fatalf("expected peer-bucket 403 to be best-effort without failing deleteSnapshotFromBuckets, got err=%v", err)
+	}
+	if evilHits.Load() != 0 {
+		t.Fatalf("deleteSnapshotFromBuckets issued %d HTTP requests to unallowlisted bucket evil-bkt, want 0", evilHits.Load())
+	}
+	if peerHits.Load() == 0 {
+		t.Fatalf("expected allowlisted peer-ro-bkt cleanup attempt, got 0 hits")
+	}
+	if ownedDeletes.Load() != 1 || stats.DeletedObjects != 1 || stats.ReclaimedBytes != 1024 {
+		t.Fatalf("expected owned-bkt object deleted (1 obj, 1024B), got ownedDeletes=%d stats=%+v", ownedDeletes.Load(), stats)
+	}
+}
+
+func TestV012Round12OwnerlessKindPodColdRestartAndInPlaceFallback(t *testing.T) {
+	ctx := context.Background()
+	origWriteSentinel := writeControlSentinelFn
+	origBackoffSleep := restoreBackoffSleepFn
+	defer func() {
+		writeControlSentinelFn = origWriteSentinel
+		restoreBackoffSleepFn = origBackoffSleep
+	}()
+	restoreBackoffSleepFn = func(context.Context, time.Duration) error { return nil }
+
+	var sentinelFile string
+	var sentinelData string
+	writeControlSentinelFn = func(_ int, file string, data []byte) error {
+		sentinelFile = file
+		sentinelData = string(data)
+		return nil
+	}
+
+	var disownCalls atomic.Int32
+	ctrlSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req internalauth.AgentActionRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Action == internalauth.ActionDisownAndDeletePod {
+			disownCalls.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(internalauth.AgentActionResponse{OK: true})
+	}))
+	defer ctrlSrv.Close()
+	tokFile := filepath.Join(t.TempDir(), "token")
+	_ = os.WriteFile(tokFile, []byte("ksa-jwt\n"), 0o600)
+
+	mkOwnerlessPodGroupPod := func(name, uid, restoreFrom string, entrypoint bool) *corev1.Pod {
+		anns := map[string]string{
+			annRestoreFrom:                    restoreFrom,
+			workload.AnnotationFallbackPolicy: workload.FallbackColdRestart,
+		}
+		if entrypoint {
+			anns[annEntrypointContainer] = "true"
+		}
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				UID:       k8stypes.UID(uid),
+				Labels: map[string]string{
+					workload.LabelEnabled:                 "true",
+					workload.LabelKueuePodGroupName:       "bare-pg",
+					workload.LabelKueuePodGroupTotalCount: "1",
+					workload.LabelReplicaIndex:            "0",
+				},
+				Annotations: anns,
+			},
+			Spec: corev1.PodSpec{
+				NodeName: "node-gpu-1",
+				Containers: []corev1.Container{{
+					Name: "trainer",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{
+							"nvidia.com/gpu": resource.MustParse("1"),
+						},
+					},
+				}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:        "trainer",
+					ContainerID: "containerd://ctr-placeholder-1",
+					State:       corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				}},
+			},
+		}
+	}
+
+	gcsCli, _ := newFakeAgentGCS(t, "bare-bkt", "hibernaut")
+	snapN := workload.FormatShardedSnapshotID("bare-pg", time.Unix(1790300200, 0))
+	snapPrev := workload.FormatShardedSnapshotID("bare-pg", time.Unix(1790300100, 0))
+	seedAgentCommittedSnapshot(t, gcsCli, "default", snapN, "trainer", 1024)
+	seedAgentCommittedSnapshot(t, gcsCli, "default", snapPrev, "trainer", 1024)
+
+	podSample := mkOwnerlessPodGroupPod("bare-pg-0", "uid-bare-0", snapN, false)
+	target, ok := workload.ResolvePodTarget(podSample)
+	if !ok || target.WorkloadKind != workload.KindPod {
+		t.Fatalf("expected ownerless PodGroup Pod to resolve as KindPod, got ok=%v target=%+v", ok, target)
+	}
+
+	// 1. Retry N and fallback to N-1 in place on ownerless KindPod without deleting the Pod.
+	sm := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata":   map[string]interface{}{"name": target.HibernautName, "namespace": "default"},
+			"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": target.LogicalKey},
+			"status": map[string]interface{}{
+				"phase":                  "Migrating",
+				"lastSnapshotID":         snapN,
+				"snapshotBucket":         "bare-bkt",
+				"previousSnapshotID":     snapPrev,
+				"previousSnapshotBucket": "bare-bkt",
+			},
+		},
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR: "HibernautList",
+	}, sm)
+	mounter := &fakeTestRestoreMounter{}
+	agent := &HibernautAgent{
+		cfg:                        &types.AgentConfig{NodeName: "node-gpu-1"},
+		nodeName:                   "node-gpu-1",
+		rt:                         &fakeTestRuntime{pid: 99999999},
+		mounter:                    mounter,
+		clientset:                  k8sfake.NewSimpleClientset(podSample),
+		dynClient:                  dyn,
+		gcsClient:                  gcsCli,
+		localBucket:                "bare-bkt",
+		controllerServiceURL:       ctrlSrv.URL,
+		saTokenPath:                tokFile,
+		customControllerHTTPClient: ctrlSrv.Client(),
+		log:                        logr.Discard(),
+	}
+
+	origPodsDir := hostKubeletPodsDir
+	origAltPodsDir := altHostKubeletPodsDir
+	tmpPodsDir := t.TempDir()
+	hostKubeletPodsDir = tmpPodsDir
+	altHostKubeletPodsDir = ""
+	defer func() {
+		hostKubeletPodsDir = origPodsDir
+		altHostKubeletPodsDir = origAltPodsDir
+	}()
+
+	podCtrlDir := filepath.Join(tmpPodsDir, string(podSample.UID), "volumes/kubernetes.io~empty-dir", podcontract.SnapshotControlVolumeName)
+	if err := os.MkdirAll(podCtrlDir, 0o755); err != nil {
+		t.Fatalf("mkdir podCtrlDir: %v", err)
+	}
+	staleFailSentinel := filepath.Join(podCtrlDir, podcontract.RestoreFailedFile)
+	if err := os.WriteFile(staleFailSentinel, []byte("restore failed\n"), 0o644); err != nil {
+		t.Fatalf("seed stale restore-failed sentinel: %v", err)
+	}
+
+	// Attempt 1 on N -> unlatches in place without deleting Pod AND clears stale non-cold-restart restore-failed sentinel!
+	agent.handleRestoreAttemptFailure(ctx, podSample, "containerd://ctr-placeholder-1", snapN, "trainer", "100ms", fmt.Errorf("transient err"), false, false, true)
+	if disownCalls.Load() != 0 {
+		t.Fatalf("expected 0 disownAndDeletePod calls on ownerless KindPod attempt 1, got %d", disownCalls.Load())
+	}
+	if _, statErr := os.Stat(staleFailSentinel); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stale non-cold-restart restore-failed sentinel unlinked before in-place retry, statErr=%v", statErr)
+	}
+	agent.mu.Lock()
+	unlatched1 := agent.unlatchRestorePods[string(podSample.UID)]
+	agent.unlatchRestorePods[string(podSample.UID)] = false
+	agent.mu.Unlock()
+	if !unlatched1 {
+		t.Fatalf("expected ownerless KindPod attempt 1 to request in-place restore unlatch")
+	}
+
+	// Attempt 2 on N -> falls back to N-1 (snapPrev) in place without deleting Pod, and resolveControllerlessRestoreTarget switches to snapPrev!
+	agent.handleRestoreAttemptFailure(ctx, podSample, "containerd://ctr-placeholder-1", snapN, "trainer", "100ms", fmt.Errorf("transient err 2"), false, false, true)
+	if disownCalls.Load() != 0 {
+		t.Fatalf("expected 0 disownAndDeletePod calls on ownerless KindPod N->N-1 fallback, got %d", disownCalls.Load())
+	}
+	effUID, terminal := agent.resolveControllerlessRestoreTarget(ctx, podSample, snapN)
+	if terminal || effUID != snapPrev {
+		t.Fatalf("resolveControllerlessRestoreTarget after N->N-1 fallback = (%q, terminal=%v), want (%q, false)", effUID, terminal, snapPrev)
+	}
+
+	// Exhaust N-1 (attempts 1 and 2 on snapPrev) when executor.Restore already terminated
+	// ctr-terminated-gpu-1 and wrote "restore failed\n" -> must clear stale sentinel,
+	// re-resolve kubelet's restarted container ctr-restarted-2, invoke prepareInPlaceColdRestart,
+	// and transition to phase="Running (ColdRestart)" with 0 Pod deletes!
+	agent.rt = &fakeTestRuntime{
+		pid:     99999999,
+		deadCID: "ctr-terminated-gpu-1",
+		nextCID: "containerd://ctr-restarted-2",
+	}
+	if err := os.WriteFile(staleFailSentinel, []byte("restore failed\n"), 0o644); err != nil {
+		t.Fatalf("seed stale restore-failed before ColdRestart: %v", err)
+	}
+	sentinelFile, sentinelData = "", ""
+	agent.handleRestoreAttemptFailure(ctx, podSample, "containerd://ctr-placeholder-1", snapPrev, "trainer", "100ms", fmt.Errorf("prev err 1"), false, false, true)
+	if err := os.WriteFile(staleFailSentinel, []byte("restore failed\n"), 0o644); err != nil {
+		t.Fatalf("seed stale restore-failed before final ColdRestart: %v", err)
+	}
+	agent.handleRestoreAttemptFailure(ctx, podSample, "containerd://ctr-terminated-gpu-1", snapPrev, "trainer", "100ms", fmt.Errorf("prev err 2"), false, false, true)
+	if disownCalls.Load() != 0 {
+		t.Fatalf("expected 0 disownAndDeletePod calls on ownerless KindPod ColdRestart, got %d", disownCalls.Load())
+	}
+	if !mounter.cuInterposePIDCalled {
+		t.Fatalf("expected prepareInPlaceColdRestart (MountCuInterposePID) on ownerless KindPod ColdRestart after dead container re-resolve")
+	}
+	if _, statErr := os.Stat(staleFailSentinel); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stale non-cold-restart restore-failed unlinked before controllerless ColdRestart, statErr=%v", statErr)
+	}
+	if sentinelFile != podcontract.RestoreFailedFile || !strings.HasPrefix(sentinelData, podcontract.ColdRestartSentinelPrefix) {
+		t.Fatalf("expected COLD_RESTART sentinel written to restarted container, got file=%q data=%q", sentinelFile, sentinelData)
+	}
+	gotSM, _ := dyn.Resource(hibernautGVR).Namespace("default").Get(ctx, target.HibernautName, metav1.GetOptions{})
+	gotPhase, _, _ := unstructured.NestedString(gotSM.Object, "status", "phase")
+	if gotPhase != "Running (ColdRestart)" {
+		t.Fatalf("expected ownerless KindPod ColdRestart phase=\"Running (ColdRestart)\", got %q", gotPhase)
+	}
+
+	// 2. handleRestoredPodContainerExit (exitCount >= 3) on ownerless KindPod also cold-restarts in place without deleting Pod.
+	podExit := mkOwnerlessPodGroupPod("bare-pg-exit", "uid-bare-exit", snapN, false)
+	_ = unstructured.SetNestedField(gotSM.Object, "Resumed", "status", "phase")
+	_ = unstructured.SetNestedField(gotSM.Object, podExit.Name, "status", "activePod")
+	_ = unstructured.SetNestedField(gotSM.Object, string(podExit.UID), "status", "activePodUID")
+	_, _ = dyn.Resource(hibernautGVR).Namespace("default").UpdateStatus(ctx, gotSM, metav1.UpdateOptions{})
+	mounterExit := &fakeTestRestoreMounter{}
+	agent.mounter = mounterExit
+	agent.recordSnapshotExitCount(podExit, snapN)
+	agent.recordSnapshotExitCount(podExit, snapN)
+	agent.mu.Lock()
+	agent.resumedAt = map[string]time.Time{"uid-bare-exit": time.Now().Add(-2 * time.Minute)}
+	agent.mu.Unlock()
+	agent.handleRestoredPodContainerExit(ctx, podExit, snapN, 1, "Error", false)
+	if disownCalls.Load() != 0 || !mounterExit.cuInterposePIDCalled {
+		t.Fatalf("expected handleRestoredPodContainerExit (exitCount>=3) on ownerless KindPod to cold-restart in place with 0 Pod deletes, got disown=%d cuInterpose=%v",
+			disownCalls.Load(), mounterExit.cuInterposePIDCalled)
+	}
+
+	// 3. Ownerless KindPod with entrypoint-container="true" (cannot unwrap in place) writes RestoreFailedFile sentinel
+	// and transitions to non-deceptive "Migrating (ColdRestart)" message WITHOUT calling disownAndDeletePod!
+	podEntrypoint := mkOwnerlessPodGroupPod("bare-pg-ep", "uid-bare-ep", snapN, true)
+	smEP := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata":   map[string]interface{}{"name": target.HibernautName, "namespace": "default"},
+			"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": target.LogicalKey},
+			"status": map[string]interface{}{
+				"phase":           "Migrating",
+				"lastSnapshotID":  snapN,
+				"snapshotBucket":  "bare-bkt",
+				"restoreAttempts": int64(1),
+			},
+		},
+	}
+	agent.dynClient = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR: "HibernautList",
+	}, smEP)
+	sentinelFile, sentinelData = "", ""
+	agent.handleRestoreAttemptFailure(ctx, podEntrypoint, "containerd://ctr-placeholder-1", snapN, "trainer", "100ms", fmt.Errorf("fatal ep err"), false, false, true)
+	if disownCalls.Load() != 0 {
+		t.Fatalf("expected 0 disownAndDeletePod calls on entrypoint-container ownerless KindPod, got %d", disownCalls.Load())
+	}
+	if sentinelFile != podcontract.RestoreFailedFile {
+		t.Fatalf("expected RestoreFailedFile sentinel on entrypoint-container ownerless KindPod, got %q (%q)", sentinelFile, sentinelData)
+	}
+	gotEP, _ := agent.dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, target.HibernautName, metav1.GetOptions{})
+	epPhase, _, _ := unstructured.NestedString(gotEP.Object, "status", "phase")
+	epMsg, _, _ := unstructured.NestedString(gotEP.Object, "status", "message")
+	if epPhase != "Migrating (ColdRestart)" || !strings.Contains(epMsg, "without deleting pod") {
+		t.Fatalf("expected non-deceptive Migrating (ColdRestart) message on entrypoint ownerless KindPod, got phase=%q msg=%q", epPhase, epMsg)
+	}
+}
+
+func TestV012Round12HostShutdownTaintsVsKueueVsCustomCRDDelete(t *testing.T) {
+	ctx := context.Background()
+	origMeta := gceMetadataBaseURL
+	origStop := hostSystemStateStoppingFn
+	origRepoll := prestopShutdownRepollDelay
+	gceMetadataBaseURL = ""
+	hostSystemStateStoppingFn = func(context.Context) bool { return false }
+	prestopShutdownRepollDelay = 0
+	t.Cleanup(func() {
+		gceMetadataBaseURL = origMeta
+		hostSystemStateStoppingFn = origStop
+		prestopShutdownRepollDelay = origRepoll
+	})
+
+	// 1. isHostShuttingDown MUST detect all 4 disruption taints matching controller.
+	for _, taintKey := range []string{
+		"karpenter.sh/disrupted",
+		"node.kubernetes.io/out-of-service",
+		"cloud.google.com/impending-node-termination",
+		"cloud.google.com/gke-spot-termination",
+	} {
+		node := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpu-node-taint"},
+			Spec: corev1.NodeSpec{
+				Taints: []corev1.Taint{{Key: taintKey, Effect: corev1.TaintEffectNoSchedule}},
+			},
+		}
+		agent := &HibernautAgent{
+			nodeName:  "gpu-node-taint",
+			clientset: k8sfake.NewSimpleClientset(node),
+			log:       logr.Discard(),
+		}
+		if !agent.isHostShuttingDown(ctx) {
+			t.Fatalf("expected isHostShuttingDown=true for taint %q", taintKey)
+		}
+	}
+
+	delTS := metav1.Now()
+	isCtrl := true
+	customGVR := schema.GroupVersionResource{Group: "training.ai21.com", Version: "v1", Resource: "customruns"}
+
+	mkCustomPod := func(conds []corev1.PodCondition) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "custom-worker-0",
+				Namespace:         "ml",
+				UID:               "uid-custom-pod-0",
+				DeletionTimestamp: &delTS,
+				Labels:            map[string]string{workload.LabelEnabled: "true"},
+				Annotations: map[string]string{
+					workload.AnnotationWorkloadKey:  "custom-run",
+					workload.AnnotationReplicaIndex: "0",
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "training.ai21.com/v1",
+					Kind:       "CustomRun",
+					Name:       "run-1",
+					UID:        "uid-run-1",
+					Controller: &isCtrl,
+				}},
+			},
+			Spec: corev1.PodSpec{
+				NodeName:   "gpu-node-1",
+				Containers: []corev1.Container{{Name: "trainer"}},
+			},
+			Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: conds,
+			},
+		}
+	}
+
+	liveParent := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "training.ai21.com/v1",
+			"kind":       "CustomRun",
+			"metadata": map[string]interface{}{
+				"name":      "run-1",
+				"namespace": "ml",
+				"uid":       "uid-run-1",
+			},
+			"spec": map[string]interface{}{},
+		},
+	}
+
+	// 2. Node shutdown taint (karpenter.sh/disrupted) + DeletionTimestamp != nil + DisruptionTarget MUST classify
+	// as node preemption (Migrating, isKueueSuspend=false, preemptedNode="gpu-node-1", disownPod=true) rather than KueuePreemption!
+	taintedNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-node-1"},
+		Spec:       corev1.NodeSpec{Taints: []corev1.Taint{{Key: "karpenter.sh/disrupted", Effect: corev1.TaintEffectNoSchedule}}},
+	}
+	podDisruptOnShutdown := mkCustomPod([]corev1.PodCondition{{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue}})
+	dynLiveParent := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR:     "HibernautList",
+		kueueWorkloadGVR: "WorkloadList",
+		customGVR:        "CustomRunList",
+	}, liveParent)
+	agentShutdown := &HibernautAgent{
+		nodeName:  "gpu-node-1",
+		clientset: k8sfake.NewSimpleClientset(taintedNode, podDisruptOnShutdown),
+		dynClient: dynLiveParent,
+		log:       logr.Discard(),
+	}
+	gotShutdown := agentShutdown.classifyCaptureIntent(ctx, podDisruptOnShutdown, "prestop")
+	if !gotShutdown.shouldCapture || gotShutdown.isKueueSuspend || gotShutdown.postPhase != "Migrating" ||
+		gotShutdown.preemptedNode != "gpu-node-1" || !gotShutdown.disownPod {
+		t.Fatalf("expected Karpenter node shutdown on custom-CRD KindPod to classify as Migrating with preemptedNode=gpu-node-1 and disownPod=true, got %+v", gotShutdown)
+	}
+
+	// 3. `kubectl delete customrun run-1` (parent CustomRun has DeletionTimestamp != nil or is NotFound, healthy node, no Kueue eviction)
+	// MUST skip capture immediately (shouldCapture=false) instead of setting rootSuspended=true!
+	healthyNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-node-1"}}
+	deletingParent := liveParent.DeepCopy()
+	deletingParent.SetDeletionTimestamp(&delTS)
+	podCascadeDel := mkCustomPod(nil)
+	dynDeletingParent := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR:     "HibernautList",
+		kueueWorkloadGVR: "WorkloadList",
+		customGVR:        "CustomRunList",
+	}, deletingParent)
+	agentCascade := &HibernautAgent{
+		nodeName:  "gpu-node-1",
+		clientset: k8sfake.NewSimpleClientset(healthyNode, podCascadeDel),
+		dynClient: dynDeletingParent,
+		log:       logr.Discard(),
+	}
+	if gotCascade := agentCascade.classifyCaptureIntent(ctx, podCascadeDel, "prestop"); gotCascade.shouldCapture {
+		t.Fatalf("expected custom-CRD cascade deletion (parent DeletionTimestamp != nil) to skip capture, got %+v", gotCascade)
+	}
+
+	dynMissingParent := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR:     "HibernautList",
+		kueueWorkloadGVR: "WorkloadList",
+		customGVR:        "CustomRunList",
+	})
+	agentMissing := &HibernautAgent{
+		nodeName:  "gpu-node-1",
+		clientset: k8sfake.NewSimpleClientset(healthyNode, podCascadeDel),
+		dynClient: dynMissingParent,
+		log:       logr.Discard(),
+	}
+	if gotMissing := agentMissing.classifyCaptureIntent(ctx, podCascadeDel, "prestop"); gotMissing.shouldCapture {
+		t.Fatalf("expected custom-CRD missing parent (NotFound) without Kueue eviction to skip capture, got %+v", gotMissing)
+	}
+
+	// 4. True Kueue eviction (TerminationTarget=True on healthy node while parent CustomRun is alive) MUST capture as Suspended!
+	podKueueEvict := mkCustomPod([]corev1.PodCondition{{Type: corev1.PodConditionType("TerminationTarget"), Status: corev1.ConditionTrue}})
+	agentKueue := &HibernautAgent{
+		nodeName:  "gpu-node-1",
+		clientset: k8sfake.NewSimpleClientset(healthyNode, podKueueEvict),
+		dynClient: dynLiveParent,
+		log:       logr.Discard(),
+	}
+	gotKueue := agentKueue.classifyCaptureIntent(ctx, podKueueEvict, "prestop")
+	if !gotKueue.shouldCapture || !gotKueue.isKueueSuspend || gotKueue.postPhase != "Suspended" || gotKueue.preemptedNode != "" {
+		t.Fatalf("expected Kueue TerminationTarget on live custom-CRD KindPod to capture as Suspended, got %+v", gotKueue)
+	}
+
+	// 5. Real-cluster RBAC scenario: custom-CRD Get returns 403 Forbidden (since hibernaut-agent-role
+	// has zero custom-CRD permissions) AND Pod has no TerminationTarget condition, while a live
+	// kueue.x-k8s.io/v1beta2 Workload has Evicted=True (matched via kueue.x-k8s.io/job-uid) -> MUST capture as Suspended!
+	evictedV1Beta2WL := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "Workload",
+			"metadata": map[string]interface{}{
+				"name":      "customrun-run-1-wl",
+				"namespace": "ml",
+				"labels": map[string]interface{}{
+					"kueue.x-k8s.io/job-uid": "uid-run-1",
+				},
+			},
+			"status": map[string]interface{}{
+				"conditions": []interface{}{
+					map[string]interface{}{
+						"type":   "Evicted",
+						"status": "True",
+						"reason": "Preempted",
+					},
+				},
+			},
+		},
+	}
+	dynRBACSim := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR:            "HibernautList",
+		kueueWorkloadV1Beta2GVR: "WorkloadList",
+		kueueWorkloadGVR:        "WorkloadList",
+		customGVR:               "CustomRunList",
+	}, evictedV1Beta2WL)
+	dynRBACSim.PrependReactor("get", "customruns", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "training.ai21.com", Resource: "customruns"}, "run-1", fmt.Errorf("RBAC forbidden"))
+	})
+	podKueueNoCond := mkCustomPod(nil)
+	agentRBACKueue := &HibernautAgent{
+		nodeName:  "gpu-node-1",
+		clientset: k8sfake.NewSimpleClientset(healthyNode, podKueueNoCond),
+		dynClient: dynRBACSim,
+		log:       logr.Discard(),
+	}
+	gotRBACKueue := agentRBACKueue.classifyCaptureIntent(ctx, podKueueNoCond, "prestop")
+	if !gotRBACKueue.shouldCapture || !gotRBACKueue.isKueueSuspend || gotRBACKueue.postPhase != "Suspended" {
+		t.Fatalf("expected v1beta2 Workload Evicted=True to capture as Suspended even when custom-CRD Get returns 403 Forbidden, got %+v", gotRBACKueue)
+	}
+}
+
+func TestV012Round12AgentMaxSnapshotAgeStorageGCAndPreviousExpiry(t *testing.T) {
+	ctx := context.Background()
+	origBackoff := restoreBackoffSleepFn
+	origSentinel := writeControlSentinelFn
+	defer func() {
+		restoreBackoffSleepFn = origBackoff
+		writeControlSentinelFn = origSentinel
+	}()
+	restoreBackoffSleepFn = func(context.Context, time.Duration) error { return nil }
+	writeControlSentinelFn = func(int, string, []byte) error { return nil }
+
+	staleTime := time.Now().UTC().Add(-4 * time.Hour)
+	freshTime := time.Now().UTC().Add(-5 * time.Minute)
+
+	gcsCli, fakeSrv := newFakeAgentGCS(t, "age-gc-bkt", "hibernaut")
+	gcsCli.RequireSignedManifests = false
+	snapFreshN := workload.FormatShardedSnapshotID("age-job", freshTime)
+	snapExpiredPrev := workload.FormatShardedSnapshotID("age-job-prev", staleTime)
+	seedAgentCommittedSnapshot(t, gcsCli, "default", snapFreshN, "trainer", 2048)
+	seedAgentCommittedSnapshot(t, gcsCli, "default", snapExpiredPrev, "trainer", 2048)
+
+	jobName := "age-gc-job"
+	jobObj := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{Name: jobName, Namespace: "default", UID: "uid-age-gc-job"},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "age-gc-pod-1",
+			Namespace: "default",
+			UID:       "uid-age-gc-pod-1",
+			Labels: map[string]string{
+				workload.LabelEnabled:          "true",
+				"batch.kubernetes.io/job-name": jobName,
+			},
+			Annotations: map[string]string{
+				annRestoreFrom:                    snapFreshN,
+				annEntrypointContainer:            "true",
+				workload.AnnotationFallbackPolicy: workload.FallbackColdRestart,
+				workload.AnnotationMaxSnapshotAge: "1h",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion:         "batch/v1",
+				Kind:               "Job",
+				Name:               jobName,
+				UID:                jobObj.UID,
+				Controller:         ptr.To(true),
+				BlockOwnerDeletion: ptr.To(true),
+			}},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:   "node-1",
+			Containers: []corev1.Container{{Name: "trainer"}},
+		},
+	}
+
+	if err := gcsCli.WithNamespace("").SaveWorkloadState(ctx, gcsstore.WorkloadState{
+		LogicalKey:                "default/" + jobName,
+		Namespace:                 "default",
+		WorkloadKind:              workload.KindJob,
+		WorkloadName:              jobName,
+		ContainerName:             "trainer",
+		LastSnapshotID:            snapFreshN,
+		SnapshotBucket:            "age-gc-bkt",
+		LastSnapshotCreatedAt:     freshTime.Format(time.RFC3339),
+		PreviousSnapshotID:        snapExpiredPrev,
+		PreviousSnapshotBucket:    "age-gc-bkt",
+		PreviousSnapshotCreatedAt: staleTime.Format(time.RFC3339),
+		Phase:                     "Migrating",
+		PreemptionCount:           2,
+		UpdatedAt:                 freshTime,
+	}); err != nil {
+		t.Fatalf("seed WorkloadState: %v", err)
+	}
+
+	sm := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata": map[string]interface{}{
+				"name":      jobName,
+				"namespace": "default",
+				"uid":       "uid-sm-age-gc",
+			},
+			"spec": map[string]interface{}{
+				"workloadKind": workload.KindJob,
+				"workloadName": jobName,
+				"logicalKey":   "default/" + jobName,
+			},
+			"status": map[string]interface{}{
+				"phase":                     "Migrating",
+				"containerName":             "trainer",
+				"lastSnapshotID":            snapFreshN,
+				"snapshotBucket":            "age-gc-bkt",
+				"lastSnapshotCreatedAt":     freshTime.Format(time.RFC3339),
+				"previousSnapshotID":        snapExpiredPrev,
+				"previousSnapshotBucket":    "age-gc-bkt",
+				"previousSnapshotCreatedAt": staleTime.Format(time.RFC3339),
+				"restoreAttempts":           int64(1),
+				"preemptionCount":           int64(2),
+			},
+		},
+	}
+
+	k8s := k8sfake.NewSimpleClientset(jobObj, pod)
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR: "HibernautList",
+	}, sm)
+
+	var podDisowned atomic.Bool
+	var recordGCActionCalls atomic.Int32
+	ctrlSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req internalauth.AgentActionRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Action {
+		case internalauth.ActionDisownAndDeletePod:
+			podDisowned.Store(true)
+			_ = json.NewEncoder(w).Encode(internalauth.AgentActionResponse{OK: true})
+		case internalauth.ActionClaimRestoreTarget:
+			if podDisowned.Load() {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(internalauth.AgentActionResponse{Error: "forbidden: pod is disowned or deleted"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(internalauth.AgentActionResponse{OK: true})
+		case internalauth.ActionRecordSnapshotGC:
+			recordGCActionCalls.Add(1)
+			cur, err := dyn.Resource(hibernautGVR).Namespace(req.PodNamespace).Get(ctx, req.HibernautName, metav1.GetOptions{})
+			if err == nil && cur != nil {
+				st, _, _ := unstructured.NestedMap(cur.Object, "status")
+				prevDel, _, _ := unstructured.NestedInt64(cur.Object, "status", "gcDeletedSnapshots")
+				prevBytes, _, _ := unstructured.NestedInt64(cur.Object, "status", "gcReclaimedBytes")
+				curMsg, _, _ := unstructured.NestedString(cur.Object, "status", "message")
+				st["gcDeletedSnapshots"] = prevDel + int64(len(req.SnapshotIDs))
+				st["gcReclaimedBytes"] = prevBytes + req.ReclaimedBytes
+				st["message"] = curMsg + " " + req.Reason
+				_ = unstructured.SetNestedMap(cur.Object, st, "status")
+				_, _ = dyn.Resource(hibernautGVR).Namespace(req.PodNamespace).UpdateStatus(ctx, cur, metav1.UpdateOptions{})
+			}
+			_ = json.NewEncoder(w).Encode(internalauth.AgentActionResponse{OK: true, Applied: true})
+		default:
+			_ = json.NewEncoder(w).Encode(internalauth.AgentActionResponse{OK: true})
+		}
+	}))
+	defer ctrlSrv.Close()
+	tokFile := filepath.Join(t.TempDir(), "token")
+	_ = os.WriteFile(tokFile, []byte("ksa-jwt\n"), 0o600)
+	agent := &HibernautAgent{
+		cfg:                        &types.AgentConfig{NodeName: "node-1"},
+		nodeName:                   "node-1",
+		clientset:                  k8s,
+		dynClient:                  dyn,
+		gcsClient:                  gcsCli,
+		localBucket:                "age-gc-bkt",
+		controllerServiceURL:       ctrlSrv.URL,
+		saTokenPath:                tokFile,
+		customControllerHTTPClient: ctrlSrv.Client(),
+		log:                        logr.Discard(),
+	}
+
+	// Attempt 2 on snapFreshN exhausts N (2/2), inspects previousSnapshotID (snapExpiredPrev), finds it expired by maxSnapshotAge:
+	// MUST emit Warning SnapshotExpired, clear previousSnapshotID / previousSnapshotBucket / previousSnapshotCreatedAt in status + WorkloadState,
+	// delete snapExpiredPrev from object storage asynchronously, and update gcDeletedSnapshots / gcReclaimedBytes!
+	agent.handleRestoreAttemptFailure(ctx, pod, "ctr-1", snapFreshN, "trainer", "150ms", fmt.Errorf("criu failed"), false, false, true)
+	agent.bgDeleteWG.Wait()
+
+	evs, _ := k8s.CoreV1().Events("default").List(ctx, metav1.ListOptions{})
+	sawExpiredEv := false
+	for _, ev := range evs.Items {
+		if ev.Reason == events.ReasonSnapshotExpired && strings.Contains(ev.Message, snapExpiredPrev) {
+			sawExpiredEv = true
+		}
+	}
+	if !sawExpiredEv {
+		t.Fatalf("expected Warning %s Event naming %s when N-1 fallback snapshot expired", events.ReasonSnapshotExpired, snapExpiredPrev)
+	}
+
+	gotSM, err := dyn.Resource(hibernautGVR).Namespace("default").Get(ctx, jobName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get Hibernaut: %v", err)
+	}
+	gotPrevID, _, _ := unstructured.NestedString(gotSM.Object, "status", "previousSnapshotID")
+	gotPrevBkt, _, _ := unstructured.NestedString(gotSM.Object, "status", "previousSnapshotBucket")
+	gotPrevTS, _, _ := unstructured.NestedString(gotSM.Object, "status", "previousSnapshotCreatedAt")
+	gotGCDel, _, _ := unstructured.NestedInt64(gotSM.Object, "status", "gcDeletedSnapshots")
+	gotGCBytes, _, _ := unstructured.NestedInt64(gotSM.Object, "status", "gcReclaimedBytes")
+	if gotPrevID != "" || gotPrevBkt != "" || gotPrevTS != "" {
+		t.Fatalf("expected previousSnapshot* fields cleared in Hibernaut.status, got id=%q bkt=%q ts=%q", gotPrevID, gotPrevBkt, gotPrevTS)
+	}
+	if gotGCDel < 1 || gotGCBytes <= 0 {
+		t.Fatalf("expected gcDeletedSnapshots>=1 and gcReclaimedBytes>0 after async storage GC of expired N-1, got del=%d bytes=%d", gotGCDel, gotGCBytes)
+	}
+	if recordGCActionCalls.Load() == 0 {
+		t.Fatalf("expected ActionRecordSnapshotGC controller proxy call after Pod disown/delete")
+	}
+	if gotTarget, _, _ := unstructured.NestedString(gotSM.Object, "status", "targetNode"); gotTarget != "" {
+		t.Fatalf("expected status.targetNode to remain empty after background GC accounting, got %q", gotTarget)
+	}
+
+	ws, err := gcsCli.WithNamespace("").LoadWorkloadState(ctx, "default/"+jobName)
+	if err != nil || ws == nil || ws.PreviousSnapshotID != "" || ws.PreviousSnapshotBucket != "" || ws.PreviousSnapshotCreatedAt != "" {
+		t.Fatalf("expected expired PreviousSnapshot* cleared in WorkloadState without resurrection, got %+v err=%v", ws, err)
+	}
+	if fakeSrv.hasSnapshotIndex("age-gc-bkt", snapExpiredPrev, "trainer") {
+		t.Fatalf("expected expired N-1 snapshot %s deleted from storage bucket age-gc-bkt", snapExpiredPrev)
+	}
+	if !fakeSrv.hasSnapshotIndex("age-gc-bkt", snapFreshN, "trainer") {
+		t.Fatalf("expected non-expired exhausted N snapshot %s preserved in storage for forensics", snapFreshN)
+	}
+}
+
+func TestV012Round13SnapshotControlFIFOSymlinkOExclAndCustomVol(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	origPodsDir := hostKubeletPodsDir
+	origAltPodsDir := altHostKubeletPodsDir
+	hostKubeletPodsDir = tmpDir
+	altHostKubeletPodsDir = ""
+	t.Cleanup(func() {
+		hostKubeletPodsDir = origPodsDir
+		altHostKubeletPodsDir = origAltPodsDir
+	})
+
+	customVolName := "hibernaut-snapshot-control"
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ctrl-vol-pod",
+			Namespace: "default",
+			UID:       "uid-ctrl-vol-pod",
+			Labels:    map[string]string{workload.LabelEnabled: "true"},
+			Annotations: map[string]string{
+				workload.AnnotationWorkloadKey: "ctrl-vol-key",
+			},
+		},
+		Spec: corev1.PodSpec{
+			Volumes: []corev1.Volume{{
+				Name:         customVolName,
+				VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+			}},
+			Containers: []corev1.Container{{
+				Name: "trainer",
+				VolumeMounts: []corev1.VolumeMount{{
+					Name:      customVolName,
+					MountPath: podcontract.SnapshotControlMountPath,
+				}},
+			}},
+		},
+	}
+
+	ctrlDir := filepath.Join(tmpDir, string(pod.UID), "volumes/kubernetes.io~empty-dir", customVolName)
+	if err := os.MkdirAll(ctrlDir, 0o755); err != nil {
+		t.Fatalf("mkdir ctrlDir: %v", err)
+	}
+	failPath := filepath.Join(ctrlDir, podcontract.RestoreFailedFile)
+	completePath := filepath.Join(ctrlDir, podcontract.RestoreCompleteFile)
+	hbPath := filepath.Join(ctrlDir, podcontract.RestoreHeartbeatFile)
+
+	// 1. Named FIFO at restore-failed MUST NOT block io.ReadAll and MUST be unlinked immediately.
+	if err := unix.Mkfifo(failPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	if err := os.WriteFile(completePath, []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("write restore-complete: %v", err)
+	}
+	agent := &HibernautAgent{log: logr.Discard()}
+	doneCh := make(chan struct{})
+	go func() {
+		agent.clearPodControlSentinelsBestEffort(ctx, pod, "", "trainer", true)
+		close(doneCh)
+	}()
+	select {
+	case <-doneCh:
+	case <-time.After(time.Second):
+		t.Fatalf("clearPodControlSentinelsBestEffort hung on FIFO at %s", failPath)
+	}
+	if _, err := os.Lstat(failPath); !os.IsNotExist(err) {
+		t.Fatalf("expected FIFO at %s unlinked via custom volume %s, statErr=%v", failPath, customVolName, err)
+	}
+	if _, err := os.Lstat(completePath); !os.IsNotExist(err) {
+		t.Fatalf("expected restore-complete unlinked via custom volume %s, statErr=%v", customVolName, err)
+	}
+
+	// 2. Symlink at restore-failed MUST be unlinked without following or deleting target file.
+	victimTarget := filepath.Join(t.TempDir(), "outside-cold-restart.txt")
+	if err := os.WriteFile(victimTarget, []byte(podcontract.ColdRestartSentinelPrefix+" keep\n"), 0o644); err != nil {
+		t.Fatalf("write victimTarget: %v", err)
+	}
+	if err := os.Symlink(victimTarget, failPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	agent.clearPodControlSentinelsBestEffort(ctx, pod, "", "trainer", true)
+	if _, err := os.Lstat(failPath); !os.IsNotExist(err) {
+		t.Fatalf("expected symlink at %s unlinked, statErr=%v", failPath, err)
+	}
+	if _, err := os.Stat(victimTarget); err != nil {
+		t.Fatalf("symlink target %s must remain intact: %v", victimTarget, err)
+	}
+
+	// 3. writeRestoreFailedSentinelBestEffort and writePodRestoreHeartbeat write regular files via CSPRNG + O_EXCL.
+	agent.writeRestoreFailedSentinelBestEffort(ctx, pod, "", "trainer", "terminal failure reason")
+	gotFail, err := os.ReadFile(failPath)
+	if err != nil || !strings.Contains(string(gotFail), "terminal failure reason") {
+		t.Fatalf("writeRestoreFailedSentinelBestEffort failed: data=%q err=%v", string(gotFail), err)
+	}
+	agent.writePodRestoreHeartbeat(ctx, pod, "trainer", "restore_active")
+	if _, err := os.Stat(hbPath); err != nil {
+		t.Fatalf("writePodRestoreHeartbeat failed to create %s: %v", hbPath, err)
+	}
+}
+
+func TestV012Round13ControllerlessTerminalShortCircuitRequiresSentinel(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	origPodsDir := hostKubeletPodsDir
+	origAltPodsDir := altHostKubeletPodsDir
+	hostKubeletPodsDir = tmpDir
+	altHostKubeletPodsDir = ""
+	t.Cleanup(func() {
+		hostKubeletPodsDir = origPodsDir
+		altHostKubeletPodsDir = origAltPodsDir
+	})
+
+	isFalse := false
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cless-term-pod",
+			Namespace: "default",
+			UID:       "uid-cless-term-pod",
+			Labels: map[string]string{
+				workload.LabelEnabled:                 "true",
+				workload.LabelKueuePodGroupName:       "term-pg",
+				workload.LabelKueuePodGroupTotalCount: "1",
+				workload.LabelReplicaIndex:            "0",
+			},
+			Annotations: map[string]string{
+				annRestoreFrom:                    "abcd-snap-term-1",
+				workload.AnnotationFallbackPolicy: workload.FallbackFail,
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "kueue.x-k8s.io/v1beta2",
+				Kind:       "Workload",
+				Name:       "pod-term-pg-12345",
+				UID:        "uid-kueue-wl-term",
+				Controller: &isFalse,
+			}},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer"}}},
+	}
+	target, _ := workload.ResolvePodTarget(pod)
+	ctrlDir := filepath.Join(tmpDir, string(pod.UID), "volumes/kubernetes.io~empty-dir", podcontract.SnapshotControlVolumeName)
+	if err := os.MkdirAll(ctrlDir, 0o755); err != nil {
+		t.Fatalf("mkdir ctrlDir: %v", err)
+	}
+
+	for _, phase := range []string{"Failed", "Completed", "Migrating (ColdRestart)", "Running (ColdRestart)"} {
+		sm := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": target.HibernautName, "namespace": "default"},
+				"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": target.LogicalKey},
+				"status": map[string]interface{}{
+					"phase":          phase,
+					"lastSnapshotID": "abcd-snap-term-1",
+					"message":        "terminal reason",
+				},
+			},
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			hibernautGVR: "HibernautList",
+		}, sm)
+		agent := &HibernautAgent{dynClient: dyn, log: logr.Discard()}
+		if _, skip := agent.resolveControllerlessRestoreTarget(ctx, pod, "abcd-snap-term-1"); skip {
+			t.Fatalf("resolveControllerlessRestoreTarget(phase=%q) returned skipTerminal=true when no sentinel or cold-restarted annotation exists", phase)
+		}
+	}
+
+	// Verify restorePodOnce on a newly scheduled controllerless KindPod when CR phase="Failed" writes RestoreFailedFile
+	// instead of hanging snapshot-restore-proxy for 15m, and subsequent resolveControllerlessRestoreTarget returns skipTerminal=true!
+	smFailed := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata":   map[string]interface{}{"name": target.HibernautName, "namespace": "default"},
+			"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": target.LogicalKey},
+			"status": map[string]interface{}{
+				"phase":          "Failed",
+				"lastSnapshotID": "abcd-snap-term-1",
+				"message":        "checkpoint corrupted",
+			},
+		},
+	}
+	dynFail := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR: "HibernautList",
+	}, smFailed)
+	agentFail := &HibernautAgent{
+		clientset: k8sfake.NewSimpleClientset(pod),
+		dynClient: dynFail,
+		log:       logr.Discard(),
+	}
+	agentFail.restorePodOnce(ctx, pod, "abcd-snap-term-1")
+	failSentinel := filepath.Join(ctrlDir, podcontract.RestoreFailedFile)
+	if _, err := os.Stat(failSentinel); err != nil {
+		t.Fatalf("expected restorePodOnce to write %s on newly scheduled controllerless Pod when CR is Failed: %v", failSentinel, err)
+	}
+	if _, skipAfter := agentFail.resolveControllerlessRestoreTarget(ctx, pod, "abcd-snap-term-1"); !skipAfter {
+		t.Fatalf("expected skipTerminal=true once %s exists", failSentinel)
+	}
+}
+
+func TestV012Round13KueueNonControllerOwnerRefAndCustomCRD403DisruptionTarget(t *testing.T) {
+	ctx := context.Background()
+	origMeta := gceMetadataBaseURL
+	origStop := hostSystemStateStoppingFn
+	origRepoll := prestopShutdownRepollDelay
+	gceMetadataBaseURL = ""
+	hostSystemStateStoppingFn = func(context.Context) bool { return false }
+	prestopShutdownRepollDelay = 0
+	t.Cleanup(func() {
+		gceMetadataBaseURL = origMeta
+		hostSystemStateStoppingFn = origStop
+		prestopShutdownRepollDelay = origRepoll
+	})
+
+	delTS := metav1.Now()
+	isFalse := false
+	isTrue := true
+	healthyNode := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-node-1"}}
+
+	// 1. Kueue PodGroup Pod carrying upstream Kueue's non-controller Workload OwnerReference:
+	//    - unmarked `kubectl delete pod` -> shouldCapture: false
+	//    - GCE Spot preemption -> Migrating with disownPod: false (preserves Kueue Workload OwnerRef!)
+	//    - upstream Workload named "pod-<pgName>-<5hex>" with Evicted=True -> Suspended!
+	//    - empty v1beta2 WorkloadList breaks without querying v1beta1, and foreign job-uid / forged prebuilt is rejected!
+	pgPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "pg-worker-0",
+			Namespace:         "ml",
+			UID:               "uid-pg-worker-0",
+			DeletionTimestamp: &delTS,
+			Labels: map[string]string{
+				workload.LabelEnabled:                 "true",
+				workload.LabelKueuePodGroupName:       "train-pg",
+				workload.LabelKueuePodGroupTotalCount: "1",
+				workload.LabelReplicaIndex:            "0",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "kueue.x-k8s.io/v1beta2",
+				Kind:       "Workload",
+				Name:       "pod-train-pg-9a8b7",
+				UID:        "uid-kueue-wl-pg",
+				Controller: &isFalse,
+			}},
+		},
+		Spec:   corev1.PodSpec{NodeName: "gpu-node-1", Containers: []corev1.Container{{Name: "trainer"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+
+	var v1beta1Lists atomic.Int32
+	staleV1Beta1Evicted := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "kueue.x-k8s.io/v1beta1",
+			"kind":       "Workload",
+			"metadata":   map[string]interface{}{"name": "pod-train-pg-9a8b7", "namespace": "ml"},
+			"status": map[string]interface{}{
+				"conditions": []interface{}{map[string]interface{}{"type": "Evicted", "status": "True"}},
+			},
+		},
+	}
+	dynEmptyV1Beta2 := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR:            "HibernautList",
+		kueueWorkloadV1Beta2GVR: "WorkloadList",
+		kueueWorkloadGVR:        "WorkloadList",
+	}, staleV1Beta1Evicted)
+	dynEmptyV1Beta2.PrependReactor("list", "workloads", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetResource().Version == "v1beta1" {
+			v1beta1Lists.Add(1)
+		}
+		return false, nil, nil
+	})
+
+	agentPG := &HibernautAgent{
+		nodeName:  "gpu-node-1",
+		clientset: k8sfake.NewSimpleClientset(healthyNode, pgPod),
+		dynClient: dynEmptyV1Beta2,
+		log:       logr.Discard(),
+	}
+	if got := agentPG.classifyCaptureIntent(ctx, pgPod, "prestop"); got.shouldCapture {
+		t.Fatalf("expected unmarked kubectl delete pod on Kueue PodGroup Pod (with non-controller Kueue Workload OwnerRef) to skip capture, got %+v", got)
+	}
+	if v1beta1Lists.Load() != 0 {
+		t.Fatalf("expected empty v1beta2 WorkloadList to break without listing v1beta1, got v1beta1Lists=%d", v1beta1Lists.Load())
+	}
+
+	spotIntent := agentPG.classifyCaptureIntent(ctx, pgPod, "GCESpotPreemption")
+	if !spotIntent.shouldCapture || spotIntent.postPhase != "Migrating" || spotIntent.disownPod {
+		t.Fatalf("expected GCE Spot preemption on PodGroup Pod to set disownPod=false, got %+v", spotIntent)
+	}
+
+	// Foreign job-uid Workload and forged prebuilt-workload-name on a standalone Pod must NOT match!
+	foreignJobWL := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "kueue.x-k8s.io/v1beta2",
+			"kind":       "Workload",
+			"metadata": map[string]interface{}{
+				"name":      "pod-train-pg-9a8b7",
+				"namespace": "ml",
+				"labels":    map[string]interface{}{"kueue.x-k8s.io/job-uid": "uid-foreign-batch-job"},
+			},
+			"status": map[string]interface{}{
+				"conditions": []interface{}{map[string]interface{}{"type": "Evicted", "status": "True"}},
+			},
+		},
+	}
+	pgPodNoWLUID := pgPod.DeepCopy()
+	pgPodNoWLUID.OwnerReferences = nil
+	pgPodNoWLUID.Labels[workload.LabelKueuePrebuiltWorkload] = "pod-train-pg-9a8b7"
+	dynForeign := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR:            "HibernautList",
+		kueueWorkloadV1Beta2GVR: "WorkloadList",
+		kueueWorkloadGVR:        "WorkloadList",
+	}, foreignJobWL)
+	agentForeign := &HibernautAgent{nodeName: "gpu-node-1", dynClient: dynForeign, log: logr.Discard()}
+	if agentForeign.hasLiveKueueWorkloadEvictedForPod(ctx, pgPodNoWLUID) {
+		t.Fatalf("hasLiveKueueWorkloadEvictedForPod matched a foreign job-uid / spoofed prebuilt Workload")
+	}
+
+	// Legitimate upstream "pod-<pgName>-<5hex>" Workload (job-uid="unknown") MUST match!
+	legitPGWL := foreignJobWL.DeepCopy()
+	legitPGWL.SetLabels(map[string]string{"kueue.x-k8s.io/job-uid": "unknown"})
+	dynLegitPG := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR:            "HibernautList",
+		kueueWorkloadV1Beta2GVR: "WorkloadList",
+		kueueWorkloadGVR:        "WorkloadList",
+	}, legitPGWL)
+	agentLegitPG := &HibernautAgent{nodeName: "gpu-node-1", dynClient: dynLegitPG, log: logr.Discard()}
+	if !agentLegitPG.hasLiveKueueWorkloadEvictedForPod(ctx, pgPodNoWLUID) {
+		t.Fatalf("expected hasLiveKueueWorkloadEvictedForPod=true for upstream pod-<pgName>-<5hex> Workload")
+	}
+
+	// 2. Custom-CRD 403 Forbidden + non-Kueue DisruptionTarget (kubectl drain / PriorityClass preemption)
+	//    MUST classify as Migrating (rootFound=true, rootSuspended=false, disownPod=true)!
+	customGVR := schema.GroupVersionResource{Group: "training.ai21.com", Version: "v1", Resource: "customruns"}
+	drainPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "custom-drain-0",
+			Namespace:         "ml",
+			UID:               "uid-custom-drain-0",
+			DeletionTimestamp: &delTS,
+			Labels:            map[string]string{workload.LabelEnabled: "true"},
+			Annotations:       map[string]string{workload.AnnotationWorkloadKey: "custom-drain"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "training.ai21.com/v1",
+				Kind:       "CustomRun",
+				Name:       "run-drain",
+				UID:        "uid-run-drain",
+				Controller: &isTrue,
+			}},
+		},
+		Spec: corev1.PodSpec{NodeName: "gpu-node-1", Containers: []corev1.Container{{Name: "trainer"}}},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.DisruptionTarget, Status: corev1.ConditionTrue, Reason: "DeletionByTaintManager"}},
+		},
+	}
+	dyn403 := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR:            "HibernautList",
+		kueueWorkloadV1Beta2GVR: "WorkloadList",
+		kueueWorkloadGVR:        "WorkloadList",
+		customGVR:               "CustomRunList",
+	})
+	dyn403.PrependReactor("get", "customruns", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Group: "training.ai21.com", Resource: "customruns"}, "run-drain", errors.New("forbidden"))
+	})
+	agent403Drain := &HibernautAgent{
+		nodeName:  "gpu-node-1",
+		clientset: k8sfake.NewSimpleClientset(healthyNode, drainPod),
+		dynClient: dyn403,
+		log:       logr.Discard(),
+	}
+	gotDrain := agent403Drain.classifyCaptureIntent(ctx, drainPod, "prestop")
+	if !gotDrain.shouldCapture || gotDrain.isKueueSuspend || gotDrain.postPhase != "Migrating" || !gotDrain.disownPod {
+		t.Fatalf("expected custom-CRD 403 + non-Kueue DisruptionTarget to classify as Migrating with disownPod=true, got %+v", gotDrain)
+	}
+}
+
+func TestV012Round13ResolvePendingRestoreNMinusOneFallbackAndPostRestoreExitUnlatch(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. resolvePendingRestoreInfo must prefer restoreTargetSnapshotID (N-1) BEFORE checking exhaustedSnapshotID == lastSnap!
+	snapN := "abcd-snap-n-100"
+	snapPrev := "ef01-snap-prev-90"
+	pendingPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "pending-fb-pod",
+			Namespace:   "default",
+			UID:         "uid-pending-fb",
+			Labels:      map[string]string{workload.LabelEnabled: "true"},
+			Annotations: map[string]string{workload.AnnotationWorkloadKey: "pending-fb", annRestoreFrom: "pending:" + snapN},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer"}}},
+	}
+	target, _ := workload.ResolvePodTarget(pendingPod)
+	smFB := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata":   map[string]interface{}{"name": target.HibernautName, "namespace": "default"},
+			"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": target.LogicalKey},
+			"status": map[string]interface{}{
+				"phase":                   "Migrating",
+				"lastSnapshotID":          snapN,
+				"snapshotBucket":          "bkt-main",
+				"previousSnapshotID":      snapPrev,
+				"previousSnapshotBucket":  "bkt-main",
+				"restoreTargetSnapshotID": snapPrev,
+				"exhaustedSnapshotID":     snapN,
+			},
+		},
+	}
+	dynFB := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR: "HibernautList",
+	}, smFB)
+	gcsCli, _ := newFakeAgentGCS(t, "bkt-main", "hibernaut")
+	gcsCli.RequireSignedManifests = false
+	seedAgentCommittedSnapshot(t, gcsCli, "default", snapPrev, "trainer", 1024)
+	agentFB := &HibernautAgent{
+		cfg:         &types.AgentConfig{NodeName: "node-1"},
+		dynClient:   dynFB,
+		gcsClient:   gcsCli,
+		localBucket: "bkt-main",
+		log:         logr.Discard(),
+	}
+	resolvedID, resolvedBkt, _, _, ready, coldFB := agentFB.resolvePendingRestoreInfo(ctx, pendingPod, "pending:"+snapN)
+	if !ready || coldFB || resolvedID != snapPrev || resolvedBkt != "bkt-main" {
+		t.Fatalf("resolvePendingRestoreInfo N->N-1 fallback = (id=%q, bkt=%q, ready=%v, coldFB=%v), want (%q, bkt-main, true, false)",
+			resolvedID, resolvedBkt, ready, coldFB, snapPrev)
+	}
+
+	// When restoreTargetSnapshotID is empty and exhaustedSnapshotID == lastSnap, shouldColdFallback MUST be true.
+	_ = unstructured.SetNestedField(smFB.Object, "", "status", "restoreTargetSnapshotID")
+	_, _ = dynFB.Resource(hibernautGVR).Namespace("default").UpdateStatus(ctx, smFB, metav1.UpdateOptions{})
+	if _, _, _, _, ready2, coldFB2 := agentFB.resolvePendingRestoreInfo(ctx, pendingPod, "pending:"+snapN); !ready2 || !coldFB2 {
+		t.Fatalf("expected shouldColdFallback=true when restoreTarget is empty and lastSnap is exhausted, got ready=%v coldFB=%v", ready2, coldFB2)
+	}
+
+	// 2. HibernautAgent.isAllowedBucket fails closed when allowedBuckets() is empty, and resolveAgentSnapshotCreatedAt
+	//    checks GCS_ALLOWED_BUCKETS / S3_ALLOWED_BUCKETS when snapBucket == "".
+	emptyAgent := &HibernautAgent{log: logr.Discard()}
+	if emptyAgent.isAllowedBucket("any-bucket") {
+		t.Fatalf("expected isAllowedBucket to fail closed (false) when allowedBuckets() is empty")
+	}
+	peerSnap := "0123-snap-peer-50"
+	seedAgentCommittedSnapshot(t, gcsCli.WithBucket("peer-allowed-bkt"), "default", peerSnap, "trainer", 1024)
+	t.Setenv("S3_ALLOWED_BUCKETS", "peer-allowed-bkt")
+	gotCreated := agentFB.resolveAgentSnapshotCreatedAt(ctx, pendingPod, nil, peerSnap, "", "trainer")
+	if gotCreated.IsZero() {
+		t.Fatalf("resolveAgentSnapshotCreatedAt across S3_ALLOWED_BUCKETS returned zero time")
+	}
+
+	// 3. Controllerless KindPod (RestartPolicy: OnFailure) post-restore container exits:
+	//    - deduplicates exitedRestoredPods by (pod.UID, containerID) rather than latching pod.UID forever
+	//    - clears restore-complete sentinel, clears hibernaut.gke.io/restored, and unlatches restoredPods[uid]
+	//    - reaches prepareControllerlessInPlaceColdRestart on exit #3!
+	tmpDir := t.TempDir()
+	origPodsDir := hostKubeletPodsDir
+	origAltPodsDir := altHostKubeletPodsDir
+	origBackoff := restoreBackoffSleepFn
+	origSentinelFn := writeControlSentinelFn
+	hostKubeletPodsDir = tmpDir
+	altHostKubeletPodsDir = ""
+	restoreBackoffSleepFn = func(context.Context, time.Duration) error { return nil }
+	writeControlSentinelFn = func(int, string, []byte) error { return nil }
+	t.Cleanup(func() {
+		hostKubeletPodsDir = origPodsDir
+		altHostKubeletPodsDir = origAltPodsDir
+		restoreBackoffSleepFn = origBackoff
+		writeControlSentinelFn = origSentinelFn
+	})
+
+	t0 := time.Now().UTC().Add(-5 * time.Minute)
+	clessPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "cless-onfailure",
+			Namespace: "default",
+			UID:       "uid-cless-onfailure",
+			Labels:    map[string]string{workload.LabelEnabled: "true"},
+			Annotations: map[string]string{
+				workload.AnnotationWorkloadKey:    "cless-onfailure",
+				annRestoreFrom:                    snapPrev,
+				annRestoreDone:                    "true",
+				workload.AnnotationRestoredAt:     t0.Format(time.RFC3339Nano),
+				workload.AnnotationFallbackPolicy: workload.FallbackColdRestart,
+				podcontract.CuInterposeAnnotation: "enabled",
+			},
+		},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyOnFailure,
+			Containers:    []corev1.Container{{Name: "trainer", Command: []string{"python", "train.py"}}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name:         "trainer",
+				RestartCount: 1,
+				LastTerminationState: corev1.ContainerState{
+					Terminated: &corev1.ContainerStateTerminated{
+						ContainerID: "containerd://ctr-exit-1",
+						ExitCode:    1,
+						Reason:      "Error",
+						FinishedAt:  metav1.NewTime(t0.Add(2 * time.Minute)),
+					},
+				},
+			}},
+		},
+	}
+	clessTarget, _ := workload.ResolvePodTarget(clessPod)
+	ctrlDir := filepath.Join(tmpDir, string(clessPod.UID), "volumes/kubernetes.io~empty-dir", podcontract.SnapshotControlVolumeName)
+	_ = os.MkdirAll(ctrlDir, 0o755)
+	completeSentinel := filepath.Join(ctrlDir, podcontract.RestoreCompleteFile)
+	_ = os.WriteFile(completeSentinel, []byte("ok\n"), 0o644)
+
+	smCless := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "hibernaut.gke.io/v1alpha1",
+			"kind":       "Hibernaut",
+			"metadata":   map[string]interface{}{"name": clessTarget.HibernautName, "namespace": "default"},
+			"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": clessTarget.LogicalKey},
+			"status":     map[string]interface{}{"phase": "Resumed", "lastSnapshotID": snapPrev, "snapshotBucket": "bkt-main"},
+		},
+	}
+	k8sCless := k8sfake.NewSimpleClientset(clessPod)
+	dynCless := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		hibernautGVR: "HibernautList",
+	}, smCless)
+	mounterCless := &fakeTestRestoreMounter{}
+	agentCless := &HibernautAgent{
+		cfg:                &types.AgentConfig{NodeName: "node-1"},
+		nodeName:           "node-1",
+		clientset:          k8sCless,
+		dynClient:          dynCless,
+		gcsClient:          gcsCli,
+		localBucket:        "bkt-main",
+		rt:                 &fakeTestRuntime{pid: 99999999, nextCID: "containerd://ctr-run-2"},
+		mounter:            mounterCless,
+		restoredPods:       map[string]bool{string(clessPod.UID): true},
+		resumedAt:          map[string]time.Time{string(clessPod.UID): t0},
+		exitedRestoredPods: make(map[string]bool),
+		log:                logr.Discard(),
+	}
+
+	// Exit #1 (containerd://ctr-exit-1) -> unlinks restore-complete, clears hibernaut.gke.io/restored, unlatches restoredPods!
+	agentCless.handleRestoredPodContainerExit(ctx, clessPod.DeepCopy(), snapPrev, 1, "Error", false)
+	if _, err := os.Stat(completeSentinel); !os.IsNotExist(err) {
+		t.Fatalf("expected restore-complete sentinel unlinked after OnFailure container exit #1, err=%v", err)
+	}
+	agentCless.mu.Lock()
+	stillLatched := agentCless.restoredPods[string(clessPod.UID)]
+	agentCless.mu.Unlock()
+	if stillLatched {
+		t.Fatalf("expected restoredPods[uid] unlatched after OnFailure container exit #1")
+	}
+	patchedPod, _ := k8sCless.CoreV1().Pods("default").Get(ctx, clessPod.Name, metav1.GetOptions{})
+	if patchedPod.Annotations[annRestoreDone] != "" {
+		t.Fatalf("expected %s cleared on Pod after OnFailure container exit #1, got %q", annRestoreDone, patchedPod.Annotations[annRestoreDone])
+	}
+
+	// Simulate warm restore of container #2 (RestoredAt > container #1 FinishedAt): healthy running container #2 must NOT falsely report exited!
+	reRestoredTS := t0.Add(3 * time.Minute)
+	patchedPod.Annotations[annRestoreDone] = "true"
+	patchedPod.Annotations[workload.AnnotationRestoredAt] = reRestoredTS.Format(time.RFC3339Nano)
+	if exited, _, _ := hasRestoredContainerExitedInPlaceOrVerified(patchedPod, true); exited {
+		t.Fatalf("healthy re-restored container #2 falsely treated as exited due to prior RestartCount=1")
+	}
+
+	// Exit #2 (containerd://ctr-exit-2) and Exit #3 (containerd://ctr-exit-3) on the SAME Pod UID:
+	// must NOT be ignored by exitedRestoredPods and must trigger prepareControllerlessInPlaceColdRestart on exit #3!
+	agentCless.mu.Lock()
+	agentCless.resumedAt[string(clessPod.UID)] = t0
+	agentCless.mu.Unlock()
+	exit2Pod := patchedPod.DeepCopy()
+	exit2Pod.Status.ContainerStatuses[0].RestartCount = 2
+	exit2Pod.Status.ContainerStatuses[0].LastTerminationState.Terminated = &corev1.ContainerStateTerminated{
+		ContainerID: "containerd://ctr-exit-2",
+		ExitCode:    1,
+		FinishedAt:  metav1.NewTime(reRestoredTS.Add(90 * time.Second)),
+	}
+	agentCless.handleRestoredPodContainerExit(ctx, exit2Pod, snapPrev, 1, "Error", false)
+
+	agentCless.mu.Lock()
+	agentCless.resumedAt[string(clessPod.UID)] = t0
+	agentCless.mu.Unlock()
+	exit3Pod := exit2Pod.DeepCopy()
+	exit3Pod.Status.ContainerStatuses[0].RestartCount = 3
+	exit3Pod.Status.ContainerStatuses[0].LastTerminationState.Terminated = &corev1.ContainerStateTerminated{
+		ContainerID: "containerd://ctr-exit-3",
+		ExitCode:    1,
+		FinishedAt:  metav1.NewTime(reRestoredTS.Add(180 * time.Second)),
+	}
+	agentCless.handleRestoredPodContainerExit(ctx, exit3Pod, snapPrev, 1, "Error", false)
+	if !mounterCless.cuInterposePIDCalled {
+		t.Fatalf("expected 3rd container exit on controllerless OnFailure Pod to reach prepareControllerlessInPlaceColdRestart")
+	}
+	patchedAfter3, _ := k8sCless.CoreV1().Pods("default").Get(ctx, clessPod.Name, metav1.GetOptions{})
+	if patchedAfter3.Annotations["hibernaut.gke.io/cold-restarted"] != "true" {
+		t.Fatalf("expected cold-restarted=true after 3rd exit ColdRestart, got %v", patchedAfter3.Annotations)
+	}
+	smAfter3, _ := dynCless.Resource(hibernautGVR).Namespace("default").Get(ctx, clessTarget.HibernautName, metav1.GetOptions{})
+	if gotPhase, _, _ := unstructured.NestedString(smAfter3.Object, "status", "phase"); gotPhase != "Running (ColdRestart)" {
+		t.Fatalf("expected phase=Running (ColdRestart) after 3rd exit, got %q", gotPhase)
+	}
+}
+
+func TestV012Round14ControllerlessExitIdentitySentinelAndParity(t *testing.T) {
+	ctx := context.Background()
+
+	tmpDir := t.TempDir()
+	origPodsDir := hostKubeletPodsDir
+	origAltPodsDir := altHostKubeletPodsDir
+	origBackoff := restoreBackoffSleepFn
+	origSentinelFn := writeControlSentinelFn
+	origClearDelay := clearRestoreDoneRetryDelay
+	origPollTimeout := restoreContainerPollTimeout
+	origPollInterval := restoreContainerPollInterval
+	hostKubeletPodsDir = tmpDir
+	altHostKubeletPodsDir = ""
+	restoreBackoffSleepFn = func(context.Context, time.Duration) error { return nil }
+	clearRestoreDoneRetryDelay = time.Millisecond
+	restoreContainerPollTimeout = 40 * time.Millisecond
+	restoreContainerPollInterval = 5 * time.Millisecond
+	t.Cleanup(func() {
+		hostKubeletPodsDir = origPodsDir
+		altHostKubeletPodsDir = origAltPodsDir
+		restoreBackoffSleepFn = origBackoff
+		writeControlSentinelFn = origSentinelFn
+		clearRestoreDoneRetryDelay = origClearDelay
+		restoreContainerPollTimeout = origPollTimeout
+		restoreContainerPollInterval = origPollInterval
+	})
+
+	// 3A: clearPodRestoreDoneForRetry must NOT leak unlatchRestorePods[uid] when activeRestores[uid] is false,
+	// and restorePodOnce must clear stale unlatchRestorePods[uid] on entry.
+	t.Run("3A_unlatchRestorePods_no_leak_and_clear_on_restore_entry", func(t *testing.T) {
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pod-3a",
+				Namespace: "default",
+				UID:       "uid-pod-3a",
+				Annotations: map[string]string{
+					annRestoreDone:                       "true",
+					workload.AnnotationRestoredAt:        time.Now().UTC().Format(time.RFC3339Nano),
+					workload.AnnotationRestoredContainer: "rc=0;cid=ctr-1",
+				},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer"}}},
+		}
+		k8s := k8sfake.NewSimpleClientset(pod)
+		agent := &HibernautAgent{
+			clientset:          k8s,
+			restoredPods:       map[string]bool{string(pod.UID): true},
+			activeRestores:     map[string]bool{},
+			unlatchRestorePods: map[string]bool{},
+			restoredContainers: map[string]restoredContainerIdentity{string(pod.UID): {ContainerID: "ctr-1"}},
+			log:                logr.Discard(),
+		}
+		if err := agent.clearPodRestoreDoneForRetry(ctx, pod, "", "trainer"); err != nil {
+			t.Fatalf("clearPodRestoreDoneForRetry: %v", err)
+		}
+		if agent.unlatchRestorePods[string(pod.UID)] {
+			t.Fatalf("clearPodRestoreDoneForRetry leaked unlatchRestorePods[%s]=true while activeRestores was false", pod.UID)
+		}
+		// When activeRestores[uid] IS true, clearPodRestoreDoneForRetry MUST set unlatchRestorePods[uid] = true.
+		agent.activeRestores[string(pod.UID)] = true
+		if err := agent.clearPodRestoreDoneForRetry(ctx, pod, "", "trainer"); err != nil {
+			t.Fatalf("clearPodRestoreDoneForRetry(active): %v", err)
+		}
+		if !agent.unlatchRestorePods[string(pod.UID)] {
+			t.Fatalf("expected unlatchRestorePods[%s]=true when activeRestores is true", pod.UID)
+		}
+
+		// Stale unlatchRestorePods[uid]=true must be cleared on restorePodOnce entry so restorePodOnce latches properly.
+		podEntry := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pod-3a-entry",
+				Namespace: "default",
+				UID:       "uid-pod-3a-entry",
+				Labels:    map[string]string{workload.LabelEnabled: "true"},
+				Annotations: map[string]string{
+					workload.AnnotationWorkloadKey: "k-3a-entry",
+					annRestoreFrom:                 "abcd-snap-3a",
+					annEntrypointContainer:         "true",
+				},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer"}}},
+		}
+		tEntry, _ := workload.ResolvePodTarget(podEntry)
+		smEntry := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": tEntry.HibernautName, "namespace": "default"},
+				"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": tEntry.LogicalKey},
+				"status":     map[string]interface{}{"phase": "Migrating (ColdRestart)", "lastSnapshotID": "abcd-snap-3a"},
+			},
+		}
+		ctrlDir := filepath.Join(tmpDir, string(podEntry.UID), "volumes/kubernetes.io~empty-dir", podcontract.SnapshotControlVolumeName)
+		_ = os.MkdirAll(ctrlDir, 0o755)
+		writeControlSentinelFn = func(_ int, filename string, content []byte) error {
+			return os.WriteFile(filepath.Join(ctrlDir, filename), content, 0o644)
+		}
+		dynEntry := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			hibernautGVR: "HibernautList",
+		}, smEntry)
+		k8sEntry := k8sfake.NewSimpleClientset(podEntry)
+		agentEntry := &HibernautAgent{
+			cfg:                &types.AgentConfig{NodeName: "node-1"},
+			nodeName:           "node-1",
+			clientset:          k8sEntry,
+			dynClient:          dynEntry,
+			rt:                 &fakeTestRuntime{pid: 4242, nextCID: "containerd://ctr-3a-2"},
+			restoredPods:       map[string]bool{},
+			activeRestores:     map[string]bool{},
+			unlatchRestorePods: map[string]bool{string(podEntry.UID): true},
+			log:                logr.Discard(),
+		}
+		agentEntry.restorePodOnce(ctx, podEntry, "abcd-snap-3a")
+		if agentEntry.unlatchRestorePods[string(podEntry.UID)] {
+			t.Fatalf("expected stale unlatchRestorePods cleared on restorePodOnce entry")
+		}
+		if !agentEntry.restoredPods[string(podEntry.UID)] {
+			t.Fatalf("expected restorePodOnce to latch restoredPods[uid]=true after clearing stale unlatchRestorePods")
+		}
+	})
+
+	// 3B: clearPodRestoreDoneForRetry retries transient failures and rolls back exitedRestoredPods on persistent failure.
+	t.Run("3B_clearPodRestoreDoneForRetry_retries_and_rolls_back_on_failure", func(t *testing.T) {
+		snap := "abcd-snap-3b"
+		t0 := time.Now().UTC().Add(-5 * time.Minute)
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pod-3b",
+				Namespace: "default",
+				UID:       "uid-pod-3b",
+				Labels:    map[string]string{workload.LabelEnabled: "true"},
+				Annotations: map[string]string{
+					workload.AnnotationWorkloadKey: "k-3b",
+					annRestoreFrom:                 snap,
+					annRestoreDone:                 "true",
+					workload.AnnotationRestoredAt:  t0.Format(time.RFC3339Nano),
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyOnFailure,
+				Containers:    []corev1.Container{{Name: "trainer", Command: []string{"python", "train.py"}}},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{{
+					Name:         "trainer",
+					RestartCount: 1,
+					LastTerminationState: corev1.ContainerState{
+						Terminated: &corev1.ContainerStateTerminated{
+							ContainerID: "containerd://ctr-3b-1",
+							ExitCode:    1,
+							Reason:      "Error",
+							FinishedAt:  metav1.NewTime(t0.Add(2 * time.Minute)),
+						},
+					},
+				}},
+			},
+		}
+		var patchAttempts atomic.Int32
+		var failCount atomic.Int32
+		failCount.Store(2) // First 2 attempts fail, 3rd succeeds!
+		k8s := k8sfake.NewSimpleClientset(pod)
+		k8s.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			n := patchAttempts.Add(1)
+			if n <= failCount.Load() {
+				return true, nil, apierrors.NewInternalError(errors.New("transient apiserver 500"))
+			}
+			return false, nil, nil
+		})
+		agent := &HibernautAgent{
+			clientset:          k8s,
+			restoredPods:       map[string]bool{string(pod.UID): true},
+			exitedRestoredPods: map[string]bool{},
+			log:                logr.Discard(),
+		}
+		if err := agent.clearPodRestoreDoneForRetry(ctx, pod.DeepCopy(), "", "trainer"); err != nil {
+			t.Fatalf("expected transient failure to succeed on retry #3, got %v", err)
+		}
+		if patchAttempts.Load() != 3 {
+			t.Fatalf("expected 3 patch attempts (2 transient + 1 success), got %d", patchAttempts.Load())
+		}
+
+		// Now simulate persistent failure (all 4 retries fail) during handleRestoredPodContainerExit:
+		// MUST roll back exitedRestoredPods[exitKey] so next reconcile can retry instead of wedging!
+		patchAttempts.Store(0)
+		failCount.Store(100)
+		target3b, _ := workload.ResolvePodTarget(pod)
+		sm3b := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": target3b.HibernautName, "namespace": "default"},
+				"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": target3b.LogicalKey},
+				"status":     map[string]interface{}{"phase": "Resumed", "lastSnapshotID": snap},
+			},
+		}
+		dyn3b := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			hibernautGVR: "HibernautList",
+		}, sm3b)
+		agentFail := &HibernautAgent{
+			cfg:                &types.AgentConfig{NodeName: "node-1"},
+			nodeName:           "node-1",
+			clientset:          k8s,
+			dynClient:          dyn3b,
+			restoredPods:       map[string]bool{string(pod.UID): true},
+			resumedAt:          map[string]time.Time{string(pod.UID): t0},
+			exitedRestoredPods: map[string]bool{},
+			snapshotExitCounts: map[string]int64{},
+			log:                logr.Discard(),
+		}
+		exitKey := restoredPodExitKey(pod)
+		agentFail.handleRestoredPodContainerExit(ctx, pod.DeepCopy(), snap, 1, "Error", false)
+		if agentFail.exitedRestoredPods[exitKey] {
+			t.Fatalf("expected exitedRestoredPods[%q] rolled back when clearPodRestoreDoneForRetry failed", exitKey)
+		}
+		if patchAttempts.Load() != 4 {
+			t.Fatalf("expected 4 bounded retry attempts on persistent failure, got %d", patchAttempts.Load())
+		}
+	})
+
+	// 3C & 3E: Target-container-only (sidecar crash ignored) + identity-based exit detection (same-second crash & clock skew safe).
+	t.Run("3C_and_3E_target_container_only_and_identity_based_exit_detection", func(t *testing.T) {
+		restoredAt := time.Date(2026, 11, 27, 15, 0, 10, 0, time.UTC)
+		// (i) Sidecar crash (Spec.Containers[1]) MUST be ignored by both hasRestoredContainerExited and restoredPodExitKey!
+		podWithSidecar := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: "pod-sidecar",
+				UID:  "uid-pod-sidecar",
+				Annotations: map[string]string{
+					annRestoreFrom:                       "abcd-snap-3c",
+					annRestoreDone:                       "true",
+					workload.AnnotationRestoredAt:        restoredAt.Format(time.RFC3339Nano),
+					workload.AnnotationRestoredContainer: "rc=0;cid=ctr-trainer-0",
+				},
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{Name: "trainer"},
+					{Name: "metrics-sidecar"},
+				},
+			},
+			Status: corev1.PodStatus{
+				Phase: corev1.PodRunning,
+				ContainerStatuses: []corev1.ContainerStatus{
+					{
+						Name:         "metrics-sidecar",
+						ContainerID:  "containerd://ctr-sidecar-3",
+						RestartCount: 3,
+						State: corev1.ContainerState{
+							Terminated: &corev1.ContainerStateTerminated{ContainerID: "containerd://ctr-sidecar-3", ExitCode: 137, Reason: "OOMKilled"},
+						},
+					},
+					{
+						Name:         "trainer",
+						ContainerID:  "containerd://ctr-trainer-0",
+						RestartCount: 0,
+						State:        corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+					},
+				},
+			},
+		}
+		agentID := &HibernautAgent{restoredContainers: map[string]restoredContainerIdentity{}, log: logr.Discard()}
+		if exited, _, _ := agentID.hasRestoredContainerExited(podWithSidecar, true); exited {
+			t.Fatalf("sidecar crash falsely detected as restored target container exit!")
+		}
+		keyBefore := restoredPodExitKey(podWithSidecar)
+		podWithSidecar.Status.ContainerStatuses[0].RestartCount = 9
+		podWithSidecar.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-sidecar-9"
+		keyAfter := restoredPodExitKey(podWithSidecar)
+		if keyBefore != keyAfter || strings.Contains(keyBefore, "ctr-sidecar") {
+			t.Fatalf("restoredPodExitKey polluted by sidecar status: before=%q after=%q", keyBefore, keyAfter)
+		}
+
+		// (ii) Same-second crash AND >= 1s backward kubelet clock skew on restored container #2 MUST be detected!
+		crashedSameSec := podWithSidecar.DeepCopy()
+		crashedSameSec.Annotations[workload.AnnotationRestoredContainer] = "rc=1;cid=ctr-trainer-2"
+		crashedSameSec.Status.ContainerStatuses[1] = corev1.ContainerStatus{
+			Name:         "trainer",
+			ContainerID:  "containerd://ctr-trainer-3",
+			RestartCount: 2,
+			State:        corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			LastTerminationState: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{
+					ContainerID: "containerd://ctr-trainer-2",
+					ExitCode:    1,
+					Reason:      "Error",
+					// 2 seconds BEFORE restoredAt (simulating backward cross-node kubelet clock skew!)
+					FinishedAt: metav1.NewTime(restoredAt.Add(-2 * time.Second)),
+				},
+			},
+		}
+		if exited, code, _ := agentID.hasRestoredContainerExited(crashedSameSec, true); !exited || code != 1 {
+			t.Fatalf("identity-based exit detection missed crashed container #2 with backward clock skew: exited=%v code=%d", exited, code)
+		}
+
+		// (iii) Healthy container #2 with prior container #1 in LastTerminationState MUST NOT false-positive
+		// even when FinishedAt > restoredAt (forward clock skew)!
+		healthyCtr2 := podWithSidecar.DeepCopy()
+		healthyCtr2.Annotations[workload.AnnotationRestoredContainer] = "rc=1;cid=ctr-trainer-2"
+		healthyCtr2.Status.ContainerStatuses[1] = corev1.ContainerStatus{
+			Name:         "trainer",
+			ContainerID:  "containerd://ctr-trainer-2",
+			RestartCount: 1,
+			State:        corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			LastTerminationState: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{
+					ContainerID: "containerd://ctr-trainer-1",
+					ExitCode:    1,
+					Reason:      "Error",
+					// 5 seconds AFTER restoredAt (forward clock skew!)
+					FinishedAt: metav1.NewTime(restoredAt.Add(5 * time.Second)),
+				},
+			},
+		}
+		if exited, _, _ := agentID.hasRestoredContainerExited(healthyCtr2, true); exited {
+			t.Fatalf("healthy container #2 falsely reported exited due to container #1 LastTerminationState under forward clock skew")
+		}
+
+		// (iv) Stale Pod status at restore completion (kubelet still reports container #1 Terminated with rc=0
+		// while CRIU restored container #2 ctr-trainer-2): neither brief stale Terminated nor subsequent
+		// healthy Running (rc=1, curCID=ctr-trainer-2, lastTermCID=ctr-trainer-1) may false-positive an exit,
+		// while ctr-trainer-2 crashing into CrashLoopBackOff (curCID="", lastTermCID=ctr-trainer-2) MUST be detected!
+		stalePodAtRestore := podWithSidecar.DeepCopy()
+		stalePodAtRestore.UID = "uid-pod-stale-ctr2"
+		delete(stalePodAtRestore.Annotations, workload.AnnotationRestoredContainer)
+		stalePodAtRestore.Status.ContainerStatuses[1] = corev1.ContainerStatus{
+			Name:         "trainer",
+			ContainerID:  "containerd://ctr-trainer-1",
+			RestartCount: 0,
+			State: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{
+					ContainerID: "containerd://ctr-trainer-1",
+					ExitCode:    1,
+					Reason:      "Error",
+				},
+			},
+		}
+		agentID.recordRestoredContainerIdentity(stalePodAtRestore, "containerd://ctr-trainer-2")
+		// Stale Terminated status for ctr-trainer-1 right after ctr-trainer-2 restored must NOT false-positive.
+		if exited, _, _ := agentID.hasRestoredContainerExited(stalePodAtRestore, true); exited {
+			t.Fatalf("stale prior container #1 State.Terminated falsely reported as container #2 exit")
+		}
+		// Intermediate kubelet status (ContainerCreating with empty curCID, RestartCount=1, LastTerminationState=ctr-trainer-1)
+		// before ctr-trainer-2 publishes Running MUST NOT false-positive thanks to omitted stale rc and captured last=ctr-trainer-1!
+		waitingCtr2BeforeSync := stalePodAtRestore.DeepCopy()
+		waitingCtr2BeforeSync.Status.ContainerStatuses[1] = corev1.ContainerStatus{
+			Name:         "trainer",
+			ContainerID:  "",
+			RestartCount: 1,
+			State:        corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}},
+			LastTerminationState: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{
+					ContainerID: "containerd://ctr-trainer-1",
+					ExitCode:    1,
+					Reason:      "Error",
+				},
+			},
+		}
+		if exited, _, _ := agentID.hasRestoredContainerExited(waitingCtr2BeforeSync, true); exited {
+			t.Fatalf("intermediate kubelet status (rc=1, curCID=\"\", last=ctr-trainer-1) falsely reported ctr-trainer-2 exited")
+		}
+		// Once kubelet publishes Running ctr-trainer-2 with RestartCount=1 (even if annotation had stale rc=0):
+		runningCtr2AfterSync := stalePodAtRestore.DeepCopy()
+		runningCtr2AfterSync.Annotations[workload.AnnotationRestoredContainer] = workload.FormatRestoredContainerIdentity(stalePodAtRestore, "containerd://ctr-trainer-2")
+		runningCtr2AfterSync.Status.ContainerStatuses[1] = corev1.ContainerStatus{
+			Name:         "trainer",
+			ContainerID:  "containerd://ctr-trainer-2",
+			RestartCount: 1,
+			State:        corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			LastTerminationState: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{
+					ContainerID: "containerd://ctr-trainer-1",
+					ExitCode:    1,
+					Reason:      "Error",
+				},
+			},
+		}
+		if exited, _, _ := agentID.hasRestoredContainerExited(runningCtr2AfterSync, true); exited {
+			t.Fatalf("healthy running container #2 (rc=1, cid=ctr-trainer-2) falsely reported exited when recorded from stale Pod status (rc=0)")
+		}
+		// Even after agent restart (in-memory map empty), annotation-only check MUST agree!
+		agentRestarted := &HibernautAgent{restoredContainers: map[string]restoredContainerIdentity{}, log: logr.Discard()}
+		if exited, _, _ := agentRestarted.hasRestoredContainerExited(runningCtr2AfterSync, true); exited {
+			t.Fatalf("after agent restart, healthy running container #2 falsely reported exited via annotation %q", runningCtr2AfterSync.Annotations[workload.AnnotationRestoredContainer])
+		}
+		// Even if an older/stale annotation recorded rc=0 alongside cid=ctr-trainer-2 (without last=),
+		// curCID == id.ContainerID MUST take precedence over RestartCount > id.RestartCount!
+		staleRCAnnPod := runningCtr2AfterSync.DeepCopy()
+		staleRCAnnPod.Annotations[workload.AnnotationRestoredContainer] = "rc=0;cid=ctr-trainer-2"
+		if exited, _, _ := agentRestarted.hasRestoredContainerExited(staleRCAnnPod, true); exited {
+			t.Fatalf("healthy running container #2 (curCID==id.ContainerID) falsely reported exited when annotation carried stale rc=0")
+		}
+		// Now ctr-trainer-2 itself crashes into CrashLoopBackOff with empty curCID and lastTermCID=ctr-trainer-2:
+		crashedCtr2 := runningCtr2AfterSync.DeepCopy()
+		crashedCtr2.Status.ContainerStatuses[1] = corev1.ContainerStatus{
+			Name:         "trainer",
+			ContainerID:  "",
+			RestartCount: 1,
+			State:        corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			LastTerminationState: corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{
+					ContainerID: "containerd://ctr-trainer-2",
+					ExitCode:    137,
+					Reason:      "OOMKilled",
+				},
+			},
+		}
+		if exited, code, _ := agentRestarted.hasRestoredContainerExited(crashedCtr2, true); !exited || code != 137 {
+			t.Fatalf("expected CrashLoopBackOff exit on ctr-trainer-2 detected via lastTermCID, got exited=%v code=%d", exited, code)
+		}
+	})
+
+	// 3D: ENTRYPOINT-only post-restore crash writes .restore-failed; CrashLoopBackOff >45s timeout clears annRestoreDone
+	// so subsequent restorePodOnce executes prepareInPlaceColdRestart cleanly.
+	t.Run("3D_entrypoint_only_post_restore_crash_and_coldrestart_timeout_handoff", func(t *testing.T) {
+		snap := "abcd-snap-3d"
+		t0 := time.Now().UTC().Add(-10 * time.Second)
+
+		// (a) ENTRYPOINT-only controllerless post-restore crash exhaustion -> unlinks .restore-complete & writes .restore-failed!
+		epPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cless-ep-3d",
+				Namespace: "default",
+				UID:       "uid-cless-ep-3d",
+				Labels:    map[string]string{workload.LabelEnabled: "true"},
+				Annotations: map[string]string{
+					workload.AnnotationWorkloadKey:    "k-ep-3d",
+					annRestoreFrom:                    snap,
+					annRestoreDone:                    "true",
+					annEntrypointContainer:            "true",
+					workload.AnnotationFallbackPolicy: workload.FallbackColdRestart,
+					workload.AnnotationRestoredAt:     t0.Format(time.RFC3339Nano),
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyOnFailure,
+				Containers:    []corev1.Container{{Name: "trainer"}},
+			},
+		}
+		epTarget, _ := workload.ResolvePodTarget(epPod)
+		epCtrlDir := filepath.Join(tmpDir, string(epPod.UID), "volumes/kubernetes.io~empty-dir", podcontract.SnapshotControlVolumeName)
+		_ = os.MkdirAll(epCtrlDir, 0o755)
+		epComplete := filepath.Join(epCtrlDir, podcontract.RestoreCompleteFile)
+		epFailed := filepath.Join(epCtrlDir, podcontract.RestoreFailedFile)
+		_ = os.WriteFile(epComplete, []byte("ok\n"), 0o644)
+		writeControlSentinelFn = func(_ int, filename string, content []byte) error {
+			return os.WriteFile(filepath.Join(epCtrlDir, filename), content, 0o644)
+		}
+		smEP := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": epTarget.HibernautName, "namespace": "default"},
+				"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": epTarget.LogicalKey},
+				"status": map[string]interface{}{
+					"phase":           "Resumed",
+					"lastSnapshotID":  snap,
+					"restoreAttempts": int64(2),
+				},
+			},
+		}
+		dynEP := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			hibernautGVR: "HibernautList",
+		}, smEP)
+		agentEP := &HibernautAgent{
+			cfg:       &types.AgentConfig{NodeName: "node-1"},
+			nodeName:  "node-1",
+			clientset: k8sfake.NewSimpleClientset(epPod),
+			dynClient: dynEP,
+			rt:        &fakeTestRuntime{pid: 7777, nextCID: "containerd://ctr-ep-1"},
+			log:       logr.Discard(),
+		}
+		agentEP.handleRestoreAttemptFailure(ctx, epPod, "containerd://ctr-ep-1", snap, "trainer", "10s", errors.New("post-restore crash"), true, false, true)
+		if _, err := os.Stat(epComplete); !os.IsNotExist(err) {
+			t.Fatalf("expected ENTRYPOINT-only .restore-complete unlinked, err=%v", err)
+		}
+		if data, err := os.ReadFile(epFailed); err != nil || len(data) == 0 {
+			t.Fatalf("expected ENTRYPOINT-only .restore-failed written on post-restore crash exhaustion, err=%v", err)
+		}
+
+		// (b) Standard controllerless pod times out in prepareControllerlessInPlaceColdRestart (CrashLoopBackOff >45s):
+		// clears hibernaut.gke.io/restored so later container restart enters restorePodOnce -> Migrating (ColdRestart) -> prepareInPlaceColdRestart!
+		toPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cless-timeout-3d",
+				Namespace: "default",
+				UID:       "uid-cless-timeout-3d",
+				Labels:    map[string]string{workload.LabelEnabled: "true"},
+				Annotations: map[string]string{
+					workload.AnnotationWorkloadKey:    "k-timeout-3d",
+					annRestoreFrom:                    snap,
+					annRestoreDone:                    "true",
+					workload.AnnotationFallbackPolicy: workload.FallbackColdRestart,
+					workload.AnnotationRestoredAt:     t0.Format(time.RFC3339Nano),
+					podcontract.CuInterposeAnnotation: "enabled",
+				},
+			},
+			Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyOnFailure,
+				Containers:    []corev1.Container{{Name: "trainer", Command: []string{"python", "train.py"}}},
+			},
+		}
+		toTarget, _ := workload.ResolvePodTarget(toPod)
+		toCtrlDir := filepath.Join(tmpDir, string(toPod.UID), "volumes/kubernetes.io~empty-dir", podcontract.SnapshotControlVolumeName)
+		_ = os.MkdirAll(toCtrlDir, 0o755)
+		toComplete := filepath.Join(toCtrlDir, podcontract.RestoreCompleteFile)
+		_ = os.WriteFile(toComplete, []byte("ok\n"), 0o644)
+		writeControlSentinelFn = func(_ int, filename string, content []byte) error {
+			return os.WriteFile(filepath.Join(toCtrlDir, filename), content, 0o644)
+		}
+		smTO := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": toTarget.HibernautName, "namespace": "default"},
+				"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": toTarget.LogicalKey},
+				"status": map[string]interface{}{
+					"phase":           "Resumed",
+					"lastSnapshotID":  snap,
+					"restoreAttempts": int64(2),
+				},
+			},
+		}
+		dynTO := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			hibernautGVR: "HibernautList",
+		}, smTO)
+		k8sTO := k8sfake.NewSimpleClientset(toPod)
+		mounterTO := &fakeTestRestoreMounter{}
+		// Runtime has pid=0 during CrashLoopBackOff so prepareControllerlessInPlaceColdRestart times out!
+		rtTO := &fakeTestRuntime{pid: 0, nextCID: ""}
+		agentTO := &HibernautAgent{
+			cfg:                &types.AgentConfig{NodeName: "node-1"},
+			nodeName:           "node-1",
+			clientset:          k8sTO,
+			dynClient:          dynTO,
+			rt:                 rtTO,
+			mounter:            mounterTO,
+			restoredPods:       map[string]bool{string(toPod.UID): true},
+			exitedRestoredPods: map[string]bool{},
+			log:                logr.Discard(),
+		}
+		agentTO.handleRestoreAttemptFailure(ctx, toPod, "", snap, "trainer", "10s", errors.New("post-restore crash"), true, false, true)
+		patchedTO, _ := k8sTO.CoreV1().Pods("default").Get(ctx, toPod.Name, metav1.GetOptions{})
+		if patchedTO.Annotations[annRestoreDone] != "" {
+			t.Fatalf("expected hibernaut.gke.io/restored cleared after ColdRestart timeout, got %q", patchedTO.Annotations[annRestoreDone])
+		}
+		if _, err := os.Stat(toComplete); !os.IsNotExist(err) {
+			t.Fatalf("expected .restore-complete unlinked during ColdRestart timeout, err=%v", err)
+		}
+		// Now kubelet restarts container #2 later (pid > 0): restorePodOnce sees Migrating (ColdRestart)
+		// and executes prepareInPlaceColdRestart cleanly!
+		rtTO.pid = 8888
+		rtTO.nextCID = "containerd://ctr-to-restarted"
+		agentTO.restorePodOnce(ctx, patchedTO, snap)
+		if !mounterTO.cuInterposePIDCalled {
+			t.Fatalf("expected delayed container restart to execute prepareInPlaceColdRestart cleanly after ColdRestart timeout handoff")
+		}
+		afterHandoff, _ := k8sTO.CoreV1().Pods("default").Get(ctx, toPod.Name, metav1.GetOptions{})
+		if afterHandoff.Annotations["hibernaut.gke.io/cold-restarted"] != "true" {
+			t.Fatalf("expected cold-restarted=true after handoff, got %v", afterHandoff.Annotations)
+		}
+
+		// (c) Pre-restore ColdRestart timeout (isPostRestoreCrash=false) MUST unlatch activeRestores[uid]
+		// even if Pod annotation patch fails transiently (never latching restoredPods[uid]=true).
+		prePod := toPod.DeepCopy()
+		prePod.Name = "cless-prerestore-timeout"
+		prePod.UID = "uid-cless-prerestore-timeout"
+		delete(prePod.Annotations, annRestoreDone)
+		delete(prePod.Annotations, workload.AnnotationRestoredAt)
+		prePod.Annotations[workload.AnnotationWorkloadKey] = "k-prerestore-to"
+		preTarget, _ := workload.ResolvePodTarget(prePod)
+		smPre := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": preTarget.HibernautName, "namespace": "default"},
+				"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": preTarget.LogicalKey},
+				"status": map[string]interface{}{
+					"phase":           "Restoring",
+					"lastSnapshotID":  snap,
+					"restoreAttempts": int64(2),
+				},
+			},
+		}
+		dynPre := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			hibernautGVR: "HibernautList",
+		}, smPre)
+		k8sPre := k8sfake.NewSimpleClientset(prePod)
+		k8sPre.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(errors.New("simulated transient 500 on patch"))
+		})
+		agentPre := &HibernautAgent{
+			cfg:                &types.AgentConfig{NodeName: "node-1"},
+			nodeName:           "node-1",
+			clientset:          k8sPre,
+			dynClient:          dynPre,
+			rt:                 &fakeTestRuntime{pid: 0, nextCID: ""},
+			activeRestores:     map[string]bool{string(prePod.UID): true},
+			unlatchRestorePods: map[string]bool{},
+			log:                logr.Discard(),
+		}
+		agentPre.handleRestoreAttemptFailure(ctx, prePod, "", snap, "trainer", "10s", errors.New("pre-restore criu err"), false, false, true)
+		if !agentPre.unlatchRestorePods[string(prePod.UID)] {
+			t.Fatalf("expected pre-restore ColdRestart timeout to set unlatchRestorePods[%s]=true despite failing pod patch", prePod.UID)
+		}
+
+		// (d) handleRestoredPodContainerExit exitCount>=3 with failing clearPodRestoreDoneForRetry must preserve
+		// snapshotExitCounts at 2 on rollback so retry stays in ColdRestart instead of downgrading to Migrating!
+		ex3Pod := toPod.DeepCopy()
+		ex3Pod.Name = "cless-exit3-rollback"
+		ex3Pod.UID = "uid-cless-exit3-rollback"
+		ex3Pod.Annotations[workload.AnnotationWorkloadKey] = "k-exit3-rollback"
+		ex3Pod.Annotations[workload.AnnotationRestoredAt] = time.Now().UTC().Add(-5 * time.Minute).Format(time.RFC3339Nano)
+		ex3Target, _ := workload.ResolvePodTarget(ex3Pod)
+		smEx3 := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": ex3Target.HibernautName, "namespace": "default"},
+				"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": ex3Target.LogicalKey},
+				"status": map[string]interface{}{
+					"phase":          "Resumed",
+					"lastSnapshotID": snap,
+				},
+			},
+		}
+		dynEx3 := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			hibernautGVR: "HibernautList",
+		}, smEx3)
+		k8sEx3 := k8sfake.NewSimpleClientset(ex3Pod)
+		k8sEx3.PrependReactor("patch", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, apierrors.NewInternalError(errors.New("simulated transient 500 on clearPodRestoreDoneForRetry"))
+		})
+		agentEx3 := &HibernautAgent{
+			cfg:                &types.AgentConfig{NodeName: "node-1"},
+			nodeName:           "node-1",
+			clientset:          k8sEx3,
+			dynClient:          dynEx3,
+			rt:                 &fakeTestRuntime{pid: 0, nextCID: ""},
+			restoredPods:       map[string]bool{string(ex3Pod.UID): true},
+			resumedAt:          map[string]time.Time{string(ex3Pod.UID): time.Now().Add(-5 * time.Minute)},
+			exitedRestoredPods: map[string]bool{},
+			snapshotExitCounts: map[string]int64{snapshotExitCounterPrefix(ex3Pod) + snap: 2},
+			log:                logr.Discard(),
+		}
+		agentEx3.handleRestoredPodContainerExit(ctx, ex3Pod.DeepCopy(), snap, 1, "Error", false)
+		if gotCnt := agentEx3.snapshotExitCounts[snapshotExitCounterPrefix(ex3Pod)+snap]; gotCnt != 2 {
+			t.Fatalf("expected snapshotExitCounts preserved at 2 after clearPodRestoreDoneForRetry failure rollback, got %d", gotCnt)
+		}
+		if agentEx3.exitedRestoredPods[restoredPodExitKey(ex3Pod)] {
+			t.Fatalf("expected exitedRestoredPods rolled back when clearPodRestoreDoneForRetry failed on exitCount>=3")
+		}
+	})
+
+	// 3F (agent) + 2A (agent activePodUID):
+	// - restorePodOnce confirms podHasTerminalControlSentinel before latching controllerless ENTRYPOINT-only pod
+	// - direct-client markPodColdRestarted deletes annRestoreDone, AnnotationRestoredAt, AnnotationRestoredContainer
+	// - resolvePendingRestoreInfo sets effectiveBkt = prevBkt even when prevBkt == ""
+	// - ensureRunningStatus populates status.activePodUID alongside status.activePod
+	t.Run("3F_agent_sentinel_latch_direct_coldrestart_prevBucket_and_2A_activePodUID", func(t *testing.T) {
+		// (i) ENTRYPOINT-only expired snapshot sentinel verification before latchRestored=true.
+		podLatch := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pod-ep-latch",
+				Namespace: "default",
+				UID:       "uid-pod-ep-latch",
+				Labels:    map[string]string{workload.LabelEnabled: "true"},
+				Annotations: map[string]string{
+					workload.AnnotationWorkloadKey: "k-ep-latch",
+					annRestoreFrom:                 "abcd-snap-expired",
+					annEntrypointContainer:         "true",
+				},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer"}}},
+		}
+		tLatch, _ := workload.ResolvePodTarget(podLatch)
+		smLatch := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": tLatch.HibernautName, "namespace": "default"},
+				"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": tLatch.LogicalKey},
+				"status":     map[string]interface{}{"phase": "Migrating (ColdRestart)", "lastSnapshotID": "abcd-snap-expired"},
+			},
+		}
+		latchCtrlDir := filepath.Join(tmpDir, string(podLatch.UID), "volumes/kubernetes.io~empty-dir", podcontract.SnapshotControlVolumeName)
+		// Do not create latchCtrlDir yet so both writeControlSentinelFn and kubelet emptyDir fallback fail!
+		writeControlSentinelFn = func(int, string, []byte) error { return errors.New("simulated EIO writing sentinel") }
+		dynLatch := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			hibernautGVR: "HibernautList",
+		}, smLatch)
+		agentLatch := &HibernautAgent{
+			cfg:            &types.AgentConfig{NodeName: "node-1"},
+			nodeName:       "node-1",
+			clientset:      k8sfake.NewSimpleClientset(podLatch),
+			dynClient:      dynLatch,
+			rt:             &fakeTestRuntime{pid: 9999, nextCID: "containerd://ctr-latch"},
+			restoredPods:   map[string]bool{},
+			activeRestores: map[string]bool{},
+			log:            logr.Discard(),
+		}
+		agentLatch.restorePodOnce(ctx, podLatch, "abcd-snap-expired")
+		if agentLatch.restoredPods[string(podLatch.UID)] {
+			t.Fatalf("expected controllerless ENTRYPOINT-only pod NOT latched when terminal sentinel write failed")
+		}
+		// Create volume dir & succeed writing sentinel -> now latches cleanly!
+		_ = os.MkdirAll(latchCtrlDir, 0o755)
+		writeControlSentinelFn = func(_ int, filename string, content []byte) error {
+			return os.WriteFile(filepath.Join(latchCtrlDir, filename), content, 0o644)
+		}
+		agentLatch.restorePodOnce(ctx, podLatch, "abcd-snap-expired")
+		if !agentLatch.restoredPods[string(podLatch.UID)] {
+			t.Fatalf("expected controllerless ENTRYPOINT-only pod latched once terminal sentinel exists")
+		}
+
+		// (ii) Direct-client markPodColdRestarted clears annRestoreFrom, annRestoreDone, AnnotationRestoredAt, AnnotationRestoredContainer.
+		podCold := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pod-direct-cold",
+				Namespace: "default",
+				UID:       "uid-direct-cold",
+				Annotations: map[string]string{
+					annRestoreFrom:                       "abcd-snap-x",
+					annRestoreDone:                       "true",
+					workload.AnnotationRestoredAt:        time.Now().UTC().Format(time.RFC3339Nano),
+					workload.AnnotationRestoredContainer: "rc=0;cid=ctr-x",
+				},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer"}}},
+		}
+		k8sCold := k8sfake.NewSimpleClientset(podCold)
+		agentCold := &HibernautAgent{
+			clientset:          k8sCold,
+			restoredContainers: map[string]restoredContainerIdentity{string(podCold.UID): {ContainerID: "ctr-x"}},
+			log:                logr.Discard(),
+		}
+		agentCold.markPodColdRestarted(ctx, podCold, "step-0")
+		gotCold, _ := k8sCold.CoreV1().Pods("default").Get(ctx, podCold.Name, metav1.GetOptions{})
+		for _, delKey := range []string{annRestoreFrom, annRestoreDone, workload.AnnotationRestoredAt, workload.AnnotationRestoredContainer} {
+			if gotCold.Annotations[delKey] != "" {
+				t.Fatalf("direct-client markPodColdRestarted failed to delete %s (got %q)", delKey, gotCold.Annotations[delKey])
+			}
+		}
+		if gotCold.Annotations["hibernaut.gke.io/cold-restarted"] != "true" {
+			t.Fatalf("expected cold-restarted=true, got %v", gotCold.Annotations)
+		}
+
+		// (iii) resolvePendingRestoreInfo sets effectiveBkt = prevBkt even when prevBkt == ""!
+		gcsCli, _ := newFakeAgentGCS(t, "bkt-default", "hibernaut")
+		gcsCli.RequireSignedManifests = false
+		snapN := "abcd-snap-n-3f"
+		snapPrev := "ef01-snap-prev-3f"
+		seedAgentCommittedSnapshot(t, gcsCli, "default", snapPrev, "trainer", 1024)
+		podPrevBkt := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "pod-prev-bkt",
+				Namespace:   "default",
+				UID:         "uid-prev-bkt",
+				Labels:      map[string]string{workload.LabelEnabled: "true"},
+				Annotations: map[string]string{workload.AnnotationWorkloadKey: "k-prev-bkt", annRestoreFrom: "pending:" + snapN},
+			},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer"}}},
+		}
+		tPB, _ := workload.ResolvePodTarget(podPrevBkt)
+		smPB := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": tPB.HibernautName, "namespace": "default"},
+				"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": tPB.LogicalKey},
+				"status": map[string]interface{}{
+					"phase":                   "Migrating",
+					"lastSnapshotID":          snapN,
+					"snapshotBucket":          "bkt-other-peer",
+					"previousSnapshotID":      snapPrev,
+					"previousSnapshotBucket":  "",
+					"restoreTargetSnapshotID": snapPrev,
+					"exhaustedSnapshotID":     snapN,
+				},
+			},
+		}
+		dynPB := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			hibernautGVR: "HibernautList",
+		}, smPB)
+		agentPB := &HibernautAgent{
+			cfg:         &types.AgentConfig{NodeName: "node-1"},
+			nodeName:    "node-1",
+			dynClient:   dynPB,
+			gcsClient:   gcsCli,
+			localBucket: "bkt-default",
+			log:         logr.Discard(),
+		}
+		gotID, gotBkt, _, _, ready, coldFB := agentPB.resolvePendingRestoreInfo(ctx, podPrevBkt, "pending:"+snapN)
+		if !ready || coldFB || gotID != snapPrev || gotBkt != "" {
+			t.Fatalf("resolvePendingRestoreInfo with empty previousSnapshotBucket = (id=%q, bkt=%q, ready=%v, coldFB=%v), want (%q, \"\", true, false)",
+				gotID, gotBkt, ready, coldFB, snapPrev)
+		}
+
+		// (iv) 2A agent: ensureRunningStatus populates status.activePodUID alongside status.activePod!
+		podRun := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "pod-run-uid",
+				Namespace:   "default",
+				UID:         "uid-pod-run-uid",
+				Labels:      map[string]string{workload.LabelEnabled: "true"},
+				Annotations: map[string]string{workload.AnnotationWorkloadKey: "k-run-uid"},
+			},
+			Spec:   corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "trainer"}}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		tRun, _ := workload.ResolvePodTarget(podRun)
+		smRun := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": tRun.HibernautName, "namespace": "default"},
+				"spec":       map[string]interface{}{"workloadKind": workload.KindPod, "logicalKey": tRun.LogicalKey},
+				"status":     map[string]interface{}{"phase": "Pending"},
+			},
+		}
+		dynRun := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+			hibernautGVR: "HibernautList",
+		}, smRun)
+		agentRun := &HibernautAgent{
+			cfg:       &types.AgentConfig{NodeName: "node-1"},
+			nodeName:  "node-1",
+			dynClient: dynRun,
+			clientset: k8sfake.NewSimpleClientset(podRun),
+			log:       logr.Discard(),
+		}
+		agentRun.ensureRunningStatus(ctx, podRun)
+		gotSMRun, _ := dynRun.Resource(hibernautGVR).Namespace("default").Get(ctx, tRun.HibernautName, metav1.GetOptions{})
+		gotAP, _, _ := unstructured.NestedString(gotSMRun.Object, "status", "activePod")
+		gotUID, _, _ := unstructured.NestedString(gotSMRun.Object, "status", "activePodUID")
+		if gotAP != podRun.Name || gotUID != string(podRun.UID) {
+			t.Fatalf("ensureRunningStatus activePod/activePodUID = %q/%q, want %q/%q", gotAP, gotUID, podRun.Name, podRun.UID)
 		}
 	})
 }

@@ -658,3 +658,29 @@ func TestRC10RT6ColdRestartBoundedPreExecTimeout(t *testing.T) {
 	assert.FileExists(t, hbPath, "timed-out PreExecSetup goroutine must not delete .restore-heartbeat")
 	assert.NoFileExists(t, completePath, "timed-out PreExecSetup goroutine must not write restore-complete")
 }
+
+func TestV012Round12ColdRestartSentinelSupersedesPriorRestoreComplete(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(podcontract.ColdRestartCommandEnv, `["/bin/sh","-c","echo step0"]`)
+	completePath := filepath.Join(dir, podcontract.RestoreCompleteFile)
+	failedPath := filepath.Join(dir, podcontract.RestoreFailedFile)
+	require.NoError(t, os.WriteFile(completePath, podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: 42}), 0o644))
+	require.NoError(t, os.WriteFile(failedPath, []byte("COLD_RESTART: repeated post-restore exits\n"), 0o644))
+
+	execCalled := false
+	var gotArgv []string
+	code := Run(Config{
+		ControlDir: dir,
+		ProcRoot:   "/proc",
+		Exec: func(_ string, argv []string, _ []string) error {
+			execCalled = true
+			gotArgv = append([]string(nil), argv...)
+			return nil
+		},
+		Log: testr.New(t),
+	})
+	assert.Equal(t, 0, code)
+	assert.True(t, execCalled, "expected COLD_RESTART sentinel to trigger execColdRestart even when prior restore-complete exists")
+	assert.Equal(t, []string{"/bin/sh", "-c", "echo step0"}, gotArgv)
+	assert.NoFileExists(t, failedPath, "execColdRestart must clear restore-failed sentinel before execve")
+}

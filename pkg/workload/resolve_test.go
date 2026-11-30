@@ -1881,3 +1881,447 @@ func TestTwoPhaseStripControllerOwnershipAndJobTrackingFinalizer(t *testing.T) {
 		t.Fatalf("expected FixedPodIdentity pod untouched, got owners=%+v finalizers=%v", stsPod.OwnerReferences, stsPod.Finalizers)
 	}
 }
+
+func TestResolvePodTargetKueuePodGroupAndCustomCRDOwners(t *testing.T) {
+	isCtrl := true
+
+	// 1. Custom CRD OwnerReference + explicit workload-key succeeds and is Pass-1/Pass-2 idempotent.
+	customPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "ai21-run-worker-a",
+			Namespace: "ml-team",
+			Labels:    map[string]string{LabelEnabled: "true"},
+			Annotations: map[string]string{
+				AnnotationWorkloadKey: "ai21-train-01",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "training.example.io/v1alpha1",
+				Kind:       "TrainingRun",
+				Name:       "ai21-train-01",
+				UID:        "uid-custom-crd-1",
+				Controller: &isCtrl,
+			}},
+		},
+	}
+	tgt, ok := ResolvePodTarget(customPod)
+	if !ok || tgt.WorkloadKind != KindPod {
+		t.Fatalf("expected custom CRD Pod with workload-key to resolve as KindPod, got (%+v, %v)", tgt, ok)
+	}
+	if unsup, _, _, reason := DetectUnsupportedPodOwner(customPod); unsup {
+		t.Fatalf("expected DetectUnsupportedPodOwner=false for custom CRD + workload-key, got reason=%q", reason)
+	}
+	// Pass-2 idempotency after webhook stamps hibernaut.gke.io/workload-key=tgt.LogicalKey:
+	customPodPass2 := customPod.DeepCopy()
+	customPodPass2.Annotations[AnnotationWorkloadKey] = tgt.LogicalKey
+	tgt2, ok2 := ResolvePodTarget(customPodPass2)
+	if !ok2 || tgt2.HibernautName != tgt.HibernautName || tgt2.LogicalKey != tgt.LogicalKey {
+		t.Fatalf("Pass-2 idempotency mismatch: pass1=%+v pass2=%+v", tgt, tgt2)
+	}
+
+	// 2. Custom CRD OwnerReference + workload-key + replica-index "0".."3" produces 4 distinct CR names & LogicalKeys.
+	seenNames := make(map[string]bool)
+	seenKeys := make(map[string]bool)
+	for i := 0; i < 4; i++ {
+		idx := string(rune('0' + i))
+		p := customPod.DeepCopy()
+		p.Name = "ai21-run-worker-" + idx
+		p.Annotations[AnnotationReplicaIndex] = idx
+		rt, rok := ResolvePodTarget(p)
+		if !rok || rt.WorkloadKind != KindPod {
+			t.Fatalf("replica %s failed to resolve: (%+v, %v)", idx, rt, rok)
+		}
+		if seenNames[rt.HibernautName] || seenKeys[rt.LogicalKey] {
+			t.Fatalf("replica %s collided on name=%q or key=%q", idx, rt.HibernautName, rt.LogicalKey)
+		}
+		seenNames[rt.HibernautName] = true
+		seenKeys[rt.LogicalKey] = true
+
+		// Pass-2 idempotency with replica-index still present and workload-key stamped by webhook:
+		p2 := p.DeepCopy()
+		p2.Annotations[AnnotationWorkloadKey] = rt.LogicalKey
+		rt2, rok2 := ResolvePodTarget(p2)
+		if !rok2 || rt2.HibernautName != rt.HibernautName || rt2.LogicalKey != rt.LogicalKey {
+			t.Fatalf("replica %s Pass-2 idempotency mismatch: pass1=%+v pass2=%+v", idx, rt, rt2)
+		}
+	}
+
+	// 3. Kueue PodGroup (total-count=2) with pod-group-pod-index succeeds with distinct CR names.
+	pgPod0 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pg-worker-0",
+			Namespace: "ml-team",
+			Labels: map[string]string{
+				LabelEnabled:                 "true",
+				LabelKueuePodGroupName:       "kueue-pg-alpha",
+				LabelKueuePodGroupTotalCount: "2",
+				LabelKueuePodGroupPodIndex:   "0",
+			},
+		},
+	}
+	pgPod1 := pgPod0.DeepCopy()
+	pgPod1.Name = "pg-worker-1"
+	pgPod1.Labels[LabelKueuePodGroupPodIndex] = "1"
+	t0, ok0 := ResolvePodTarget(pgPod0)
+	t1, ok1 := ResolvePodTarget(pgPod1)
+	if !ok0 || !ok1 || t0.WorkloadKind != KindPod || t1.WorkloadKind != KindPod {
+		t.Fatalf("expected PodGroup pods with pod-index to resolve, got (%+v,%v) (%+v,%v)", t0, ok0, t1, ok1)
+	}
+	if t0.HibernautName == t1.HibernautName || t0.LogicalKey == t1.LogicalKey {
+		t.Fatalf("expected distinct PodGroup targets, got t0=%+v t1=%+v", t0, t1)
+	}
+
+	// 4. Kueue PodGroup (total-count=2) WITHOUT replica discriminator fails closed!
+	pgMissingDisc := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pg-worker-ambig",
+			Namespace: "ml-team",
+			Labels: map[string]string{
+				LabelEnabled:                 "true",
+				LabelKueuePodGroupName:       "kueue-pg-ambig",
+				LabelKueuePodGroupTotalCount: "2",
+			},
+		},
+	}
+	if badT, badOK := ResolvePodTarget(pgMissingDisc); badOK {
+		t.Fatalf("expected multi-pod PodGroup without discriminator to fail closed, got %+v", badT)
+	}
+	if unsup, _, _, reason := DetectUnsupportedPodOwner(pgMissingDisc); !unsup || reason == "" {
+		t.Fatalf("expected DetectUnsupportedPodOwner=true for multi-pod PodGroup without discriminator, got (%v, %q)", unsup, reason)
+	}
+
+	// 4b. Upstream Kueue places kueue.x-k8s.io/pod-group-total-count in Pod annotations!
+	pgAnnSingle := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pg-ann-single-0",
+			Namespace: "ml-team",
+			Labels: map[string]string{
+				LabelEnabled:           "true",
+				LabelKueuePodGroupName: "kueue-pg-ann-single",
+			},
+			Annotations: map[string]string{
+				LabelKueuePodGroupTotalCount: "1",
+			},
+		},
+	}
+	if tSingle, okSingle := ResolvePodTarget(pgAnnSingle); !okSingle || tSingle.WorkloadKind != KindPod || tSingle.ReplicaKey != "0" {
+		t.Fatalf("expected single-pod PodGroup with annotation total-count=1 to resolve, got (%+v, %v)", tSingle, okSingle)
+	}
+	pgAnnMultiMissing := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pg-ann-multi-ambig",
+			Namespace: "ml-team",
+			Labels: map[string]string{
+				LabelEnabled:           "true",
+				LabelKueuePodGroupName: "kueue-pg-ann-multi",
+			},
+			Annotations: map[string]string{
+				LabelKueuePodGroupTotalCount: "2",
+			},
+		},
+	}
+	if badT, badOK := ResolvePodTarget(pgAnnMultiMissing); badOK {
+		t.Fatalf("expected multi-pod PodGroup with annotation total-count=2 and no discriminator to fail closed, got %+v", badT)
+	}
+	if unsup, _, _, reason := DetectUnsupportedPodOwner(pgAnnMultiMissing); !unsup || reason == "" {
+		t.Fatalf("expected DetectUnsupportedPodOwner=true for annotation total-count=2 without discriminator, got (%v, %q)", unsup, reason)
+	}
+	pgNoCountNoIdx := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pg-nocount-noidx",
+			Namespace: "ml-team",
+			Labels: map[string]string{
+				LabelEnabled:           "true",
+				LabelKueuePodGroupName: "kueue-pg-nocount",
+			},
+		},
+	}
+	if badT, badOK := ResolvePodTarget(pgNoCountNoIdx); badOK {
+		t.Fatalf("expected PodGroup missing total-count and discriminator to fail closed, got %+v", badT)
+	}
+	if unsup, _, _, reason := DetectUnsupportedPodOwner(pgNoCountNoIdx); !unsup || !strings.Contains(reason, "PodGroup") {
+		t.Fatalf("expected PodGroup-specific DetectUnsupportedPodOwner reason when total-count and discriminator missing, got (%v, %q)", unsup, reason)
+	}
+
+	// 5. Built-in unsupported controllers (ReplicaSet, Deployment, DaemonSet, ReplicationController, un-opted-in StatefulSet) MUST still be rejected even with workload-key.
+	for _, tc := range []struct {
+		apiVersion string
+		kind       string
+	}{
+		{"apps/v1", "ReplicaSet"},
+		{"apps/v1", "Deployment"},
+		{"apps/v1", "DaemonSet"},
+		{"v1", "ReplicationController"},
+		{"apps/v1", "StatefulSet"},
+	} {
+		blocked := customPod.DeepCopy()
+		blocked.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: tc.apiVersion,
+			Kind:       tc.kind,
+			Name:       "blocked-owner",
+			UID:        "uid-blocked",
+			Controller: &isCtrl,
+		}}
+		if bt, bok := ResolvePodTarget(blocked); bok {
+			t.Fatalf("expected %s/%s owner to remain blocked even with workload-key, got %+v", tc.apiVersion, tc.kind, bt)
+		}
+		if unsup, _, _, _ := DetectUnsupportedPodOwner(blocked); !unsup {
+			t.Fatalf("expected DetectUnsupportedPodOwner=true for %s/%s", tc.apiVersion, tc.kind)
+		}
+	}
+}
+
+func TestV012ReviewFixesSlurmOwnerReasonAndGenericGPUNodeMatch(t *testing.T) {
+	isCtrl := true
+
+	// 1. Slurm NodeSet Pod WITH explicit workload-key must still report Slurm-specific reason
+	// (never the misleading "without hibernaut.gke.io/workload-key" message).
+	slinkyWithKey := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        "slurm-worker-gpu-0",
+			Namespace:   "slurm",
+			Labels:      map[string]string{LabelEnabled: "true"},
+			Annotations: map[string]string{AnnotationWorkloadKey: "slurm-run-1"},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "slinky.slurm.net/v1alpha1",
+				Kind:       "NodeSet",
+				Name:       "slurm-worker-gpu",
+				UID:        "uid-ns-99",
+				Controller: &isCtrl,
+			}},
+		},
+	}
+	if tgt, ok := ResolvePodTarget(slinkyWithKey); ok {
+		t.Fatalf("expected Slurm NodeSet pod with workload-key to be rejected, got %+v", tgt)
+	}
+	unsup, kind, name, reason := DetectUnsupportedPodOwner(slinkyWithKey)
+	if !unsup || kind != "NodeSet" || name != "slurm-worker-gpu" {
+		t.Fatalf("expected DetectUnsupportedPodOwner=(true, NodeSet, slurm-worker-gpu), got (%v, %q, %q, %q)", unsup, kind, name, reason)
+	}
+	if !strings.Contains(reason, "Slurm") || strings.Contains(reason, "without hibernaut.gke.io/workload-key") {
+		t.Fatalf("expected Slurm-specific unsupported reason, got %q", reason)
+	}
+
+	// 2. IsNodeReadySchedulableGPUNode must recognize non-GKE GPU nodes labeled with
+	// nvidia.com/gpu.present=true alongside GKE cloud.google.com/gke-accelerator nodes.
+	genericGPUNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "eks-gpu-node-1",
+			Labels: map[string]string{"nvidia.com/gpu.present": "true"},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	if !IsNodeReadySchedulableGPUNode(genericGPUNode) {
+		t.Fatal("expected Ready schedulable nvidia.com/gpu.present=true node to match IsNodeReadySchedulableGPUNode")
+	}
+	notPresent := genericGPUNode.DeepCopy()
+	notPresent.Labels["nvidia.com/gpu.present"] = "false"
+	if IsNodeReadySchedulableGPUNode(notPresent) {
+		t.Fatal("expected nvidia.com/gpu.present=false node to NOT match IsNodeReadySchedulableGPUNode")
+	}
+	cordoned := genericGPUNode.DeepCopy()
+	cordoned.Spec.Unschedulable = true
+	if IsNodeReadySchedulableGPUNode(cordoned) {
+		t.Fatal("expected cordoned Unschedulable generic GPU node to NOT match IsNodeReadySchedulableGPUNode")
+	}
+}
+
+func TestV012Round4ReviewLongNameIdempotency(t *testing.T) {
+	isCtrl := true
+
+	// 1. Long Kueue PodGroup name (55 chars, valid RFC 1123 label) without explicit workload-key
+	// MUST remain Pass-1/Pass-2 idempotent after webhook stamps hibernaut.gke.io/workload-key=tgt.LogicalKey.
+	longPG := strings.Repeat("a", 55)
+	pg0 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "long-pg-worker-0",
+			Namespace: "ml-team",
+			Labels: map[string]string{
+				LabelEnabled:                 "true",
+				LabelKueuePodGroupName:       longPG,
+				LabelKueuePodGroupTotalCount: "2",
+				LabelKueuePodGroupPodIndex:   "0",
+			},
+		},
+	}
+	pg1 := pg0.DeepCopy()
+	pg1.Name = "long-pg-worker-1"
+	pg1.Labels[LabelKueuePodGroupPodIndex] = "1"
+
+	t0, ok0 := ResolvePodTarget(pg0)
+	t1, ok1 := ResolvePodTarget(pg1)
+	if !ok0 || !ok1 {
+		t.Fatalf("expected long PodGroup pods to resolve, got ok0=%v ok1=%v", ok0, ok1)
+	}
+	if len(t0.HibernautName) > 63 || len(t1.HibernautName) > 63 {
+		t.Fatalf("expected RFC 1123 names <= 63 chars, got len=%d (%q), len=%d (%q)", len(t0.HibernautName), t0.HibernautName, len(t1.HibernautName), t1.HibernautName)
+	}
+	if t0.HibernautName == t1.HibernautName || t0.LogicalKey == t1.LogicalKey {
+		t.Fatalf("expected distinct replicas for long PodGroup, got t0=%+v t1=%+v", t0, t1)
+	}
+	pg0Pass2 := pg0.DeepCopy()
+	pg0Pass2.Annotations = map[string]string{
+		"hibernaut.gke.io/injected": "true",
+		AnnotationMigrationName:     t0.HibernautName,
+		AnnotationWorkloadKey:       t0.LogicalKey,
+	}
+	t0Pass2, ok0Pass2 := ResolvePodTarget(pg0Pass2)
+	if !ok0Pass2 || t0Pass2.HibernautName != t0.HibernautName || t0Pass2.LogicalKey != t0.LogicalKey {
+		t.Fatalf("long PodGroup Pass-2 idempotency broken: pass1=%+v pass2=%+v", t0, t0Pass2)
+	}
+
+	// 2. Long custom-CRD workload-key (60 chars) + replica-index "0" and "1" MUST remain Pass-1/Pass-2 idempotent.
+	longKey := strings.Repeat("k", 60)
+	crd0 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "long-crd-worker-0",
+			Namespace: "ml-team",
+			Labels: map[string]string{
+				LabelEnabled:      "true",
+				LabelReplicaIndex: "0",
+			},
+			Annotations: map[string]string{
+				AnnotationWorkloadKey: longKey,
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "example.ai/v1",
+				Kind:       "TrainingRun",
+				Name:       "long-run",
+				UID:        "uid-long-run",
+				Controller: &isCtrl,
+			}},
+		},
+	}
+	crd1 := crd0.DeepCopy()
+	crd1.Name = "long-crd-worker-1"
+	crd1.Labels[LabelReplicaIndex] = "1"
+
+	ct0, cok0 := ResolvePodTarget(crd0)
+	ct1, cok1 := ResolvePodTarget(crd1)
+	if !cok0 || !cok1 {
+		t.Fatalf("expected long custom-CRD pods to resolve, got cok0=%v cok1=%v", cok0, cok1)
+	}
+	if len(ct0.HibernautName) > 63 || len(ct1.HibernautName) > 63 {
+		t.Fatalf("expected RFC 1123 names <= 63 chars, got len=%d (%q), len=%d (%q)", len(ct0.HibernautName), ct0.HibernautName, len(ct1.HibernautName), ct1.HibernautName)
+	}
+	if ct0.HibernautName == ct1.HibernautName || ct0.LogicalKey == ct1.LogicalKey {
+		t.Fatalf("expected distinct replicas for long custom-CRD key, got ct0=%+v ct1=%+v", ct0, ct1)
+	}
+	crd0Pass2 := crd0.DeepCopy()
+	crd0Pass2.Annotations[AnnotationWorkloadKey] = ct0.LogicalKey
+	ct0Pass2, cok0Pass2 := ResolvePodTarget(crd0Pass2)
+	if !cok0Pass2 || ct0Pass2.HibernautName != ct0.HibernautName || ct0Pass2.LogicalKey != ct0.LogicalKey {
+		t.Fatalf("long custom-CRD Pass-2 idempotency broken: pass1=%+v pass2=%+v", ct0, ct0Pass2)
+	}
+
+	// 3. Replica index containing consecutive dashes ("worker--0") MUST remain Pass-1/Pass-2 idempotent.
+	ddPod := crd0.DeepCopy()
+	ddPod.Labels[LabelReplicaIndex] = "worker--0"
+	ddPod.Annotations[AnnotationWorkloadKey] = "custom-dd"
+	dd1, okDD1 := ResolvePodTarget(ddPod)
+	if !okDD1 {
+		t.Fatal("expected double-dash replica-index Pod to resolve")
+	}
+	ddPodPass2 := ddPod.DeepCopy()
+	ddPodPass2.Annotations[AnnotationWorkloadKey] = dd1.LogicalKey
+	dd2, okDD2 := ResolvePodTarget(ddPodPass2)
+	if !okDD2 || dd2.HibernautName != dd1.HibernautName || dd2.LogicalKey != dd1.LogicalKey {
+		t.Fatalf("double-dash replica-index Pass-2 idempotency broken: pass1=%+v pass2=%+v", dd1, dd2)
+	}
+
+	// 4. PodHasExplicitWorkloadKey matrix across webhook-injected Pods.
+	if PodHasExplicitWorkloadKey(pg0Pass2, t0Pass2) {
+		t.Fatalf("expected PodHasExplicitWorkloadKey=false for default long PodGroup Pass-2 pod, got true")
+	}
+	if !PodHasExplicitWorkloadKey(crd0Pass2, ct0Pass2) {
+		t.Fatalf("expected PodHasExplicitWorkloadKey=true for webhook-injected custom-CRD pod, got false")
+	}
+	disownedJobPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "train-job-abcde",
+			Namespace: "ml-team",
+			Annotations: map[string]string{
+				"hibernaut.gke.io/injected":    "true",
+				AnnotationMigrationName:        "train-job",
+				AnnotationWorkloadKey:          "ml-team/train-job",
+				AnnotationDisownedOnPreemption: "true",
+			},
+		},
+	}
+	if disTarget, ok := ResolvePodTarget(disownedJobPod); ok && PodHasExplicitWorkloadKey(disownedJobPod, disTarget) {
+		t.Fatalf("expected PodHasExplicitWorkloadKey=false for disowned default Job pod, got true")
+	}
+}
+
+func TestV012Round12ShouldPreserveSnapshotOnDeleteKindPodVsMultiKueue(t *testing.T) {
+	now := metav1.Now()
+	isCtrl := true
+
+	mkCR := func(kind string, phase string, kueueEvicted, crossCluster bool, prebuiltWL string, delTS *metav1.Time, owners []metav1.OwnerReference) *unstructured.Unstructured {
+		u := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata": map[string]interface{}{
+					"name":      "test-cr",
+					"namespace": "ml",
+				},
+				"spec": map[string]interface{}{
+					"workloadKind":         kind,
+					"prebuiltWorkloadName": prebuiltWL,
+				},
+				"status": map[string]interface{}{
+					"phase":          phase,
+					"kueueEvicted":   kueueEvicted,
+					"crossCluster":   crossCluster,
+					"lastSnapshotID": "abcd-snap-test-1",
+				},
+			},
+		}
+		if delTS != nil {
+			u.SetDeletionTimestamp(delTS)
+		}
+		if len(owners) > 0 {
+			u.SetOwnerReferences(owners)
+		}
+		return u
+	}
+
+	// 1. Single-cluster ownerless KindPod CR (Suspended / kueueEvicted=true) MUST NOT preserve snapshots
+	// when orphan-grace-period expires (DeletionTimestamp == nil) OR when explicitly deleted (DeletionTimestamp != nil).
+	scOrphanKindPod := mkCR(KindPod, "Suspended", true, false, "", nil, nil)
+	if ShouldPreserveSnapshotOnDelete(scOrphanKindPod) {
+		t.Fatalf("expected ShouldPreserveSnapshotOnDelete=false for single-cluster ownerless Suspended KindPod on orphan-grace expiry")
+	}
+	scExplicitDelKindPod := mkCR(KindPod, "Suspended", true, false, "", &now, nil)
+	if ShouldPreserveSnapshotOnDelete(scExplicitDelKindPod) {
+		t.Fatalf("expected ShouldPreserveSnapshotOnDelete=false for explicitly deleted single-cluster KindPod")
+	}
+
+	// 2. Explicit `kubectl delete hibernaut <name>` (DeletionTimestamp != nil) on a cross-cluster ownerless KindPod CR
+	// MUST also GC immediately instead of preserving for 7 days, whereas missing-desired mirror GC (DeletionTimestamp == nil)
+	// on a cross-cluster KindPod CR MUST preserve snapshots for cross-cluster continuation.
+	ccExplicitDelKindPod := mkCR(KindPod, "Suspended", true, true, "wl-1", &now, nil)
+	if ShouldPreserveSnapshotOnDelete(ccExplicitDelKindPod) {
+		t.Fatalf("expected ShouldPreserveSnapshotOnDelete=false for explicitly deleted ownerless cross-cluster KindPod CR")
+	}
+	ccMirrorKindPod := mkCR(KindPod, "Suspended", true, true, "wl-1", nil, nil)
+	if !ShouldPreserveSnapshotOnDelete(ccMirrorKindPod) {
+		t.Fatalf("expected ShouldPreserveSnapshotOnDelete=true for non-explicitly-deleted cross-cluster KindPod CR")
+	}
+
+	// 3. Parent-owned MultiKueue worker mirror CRs (Job/JobSet/PyTorchJob with OwnerReferences and DeletionTimestamp != nil
+	// from Kubernetes GC cascade when MultiKueue deletes the worker mirror) MUST still preserve snapshots!
+	mkJobOwner := []metav1.OwnerReference{{
+		APIVersion: "batch/v1",
+		Kind:       KindJob,
+		Name:       "mk-job",
+		UID:        "uid-mk-job",
+		Controller: &isCtrl,
+	}}
+	mkJobMirrorDel := mkCR(KindJob, "Suspended", true, false, "", &now, mkJobOwner)
+	if !ShouldPreserveSnapshotOnDelete(mkJobMirrorDel) {
+		t.Fatalf("expected ShouldPreserveSnapshotOnDelete=true for parent-owned Suspended KindJob CR on mirror cascade delete")
+	}
+}

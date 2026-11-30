@@ -1137,7 +1137,13 @@ func TestRC9REL09InformerGenSlotStarvationFailClosedAndPrune(t *testing.T) {
 	}
 	makePod := func(name, uid, node string, gpus int64) *corev1.Pod {
 		return &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: types.UID(uid)},
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        name,
+				Namespace:   "default",
+				UID:         types.UID(uid),
+				Labels:      map[string]string{labelEnabled: "true"},
+				Annotations: map[string]string{annRestoreFrom: "a1b2-snap-" + name},
+			},
 			Spec: corev1.PodSpec{
 				NodeName: node,
 				Containers: []corev1.Container{{
@@ -1245,7 +1251,10 @@ func TestRC9REL09InformerGenSlotStarvationFailClosedAndPrune(t *testing.T) {
 	// Mark p1 already restored (hibernaut.gke.io/restored-at set) without calling release-restore-slot:
 	// reconcileRestoreSlots MUST prune p1's 80 Gbps lease so p3 can immediately acquire!
 	p1Live, _ := k8sClient.CoreV1().Pods("default").Get(ctx, "p1", metav1.GetOptions{})
-	p1Live.Annotations = map[string]string{workload.AnnotationRestoredAt: curNow.Format(time.RFC3339Nano)}
+	if p1Live.Annotations == nil {
+		p1Live.Annotations = map[string]string{}
+	}
+	p1Live.Annotations[workload.AnnotationRestoredAt] = curNow.Format(time.RFC3339Nano)
 	_, _ = k8sClient.CoreV1().Pods("default").Update(ctx, p1Live, metav1.UpdateOptions{})
 	leaderCtrl.reconcileRestoreSlots(ctx)
 

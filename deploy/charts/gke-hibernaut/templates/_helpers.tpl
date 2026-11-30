@@ -44,25 +44,262 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if (include "gke-hibernaut.bool" .) -}}"true"{{- else -}}"false"{{- end -}}
 {{- end -}}
 
+{{- define "gke-hibernaut.boolOrDefault" -}}
+{{- if and (kindIs "map" .map) (hasKey .map .key) (not (kindIs "invalid" (index .map .key))) -}}
+{{- include "gke-hibernaut.bool" (index .map .key) -}}
+{{- else if .default -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.boolStrOrDefault" -}}
+{{- if (include "gke-hibernaut.boolOrDefault" .) -}}"true"{{- else -}}"false"{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.storageProvider" -}}
+{{- $p := "gcs" -}}
+{{- if and (hasKey .Values "storage") (kindIs "map" .Values.storage) (hasKey .Values.storage "provider") (not (kindIs "invalid" .Values.storage.provider)) -}}
+{{- $p = lower (trim (toString .Values.storage.provider)) -}}
+{{- end -}}
+{{- if not (or (eq $p "gcs") (eq $p "s3")) -}}
+{{- fail (printf "storage.provider %q must be \"gcs\" or \"s3\"" $p) -}}
+{{- end -}}
+{{- $p -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.renderComputeClasses" -}}
+{{- $enabled := include "gke-hibernaut.bool" .Values.computeClasses.enabled -}}
+{{- $provider := include "gke-hibernaut.storageProvider" . -}}
+{{- $force := "" -}}
+{{- if and (hasKey .Values "computeClasses") (kindIs "map" .Values.computeClasses) -}}
+{{- $force = include "gke-hibernaut.boolOrDefault" (dict "map" .Values.computeClasses "key" "forceRender" "default" false) -}}
+{{- end -}}
+{{- if and $enabled (or (eq $provider "gcs") $force) -}}true{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.gcsProtocol" -}}
+{{- $raw := "auto" -}}
+{{- if and (hasKey .Values "gcs") (kindIs "map" .Values.gcs) (hasKey .Values.gcs "protocol") (not (kindIs "invalid" .Values.gcs.protocol)) -}}
+{{- $raw = lower (trim (toString .Values.gcs.protocol)) -}}
+{{- end -}}
+{{- if not (or (eq $raw "auto") (eq $raw "json") (eq $raw "xml")) -}}
+{{- fail (printf "gcs.protocol %q must be \"auto\", \"json\", or \"xml\"" $raw) -}}
+{{- end -}}
+{{- $raw -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.nvidiaDriverHostPath" -}}
+{{- $p := "/home/kubernetes/bin/nvidia" -}}
+{{- if and (hasKey .Values "agent") (kindIs "map" .Values.agent) (hasKey .Values.agent "nvidiaDriverHostPath") (not (kindIs "invalid" .Values.agent.nvidiaDriverHostPath)) -}}
+{{- $raw := trim (toString .Values.agent.nvidiaDriverHostPath) -}}
+{{- if ne $raw "" -}}
+{{- $p = $raw -}}
+{{- end -}}
+{{- end -}}
+{{- if or (eq $p "/") (not (regexMatch "^/[A-Za-z0-9._/@:+-]+$" $p)) (contains "/../" (printf "%s/" $p)) -}}
+{{- fail (printf "agent.nvidiaDriverHostPath %q must be an absolute normalized host path (for example \"/home/kubernetes/bin/nvidia\")" $p) -}}
+{{- end -}}
+{{- $p -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.validateMaxFallbackSnapshots" -}}
+{{- if not (kindIs "invalid" .) -}}
+{{- $raw := trim (toString .) -}}
+{{- if not (or (eq $raw "0") (eq $raw "1")) -}}
+{{- fail (printf "controller.maxFallbackSnapshots %q must be 0 or 1" $raw) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- /* Go time.ParseDuration syntax without a sign: decimal (optionally fractional) numbers with ns, us, ms, s, m, or h units. */ -}}
+{{- define "gke-hibernaut.durationRegex" -}}^(([0-9]+(\.[0-9]*)?|\.[0-9]+)(ns|us|ms|s|m|h))+${{- end -}}
+
+{{- define "gke-hibernaut.parseDurationMs" -}}
+{{- $raw := trim (toString .) -}}
+{{- if not (regexMatch (include "gke-hibernaut.durationRegex" .) $raw) -}}
+{{- fail (printf "duration %q must be a valid Go duration (for example \"45s\", \"1.5h\", or \"1h30m\")" $raw) -}}
+{{- end -}}
+{{- $unitMs := dict "ns" 0.000001 "us" 0.001 "ms" 1.0 "s" 1000.0 "m" 60000.0 "h" 3600000.0 -}}
+{{- $totalMs := 0.0 -}}
+{{- range $part := (regexFindAll "([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|ms|s|m|h)" $raw -1) -}}
+{{- $unit := regexFind "(ns|us|ms|s|m|h)$" $part -}}
+{{- $numStr := trimSuffix $unit $part -}}
+{{- $intPart := index (splitList "." $numStr) 0 -}}
+{{- $val := float64 $numStr -}}
+{{- $valStr := lower (toString $val) -}}
+{{- if or (contains "inf" $valStr) (contains "nan" $valStr) (and (eq $val 0.0) (regexMatch "[1-9]" $intPart)) -}}
+{{- fail (printf "duration %q exceeds Go time.Duration maximum (9223372036854.775ms)" $raw) -}}
+{{- end -}}
+{{- $totalMs = addf $totalMs (mulf $val (get $unitMs $unit)) -}}
+{{- $totStr := lower (toString $totalMs) -}}
+{{- if or (contains "inf" $totStr) (contains "nan" $totStr) (gt $totalMs 9223372036854.775) -}}
+{{- fail (printf "duration %q exceeds Go time.Duration maximum (9223372036854.775ms)" $raw) -}}
+{{- end -}}
+{{- end -}}
+{{- printf "%.6f" $totalMs -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.validateDefaultCrossClusterStockoutEvictAfter" -}}
+{{- if not (kindIs "invalid" .) -}}
+{{- if kindIs "bool" . -}}
+{{- if . -}}
+{{- fail "controller.defaultCrossClusterStockoutEvictAfter must not be true (use a non-negative Go duration like \"10m\", or 0 / \"0\" / false / \"off\" / \"disabled\" / \"none\" to disable)" -}}
+{{- end -}}
+{{- else if or (kindIs "int" .) (kindIs "int64" .) -}}
+{{- if ne (int64 .) 0 -}}
+{{- fail (printf "controller.defaultCrossClusterStockoutEvictAfter %q must be 0 or a valid non-negative Go duration (for example \"10m\")" (toString .)) -}}
+{{- end -}}
+{{- else if kindIs "float64" . -}}
+{{- $s := lower (trim (toString .)) -}}
+{{- if or (contains "inf" $s) (contains "nan" $s) (ne . 0.0) -}}
+{{- fail (printf "controller.defaultCrossClusterStockoutEvictAfter %q must be 0 or a valid non-negative Go duration (for example \"10m\")" (toString .)) -}}
+{{- end -}}
+{{- else if kindIs "string" . -}}
+{{- $raw := trim . -}}
+{{- $low := lower $raw -}}
+{{- if and (ne $raw "") (ne $raw "0") (ne $low "0s") (ne $low "false") (ne $low "off") (ne $low "disabled") (ne $low "none") -}}
+{{- $_ := include "gke-hibernaut.parseDurationMs" $raw -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "controller.defaultCrossClusterStockoutEvictAfter (%v) must be a valid non-negative Go duration or disable token (0, false, off, disabled, none)" .) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.validateFailedSnapshotTTLHours" -}}
+{{- if not (kindIs "invalid" .) -}}
+{{- if or (kindIs "int" .) (kindIs "int64" .) -}}
+{{- if or (lt (int64 .) 0) (gt (float64 .) 2562047.78) -}}
+{{- fail (printf "controller.failedSnapshotTTLHours %q must be a non-negative number of hours (<= 2562047.78) or non-negative Go duration" (toString .)) -}}
+{{- end -}}
+{{- else if kindIs "float64" . -}}
+{{- $s := lower (trim (toString .)) -}}
+{{- if or (contains "inf" $s) (contains "nan" $s) (lt . 0.0) (gt . 2562047.78) -}}
+{{- fail (printf "controller.failedSnapshotTTLHours %q must be a non-negative finite number of hours (<= 2562047.78) or non-negative Go duration" (toString .)) -}}
+{{- end -}}
+{{- else if kindIs "string" . -}}
+{{- $raw := trim . -}}
+{{- if ne $raw "" -}}
+{{- if regexMatch "^([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?$" $raw -}}
+{{- $mantissa := index (regexSplit "[eE]" $raw -1) 0 -}}
+{{- $intPart := index (splitList "." $mantissa) 0 -}}
+{{- $f := float64 $raw -}}
+{{- $fs := lower (toString $f) -}}
+{{- $overflowedZero := and (eq $f 0.0) (regexMatch "[1-9]" $mantissa) (not (regexMatch "[eE]-" $raw)) (or (regexMatch "[eE]" $raw) (regexMatch "[1-9]" $intPart)) -}}
+{{- if or (contains "inf" $fs) (contains "nan" $fs) (lt $f 0.0) (gt $f 2562047.78) $overflowedZero -}}
+{{- fail (printf "controller.failedSnapshotTTLHours %q must be a non-negative finite number of hours (<= 2562047.78)" $raw) -}}
+{{- end -}}
+{{- else if regexMatch (include "gke-hibernaut.durationRegex" .) $raw -}}
+{{- $_ := include "gke-hibernaut.parseDurationMs" $raw -}}
+{{- else -}}
+{{- fail (printf "controller.failedSnapshotTTLHours %q must be a non-negative number of hours or valid non-negative Go duration (for example 24, 0.5, \"0s\", or \"2h\")" $raw) -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "controller.failedSnapshotTTLHours (%v) must be a non-negative number of hours or valid non-negative Go duration" .) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.validateMaxSnapshotAge" -}}
+{{- if not (kindIs "invalid" .) -}}
+{{- $raw := trim (toString .) -}}
+{{- if and (ne $raw "") (ne $raw "0") -}}
+{{- $ms := float64 (include "gke-hibernaut.parseDurationMs" $raw) -}}
+{{- if and (gt $ms 0.0) (lt $ms 60000.0) -}}
+{{- fail (printf "controller.maxSnapshotAge %q must be empty or \"0\" (unlimited) or a Go duration >= 1m (for example \"4h\" or \"1.5h\")" $raw) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.validateSuspendedPodRetentionSeconds" -}}
+{{- if not (kindIs "invalid" .) -}}
+{{- if or (kindIs "int" .) (kindIs "int64" .) -}}
+{{- if le (int64 .) 0 -}}
+{{- fail (printf "controller.suspendedPodRetentionSeconds %q must be a positive integer > 0 (seconds)" (toString .)) -}}
+{{- end -}}
+{{- else if kindIs "float64" . -}}
+{{- if or (ne (floor .) .) (le . 0.0) (gt . 9007199254740991.0) -}}
+{{- fail (printf "controller.suspendedPodRetentionSeconds %q must be a positive integer > 0 (seconds)" (toString .)) -}}
+{{- end -}}
+{{- else if kindIs "string" . -}}
+{{- $raw := trim . -}}
+{{- if not (regexMatch "^[0-9]+$" $raw) -}}
+{{- fail (printf "controller.suspendedPodRetentionSeconds %q must be a positive integer > 0 (seconds)" $raw) -}}
+{{- end -}}
+{{- if le (int64 $raw) 0 -}}
+{{- fail (printf "controller.suspendedPodRetentionSeconds %q must be a positive integer > 0 (seconds)" $raw) -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "controller.suspendedPodRetentionSeconds (%v) must be a positive integer > 0 (seconds)" .) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.effectiveSuspendedPodRetentionSeconds" -}}
+{{- if kindIs "invalid" . -}}86400
+{{- else if or (kindIs "int" .) (kindIs "int64" .) -}}{{ printf "%d" (int64 .) }}
+{{- else if kindIs "float64" . -}}{{ printf "%.0f" . }}
+{{- else -}}{{ printf "%d" (int64 (trim (toString .))) }}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.effectiveStockoutHoldDuration" -}}
+{{- if kindIs "invalid" . -}}45s{{- else -}}{{ trim (toString .) }}{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.effectiveStockoutMaxHoldDurationRaw" -}}
+{{- if kindIs "invalid" . -}}15m{{- else -}}{{ trim (toString .) }}{{- end -}}
+{{- end -}}
+
 {{- define "gke-hibernaut.validateStockoutHoldDuration" -}}
-{{- $raw := trim (toString (. | default "45s")) -}}
-{{- if not (regexMatch "^([0-9]+(ms|s|m|h))+$" $raw) -}}
-{{- fail (printf "controller.multiKueueStockoutHold.holdDuration %q must be a positive Go duration between 5s and 5m (for example \"45s\" or \"2m\")" $raw) -}}
+{{- if not (kindIs "invalid" .) -}}
+{{- $raw := trim (toString .) -}}
+{{- if not (regexMatch (include "gke-hibernaut.durationRegex" .) $raw) -}}
+{{- fail (printf "controller.multiKueueStockoutHold.holdDuration %q must be a positive Go duration between 5s and 60m (for example \"45s\" or \"15m\")" $raw) -}}
 {{- end -}}
-{{- $totalMs := 0 -}}
-{{- range $part := (regexFindAll "[0-9]+(ms|s|m|h)" $raw -1) -}}
-{{- if hasSuffix "ms" $part -}}
-{{- $totalMs = add $totalMs (int (trimSuffix "ms" $part)) -}}
-{{- else if hasSuffix "h" $part -}}
-{{- $totalMs = add $totalMs (mul (int (trimSuffix "h" $part)) 3600000) -}}
-{{- else if hasSuffix "m" $part -}}
-{{- $totalMs = add $totalMs (mul (int (trimSuffix "m" $part)) 60000) -}}
-{{- else if hasSuffix "s" $part -}}
-{{- $totalMs = add $totalMs (mul (int (trimSuffix "s" $part)) 1000) -}}
+{{- $totalMs := float64 (include "gke-hibernaut.parseDurationMs" $raw) -}}
+{{- if or (lt $totalMs 5000.0) (gt $totalMs 3600000.0) -}}
+{{- fail (printf "controller.multiKueueStockoutHold.holdDuration %q must be between 5s and 60m (5000ms..3600000ms)" $raw) -}}
 {{- end -}}
 {{- end -}}
-{{- if or (lt $totalMs 5000) (gt $totalMs 300000) -}}
-{{- fail (printf "controller.multiKueueStockoutHold.holdDuration %q must be between 5s and 5m (5000ms..300000ms)" $raw) -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.validateStockoutMaxHoldDuration" -}}
+{{- if not (kindIs "invalid" .max) -}}
+{{- $maxRaw := trim (toString .max) -}}
+{{- if not (regexMatch (include "gke-hibernaut.durationRegex" .) $maxRaw) -}}
+{{- fail (printf "controller.multiKueueStockoutHold.maxHoldDuration %q must be a positive Go duration between 5s and 60m" $maxRaw) -}}
+{{- end -}}
+{{- $maxMs := float64 (include "gke-hibernaut.parseDurationMs" $maxRaw) -}}
+{{- if or (lt $maxMs 5000.0) (gt $maxMs 3600000.0) -}}
+{{- fail (printf "controller.multiKueueStockoutHold.maxHoldDuration %q must be between 5s and 60m (5000ms..3600000ms)" $maxRaw) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.effectiveStockoutMaxHoldDuration" -}}
+{{- $baseRaw := include "gke-hibernaut.effectiveStockoutHoldDuration" .base -}}
+{{- $maxRaw := include "gke-hibernaut.effectiveStockoutMaxHoldDurationRaw" .max -}}
+{{- $baseMs := float64 (include "gke-hibernaut.parseDurationMs" $baseRaw) -}}
+{{- $maxMs := float64 (include "gke-hibernaut.parseDurationMs" $maxRaw) -}}
+{{- if lt $maxMs $baseMs -}}
+{{- $baseRaw -}}
+{{- else -}}
+{{- $maxRaw -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.validateStockoutBackoffFactor" -}}
+{{- if not (kindIs "invalid" .) -}}
+{{- $raw := trim (toString .) -}}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?$" $raw) -}}
+{{- fail (printf "controller.multiKueueStockoutHold.backoffFactor %q must be a number >= 1.0" $raw) -}}
+{{- end -}}
+{{- if lt (float64 $raw) 1.0 -}}
+{{- fail (printf "controller.multiKueueStockoutHold.backoffFactor %q must be >= 1.0" $raw) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -70,7 +307,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- $repo := required "image.repository is required (for example: --set image.repository=us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut)" (.Values.image.repository | default "" | trim) -}}
 {{- $tag := .Values.image.tag | default .Chart.AppVersion -}}
 {{- $digest := trim (.Values.image.digest | default "") -}}
-{{- $allowTagOnly := include "gke-hibernaut.bool" (.Values.image.allowTagOnly | default false) -}}
+{{- $allowTagOnly := include "gke-hibernaut.boolOrDefault" (dict "map" .Values.image "key" "allowTagOnly" "default" false) -}}
 {{- if $digest -}}
 {{- if not (hasPrefix "sha256:" $digest) -}}
 {{- $digest = printf "sha256:%s" $digest -}}
@@ -187,6 +424,22 @@ spec:
   "HIBERNAUT_DEFAULT_CROSS_CLUSTER_STOCKOUT_EVICT_AFTER"
   "HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED"
   "HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_DURATION"
+  "HIBERNAUT_MULTIKUEUE_STOCKOUT_MAX_HOLD_DURATION"
+  "HIBERNAUT_MULTIKUEUE_STOCKOUT_BACKOFF_FACTOR"
+  "HIBERNAUT_DEFAULT_MAX_FALLBACK_SNAPSHOTS"
+  "HIBERNAUT_DEFAULT_MAX_SNAPSHOT_AGE"
+  "HIBERNAUT_SUSPENDED_POD_RETENTION_SECONDS"
+  "HIBERNAUT_STORAGE_PROVIDER"
+  "S3_BUCKET"
+  "S3_REGION"
+  "S3_ENDPOINT"
+  "S3_FORCE_PATH_STYLE"
+  "S3_ALLOW_INSECURE_HTTP"
+  "S3_ALLOWED_BUCKETS"
+  "AWS_ACCESS_KEY_ID"
+  "AWS_SECRET_ACCESS_KEY"
+  "AWS_SESSION_TOKEN"
+  "GCS_PROTOCOL"
   "HIBERNAUT_CUINTERPOSE_CARRIERS_FOR_ALL"
   "ENABLE_CAPACITY_ADVISOR"
   "WEBHOOK_NAME"

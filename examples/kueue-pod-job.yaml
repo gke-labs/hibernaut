@@ -1,0 +1,91 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Runnable Kueue Pod / PodGroup example (see docs/workloads.md) demonstrating:
+#   - Upstream Kueue PodGroup integration (kueue.x-k8s.io/pod-group-name + replica-index)
+#   - Immediate post-resume fallback snapshot pruning (max-fallback-snapshots: "0")
+#   - Maximum snapshot staleness enforcement (max-snapshot-age: "4h")
+#   - Queue-wait retention beyond the 60 s standalone GC floor when Kueue evicts the
+#     Pod (orphan-grace-period: "12h")
+#
+# Prerequisites:
+#   - Ensure "pod" is enabled under integrations.frameworks in ConfigMap/kueue-manager-config
+#     (namespace kueue-system) and restart deploy/kueue-controller-manager if changed.
+#   - Kueue must manage the namespace and a LocalQueue named lq-hibernaut must exist in it.
+#     Kueue removes the kueue.x-k8s.io/admission scheduling gate below when it admits the
+#     Pod; otherwise the Pod stays gated and never starts.
+#
+# Note on Pod recreation after eviction:
+#   Kubernetes does not automatically recreate bare Pods with restartPolicy: Never after
+#   Spot VM preemption or Kueue eviction. Your launcher or custom controller recreates the
+#   replacement Pod with matching pod-group-name and replica-index (or workload-key), and
+#   Hibernaut warm-restores it automatically. The Hibernaut resource for this Pod is
+#   named podgroup-demo-kueue-pg-0.
+#
+# Usage:
+#   kubectl apply -n "${WORKLOAD_NS}" -f examples/kueue-pod-job.yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: kueue-podgroup-trainer-0
+  labels:
+    hibernaut.gke.io/enabled: "true"
+    kueue.x-k8s.io/queue-name: lq-hibernaut
+    kueue.x-k8s.io/pod-group-name: demo-kueue-pg
+    kueue.x-k8s.io/pod-group-pod-index: "0"
+    hibernaut.gke.io/replica-index: "0"
+  annotations:
+    kueue.x-k8s.io/pod-group-total-count: "1"
+    hibernaut.gke.io/fallback-policy: "ColdRestart"
+    hibernaut.gke.io/max-fallback-snapshots: "0"
+    hibernaut.gke.io/max-snapshot-age: "4h"
+    hibernaut.gke.io/orphan-grace-period: "12h"
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 180
+  schedulingGates:
+  - name: kueue.x-k8s.io/admission
+  containers:
+  - name: trainer
+    image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+    command: ["python3", "-u", "-c"]
+    args:
+    - |
+      import time, torch
+      device = torch.device("cuda:0")
+      model = torch.nn.Sequential(
+          torch.nn.Linear(2048, 2048),
+          torch.nn.ReLU(),
+          torch.nn.Linear(2048, 2048),
+      ).to(device)
+      opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+      for step in range(1, 301):
+          x = torch.randn(32, 2048, device=device)
+          loss = model(x).pow(2).mean()
+          opt.zero_grad()
+          loss.backward()
+          opt.step()
+          torch.cuda.synchronize()
+          if step % 5 == 0 or step == 1:
+              print(f"[KueuePod Step {step:03d}/300] loss={loss.item():.6f}", flush=True)
+          time.sleep(1.5)
+    resources:
+      requests:
+        cpu: "2"
+        memory: "8Gi"
+        nvidia.com/gpu: "1"
+      limits:
+        cpu: "4"
+        memory: "16Gi"
+        nvidia.com/gpu: "1"

@@ -137,7 +137,9 @@ func IsNodeReadySchedulableGPUNode(node *corev1.Node) bool {
 	if q, ok := node.Status.Capacity[corev1.ResourceName("nvidia.com/gpu")]; ok && q.Value() > 0 {
 		return true
 	}
-	if node.Labels != nil && strings.TrimSpace(node.Labels["cloud.google.com/gke-accelerator"]) != "" {
+	if node.Labels != nil &&
+		(strings.TrimSpace(node.Labels["cloud.google.com/gke-accelerator"]) != "" ||
+			strings.EqualFold(strings.TrimSpace(node.Labels["nvidia.com/gpu.present"]), "true")) {
 		return true
 	}
 	return false

@@ -1545,7 +1545,7 @@ func TestAlpha10HelmChartCloudBuildAndSetVersion(t *testing.T) {
 		}
 		docs := splitYAMLDocsByKindAndName(string(out))
 
-		whDoc := docs["MutatingWebhookConfiguration/hibernaut-webhook"]
+		whDoc := docs["MutatingWebhookConfiguration/z-hibernaut-webhook"]
 		if !strings.Contains(whDoc, "sideEffects: NoneOnDryRun") {
 			t.Fatalf("expected sideEffects: NoneOnDryRun in webhook.yaml:\n%s", whDoc)
 		}

@@ -47,7 +47,6 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sys/unix"
 
 	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/metrics"
@@ -487,6 +486,10 @@ type tokenState struct {
 }
 
 type Client struct {
+	Provider                          string
+	Protocol                          string
+	S3                                S3Config
+	AllowLoopbackEndpointForTest      bool
 	Bucket                            string
 	Prefix                            string
 	Namespace                         string
@@ -519,11 +522,14 @@ type Client struct {
 	TailHedgeDelay        time.Duration
 	TailHedgeMaxRemaining int
 
-	tcpBufferBytes int
-	nicSpeedMbps   int
-	httpClient     *http.Client
-	httpClients    []*http.Client
-	nextClientIdx  atomic.Uint64
+	endpointErr     error
+	endpointFromEnv bool
+	xmlBuckets      *sync.Map
+	tcpBufferBytes  int
+	nicSpeedMbps    int
+	httpClient      *http.Client
+	httpClients     []*http.Client
+	nextClientIdx   atomic.Uint64
 
 	tokenPtr atomic.Pointer[tokenState]
 	tailReg  atomic.Pointer[liveTailRegistry]
@@ -563,9 +569,34 @@ func (c *Client) HTTPTransportCount() int {
 }
 
 func newHTTPClient(tcpBufBytes int, enableHTTP2 bool) *http.Client {
+	return newHTTPClientWithLoopbackPolicy(tcpBufBytes, enableHTTP2, func() bool { return true })
+}
+
+func newHTTPClientWithLoopbackPolicy(tcpBufBytes int, enableHTTP2 bool, allowLoopback func() bool) *http.Client {
 	dialer := &net.Dialer{
 		Timeout:   30 * time.Second,
 		KeepAlive: 30 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				return fmt.Errorf("storage endpoint SSRF protection: invalid dial address %q", address)
+			}
+			// Strip optional IPv6 zone identifier before parsing.
+			if idx := strings.IndexByte(host, '%'); idx >= 0 {
+				host = host[:idx]
+			}
+			ip := net.ParseIP(host)
+			if blocked, reason := isBlockedDialIP(ip); blocked {
+				return fmt.Errorf("storage endpoint SSRF protection: %s", reason)
+			}
+			if ip4 := ip.To4(); ip4 != nil {
+				ip = ip4
+			}
+			if ip.IsLoopback() && (allowLoopback == nil || !allowLoopback()) {
+				return fmt.Errorf("storage endpoint SSRF protection: loopback IP %q is blocked in production", ip.String())
+			}
+			return nil
+		},
 	}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -599,6 +630,33 @@ func newHTTPClient(tcpBufBytes int, enableHTTP2 bool) *http.Client {
 	}
 	return &http.Client{
 		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("storage endpoint SSRF protection: stopped after 5 redirects")
+			}
+			if req == nil || req.URL == nil {
+				return fmt.Errorf("storage endpoint SSRF protection: empty redirect URL")
+			}
+			scheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
+			if scheme != "https" && scheme != "http" {
+				return fmt.Errorf("storage endpoint SSRF protection: unsupported redirect scheme %q", req.URL.Scheme)
+			}
+			if len(via) > 0 && via[0].URL != nil && strings.EqualFold(via[0].URL.Scheme, "https") && scheme != "https" {
+				return fmt.Errorf("storage endpoint SSRF protection: refusing https-to-http redirect")
+			}
+			allowLB := allowLoopback != nil && allowLoopback()
+			if len(via) > 0 && via[0].URL != nil && !isLoopbackHost(via[0].URL.Hostname()) && isLoopbackHost(req.URL.Hostname()) {
+				return fmt.Errorf("storage endpoint SSRF protection: refusing redirect from non-loopback host to loopback host %q", req.URL.Hostname())
+			}
+			if blocked, reason := isBlockedMetadataOrLinkLocalHost(req.URL.Hostname(), allowLB); blocked {
+				return fmt.Errorf("storage endpoint SSRF protection: redirect blocked: %s", reason)
+			}
+			if len(via) > 0 && via[0].URL != nil && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				req.Header.Del("Authorization")
+				req.Header.Del("X-Amz-Security-Token")
+			}
+			return nil
+		},
 	}
 }
 
@@ -607,27 +665,27 @@ func newHTTPClient(tcpBufBytes int, enableHTTP2 bool) *http.Client {
 func ValidateBucketName(bucket string) error {
 	b := strings.TrimSpace(bucket)
 	if b == "" {
-		return fmt.Errorf("GCS bucket name is empty")
+		return newPermanentStorageConfigError(fmt.Errorf("GCS bucket name is empty"))
 	}
 	if strings.ContainsAny(b, "<>") {
-		return fmt.Errorf("GCS bucket name %q appears to be an unreplaced placeholder", b)
+		return newPermanentStorageConfigError(fmt.Errorf("GCS bucket name %q appears to be an unreplaced placeholder", b))
 	}
-	if strings.HasPrefix(strings.ToLower(b), "gs://") {
-		return fmt.Errorf("GCS bucket name %q must not include gs:// scheme", b)
+	if strings.HasPrefix(strings.ToLower(b), "gs://") || strings.HasPrefix(strings.ToLower(b), "s3://") {
+		return newPermanentStorageConfigError(fmt.Errorf("GCS bucket name %q must not include gs:// or s3:// scheme", b))
 	}
 	if len(b) < 3 || len(b) > 222 {
-		return fmt.Errorf("GCS bucket name %q length must be between 3 and 222 characters", b)
+		return newPermanentStorageConfigError(fmt.Errorf("GCS bucket name %q length must be between 3 and 222 characters", b))
 	}
 	isAlnumLower := func(ch byte) bool {
 		return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
 	}
 	if !isAlnumLower(b[0]) || !isAlnumLower(b[len(b)-1]) {
-		return fmt.Errorf("GCS bucket name %q must start and end with a lowercase letter or digit", b)
+		return newPermanentStorageConfigError(fmt.Errorf("GCS bucket name %q must start and end with a lowercase letter or digit", b))
 	}
 	for i := 0; i < len(b); i++ {
 		ch := b[i]
 		if !isAlnumLower(ch) && ch != '-' && ch != '_' && ch != '.' {
-			return fmt.Errorf("GCS bucket name %q contains invalid character %q", b, ch)
+			return newPermanentStorageConfigError(fmt.Errorf("GCS bucket name %q contains invalid character %q", b, ch))
 		}
 	}
 	return nil
@@ -678,14 +736,24 @@ func NewClient(bucket, prefix string) *Client {
 	}
 	tcpBufBytes := tcpBufMiB * 1024 * 1024
 	enableHTTP2 := parseBoolEnv("GCS_HTTP2", false)
-	baseURL := strings.TrimSpace(os.Getenv("GCS_ENDPOINT"))
+	provider := normalizeStorageProvider(os.Getenv("HIBERNAUT_STORAGE_PROVIDER"))
+	protocol := normalizeGCSProtocol(os.Getenv("GCS_PROTOCOL"))
+	s3Cfg := loadS3ConfigFromEnv()
+	rawGCSEndpoint := strings.TrimSpace(os.Getenv("GCS_ENDPOINT"))
+	baseURL := rawGCSEndpoint
 	if baseURL == "" {
 		baseURL = defaultGCSBaseURL
 	}
-
-	clients := make([]*http.Client, numTransports)
-	for i := range clients {
-		clients[i] = newHTTPClient(tcpBufBytes, enableHTTP2)
+	var endpointErr error
+	endpointFromEnv := false
+	if provider == StorageProviderS3 {
+		if s3Cfg.Endpoint != "" {
+			endpointFromEnv = true
+			endpointErr = ValidateStorageEndpointURL(s3Cfg.Endpoint, s3Cfg.AllowInsecureHTTP, false)
+		}
+	} else if rawGCSEndpoint != "" {
+		endpointFromEnv = true
+		endpointErr = ValidateStorageEndpointURL(rawGCSEndpoint, false, false)
 	}
 	liveTailWorkers := DefaultLiveTailActiveWorkers
 	for _, envKey := range []string{"HIBERNAUT_LIVETAIL_CONCURRENCY", "HIBERNAUT_LIVETAIL_ACTIVE_WORKERS"} {
@@ -744,6 +812,9 @@ func NewClient(bucket, prefix string) *Client {
 		}
 	}
 	c := &Client{
+		Provider:                          provider,
+		Protocol:                          protocol,
+		S3:                                s3Cfg,
 		Bucket:                            bucket,
 		Prefix:                            prefix,
 		NamespaceIsolation:                parseBoolEnv("GCS_NAMESPACE_ISOLATION", true),
@@ -768,11 +839,18 @@ func NewClient(bucket, prefix string) *Client {
 		RetryMaxDelay:                     DefaultRetryMaxDelay,
 		TailHedgeDelay:                    tailHedgeDelay,
 		TailHedgeMaxRemaining:             DefaultTailHedgeMaxRemaining,
+		endpointErr:                       endpointErr,
+		endpointFromEnv:                   endpointFromEnv,
+		xmlBuckets:                        &sync.Map{},
 		tcpBufferBytes:                    tcpBufBytes,
 		nicSpeedMbps:                      nicMbps,
-		httpClient:                        clients[0],
-		httpClients:                       clients,
 	}
+	clients := make([]*http.Client, numTransports)
+	for i := range clients {
+		clients[i] = newHTTPClientWithLoopbackPolicy(tcpBufBytes, enableHTTP2, c.allowsLoopbackTransport)
+	}
+	c.httpClient = clients[0]
+	c.httpClients = clients
 	envPrimaryKey := strings.TrimSpace(os.Getenv("HIBERNAUT_MANIFEST_HMAC_KEY"))
 	envPrevKey := strings.TrimSpace(os.Getenv("HIBERNAUT_PREVIOUS_MANIFEST_HMAC_KEY"))
 	if envPrimaryKey != "" || envPrevKey != "" {
@@ -1022,6 +1100,10 @@ func (c *Client) WithNamespace(ns string) *Client {
 
 func (c *Client) cloneShallow() *Client {
 	clone := &Client{
+		Provider:                          c.Provider,
+		Protocol:                          c.Protocol,
+		S3:                                c.S3,
+		AllowLoopbackEndpointForTest:      c.AllowLoopbackEndpointForTest,
 		Bucket:                            c.Bucket,
 		Prefix:                            c.Prefix,
 		Namespace:                         c.Namespace,
@@ -1052,6 +1134,9 @@ func (c *Client) cloneShallow() *Client {
 		RetryMaxDelay:                     c.RetryMaxDelay,
 		TailHedgeDelay:                    c.TailHedgeDelay,
 		TailHedgeMaxRemaining:             c.TailHedgeMaxRemaining,
+		endpointErr:                       c.endpointErr,
+		endpointFromEnv:                   c.endpointFromEnv,
+		xmlBuckets:                        c.xmlBuckets,
 		tcpBufferBytes:                    c.tcpBufferBytes,
 		nicSpeedMbps:                      c.nicSpeedMbps,
 		httpClient:                        c.httpClient,
@@ -1232,6 +1317,8 @@ func (c *Client) logHostTransferTelemetry(log logr.Logger, stage, contentUID str
 }
 
 type gcsHTTPStatusError struct {
+	// Backend labels the object storage service in Error(); empty means "GCS".
+	Backend    string
 	Op         string
 	ObjectName string
 	StatusCode int
@@ -1241,7 +1328,11 @@ type gcsHTTPStatusError struct {
 }
 
 func (e *gcsHTTPStatusError) Error() string {
-	return fmt.Sprintf("GCS %s %s status %d: %s", e.Op, e.ObjectName, e.StatusCode, e.Body)
+	backend := e.Backend
+	if backend == "" {
+		backend = "GCS"
+	}
+	return fmt.Sprintf("%s %s %s status %d: %s", backend, e.Op, e.ObjectName, e.StatusCode, redactCredentialsText(e.Body))
 }
 
 func (e *gcsHTTPStatusError) Unwrap() error {
@@ -1582,8 +1673,16 @@ func classifyGCSRetry(ctx context.Context, err error, defaultBackoff time.Durati
 			return true, "http_401", w
 		case statusErr.StatusCode == http.StatusRequestTimeout:
 			return true, "http_408", w
+		case statusErr.StatusCode == http.StatusConflict &&
+			(strings.Contains(statusErr.Body, "ConditionalRequestConflict") ||
+				strings.Contains(statusErr.Body, "<Code>OperationAborted</Code>")):
+			return true, "s3_conditional_conflict", w
 		case statusErr.StatusCode == http.StatusTooManyRequests:
 			return true, "rate_limited", w
+		case statusErr.StatusCode == http.StatusNotImplemented:
+			// 501 is permanent (for example a Zonal bucket rejecting a JSON API call), so
+			// fail fast and let gcs.protocol=auto switch to the XML API on the first response.
+			return false, "", 0
 		case statusErr.StatusCode >= 500 && statusErr.StatusCode < 600:
 			return true, "http_5xx", w
 		default:
@@ -1602,7 +1701,21 @@ func classifyGCSRetry(ctx context.Context, err error, defaultBackoff time.Durati
 		!strings.Contains(msg, "STS ") &&
 		!strings.Contains(msg, "IAM ") &&
 		!strings.Contains(msg, "TokenRequest HTTP 5")) ||
-		strings.Contains(msg, "refusing to read hole-punched") {
+		strings.Contains(msg, "refusing to read hole-punched") ||
+		strings.Contains(msg, "storage endpoint SSRF protection") ||
+		strings.Contains(msg, "insecure http storage endpoint") ||
+		strings.Contains(msg, "invalid storage endpoint URL") ||
+		strings.Contains(msg, "unsupported storage endpoint scheme") ||
+		strings.Contains(msg, "storage endpoint URL must not embed credentials") ||
+		strings.Contains(msg, "storage endpoint URL must not include query") ||
+		strings.Contains(msg, "storage endpoint URL missing host") ||
+		strings.Contains(msg, "S3 bucket name is empty") ||
+		strings.Contains(msg, "invalid S3 bucket name") ||
+		strings.Contains(msg, "invalid S3 virtual-hosted bucket name") ||
+		strings.Contains(msg, "GCS bucket name ") ||
+		strings.Contains(msg, "missing S3 static credentials") ||
+		errors.Is(err, errPermanentStorageConfig) ||
+		errors.Is(err, ErrPreconditionFailed) {
 		return false, "", 0
 	}
 	if strings.Contains(msg, "CRC32C mismatch") ||
@@ -2251,6 +2364,57 @@ func (c *Client) PrewarmConnections(ctx context.Context, targetConns int) error 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := c.ValidateEndpoint(); err != nil {
+		return c.redactClientError(err)
+	}
+	if c.IsS3() {
+		rawClients := c.transportClients()
+		var clients []*http.Client
+		for _, hc := range rawClients {
+			if hc != nil {
+				clients = append(clients, hc)
+			}
+		}
+		perShard := 1
+		if targetConns > 0 && len(clients) > 0 {
+			perShard = max(1, min(16, (targetConns+len(clients)-1)/len(clients)))
+		}
+		var wg sync.WaitGroup
+		var firstErr atomicFirstErr
+		for _, hc := range clients {
+			shard := hc
+			if perShard == 1 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if sErr := c.prewarmS3ShardBarrierOnce(ctx, shard, nil, nil); sErr != nil {
+						firstErr.StoreIfNil(sErr)
+					}
+				}()
+				continue
+			}
+			gateCh := make(chan struct{})
+			var gateOnce sync.Once
+			var readyCount atomic.Int32
+			onHeaders := func() {
+				if int(readyCount.Add(1)) >= perShard {
+					gateOnce.Do(func() { close(gateCh) })
+				}
+			}
+			for k := 0; k < perShard; k++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if sErr := c.prewarmS3ShardBarrierOnce(ctx, shard, onHeaders, gateCh); sErr != nil {
+						firstErr.StoreIfNil(sErr)
+						gateOnce.Do(func() { close(gateCh) })
+					}
+				}()
+			}
+		}
+		wg.Wait()
+		return firstErr.Load()
+	}
 	hadCached := c.hasValidCachedAccessToken()
 	tok, err := c.getAccessToken(ctx)
 	if err != nil {
@@ -2258,6 +2422,9 @@ func (c *Client) PrewarmConnections(ctx context.Context, targetConns int) error 
 	}
 
 	probeURL := c.prewarmProbeURL()
+	if c.shouldUseGCSXML() {
+		probeURL = c.prewarmGCSXMLProbeURL()
+	}
 	rawClients := c.transportClients()
 	var clients []*http.Client
 	for _, hc := range rawClients {
@@ -2312,6 +2479,15 @@ func (c *Client) PrewarmConnections(ctx context.Context, targetConns int) error 
 		return nil
 	}
 	var statusErr *gcsHTTPStatusError
+	if c.effectiveGCSProtocol() == GCSProtocolAuto && !c.shouldUseGCSXML() &&
+		errors.As(err, &statusErr) && isZonalOrRapidStorageJSONRejection(statusErr.StatusCode, statusErr.Body) {
+		c.markBucketUsesGCSXML()
+		probeURL = c.prewarmGCSXMLProbeURL()
+		err = probeAll(tok)
+		if err == nil {
+			return nil
+		}
+	}
 	if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized {
 		c.invalidateAccessToken()
 		if !hadCached {
@@ -5111,7 +5287,14 @@ func (c *Client) verifyExistingImmutableObjectOn412(ctx context.Context, objectN
 		return fmt.Errorf("verify HTTP 412 existing object %s metadata: %w", objectName, err)
 	}
 	genStr := strings.TrimSpace(meta.Generation)
-	if genNum, gErr := strconv.ParseInt(genStr, 10, 64); gErr != nil || genNum <= 0 {
+	if c.IsS3() {
+		if genStr == "" {
+			return &immutableConflictError{
+				ObjectName: objectName,
+				Reason:     fmt.Sprintf("missing S3 object ETag %q", meta.Generation),
+			}
+		}
+	} else if genNum, gErr := strconv.ParseInt(genStr, 10, 64); gErr != nil || genNum <= 0 {
 		return &immutableConflictError{
 			ObjectName: objectName,
 			Reason:     fmt.Sprintf("missing or non-positive object generation %q", meta.Generation),
@@ -5198,6 +5381,25 @@ func (c *Client) computeRemoteObjectDigests(ctx context.Context, objectName stri
 	var outCRC uint32
 	var outSHAHex string
 	err := c.doWithGCSRetry(ctx, "download", objectName, func(_ int) error {
+		if c.IsS3() {
+			sz, crc, shaHex, err := c.computeRemoteObjectDigestsS3Once(ctx, objectName, expectedLen, generation, wantSHA)
+			if err != nil {
+				return err
+			}
+			outSize, outCRC, outSHAHex = sz, crc, shaHex
+			return nil
+		}
+		if c.shouldUseGCSXML() {
+			sz, crc, shaHex, err := c.computeRemoteObjectDigestsGCSXMLOnce(ctx, objectName, expectedLen, generation, wantSHA)
+			if err != nil {
+				return err
+			}
+			outSize, outCRC, outSHAHex = sz, crc, shaHex
+			return nil
+		}
+		if err := c.ValidateEndpoint(); err != nil {
+			return c.redactClientError(err)
+		}
 		watchdog := newStallWatchdog(ctx, c.effectiveDownloadStallTimeout())
 		defer watchdog.Stop()
 		attemptCtx := watchdog.Context()
@@ -5227,6 +5429,15 @@ func (c *Client) computeRemoteObjectDigests(ctx context.Context, objectName stri
 		if resp.StatusCode != http.StatusOK {
 			metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
 			body, _ := io.ReadAll(io.LimitReader(&progressReader{r: resp.Body, watchdog: watchdog}, 1024))
+			if c.effectiveGCSProtocol() == GCSProtocolAuto && isZonalOrRapidStorageJSONRejection(resp.StatusCode, string(body)) {
+				c.markBucketUsesGCSXML()
+				sz, crc, shaHex, xErr := c.computeRemoteObjectDigestsGCSXMLOnce(ctx, objectName, expectedLen, generation, wantSHA)
+				if xErr != nil {
+					return xErr
+				}
+				outSize, outCRC, outSHAHex = sz, crc, shaHex
+				return nil
+			}
 			ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 			return &gcsHTTPStatusError{
 				Op:         "download",
@@ -5237,32 +5448,11 @@ func (c *Client) computeRemoteObjectDigests(ctx context.Context, objectName stri
 				HasRetry:   hasRA,
 			}
 		}
-		crcH := crc32.New(castagnoliTable)
-		var dstWriter io.Writer = crcH
-		var shaH hash.Hash
-		if wantSHA {
-			shaH = sha256.New()
-			dstWriter = io.MultiWriter(crcH, shaH)
+		sz, crc, shaHex, hErr := c.hashRemoteDigestBody(resp, watchdog, objectName, expectedLen, wantSHA)
+		if hErr != nil {
+			return hErr
 		}
-		limit := max(int64(0), expectedLen) + 1
-		copyBuf := acquireDownloadWorkerBuf(min(int(max(expectedLen, int64(4096))), downloadWriteBlockSize))
-		n, copyErr := io.CopyBuffer(dstWriter, io.LimitReader(&progressReader{r: resp.Body, watchdog: watchdog}, limit), copyBuf)
-		releaseDownloadWorkerBuf(copyBuf)
-		if copyErr != nil {
-			copyErr = watchdog.NormalizeError(copyErr)
-			metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, copyErr))
-			return copyErr
-		}
-		if resp.ContentLength >= 0 && n < resp.ContentLength && n <= expectedLen {
-			metrics.Default().RecordGCSRequest("download", "transport_error")
-			return fmt.Errorf("short read on %s for 412 body check: got %d bytes, Content-Length %d", objectName, n, resp.ContentLength)
-		}
-		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
-		outSize = n
-		outCRC = crcH.Sum32()
-		if shaH != nil {
-			outSHAHex = hex.EncodeToString(shaH.Sum(nil))
-		}
+		outSize, outCRC, outSHAHex = sz, crc, shaHex
 		return nil
 	})
 	if err != nil {
@@ -5504,6 +5694,15 @@ func (c *Client) uploadMemSliceOnce(
 	wantSHA bool,
 	allow412Fn func() bool,
 ) (uint32, string, error) {
+	if c.IsS3() {
+		return c.uploadMemSliceS3Once(attemptCtx, verifyCtx, objectName, rawSlice, mode, wantSHA, allow412Fn)
+	}
+	if c.shouldUseGCSXML() {
+		return c.uploadMemSliceGCSXMLOnce(attemptCtx, verifyCtx, objectName, rawSlice, mode, wantSHA, allow412Fn)
+	}
+	if err := c.ValidateEndpoint(); err != nil {
+		return 0, "", c.redactClientError(err)
+	}
 	tok, err := c.getAccessToken(attemptCtx)
 	if err != nil {
 		return 0, "", err
@@ -5585,6 +5784,10 @@ func (c *Client) uploadMemSliceOnce(
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if c.effectiveGCSProtocol() == GCSProtocolAuto && isZonalOrRapidStorageJSONRejection(resp.StatusCode, string(respBody)) {
+			c.markBucketUsesGCSXML()
+			return c.uploadMemSliceGCSXMLOnce(attemptCtx, verifyCtx, objectName, rawSlice, mode, wantSHA, allow412Fn)
+		}
 		ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 		return 0, "", &gcsHTTPStatusError{
 			Op:         "upload",
@@ -5655,6 +5858,15 @@ func (r *pooledSectionReader) Read(p []byte) (int, error) {
 }
 
 func (c *Client) uploadSliceOnce(attemptCtx, verifyCtx context.Context, t uploadTask, mode uploadConditionMode, wantSHA bool, allow412Fn func() bool) (uint32, string, error) {
+	if c.IsS3() {
+		return c.uploadSliceS3Once(attemptCtx, verifyCtx, t, mode, wantSHA, allow412Fn)
+	}
+	if c.shouldUseGCSXML() {
+		return c.uploadSliceGCSXMLOnce(attemptCtx, verifyCtx, t, mode, wantSHA, allow412Fn)
+	}
+	if err := c.ValidateEndpoint(); err != nil {
+		return 0, "", c.redactClientError(err)
+	}
 	tok, err := c.getAccessToken(attemptCtx)
 	if err != nil {
 		return 0, "", err
@@ -5756,6 +5968,10 @@ func (c *Client) uploadSliceOnce(attemptCtx, verifyCtx context.Context, t upload
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if c.effectiveGCSProtocol() == GCSProtocolAuto && isZonalOrRapidStorageJSONRejection(resp.StatusCode, string(respBody)) {
+			c.markBucketUsesGCSXML()
+			return c.uploadSliceGCSXMLOnce(attemptCtx, verifyCtx, t, mode, wantSHA, allow412Fn)
+		}
 		ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 		return 0, "", &gcsHTTPStatusError{
 			Op:         "upload",
@@ -5882,6 +6098,15 @@ func (c *Client) uploadBytesOnceWithGeneration(
 	ifGenerationMatch string,
 	allow412Fn func() bool,
 ) (uint32, error) {
+	if c.IsS3() {
+		return c.uploadBytesS3Once(attemptCtx, verifyCtx, objectName, data, contentType, localCRC, mode, ifGenerationMatch, allow412Fn)
+	}
+	if c.shouldUseGCSXML() {
+		return c.uploadBytesGCSXMLOnce(attemptCtx, verifyCtx, objectName, data, contentType, localCRC, mode, ifGenerationMatch, allow412Fn)
+	}
+	if err := c.ValidateEndpoint(); err != nil {
+		return 0, c.redactClientError(err)
+	}
 	tok, err := c.getAccessToken(attemptCtx)
 	if err != nil {
 		return 0, err
@@ -5951,6 +6176,10 @@ func (c *Client) uploadBytesOnceWithGeneration(
 		}
 		return localCRC, nil
 	}
+	if c.effectiveGCSProtocol() == GCSProtocolAuto && isZonalOrRapidStorageJSONRejection(resp.StatusCode, string(body)) {
+		c.markBucketUsesGCSXML()
+		return c.uploadBytesGCSXMLOnce(attemptCtx, verifyCtx, objectName, data, contentType, localCRC, mode, ifGenerationMatch, allow412Fn)
+	}
 	ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 	return 0, &gcsHTTPStatusError{
 		Op:         "upload",
@@ -5962,10 +6191,29 @@ func (c *Client) uploadBytesOnceWithGeneration(
 	}
 }
 
-// GetObjectMetadata fetches and parses GCS object metadata JSON without downloading object media.
+// GetObjectMetadata fetches and parses object metadata without downloading object media.
 func (c *Client) GetObjectMetadata(ctx context.Context, objectName string) (*ObjectMetadata, error) {
 	var outMeta *ObjectMetadata
 	err := c.doWithGCSRetry(ctx, "metadata", objectName, func(_ int) error {
+		if c.IsS3() {
+			meta, mErr := c.getObjectMetadataS3Once(ctx, objectName)
+			if mErr != nil {
+				return mErr
+			}
+			outMeta = meta
+			return nil
+		}
+		if c.shouldUseGCSXML() {
+			meta, mErr := c.getObjectMetadataGCSXMLOnce(ctx, objectName)
+			if mErr != nil {
+				return mErr
+			}
+			outMeta = meta
+			return nil
+		}
+		if err := c.ValidateEndpoint(); err != nil {
+			return c.redactClientError(err)
+		}
 		tok, err := c.getAccessToken(ctx)
 		if err != nil {
 			return err
@@ -6033,6 +6281,15 @@ func (c *Client) GetObjectMetadata(ctx context.Context, objectName string) (*Obj
 				if ts, tErr := time.Parse(time.RFC3339Nano, raw.TimeCreated); tErr == nil {
 					meta.TimeCreated = ts
 				}
+			}
+			outMeta = meta
+			return nil
+		}
+		if c.effectiveGCSProtocol() == GCSProtocolAuto && isZonalOrRapidStorageJSONRejection(resp.StatusCode, string(body)) {
+			c.markBucketUsesGCSXML()
+			meta, mErr := c.getObjectMetadataGCSXMLOnce(ctx, objectName)
+			if mErr != nil {
+				return mErr
 			}
 			outMeta = meta
 			return nil
@@ -6435,6 +6692,19 @@ func (c *Client) downloadOptionalBytesWithRetry(ctx context.Context, objectName 
 }
 
 func (c *Client) downloadBytesOnceStatus(ctx context.Context, objectName string) ([]byte, int, error) {
+	return c.downloadBytesRangeOnceStatus(ctx, objectName, "")
+}
+
+func (c *Client) downloadBytesRangeOnceStatus(ctx context.Context, objectName, rangeHeader string) ([]byte, int, error) {
+	if c.IsS3() {
+		return c.downloadBytesS3OnceStatus(ctx, objectName, rangeHeader)
+	}
+	if c.shouldUseGCSXML() {
+		return c.downloadBytesGCSXMLOnceStatus(ctx, objectName, rangeHeader)
+	}
+	if err := c.ValidateEndpoint(); err != nil {
+		return nil, 0, c.redactClientError(err)
+	}
 	watchdog := newStallWatchdog(ctx, c.effectiveDownloadStallTimeout())
 	defer watchdog.Stop()
 	attemptCtx := watchdog.Context()
@@ -6450,6 +6720,9 @@ func (c *Client) downloadBytesOnceStatus(ctx context.Context, objectName string)
 		return nil, 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
+	if rangeHeader != "" {
+		req.Header.Set("Range", rangeHeader)
+	}
 	resp, err := c.pickHTTPClient().Do(req)
 	if err != nil {
 		err = watchdog.NormalizeError(err)
@@ -6459,18 +6732,20 @@ func (c *Client) downloadBytesOnceStatus(ctx context.Context, objectName string)
 	defer resp.Body.Close()
 	watchdog.Touch()
 
-	body, readErr := io.ReadAll(&progressReader{r: resp.Body, watchdog: watchdog})
-	if readErr != nil {
-		readErr = watchdog.NormalizeError(readErr)
-		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, readErr))
-		return nil, resp.StatusCode, readErr
-	}
 	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(&progressReader{r: resp.Body, watchdog: watchdog}, 4096))
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
 		return nil, http.StatusNotFound, nil
 	}
-	if resp.StatusCode != http.StatusOK {
+	okStatus := (rangeHeader == "" && resp.StatusCode == http.StatusOK) ||
+		(rangeHeader != "" && resp.StatusCode == http.StatusPartialContent)
+	if !okStatus {
+		body, _ := io.ReadAll(io.LimitReader(&progressReader{r: resp.Body, watchdog: watchdog}, maxGCSMetadataResponseBytes))
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
+		if c.effectiveGCSProtocol() == GCSProtocolAuto && isZonalOrRapidStorageJSONRejection(resp.StatusCode, string(body)) {
+			c.markBucketUsesGCSXML()
+			return c.downloadBytesGCSXMLOnceStatus(ctx, objectName, rangeHeader)
+		}
 		ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 		return nil, resp.StatusCode, &gcsHTTPStatusError{
 			Op:         "download",
@@ -6481,19 +6756,33 @@ func (c *Client) downloadBytesOnceStatus(ctx context.Context, objectName string)
 			HasRetry:   hasRA,
 		}
 	}
+	body, readErr := readBoundedRangeOrFullBody(&progressReader{r: resp.Body, watchdog: watchdog}, rangeHeader, objectName)
+	if readErr != nil {
+		readErr = watchdog.NormalizeError(readErr)
+		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, readErr))
+		return nil, resp.StatusCode, readErr
+	}
 	if resp.ContentLength >= 0 && int64(len(body)) != resp.ContentLength {
 		metrics.Default().RecordGCSRequest("download", "transport_error")
 		return nil, resp.StatusCode, watchdog.NormalizeError(
 			fmt.Errorf("short read on %s: got %d bytes, Content-Length %d", objectName, len(body), resp.ContentLength))
 	}
-	metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
-	if hdrCRC, ok := extractGoogHashCRC32C(resp.Header.Values("X-Goog-Hash")); ok {
-		gotCRC := crc32.Checksum(body, castagnoliTable)
-		if gotCRC != hdrCRC {
-			return nil, resp.StatusCode, fmt.Errorf("CRC32C mismatch on %s: got %#08x, X-Goog-Hash %#08x", objectName, gotCRC, hdrCRC)
+	if rangeHeader != "" {
+		if rErr := validateRangeDownloadResponse(resp, rangeHeader, body, objectName); rErr != nil {
+			metrics.Default().RecordGCSRequest("download", "transport_error")
+			return nil, resp.StatusCode, rErr
 		}
 	}
-	return body, http.StatusOK, nil
+	metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
+	if rangeHeader == "" {
+		if hdrCRC, ok := extractGoogHashCRC32C(resp.Header.Values("X-Goog-Hash")); ok {
+			gotCRC := crc32.Checksum(body, castagnoliTable)
+			if gotCRC != hdrCRC {
+				return nil, resp.StatusCode, fmt.Errorf("CRC32C mismatch on %s: got %#08x, X-Goog-Hash %#08x", objectName, gotCRC, hdrCRC)
+			}
+		}
+	}
+	return body, resp.StatusCode, nil
 }
 
 func interleaveChunkTasks(perFileChunks [][]downloadTask) []downloadTask {
@@ -7081,6 +7370,15 @@ func (c *Client) downloadSliceWithRetry(ctx context.Context, t downloadTask, buf
 }
 
 func (c *Client) downloadSliceOnce(ctx context.Context, t downloadTask, buf []byte) (int64, error) {
+	if c.IsS3() {
+		return c.downloadSliceS3Once(ctx, t, buf)
+	}
+	if c.shouldUseGCSXML() {
+		return c.downloadSliceGCSXMLOnce(ctx, t, buf)
+	}
+	if err := c.ValidateEndpoint(); err != nil {
+		return 0, c.redactClientError(err)
+	}
 	watchdog := newStallWatchdog(ctx, c.effectiveDownloadStallTimeout())
 	defer watchdog.Stop()
 	attemptCtx := watchdog.Context()
@@ -7109,6 +7407,10 @@ func (c *Client) downloadSliceOnce(ctx context.Context, t downloadTask, buf []by
 	if resp.StatusCode != http.StatusOK {
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
 		body, _ := io.ReadAll(io.LimitReader(&progressReader{r: resp.Body, watchdog: watchdog}, 1024))
+		if c.effectiveGCSProtocol() == GCSProtocolAuto && isZonalOrRapidStorageJSONRejection(resp.StatusCode, string(body)) {
+			c.markBucketUsesGCSXML()
+			return c.downloadSliceGCSXMLOnce(ctx, t, buf)
+		}
 		ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 		return 0, &gcsHTTPStatusError{
 			Op:         "download",
@@ -7119,113 +7421,7 @@ func (c *Client) downloadSliceOnce(ctx context.Context, t downloadTask, buf []by
 			HasRetry:   hasRA,
 		}
 	}
-
-	f := t.file
-	if f == nil {
-		var openErr error
-		f, openErr = os.OpenFile(t.localPath, os.O_WRONLY|syscall.O_NOFOLLOW, 0)
-		if openErr != nil {
-			return 0, openErr
-		}
-		defer f.Close()
-	}
-	if len(buf) == 0 {
-		buf = make([]byte, downloadWriteBlockSize)
-	}
-
-	wireCRCHasher := crc32.New(castagnoliTable)
-	wireReader := &countingHashReader{
-		r:   &progressReader{r: resp.Body, watchdog: watchdog},
-		crc: wireCRCHasher,
-	}
-
-	var srcReader io.Reader = wireReader
-	var dec *zstd.Decoder
-	if t.encoding == ChunkEncodingZstd {
-		dec = zstdDecoderPool.Get().(*zstd.Decoder)
-		if resetErr := dec.Reset(wireReader); resetErr != nil {
-			resetErr = watchdog.NormalizeError(resetErr)
-			zstdDecoderPool.Put(dec)
-			metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, resetErr))
-			return 0, fmt.Errorf("reset zstd decoder for %s: %w", t.objectName, resetErr)
-		}
-		defer func() {
-			_ = dec.Reset(nil)
-			zstdDecoderPool.Put(dec)
-		}()
-		srcReader = dec
-	}
-
-	plainCRCHasher := crc32.New(castagnoliTable)
-	var plainSHAHasher hash.Hash
-	if t.expectedSHA256 != "" {
-		plainSHAHasher = sha256.New()
-	}
-	var downloaded int64
-	offset := t.offset
-	for {
-		n, readErr := io.ReadFull(srcReader, buf)
-		if n > 0 {
-			if t.hasExpectedLen && downloaded+int64(n) > t.expectedLen {
-				metrics.Default().RecordGCSRequest("download", "transport_error")
-				return 0, fmt.Errorf("oversized read on %s: exceeded expected %d bytes", t.objectName, t.expectedLen)
-			}
-			if t.encoding == ChunkEncodingZstd {
-				_, _ = plainCRCHasher.Write(buf[:n])
-			}
-			if plainSHAHasher != nil {
-				_, _ = plainSHAHasher.Write(buf[:n])
-			}
-			if _, writeErr := f.WriteAt(buf[:n], offset); writeErr != nil {
-				return 0, writeErr
-			}
-			offset += int64(n)
-			downloaded += int64(n)
-		}
-		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
-			break
-		}
-		if readErr != nil {
-			readErr = watchdog.NormalizeError(readErr)
-			metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, readErr))
-			return 0, readErr
-		}
-	}
-
-	if t.hasExpectedLen && downloaded != t.expectedLen {
-		metrics.Default().RecordGCSRequest("download", "transport_error")
-		return 0, watchdog.NormalizeError(
-			fmt.Errorf("short read on %s: got %d bytes, expected %d", t.objectName, downloaded, t.expectedLen))
-	}
-	if t.expectedWireLen > 0 && wireReader.count != t.expectedWireLen {
-		metrics.Default().RecordGCSRequest("download", "transport_error")
-		return 0, watchdog.NormalizeError(
-			fmt.Errorf("short wire read on %s: got %d bytes, expected %d", t.objectName, wireReader.count, t.expectedWireLen))
-	}
-	if resp.ContentLength >= 0 && wireReader.count != resp.ContentLength {
-		metrics.Default().RecordGCSRequest("download", "transport_error")
-		return 0, watchdog.NormalizeError(
-			fmt.Errorf("short read on %s: got %d wire bytes, Content-Length %d", t.objectName, wireReader.count, resp.ContentLength))
-	}
-	metrics.Default().RecordGCSRequest("download", "2xx")
-	wireCRC := wireCRCHasher.Sum32()
-	if hdrCRC, ok := extractGoogHashCRC32C(resp.Header.Values("X-Goog-Hash")); ok && wireCRC != hdrCRC {
-		return 0, fmt.Errorf("CRC32C mismatch on %s: got %#08x, X-Goog-Hash expected %#08x", t.objectName, wireCRC, hdrCRC)
-	}
-	gotPlainCRC := wireCRC
-	if t.encoding == ChunkEncodingZstd {
-		gotPlainCRC = plainCRCHasher.Sum32()
-	}
-	if t.hasExpectedCRC && gotPlainCRC != t.expectedCRC {
-		return 0, fmt.Errorf("CRC32C mismatch on %s: got %#08x, index expected %#08x", t.objectName, gotPlainCRC, t.expectedCRC)
-	}
-	if plainSHAHasher != nil {
-		gotSHA := hex.EncodeToString(plainSHAHasher.Sum(nil))
-		if !strings.EqualFold(gotSHA, t.expectedSHA256) {
-			return 0, fmt.Errorf("SHA-256 mismatch on %s: got %s, index expected %s", t.objectName, gotSHA, t.expectedSHA256)
-		}
-	}
-	return wireReader.count, nil
+	return c.streamDownloadResponseToTask(resp, watchdog, t, buf)
 }
 
 func (c *Client) downloadBytesWithRetry(ctx context.Context, objectName string) ([]byte, error) {
@@ -7235,6 +7431,7 @@ func (c *Client) downloadBytesWithRetry(ctx context.Context, objectName string) 
 	}
 	if notFound {
 		return nil, &gcsHTTPStatusError{
+			Backend:    c.storageLabel(),
 			Op:         "download",
 			ObjectName: objectName,
 			StatusCode: http.StatusNotFound,
@@ -7346,52 +7543,56 @@ func verifyFileRangeDigest(f *os.File, offset, length int64, expCRC uint32, hasC
 // failovers can discover and restore the latest committed checkpoint on a
 // replacement worker cluster after an eviction or regional Spot stockout.
 type WorkloadState struct {
-	LogicalKey              string    `json:"logicalKey"`
-	Namespace               string    `json:"namespace,omitempty"`
-	WorkloadKind            string    `json:"workloadKind,omitempty"`
-	WorkloadName            string    `json:"workloadName,omitempty"`
-	HibernautUID            string    `json:"hibernautUid,omitempty"`
-	OwnerUID                string    `json:"ownerUid,omitempty"`
-	ContainerName           string    `json:"containerName,omitempty"`
-	PrebuiltWorkloadName    string    `json:"prebuiltWorkloadName,omitempty"`
-	ExplicitWorkloadKey     bool      `json:"explicitWorkloadKey,omitempty"`
-	SpecFingerprint         string    `json:"specFingerprint,omitempty"`
-	LastSnapshotID          string    `json:"lastSnapshotID"`
-	SnapshotBucket          string    `json:"snapshotBucket,omitempty"`
-	PreviousSnapshotID      string    `json:"previousSnapshotID,omitempty"`
-	PreviousSnapshotBucket  string    `json:"previousSnapshotBucket,omitempty"`
-	ActiveRestoreSnapshotID string    `json:"activeRestoreSnapshotID,omitempty"`
-	Phase                   string    `json:"phase,omitempty"`
-	PreemptionCount         int64     `json:"preemptionCount,omitempty"`
-	ColdRestartCount        int64     `json:"coldRestartCount,omitempty"`
-	FallbackPolicy          string    `json:"fallbackPolicy,omitempty"`
-	SourceCluster           string    `json:"sourceCluster,omitempty"`
-	UpdatedAt               time.Time `json:"updatedAt"`
-	HMACKeyID               string    `json:"hmacKeyId,omitempty"`
-	HMACSHA256              string    `json:"hmacSha256,omitempty"`
+	LogicalKey                string    `json:"logicalKey"`
+	Namespace                 string    `json:"namespace,omitempty"`
+	WorkloadKind              string    `json:"workloadKind,omitempty"`
+	WorkloadName              string    `json:"workloadName,omitempty"`
+	HibernautUID              string    `json:"hibernautUid,omitempty"`
+	OwnerUID                  string    `json:"ownerUid,omitempty"`
+	ContainerName             string    `json:"containerName,omitempty"`
+	PrebuiltWorkloadName      string    `json:"prebuiltWorkloadName,omitempty"`
+	ExplicitWorkloadKey       bool      `json:"explicitWorkloadKey,omitempty"`
+	SpecFingerprint           string    `json:"specFingerprint,omitempty"`
+	LastSnapshotID            string    `json:"lastSnapshotID"`
+	SnapshotBucket            string    `json:"snapshotBucket,omitempty"`
+	LastSnapshotCreatedAt     string    `json:"lastSnapshotCreatedAt,omitempty"`
+	PreviousSnapshotID        string    `json:"previousSnapshotID,omitempty"`
+	PreviousSnapshotBucket    string    `json:"previousSnapshotBucket,omitempty"`
+	PreviousSnapshotCreatedAt string    `json:"previousSnapshotCreatedAt,omitempty"`
+	ActiveRestoreSnapshotID   string    `json:"activeRestoreSnapshotID,omitempty"`
+	Phase                     string    `json:"phase,omitempty"`
+	PreemptionCount           int64     `json:"preemptionCount,omitempty"`
+	ColdRestartCount          int64     `json:"coldRestartCount,omitempty"`
+	FallbackPolicy            string    `json:"fallbackPolicy,omitempty"`
+	SourceCluster             string    `json:"sourceCluster,omitempty"`
+	UpdatedAt                 time.Time `json:"updatedAt"`
+	HMACKeyID                 string    `json:"hmacKeyId,omitempty"`
+	HMACSHA256                string    `json:"hmacSha256,omitempty"`
 }
 
 type canonicalWorkloadState struct {
-	LogicalKey              string `json:"logicalKey"`
-	Namespace               string `json:"namespace,omitempty"`
-	WorkloadKind            string `json:"workloadKind,omitempty"`
-	WorkloadName            string `json:"workloadName,omitempty"`
-	HibernautUID            string `json:"hibernautUid,omitempty"`
-	OwnerUID                string `json:"ownerUid,omitempty"`
-	ContainerName           string `json:"containerName,omitempty"`
-	PrebuiltWorkloadName    string `json:"prebuiltWorkloadName,omitempty"`
-	ExplicitWorkloadKey     bool   `json:"explicitWorkloadKey,omitempty"`
-	SpecFingerprint         string `json:"specFingerprint,omitempty"`
-	LastSnapshotID          string `json:"lastSnapshotID"`
-	SnapshotBucket          string `json:"snapshotBucket,omitempty"`
-	PreviousSnapshotID      string `json:"previousSnapshotID,omitempty"`
-	PreviousSnapshotBucket  string `json:"previousSnapshotBucket,omitempty"`
-	ActiveRestoreSnapshotID string `json:"activeRestoreSnapshotID,omitempty"`
-	Phase                   string `json:"phase,omitempty"`
-	PreemptionCount         int64  `json:"preemptionCount,omitempty"`
-	ColdRestartCount        int64  `json:"coldRestartCount,omitempty"`
-	FallbackPolicy          string `json:"fallbackPolicy,omitempty"`
-	SourceCluster           string `json:"sourceCluster,omitempty"`
+	LogicalKey                string `json:"logicalKey"`
+	Namespace                 string `json:"namespace,omitempty"`
+	WorkloadKind              string `json:"workloadKind,omitempty"`
+	WorkloadName              string `json:"workloadName,omitempty"`
+	HibernautUID              string `json:"hibernautUid,omitempty"`
+	OwnerUID                  string `json:"ownerUid,omitempty"`
+	ContainerName             string `json:"containerName,omitempty"`
+	PrebuiltWorkloadName      string `json:"prebuiltWorkloadName,omitempty"`
+	ExplicitWorkloadKey       bool   `json:"explicitWorkloadKey,omitempty"`
+	SpecFingerprint           string `json:"specFingerprint,omitempty"`
+	LastSnapshotID            string `json:"lastSnapshotID"`
+	SnapshotBucket            string `json:"snapshotBucket,omitempty"`
+	LastSnapshotCreatedAt     string `json:"lastSnapshotCreatedAt,omitempty"`
+	PreviousSnapshotID        string `json:"previousSnapshotID,omitempty"`
+	PreviousSnapshotBucket    string `json:"previousSnapshotBucket,omitempty"`
+	PreviousSnapshotCreatedAt string `json:"previousSnapshotCreatedAt,omitempty"`
+	ActiveRestoreSnapshotID   string `json:"activeRestoreSnapshotID,omitempty"`
+	Phase                     string `json:"phase,omitempty"`
+	PreemptionCount           int64  `json:"preemptionCount,omitempty"`
+	ColdRestartCount          int64  `json:"coldRestartCount,omitempty"`
+	FallbackPolicy            string `json:"fallbackPolicy,omitempty"`
+	SourceCluster             string `json:"sourceCluster,omitempty"`
 }
 
 // ComputeWorkloadStateHMAC returns the hex-encoded HMAC-SHA256 digest over the
@@ -7401,26 +7602,28 @@ func ComputeWorkloadStateHMAC(st WorkloadState, key []byte) (string, error) {
 		return "", fmt.Errorf("empty manifest HMAC key")
 	}
 	canon := canonicalWorkloadState{
-		LogicalKey:              st.LogicalKey,
-		Namespace:               st.Namespace,
-		WorkloadKind:            st.WorkloadKind,
-		WorkloadName:            st.WorkloadName,
-		HibernautUID:            st.HibernautUID,
-		OwnerUID:                st.OwnerUID,
-		ContainerName:           st.ContainerName,
-		PrebuiltWorkloadName:    st.PrebuiltWorkloadName,
-		ExplicitWorkloadKey:     st.ExplicitWorkloadKey,
-		SpecFingerprint:         st.SpecFingerprint,
-		LastSnapshotID:          st.LastSnapshotID,
-		SnapshotBucket:          st.SnapshotBucket,
-		PreviousSnapshotID:      st.PreviousSnapshotID,
-		PreviousSnapshotBucket:  st.PreviousSnapshotBucket,
-		ActiveRestoreSnapshotID: st.ActiveRestoreSnapshotID,
-		Phase:                   st.Phase,
-		PreemptionCount:         st.PreemptionCount,
-		ColdRestartCount:        st.ColdRestartCount,
-		FallbackPolicy:          st.FallbackPolicy,
-		SourceCluster:           st.SourceCluster,
+		LogicalKey:                st.LogicalKey,
+		Namespace:                 st.Namespace,
+		WorkloadKind:              st.WorkloadKind,
+		WorkloadName:              st.WorkloadName,
+		HibernautUID:              st.HibernautUID,
+		OwnerUID:                  st.OwnerUID,
+		ContainerName:             st.ContainerName,
+		PrebuiltWorkloadName:      st.PrebuiltWorkloadName,
+		ExplicitWorkloadKey:       st.ExplicitWorkloadKey,
+		SpecFingerprint:           st.SpecFingerprint,
+		LastSnapshotID:            st.LastSnapshotID,
+		SnapshotBucket:            st.SnapshotBucket,
+		LastSnapshotCreatedAt:     st.LastSnapshotCreatedAt,
+		PreviousSnapshotID:        st.PreviousSnapshotID,
+		PreviousSnapshotBucket:    st.PreviousSnapshotBucket,
+		PreviousSnapshotCreatedAt: st.PreviousSnapshotCreatedAt,
+		ActiveRestoreSnapshotID:   st.ActiveRestoreSnapshotID,
+		Phase:                     st.Phase,
+		PreemptionCount:           st.PreemptionCount,
+		ColdRestartCount:          st.ColdRestartCount,
+		FallbackPolicy:            st.FallbackPolicy,
+		SourceCluster:             st.SourceCluster,
 	}
 	payload, err := json.Marshal(canon)
 	if err != nil {
@@ -7552,8 +7755,10 @@ func mergeWorkloadStateWith(existing *WorkloadState, incoming WorkloadState, exi
 		(existingSnapshotUsable == nil || existingSnapshotUsable(existing)) {
 		merged.LastSnapshotID = existing.LastSnapshotID
 		merged.SnapshotBucket = existing.SnapshotBucket
+		merged.LastSnapshotCreatedAt = existing.LastSnapshotCreatedAt
 		merged.PreviousSnapshotID = existing.PreviousSnapshotID
 		merged.PreviousSnapshotBucket = existing.PreviousSnapshotBucket
+		merged.PreviousSnapshotCreatedAt = existing.PreviousSnapshotCreatedAt
 		if strings.TrimSpace(existing.HibernautUID) != "" {
 			merged.HibernautUID = existing.HibernautUID
 		}
@@ -7577,7 +7782,34 @@ func mergeWorkloadStateWith(existing *WorkloadState, incoming WorkloadState, exi
 			merged.UpdatedAt = existing.UpdatedAt
 		}
 	}
+	fillKnownSnapshotCreatedAts(&merged, existing)
 	return merged
+}
+
+// fillKnownSnapshotCreatedAts copies the commit timestamps that existing records for a snapshot
+// ID into the empty LastSnapshotCreatedAt / PreviousSnapshotCreatedAt fields of merged that
+// reference the same ID, so a writer that does not know a snapshot's timestamp (for example a
+// Hibernaut status without it) never erases a known one. A snapshot's commit time never changes.
+func fillKnownSnapshotCreatedAts(merged, existing *WorkloadState) {
+	known := make(map[string]string, 2)
+	for _, ref := range [][2]string{
+		{existing.PreviousSnapshotID, existing.PreviousSnapshotCreatedAt},
+		{existing.LastSnapshotID, existing.LastSnapshotCreatedAt},
+	} {
+		if id, ts := strings.TrimSpace(ref[0]), strings.TrimSpace(ref[1]); id != "" && ts != "" {
+			known[id] = ts
+		}
+	}
+	if strings.TrimSpace(merged.LastSnapshotCreatedAt) == "" {
+		if ts, ok := known[strings.TrimSpace(merged.LastSnapshotID)]; ok {
+			merged.LastSnapshotCreatedAt = ts
+		}
+	}
+	if strings.TrimSpace(merged.PreviousSnapshotCreatedAt) == "" {
+		if ts, ok := known[strings.TrimSpace(merged.PreviousSnapshotID)]; ok {
+			merged.PreviousSnapshotCreatedAt = ts
+		}
+	}
 }
 
 func (c *Client) getOptionalObjectMetadata(ctx context.Context, objectName string) (*ObjectMetadata, bool, error) {
@@ -7596,11 +7828,29 @@ func (c *Client) getOptionalObjectMetadata(ctx context.Context, objectName strin
 // ifGenerationMatch CAS with up to 3 read-modify-merge attempts on HTTP 412 so
 // stale updates never clobber a newer PreemptionCount or LastSnapshotID.
 func (c *Client) SaveWorkloadState(ctx context.Context, st WorkloadState) error {
+	return c.SaveWorkloadStateExcludingSnapshots(ctx, st)
+}
+
+// SaveWorkloadStateExcludingSnapshots behaves like SaveWorkloadState, except any snapshot ID
+// listed in excludedSnapshotIDs is treated as intentionally pruned/expired and will never be
+// carried back from an existing state.json under node-to-controller NTP clock skew before
+// asynchronous object deletion completes. Concurrent newer preemptions referencing a different
+// snapshot ID remain protected by the merge check.
+func (c *Client) SaveWorkloadStateExcludingSnapshots(ctx context.Context, st WorkloadState, excludedSnapshotIDs ...string) error {
 	if SanitizeLogicalKey(st.LogicalKey) == "" {
 		return fmt.Errorf("empty WorkloadState.LogicalKey")
 	}
 	if st.UpdatedAt.IsZero() {
 		st.UpdatedAt = time.Now().UTC()
+	}
+	var excludedSet map[string]bool
+	for _, rawID := range excludedSnapshotIDs {
+		if id := strings.TrimSpace(rawID); id != "" {
+			if excludedSet == nil {
+				excludedSet = make(map[string]bool, len(excludedSnapshotIDs))
+			}
+			excludedSet[id] = true
+		}
 	}
 	objName := c.workloadStateObjectName(st.LogicalKey)
 
@@ -7636,9 +7886,22 @@ func (c *Client) SaveWorkloadState(ctx context.Context, st WorkloadState) error 
 		}
 
 		candidate := mergeWorkloadStateWith(existing, st, func(ex *WorkloadState) bool {
+			if ex != nil && len(excludedSet) > 0 && excludedSet[strings.TrimSpace(ex.LastSnapshotID)] {
+				return false
+			}
 			missing, mErr := c.workloadStateSnapshotMissing(ctx, ex)
 			return mErr != nil || !missing
 		})
+		if len(excludedSet) > 0 && excludedSet[strings.TrimSpace(candidate.PreviousSnapshotID)] {
+			candidate.PreviousSnapshotID = ""
+			candidate.PreviousSnapshotBucket = ""
+			candidate.PreviousSnapshotCreatedAt = ""
+		}
+		if existing != nil && len(excludedSet) > 0 &&
+			(excludedSet[strings.TrimSpace(existing.LastSnapshotID)] || excludedSet[strings.TrimSpace(existing.PreviousSnapshotID)]) &&
+			!existing.UpdatedAt.IsZero() && !candidate.UpdatedAt.After(existing.UpdatedAt) {
+			candidate.UpdatedAt = existing.UpdatedAt.Add(time.Millisecond)
+		}
 		if len(c.ManifestHMACKey) > 0 {
 			sig, sigErr := ComputeWorkloadStateHMAC(candidate, c.ManifestHMACKey)
 			if sigErr != nil {
@@ -7660,7 +7923,9 @@ func (c *Client) SaveWorkloadState(ctx context.Context, st WorkloadState) error 
 			return nil
 		}
 		lastErr = upErr
-		if !errors.Is(upErr, ErrPreconditionFailed) {
+		var stErr *gcsHTTPStatusError
+		isS3Conflict := c.IsS3() && errors.As(upErr, &stErr) && stErr.StatusCode == http.StatusConflict
+		if !errors.Is(upErr, ErrPreconditionFailed) && !isS3Conflict {
 			return upErr
 		}
 	}
@@ -7703,16 +7968,23 @@ func (c *Client) DeleteWorkloadState(ctx context.Context, logicalKey string) err
 	return c.deleteObjectWithRetry(ctx, c.workloadStateObjectName(logicalKey))
 }
 
-// WorkloadStateURI returns the gs://bucket/object URI of logicalKey's state.json, or "" when
+func (c *Client) storageURIScheme() string {
+	if c != nil && c.IsS3() {
+		return "s3"
+	}
+	return "gs"
+}
+
+// WorkloadStateURI returns the gs:// or s3:// URI of logicalKey's state.json, or "" when
 // c, its Bucket, or logicalKey is empty.
 func (c *Client) WorkloadStateURI(logicalKey string) string {
 	if c == nil || strings.TrimSpace(c.Bucket) == "" || SanitizeLogicalKey(logicalKey) == "" {
 		return ""
 	}
-	return fmt.Sprintf("gs://%s/%s", strings.TrimSpace(c.Bucket), c.workloadStateObjectName(logicalKey))
+	return fmt.Sprintf("%s://%s/%s", c.storageURIScheme(), strings.TrimSpace(c.Bucket), c.workloadStateObjectName(logicalKey))
 }
 
-// SnapshotPrefixURI returns the gs://bucket/prefix/ URI for contentUID under c's configured
+// SnapshotPrefixURI returns the gs:// or s3:// URI prefix for contentUID under c's configured
 // Prefix and Namespace, or "" when c, its Bucket, or contentUID is empty.
 func (c *Client) SnapshotPrefixURI(contentUID string) string {
 	contentUID = strings.TrimSpace(contentUID)
@@ -7724,7 +7996,7 @@ func (c *Client) SnapshotPrefixURI(contentUID string) string {
 	if root != "" {
 		prefix = fmt.Sprintf("%s/%s/", root, contentUID)
 	}
-	return fmt.Sprintf("gs://%s/%s", strings.TrimSpace(c.Bucket), prefix)
+	return fmt.Sprintf("%s://%s/%s", c.storageURIScheme(), strings.TrimSpace(c.Bucket), prefix)
 }
 
 // LoadWorkloadStateWithGeneration is LoadWorkloadState plus the GCS object generation of the
@@ -7774,6 +8046,11 @@ func (c *Client) DeleteWorkloadStateIfGenerationMatch(ctx context.Context, logic
 // mismatch, corrupt JSON, failed metadata validation, missing manifest or pstree), and every
 // other failure (5xx, 401, 403, 429, timeouts, network errors) is returned as an error, so
 // callers never mistake an outage or a permission problem for absence.
+// SnapshotIndexObjectName returns the object path of gcs-index.json for contentUID/containerName.
+func (c *Client) SnapshotIndexObjectName(contentUID, containerName string) string {
+	return fmt.Sprintf("%s/%s", c.objectPrefix(strings.TrimSpace(contentUID), strings.TrimSpace(containerName)), indexFileName)
+}
+
 func (c *Client) SnapshotCommitIndexMissing(ctx context.Context, contentUID, containerName string) (bool, error) {
 	contentUID = strings.TrimSpace(contentUID)
 	containerName = strings.TrimSpace(containerName)
@@ -8082,6 +8359,9 @@ type gcsListResponse struct {
 }
 
 func (c *Client) listPageWithRetry(ctx context.Context, u, targetLabel string) (gcsListResponse, error) {
+	if err := c.ValidateEndpoint(); err != nil {
+		return gcsListResponse{}, c.redactClientError(err)
+	}
 	var page gcsListResponse
 	err := c.doWithGCSRetry(ctx, "list", targetLabel, func(_ int) error {
 		watchdog := newStallWatchdog(ctx, c.effectiveDownloadStallTimeout())
@@ -8140,12 +8420,47 @@ func (c *Client) listObjectsWithPrefix(ctx context.Context, prefix string) ([]gc
 	var all []gcsListItem
 	pageToken := ""
 	for {
-		u := fmt.Sprintf("%s/storage/v1/b/%s/o?prefix=%s&maxResults=1000&fields=nextPageToken,items(name,size,crc32c,timeCreated,updated)",
-			c.baseURL(), url.PathEscape(c.Bucket), url.QueryEscape(prefix))
-		if pageToken != "" {
-			u += "&pageToken=" + url.QueryEscape(pageToken)
+		var page gcsListResponse
+		var err error
+		if c.IsS3() {
+			err = c.doWithGCSRetry(ctx, "list", prefix, func(_ int) error {
+				p, lErr := c.listObjectsV2S3Once(ctx, prefix, "", 1000, pageToken)
+				if lErr != nil {
+					return lErr
+				}
+				page = p
+				return nil
+			})
+		} else if c.shouldUseGCSXML() {
+			err = c.doWithGCSRetry(ctx, "list", prefix, func(_ int) error {
+				p, lErr := c.listObjectsV2GCSXMLOnce(ctx, prefix, "", 1000, pageToken)
+				if lErr != nil {
+					return lErr
+				}
+				page = p
+				return nil
+			})
+		} else {
+			u := fmt.Sprintf("%s/storage/v1/b/%s/o?prefix=%s&maxResults=1000&fields=nextPageToken,items(name,size,crc32c,timeCreated,updated)",
+				c.baseURL(), url.PathEscape(c.Bucket), url.QueryEscape(prefix))
+			if pageToken != "" {
+				u += "&pageToken=" + url.QueryEscape(pageToken)
+			}
+			page, err = c.listPageWithRetry(ctx, u, prefix)
+			var statusErr *gcsHTTPStatusError
+			if err != nil && c.effectiveGCSProtocol() == GCSProtocolAuto &&
+				errors.As(err, &statusErr) && isZonalOrRapidStorageJSONRejection(statusErr.StatusCode, statusErr.Body) {
+				c.markBucketUsesGCSXML()
+				err = c.doWithGCSRetry(ctx, "list", prefix, func(_ int) error {
+					p, lErr := c.listObjectsV2GCSXMLOnce(ctx, prefix, "", 1000, pageToken)
+					if lErr != nil {
+						return lErr
+					}
+					page = p
+					return nil
+				})
+			}
 		}
-		page, err := c.listPageWithRetry(ctx, u, prefix)
 		if err != nil {
 			return nil, err
 		}
@@ -8177,6 +8492,15 @@ func (c *Client) deleteObjectWithRetry(ctx context.Context, objectName string) e
 // gcsHTTPStatusError wrapping ErrPreconditionFailed and is never retried.
 func (c *Client) deleteObjectWithGenerationMatchRetry(ctx context.Context, objectName, ifGenerationMatch string) error {
 	return c.doWithGCSRetry(ctx, "delete", objectName, func(_ int) error {
+		if c.IsS3() {
+			return c.deleteObjectS3Once(ctx, objectName, ifGenerationMatch)
+		}
+		if c.shouldUseGCSXML() {
+			return c.deleteObjectGCSXMLOnce(ctx, objectName, ifGenerationMatch)
+		}
+		if err := c.ValidateEndpoint(); err != nil {
+			return c.redactClientError(err)
+		}
 		watchdog := newStallWatchdog(ctx, c.effectiveDownloadStallTimeout())
 		defer watchdog.Stop()
 		attemptCtx := watchdog.Context()
@@ -8207,6 +8531,10 @@ func (c *Client) deleteObjectWithGenerationMatchRetry(ctx context.Context, objec
 		metrics.Default().RecordGCSRequest("delete", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
 		if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNotFound {
 			return nil
+		}
+		if c.effectiveGCSProtocol() == GCSProtocolAuto && isZonalOrRapidStorageJSONRejection(resp.StatusCode, string(body)) {
+			c.markBucketUsesGCSXML()
+			return c.deleteObjectGCSXMLOnce(ctx, objectName, ifGenerationMatch)
 		}
 		ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 		return &gcsHTTPStatusError{
@@ -8405,12 +8733,47 @@ func (c *Client) listDelimitedPrefixes(ctx context.Context, basePrefix string) (
 	var prefixes []string
 	pageToken := ""
 	for {
-		u := fmt.Sprintf("%s/storage/v1/b/%s/o?prefix=%s&delimiter=/&maxResults=1000&fields=nextPageToken,prefixes",
-			c.baseURL(), url.PathEscape(c.Bucket), url.QueryEscape(basePrefix))
-		if pageToken != "" {
-			u += "&pageToken=" + url.QueryEscape(pageToken)
+		var page gcsListResponse
+		var err error
+		if c.IsS3() {
+			err = c.doWithGCSRetry(ctx, "list", basePrefix, func(_ int) error {
+				p, lErr := c.listObjectsV2S3Once(ctx, basePrefix, "/", 1000, pageToken)
+				if lErr != nil {
+					return lErr
+				}
+				page = p
+				return nil
+			})
+		} else if c.shouldUseGCSXML() {
+			err = c.doWithGCSRetry(ctx, "list", basePrefix, func(_ int) error {
+				p, lErr := c.listObjectsV2GCSXMLOnce(ctx, basePrefix, "/", 1000, pageToken)
+				if lErr != nil {
+					return lErr
+				}
+				page = p
+				return nil
+			})
+		} else {
+			u := fmt.Sprintf("%s/storage/v1/b/%s/o?prefix=%s&delimiter=/&maxResults=1000&fields=nextPageToken,prefixes",
+				c.baseURL(), url.PathEscape(c.Bucket), url.QueryEscape(basePrefix))
+			if pageToken != "" {
+				u += "&pageToken=" + url.QueryEscape(pageToken)
+			}
+			page, err = c.listPageWithRetry(ctx, u, basePrefix)
+			var statusErr *gcsHTTPStatusError
+			if err != nil && c.effectiveGCSProtocol() == GCSProtocolAuto &&
+				errors.As(err, &statusErr) && isZonalOrRapidStorageJSONRejection(statusErr.StatusCode, statusErr.Body) {
+				c.markBucketUsesGCSXML()
+				err = c.doWithGCSRetry(ctx, "list", basePrefix, func(_ int) error {
+					p, lErr := c.listObjectsV2GCSXMLOnce(ctx, basePrefix, "/", 1000, pageToken)
+					if lErr != nil {
+						return lErr
+					}
+					page = p
+					return nil
+				})
+			}
 		}
-		page, err := c.listPageWithRetry(ctx, u, basePrefix)
 		if err != nil {
 			return nil, err
 		}
@@ -8519,6 +8882,20 @@ func (c *Client) CheckBucketAccess(ctx context.Context) (string, error) {
 	if c == nil || strings.TrimSpace(c.Bucket) == "" {
 		return "", fmt.Errorf("GCS bucket name is empty")
 	}
+	if err := c.ValidateEndpoint(); err != nil {
+		return "", c.redactClientError(err)
+	}
+	if c.IsS3() {
+		return c.checkBucketAccessS3(ctx)
+	}
+	prefix := c.workloadsBasePrefix()
+	if c.shouldUseGCSXML() {
+		err := c.doWithGCSRetry(ctx, "list", prefix, func(_ int) error {
+			_, lErr := c.listObjectsV2GCSXMLOnce(ctx, prefix, "", 1, "")
+			return lErr
+		})
+		return "", err
+	}
 	var location string
 	metaErr := c.doWithGCSRetry(ctx, "metadata", c.Bucket, func(_ int) error {
 		watchdog := newStallWatchdog(ctx, c.effectiveDownloadStallTimeout())
@@ -8565,6 +8942,10 @@ func (c *Client) CheckBucketAccess(ctx context.Context) (string, error) {
 			// defer authoritative access verification to the 1-object list check below.
 			return nil
 		}
+		if c.effectiveGCSProtocol() == GCSProtocolAuto && isZonalOrRapidStorageJSONRejection(resp.StatusCode, string(body)) {
+			c.markBucketUsesGCSXML()
+			return nil
+		}
 		ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 		return &gcsHTTPStatusError{
 			Op:         "metadata",
@@ -8578,10 +8959,26 @@ func (c *Client) CheckBucketAccess(ctx context.Context) (string, error) {
 	if metaErr != nil {
 		return "", metaErr
 	}
-	prefix := c.workloadsBasePrefix()
+	if c.shouldUseGCSXML() {
+		err := c.doWithGCSRetry(ctx, "list", prefix, func(_ int) error {
+			_, lErr := c.listObjectsV2GCSXMLOnce(ctx, prefix, "", 1, "")
+			return lErr
+		})
+		return location, err
+	}
 	listURL := fmt.Sprintf("%s/storage/v1/b/%s/o?prefix=%s&maxResults=1&fields=items(name)",
 		c.baseURL(), url.PathEscape(c.Bucket), url.QueryEscape(prefix))
 	if _, err := c.listPageWithRetry(ctx, listURL, prefix); err != nil {
+		var statusErr *gcsHTTPStatusError
+		if c.effectiveGCSProtocol() == GCSProtocolAuto &&
+			errors.As(err, &statusErr) && isZonalOrRapidStorageJSONRejection(statusErr.StatusCode, statusErr.Body) {
+			c.markBucketUsesGCSXML()
+			xmlErr := c.doWithGCSRetry(ctx, "list", prefix, func(_ int) error {
+				_, lErr := c.listObjectsV2GCSXMLOnce(ctx, prefix, "", 1, "")
+				return lErr
+			})
+			return location, xmlErr
+		}
 		return "", err
 	}
 	return location, nil

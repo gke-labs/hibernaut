@@ -302,6 +302,58 @@ func TestAlpha11Wave3HelmAgentMountsAndEnvModes(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("agent.nvidiaDriverHostPath default, custom override, and invalid path rejection", func(t *testing.T) {
+		getNvidiaHostPath := func(t *testing.T, ds appsv1.DaemonSet) string {
+			t.Helper()
+			for _, v := range ds.Spec.Template.Spec.Volumes {
+				if v.Name == "nvidia-install-dir-host" && v.HostPath != nil {
+					return v.HostPath.Path
+				}
+			}
+			t.Fatal("missing nvidia-install-dir-host hostPath volume")
+			return ""
+		}
+
+		// Default and empty fallback both render /home/kubernetes/bin/nvidia.
+		for _, tc := range []struct {
+			name string
+			args []string
+			want string
+		}{
+			{name: "default", args: nil, want: "/home/kubernetes/bin/nvidia"},
+			{name: "empty_fallback", args: []string{"--set-string", "agent.nvidiaDriverHostPath="}, want: "/home/kubernetes/bin/nvidia"},
+			{name: "custom_non_gke_path", args: []string{"--set-string", "agent.nvidiaDriverHostPath=/opt/nvidia"}, want: "/opt/nvidia"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, ds := renderHelmChartForAlpha11Test(t, helmBin, chartDir, tc.args...)
+				if got := getNvidiaHostPath(t, ds); got != tc.want {
+					t.Fatalf("nvidia-install-dir-host hostPath = %q, want %q", got, tc.want)
+				}
+			})
+		}
+
+		// Relative, root-only, traversal, or whitespace paths fail closed at render time.
+		for _, bad := range []string{"/", "relative/nvidia", "/run/nvidia/../etc", "/run/nvidia driver"} {
+			t.Run("reject_"+strings.ReplaceAll(bad, "/", "_"), func(t *testing.T) {
+				args := []string{
+					"template", "gke-hibernaut", chartDir,
+					"--namespace", "hibernaut-system",
+					"--set", "image.repository=example.pkg.dev/test-project/gke-hibernaut/gke-hibernaut",
+					"--set", "image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+					"--set", "gcs.bucket=test-hibernaut-bucket",
+					"--set-string", "agent.nvidiaDriverHostPath=" + bad,
+				}
+				out, err := exec.Command(helmBin, args...).CombinedOutput()
+				if err == nil {
+					t.Fatalf("expected helm template to reject agent.nvidiaDriverHostPath=%q, succeeded:\n%s", bad, string(out))
+				}
+				if !strings.Contains(string(out), "agent.nvidiaDriverHostPath") {
+					t.Fatalf("expected error mentioning agent.nvidiaDriverHostPath for %q, got:\n%s", bad, string(out))
+				}
+			})
+		}
+	})
 }
 
 func TestAlpha11Wave3PinImageDigestPreservesGoProvenance(t *testing.T) {

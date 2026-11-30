@@ -119,11 +119,11 @@ func newPooledTokenHTTPClient(timeout time.Duration, rootCAs *x509.CertPool) *ht
 
 func (c *Client) pickTokenHTTPClient() *http.Client {
 	if c != nil {
-		if len(c.httpClients) > 0 && (c.httpClient == nil || c.httpClient == c.httpClients[0]) {
-			idx := c.nextClientIdx.Add(1) - 1
-			return c.httpClients[idx%uint64(len(c.httpClients))]
-		}
-		if c.httpClient != nil {
+		// Use a custom c.httpClient only when explicitly overridden by a caller/test (not the
+		// default storage data-plane pool c.httpClients[0], whose SSRF dialer intentionally
+		// blocks link-local 169.254.169.254 and production loopback addresses while GCE Metadata
+		// Server and Workload Identity token endpoints require reaching 169.254.169.254).
+		if c.httpClient != nil && (len(c.httpClients) == 0 || c.httpClient != c.httpClients[0]) {
 			return c.httpClient
 		}
 		ts := c.tokenState()
@@ -185,9 +185,9 @@ func (c *Client) getKubeTokenHTTPClient(tokenURL, caFile string) *http.Client {
 	if ts.kubeHTTPClient != nil {
 		ts.kubeHTTPClient.CloseIdleConnections()
 	}
-	// If no custom CA file is used and Client already has a configured httpClient (e.g. TLS httptest.Server),
+	// If no custom CA file is used and Client already has a custom overridden httpClient (e.g. TLS httptest.Server),
 	// reuse its transport on a bounded-timeout client wrapper so sockets stay pooled without leaking.
-	if !useCustomCA && c != nil && c.httpClient != nil && c.httpClient.Transport != nil {
+	if !useCustomCA && c != nil && c.httpClient != nil && c.httpClient.Transport != nil && (len(c.httpClients) == 0 || c.httpClient != c.httpClients[0]) {
 		ts.kubeHTTPClient = &http.Client{
 			Transport: c.httpClient.Transport,
 			Timeout:   5 * time.Second,
@@ -748,10 +748,16 @@ func (c *Client) mintAccessTokenOnce(ctx context.Context, cfgOverride *WorkloadI
 }
 
 // HasValidAccessToken reports whether c currently holds a non-expired OAuth2 access token
-// (or GCE_ACCESS_TOKEN override), allowing /readyz probes to gate readiness on initial token mint.
+// (or GCE_ACCESS_TOKEN override), or valid static S3 credentials when Provider == "s3",
+// allowing /readyz probes to gate readiness on initial credential verification.
 func (c *Client) HasValidAccessToken() bool {
 	if c == nil {
 		return false
+	}
+	if c.IsS3() {
+		return c.ValidateEndpoint() == nil &&
+			strings.TrimSpace(c.S3.AccessKeyID) != "" &&
+			strings.TrimSpace(c.S3.SecretAccessKey) != ""
 	}
 	ts := c.tokenState()
 	now := time.Now()
@@ -768,9 +774,19 @@ func (c *Client) HasValidAccessToken() bool {
 
 // RefreshAccessToken triggers an immediate OAuth2 / Workload Identity token mint and updates
 // the cached token in place without invalidating any still-unexpired cached token on transient error.
+// When Provider == "s3", it validates static S3 credentials without making GCE metadata or STS calls.
 func (c *Client) RefreshAccessToken(ctx context.Context) error {
 	if c == nil {
 		return fmt.Errorf("nil gcsstore Client")
+	}
+	if c.IsS3() {
+		if err := c.ValidateEndpoint(); err != nil {
+			return c.redactClientError(err)
+		}
+		if strings.TrimSpace(c.S3.AccessKeyID) == "" || strings.TrimSpace(c.S3.SecretAccessKey) == "" {
+			return fmt.Errorf("missing S3 static credentials (AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY required)")
+		}
+		return nil
 	}
 	ts := c.tokenState()
 	ts.mu.Lock()
@@ -796,8 +812,9 @@ func (c *Client) RefreshAccessToken(ctx context.Context) error {
 // StartBackgroundTokenRefresh runs a background loop refreshing the GCS OAuth2 / Workload Identity
 // token every ~25 to 30 minutes (default baseInterval = 25m with [0, baseInterval/5) jitter) so
 // foreground preemption captures on idle nodes never pay STS/TokenRequest latency.
+// When Provider == "s3", static credentials require no background refresh and this is a no-op.
 func (c *Client) StartBackgroundTokenRefresh(ctx context.Context, component string, baseInterval time.Duration, log logr.Logger) {
-	if c == nil {
+	if c == nil || c.IsS3() {
 		return
 	}
 	if baseInterval <= 0 {

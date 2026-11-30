@@ -68,6 +68,7 @@ const (
 	ActionDisownPod                   = "disown-pod"
 	ActionDisownAndDeletePod          = "disown-and-delete-pod"
 	ActionMarkPodRestoreDone          = "mark-pod-restore-done"
+	ActionClearPodRestoreDone         = "clear-pod-restore-done"
 	ActionMarkPodColdRestarted        = "mark-pod-cold-restarted"
 	ActionClearHibernautAnnotations   = "clear-hibernaut-annotations"
 	ActionDeleteFixedIdentityPod      = "delete-fixed-identity-pod"
@@ -75,6 +76,7 @@ const (
 	ActionClaimRestoreTarget          = "claim-restore-target"
 	ActionCheckPoolKernelDriverCompat = "check-pool-kernel-driver-compat"
 	ActionReportNodeGPUDriver         = "report-node-gpu-driver"
+	ActionRecordSnapshotGC            = "record-snapshot-gc"
 )
 
 // AgentActionRequest describes a node-scoped mutation requested by hibernaut-agent
@@ -84,10 +86,14 @@ type AgentActionRequest struct {
 	Action           string   `json:"action"`
 	NodeName         string   `json:"nodeName"`
 	Preempting       bool     `json:"preempting,omitempty"`
-	PodNamespace     string   `json:"podNamespace,omitempty"`
-	PodName          string   `json:"podName,omitempty"`
-	ExpectedPodUID   string   `json:"expectedPodUID,omitempty"`
-	SnapshotID       string   `json:"snapshotId,omitempty"`
+	PodNamespace        string   `json:"podNamespace,omitempty"`
+	PodName             string   `json:"podName,omitempty"`
+	ExpectedPodUID      string   `json:"expectedPodUID,omitempty"`
+	RestoredContainerID string   `json:"restoredContainerId,omitempty"`
+	SnapshotID          string   `json:"snapshotId,omitempty"`
+	SnapshotIDs      []string `json:"snapshotIds,omitempty"`
+	DeletedObjects   int      `json:"deletedObjects,omitempty"`
+	ReclaimedBytes   int64    `json:"reclaimedBytes,omitempty"`
 	Reason           string   `json:"reason,omitempty"`
 	HibernautName    string   `json:"hibernautName,omitempty"`
 	AnnotationKeys   []string `json:"annotationKeys,omitempty"`
@@ -101,6 +107,7 @@ type AgentActionRequest struct {
 // AgentActionResponse is returned by POST /internal/agent-action.
 type AgentActionResponse struct {
 	OK               bool   `json:"ok"`
+	Applied          bool   `json:"applied,omitempty"`
 	Error            string `json:"error,omitempty"`
 	Skipped          bool   `json:"skipped,omitempty"`
 	Token            string `json:"token,omitempty"`

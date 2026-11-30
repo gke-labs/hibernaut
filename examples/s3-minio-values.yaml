@@ -1,0 +1,82 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Helm values for S3-compatible object storage (storage.provider: "s3"), verified
+# end to end with in-cluster MinIO on GKE GPU nodes. On GKE, prefer the default
+# Cloud Storage backend; see docs/storage.md for a comparison.
+#
+# In S3 mode, Hibernaut makes no Google Cloud API, Workload Identity, or GCE metadata
+# server calls. These gcs.* values still apply: prefix, namespaceIsolation,
+# requireSignedManifests, manifestHmacSecretRef.*, allowedBuckets (used as the S3
+# bucket allowlist), chunkSizeMiB, httpTransports, tcpBufferMiB, uploadConcurrency,
+# downloadConcurrency, maxCompressedInflightMiB, and liveChunkTailing. Only
+# gcs.bucket, gcs.localBucket, and gcs.protocol are specific to Cloud Storage.
+#
+# Prerequisites:
+#   - GPU nodes must provide the host NVIDIA R570+/R580+ driver (with
+#     lib64/libcuda.so.1 and bin/nvidia-smi) at agent.nvidiaDriverHostPath
+#     (default: /home/kubernetes/bin/nvidia), visible in workload containers at
+#     /usr/local/nvidia. Distributions that place libcuda.so.1 outside
+#     lib64/libcuda.so.1 (such as NVIDIA GPU Operator under /run/nvidia/driver)
+#     are not supported in v0.1.2 (see docs/known-issues.md Section 3.3).
+#   - Create the S3 credentials Secret in hibernaut-system. Only hibernaut-controller
+#     and hibernaut-agent mount it; workload Pods never receive it:
+#       kubectl create namespace hibernaut-system
+#       kubectl -n hibernaut-system create secret generic hibernaut-s3-creds \
+#         --from-literal=AWS_ACCESS_KEY_ID="<YOUR_ACCESS_KEY_ID>" \
+#         --from-literal=AWS_SECRET_ACCESS_KEY="<YOUR_SECRET_ACCESS_KEY>"
+#
+# Install:
+#   kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml
+#   helm upgrade --install gke-hibernaut ./deploy/charts/gke-hibernaut \
+#     --namespace hibernaut-system -f examples/s3-minio-values.yaml
+image:
+  # Your registry path for the image you built, for example
+  # registry.example.com/team/gke-hibernaut.
+  repository: "<YOUR_IMAGE_REPO>"
+  tag: "v0.1.2"
+  digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
+
+storage:
+  provider: "s3"
+  s3:
+    bucket: "<YOUR_S3_BUCKET>"
+    region: "us-east-1"
+    # For AWS S3, leave endpoint empty and set forcePathStyle: false and
+    # allowInsecureHTTP: false.
+    # For in-cluster MinIO or Ceph RGW, set endpoint and forcePathStyle: true.
+    # allowInsecureHTTP: true permits a plain http:// endpoint; use it only for
+    # services inside the cluster.
+    endpoint: "http://minio.minio.svc:9000"
+    forcePathStyle: true
+    allowInsecureHTTP: true
+    credentialsSecretRef:
+      name: "hibernaut-s3-creds"
+      accessKeyIdKey: "AWS_ACCESS_KEY_ID"
+      secretAccessKeyKey: "AWS_SECRET_ACCESS_KEY"
+      # sessionTokenKey: "AWS_SESSION_TOKEN"
+
+# S3 mode skips the GKE ComputeClasses (unless computeClasses.forceRender: true),
+# Workload Identity, and the Spot Capacity Advisor. Setting enabled: false makes
+# this explicit.
+computeClasses:
+  enabled: false
+
+agent:
+  # Matches both nvidia.com/gpu.present=true (NVIDIA GPU Operator / NFD)
+  # and cloud.google.com/gke-accelerator (GKE).
+  gpuNodesOnly: true
+  # Override if your nodes install the host NVIDIA driver (lib64/libcuda.so.1 and
+  # bin/nvidia-smi) outside the default path:
+  # nvidiaDriverHostPath: "/opt/nvidia"

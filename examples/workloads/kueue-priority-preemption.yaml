@@ -20,7 +20,7 @@
 #
 # Prerequisites (Kueue v1beta2, configured once by a cluster administrator; kept
 # in comments here so cluster-scoped WorkloadPriorityClass / ClusterQueue objects
-# never fail `kubectl apply -n "${TESTER_NS}"` for namespace-scoped testers. If
+# never fail `kubectl apply -n "${WORKLOAD_NS}"` for namespace-scoped users. If
 # Kueue `waitForPodsReady` is enabled globally in `kueue-manager-config`, ensure
 # `waitForPodsReady.timeout` >= `30m` so cold Spot GPU node provisioning + warm
 # restore downloads never hit premature Kueue `PodsReadyTimeout` eviction):
@@ -71,20 +71,20 @@
 #   kind: LocalQueue
 #   metadata:
 #     name: lq-hibernaut
-#     namespace: "${TESTER_NS}"
+#     namespace: "${WORKLOAD_NS}"
 #   spec:
 #     clusterQueue: cq-hibernaut
 #
 # Staged Execution (run in an isolated namespace with PSA baseline enforce-version=v1.33):
 #   1. Submit only the low-priority Job first:
 #        sed '/^---$/,$d' ./examples/workloads/kueue-priority-preemption.yaml \
-#          | kubectl apply -n "${TESTER_NS}" -f -
-#   2. Wait until `kubectl logs -n "${TESTER_NS}" -l job-name=hibernaut-kueue-low-prio`
+#          | kubectl apply -n "${WORKLOAD_NS}" -f -
+#   2. Wait until `kubectl logs -n "${WORKLOAD_NS}" -l job-name=hibernaut-kueue-low-prio`
 #      prints several training steps (e.g. `[Step 005/090]`).
 #   3. Submit the high-priority Job to preempt `lq-hibernaut` GPU quota:
 #        sed -n '/^---$/,$p' ./examples/workloads/kueue-priority-preemption.yaml \
-#          | kubectl apply -n "${TESTER_NS}" -f -
-#   4. Watch `kubectl get hibernauts,pods -n "${TESTER_NS}" -w`:
+#          | kubectl apply -n "${WORKLOAD_NS}" -f -
+#   4. Watch `kubectl get hibernauts,pods -n "${WORKLOAD_NS}" -w`:
 #      - `hibernaut-kueue-low-prio` checkpoints to GCS and enters `PHASE: Suspended`
 #        without cordoning the GPU node.
 #      - `hibernaut-kueue-high-prio` runs immediately on the same warm L4 GPU node.

@@ -12,15 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Single-node Kubeflow PyTorchJob (S1 Supported) on GKE Spot L4 GPUs.
+# Single-Pod Kubeflow PyTorchJob on GKE Spot L4 GPUs (see docs/workloads.md).
 # Namespace-agnostic and Pod Security Admission `baseline` (`enforce-version: v1.33`)
 # compliant. Requires the Kubeflow Training Operator (`kubeflow.org/v1` `PyTorchJob` CRD)
 # installed on the cluster; `hibernaut-controller` attaches its `PyTorchJob` informer
 # automatically within 60s even when the CRD is installed after Hibernaut.
 #
 # Usage:
-#   kubectl apply -n "${TESTER_NS}" -f ./examples/workloads/pytorchjob-spot.yaml
-#   kubectl get hibernauts,pytorchjobs,pods -n "${TESTER_NS}" -w
+#   kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/pytorchjob-spot.yaml
+#   kubectl get hibernauts,pytorchjobs,pods -n "${WORKLOAD_NS}" -w
 apiVersion: kubeflow.org/v1
 kind: PyTorchJob
 metadata:

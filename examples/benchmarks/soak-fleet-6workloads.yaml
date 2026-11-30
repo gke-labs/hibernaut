@@ -11,6 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+#
+# Benchmark and soak manifest. Each trainer uploads small status and ledger objects
+# under GCS_SOAK_PREFIX in GCS_BUCKET (replace <YOUR_GCS_SNAPSHOT_BUCKET>). With
+# GKE_METADATA nodes, the uploads authenticate as the Pod's Kubernetes service account
+# (default in the workload namespace). Grant it roles/storage.objectUser on the bucket
+# through Workload Identity Federation (principal format in docs/quickstart.md section
+# 1.3); otherwise uploads log [GCS-WARN] and training continues unaffected.
 apiVersion: v1
 kind: ConfigMap
 metadata:

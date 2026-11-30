@@ -81,7 +81,122 @@ replace_checked(
 )
 cloudbuild = root / "cloudbuild.yaml"
 if cloudbuild.is_file():
+    replace_checked(
+        cloudbuild,
+        r"^(\s*#\s*_VERSION=)[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?",
+        rf"\g<1>{ver}",
+    )
     replace_checked(cloudbuild, r'^(\s*_VERSION:\s+).*$', rf'\g<1>"{ver}"')
+    replace_checked(
+        cloudbuild,
+        r"(must omit a leading 'v' \(for example ')[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?('\))",
+        rf"\g<1>{ver}\g<2>",
+    )
+readme = root / "README.md"
+if readme.is_file():
+    replace_checked(
+        readme,
+        r"(GKE Hibernaut\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`,\s*`hibernaut\.gke\.io/v1alpha1`\))",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        readme,
+        r"^(##\s*Quickstart\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        readme,
+        r"(gke-hibernaut-)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+?)??(-poc\.tar\.gz)",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        readme,
+        r"(\bcd\s+gke-hibernaut-)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?=\s|$)",
+        rf"\g<1>{tag}",
+    )
+    replace_checked(readme, r"(gke-hibernaut:)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", rf"\g<1>{tag}")
+    replace_checked(
+        readme,
+        r"(_SBOM_GCS_URI=gs://\$\{CB_STAGE_BUCKET\}/sbom/)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?",
+        rf"\g<1>{tag}",
+    )
+    replace_checked(readme, r"(\$\{IMAGE_REPO\}:)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", rf"\g<1>{tag}")
+    replace_checked(readme, r'^(\s*tag:\s+")v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(")', rf"\g<1>{tag}\g<2>")
+    replace_checked(
+        readme,
+        r"(Canonical Semantic Version\s*\(`)[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
+        rf"\g<1>{ver}\g<2>",
+    )
+quickstart = root / "docs/quickstart.md"
+if quickstart.is_file():
+    replace_checked(
+        quickstart,
+        r"^(#\s*Quickstart Guide\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        quickstart,
+        r"(Experimental Open-Source Project\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`,\s*`v1alpha1`\s*API\))",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(quickstart, r"(gke-hibernaut:)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", rf"\g<1>{tag}")
+    replace_checked(
+        quickstart,
+        r"(gke-hibernaut-)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+?)??(-poc\.tar\.gz)",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        quickstart,
+        r"(gke-hibernaut-)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+?)??(\.(?:spdx|cdx)\.json)",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        quickstart,
+        r"(\bcd\s+gke-hibernaut-)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?=\s|$)",
+        rf"\g<1>{tag}",
+    )
+    replace_checked(
+        quickstart,
+        r"(`VERSION`\s*\(`)[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
+        rf"\g<1>{ver}\g<2>",
+    )
+    replace_checked(
+        quickstart,
+        r"(_SBOM_GCS_URI=gs://\$\{CB_STAGE_BUCKET\}/sbom/)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?",
+        rf"\g<1>{tag}",
+    )
+    replace_checked(quickstart, r"(\$\{IMAGE_REPO\}:)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", rf"\g<1>{tag}")
+    replace_checked(quickstart, r'^(\s*tag:\s+")v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(")', rf"\g<1>{tag}\g<2>")
+    replace_checked(
+        quickstart,
+        r"(`image\.tag`\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        quickstart,
+        r'(--set\s+image\.tag=")v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(")',
+        rf"\g<1>{tag}\g<2>",
+    )
+s3_example = root / "examples/s3-minio-values.yaml"
+if s3_example.is_file():
+    replace_checked(s3_example, r'^(\s*tag:\s+")v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(")', rf"\g<1>{tag}\g<2>")
+live_readme = root / "test/live/README.md"
+if live_readme.is_file():
+    replace_checked(
+        live_readme,
+        r"^(#\s*Live Cluster Smoke Tests\s*\(`test/live/`,\s*`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        live_readme,
+        r"(:v)[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(@sha256:<DIGEST>)",
+        rf":v{ver}\g<2>",
+    )
+    replace_checked(
+        live_readme,
+        r"(/tmp/hibernaut-smoke-results/)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?",
+        rf"\g<1>{tag}",
+    )
 makefile = root / "Makefile"
 if makefile.is_file():
     replace_checked(makefile, r'^(VERSION\s*\?=\s*\$\(shell tr -d .*?\|\|\s*echo\s+).*(\))$', rf'\g<1>{ver}\g<2>')

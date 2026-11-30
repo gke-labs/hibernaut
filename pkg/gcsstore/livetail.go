@@ -1056,40 +1056,102 @@ func (s *liveTailSession) downloadTailChunkOnce(ctx context.Context, f *os.File,
 	defer watchdog.Stop()
 	attemptCtx := watchdog.Context()
 
-	tok, err := s.client.getAccessToken(attemptCtx)
-	if err != nil {
-		return tailedChunkMeta{}, watchdog.NormalizeError(err)
+	buildTailReq := func(useXML bool) (*http.Request, error) {
+		if s.client.IsS3() {
+			u, uErr := s.client.s3ObjectURL(s.client.Bucket, t.objectName, nil)
+			if uErr != nil {
+				return nil, s.client.redactClientError(uErr)
+			}
+			req, rErr := http.NewRequestWithContext(attemptCtx, http.MethodGet, u, nil)
+			if rErr != nil {
+				return nil, s.client.redactClientError(rErr)
+			}
+			if sErr := s.client.signS3Request(req, emptyPayloadSHA256); sErr != nil {
+				return nil, s.client.redactClientError(sErr)
+			}
+			return req, nil
+		}
+		if err := s.client.ValidateEndpoint(); err != nil {
+			return nil, s.client.redactClientError(err)
+		}
+		tok, tokErr := s.client.getAccessToken(attemptCtx)
+		if tokErr != nil {
+			return nil, watchdog.NormalizeError(tokErr)
+		}
+		var u string
+		if useXML {
+			u = s.client.gcsXMLObjectURL(s.client.Bucket, t.objectName, nil)
+		} else {
+			u = fmt.Sprintf("%s/storage/v1/b/%s/o/%s?alt=media",
+				s.client.baseURL(), url.PathEscape(s.client.Bucket), url.PathEscape(t.objectName))
+		}
+		req, rErr := http.NewRequestWithContext(attemptCtx, http.MethodGet, u, nil)
+		if rErr != nil {
+			return nil, rErr
+		}
+		req.Header.Set("Authorization", "Bearer "+tok)
+		return req, nil
 	}
-	u := fmt.Sprintf("%s/storage/v1/b/%s/o/%s?alt=media",
-		s.client.baseURL(), url.PathEscape(s.client.Bucket), url.PathEscape(t.objectName))
-	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, u, nil)
+
+	req, err := buildTailReq(s.client.shouldUseGCSXML())
 	if err != nil {
 		return tailedChunkMeta{}, err
 	}
-	req.Header.Set("Authorization", "Bearer "+tok)
 
 	resp, err := s.client.pickHTTPClient().Do(req)
 	if err != nil {
-		err = watchdog.NormalizeError(err)
+		err = s.client.redactClientError(watchdog.NormalizeError(err))
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, err))
 		return tailedChunkMeta{}, err
 	}
-	defer resp.Body.Close()
 	watchdog.Touch()
 
 	if resp.StatusCode != http.StatusOK {
-		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
 		body, _ := io.ReadAll(io.LimitReader(&progressReader{r: resp.Body, watchdog: watchdog}, 512))
-		ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
-		return tailedChunkMeta{}, &gcsHTTPStatusError{
-			Op:         "download",
-			ObjectName: t.objectName,
-			StatusCode: resp.StatusCode,
-			Body:       string(body),
-			RetryAfter: ra,
-			HasRetry:   hasRA,
+		resp.Body.Close()
+		if !s.client.IsS3() && s.client.effectiveGCSProtocol() == GCSProtocolAuto && !s.client.shouldUseGCSXML() &&
+			isZonalOrRapidStorageJSONRejection(resp.StatusCode, string(body)) {
+			s.client.markBucketUsesGCSXML()
+			reqXML, xErr := buildTailReq(true)
+			if xErr != nil {
+				return tailedChunkMeta{}, xErr
+			}
+			resp, err = s.client.pickHTTPClient().Do(reqXML)
+			if err != nil {
+				err = s.client.redactClientError(watchdog.NormalizeError(err))
+				metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, err))
+				return tailedChunkMeta{}, err
+			}
+			watchdog.Touch()
+			if resp.StatusCode != http.StatusOK {
+				metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
+				xBody, _ := io.ReadAll(io.LimitReader(&progressReader{r: resp.Body, watchdog: watchdog}, 512))
+				resp.Body.Close()
+				ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
+				return tailedChunkMeta{}, &gcsHTTPStatusError{
+					Op:         "download",
+					ObjectName: t.objectName,
+					StatusCode: resp.StatusCode,
+					Body:       s.client.redactClientText(string(xBody)),
+					RetryAfter: ra,
+					HasRetry:   hasRA,
+				}
+			}
+		} else {
+			metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
+			ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
+			return tailedChunkMeta{}, &gcsHTTPStatusError{
+				Backend:    s.client.storageLabel(),
+				Op:         "download",
+				ObjectName: t.objectName,
+				StatusCode: resp.StatusCode,
+				Body:       s.client.redactClientText(string(body)),
+				RetryAfter: ra,
+				HasRetry:   hasRA,
+			}
 		}
 	}
+	defer resp.Body.Close()
 
 	wireCRCHasher := crc32.New(castagnoliTable)
 	wireReader := &countingHashReader{
@@ -1142,7 +1204,7 @@ func (s *liveTailSession) downloadTailChunkOnce(ctx context.Context, f *os.File,
 			break
 		}
 		if readErr != nil {
-			readErr = watchdog.NormalizeError(readErr)
+			readErr = s.client.redactClientError(watchdog.NormalizeError(readErr))
 			metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, readErr))
 			return tailedChunkMeta{}, readErr
 		}
@@ -1156,6 +1218,12 @@ func (s *liveTailSession) downloadTailChunkOnce(ctx context.Context, f *os.File,
 	if hdrCRC, ok := extractGoogHashCRC32C(resp.Header.Values("X-Goog-Hash")); ok && wireSum != hdrCRC {
 		metrics.Default().RecordGCSRequest("download", "transport_error")
 		return tailedChunkMeta{}, fmt.Errorf("live-tail CRC32C mismatch on %s: got %#08x, want %#08x", t.objectName, wireSum, hdrCRC)
+	}
+	if crcHdr := strings.TrimSpace(resp.Header.Get("X-Amz-Checksum-Crc32c")); crcHdr != "" {
+		if hdrCRC, ok := decodeCRC32CBase64(crcHdr); ok && wireSum != hdrCRC {
+			metrics.Default().RecordGCSRequest("download", "transport_error")
+			return tailedChunkMeta{}, fmt.Errorf("live-tail CRC32C mismatch on %s: got %#08x, X-Amz-Checksum-Crc32c want %#08x", t.objectName, wireSum, hdrCRC)
+		}
 	}
 	metrics.Default().RecordGCSRequest("download", "2xx")
 

@@ -55,8 +55,14 @@ const (
 	AnnotationMigrationName        = "hibernaut.gke.io/migration-name"
 	AnnotationOriginalMigration    = "hibernaut.gke.io/original-migration"
 	AnnotationRestoredAt           = "hibernaut.gke.io/restored-at"
+	AnnotationRestoredContainer    = "hibernaut.gke.io/restored-container"
 	AnnotationIndependentTasks     = "hibernaut.gke.io/independent-tasks"
 	AnnotationLastDisownedPod      = "hibernaut.gke.io/last-disowned-pod"
+	AnnotationMaxFallbackSnapshots = "hibernaut.gke.io/max-fallback-snapshots"
+	AnnotationMaxSnapshotAge       = "hibernaut.gke.io/max-snapshot-age"
+	AnnotationReplicaIndex         = "hibernaut.gke.io/replica-index"
+	LabelReplicaIndex              = "hibernaut.gke.io/replica-index"
+	AnnotationOrphanGracePeriod    = "hibernaut.gke.io/orphan-grace-period"
 
 	// AnnotationDisownedReason records why hibernaut-controller disowned a Pod from its
 	// workload controller. Only DisownedReasonStuckPendingRecreate Pods are ever swept
@@ -90,9 +96,12 @@ const (
 	LabelStatefulSetPodName = "statefulset.kubernetes.io/pod-name"
 	LabelAppsPodIndex       = "apps.kubernetes.io/pod-index"
 
-	LabelKueueQueueName        = "kueue.x-k8s.io/queue-name"
-	LabelKueuePrebuiltWorkload = "kueue.x-k8s.io/prebuilt-workload-name"
-	LabelKueueMultiKueueOrigin = "kueue.x-k8s.io/multikueue-origin"
+	LabelKueueQueueName          = "kueue.x-k8s.io/queue-name"
+	LabelKueuePrebuiltWorkload   = "kueue.x-k8s.io/prebuilt-workload-name"
+	LabelKueueMultiKueueOrigin   = "kueue.x-k8s.io/multikueue-origin"
+	LabelKueuePodGroupName       = "kueue.x-k8s.io/pod-group-name"
+	LabelKueuePodGroupTotalCount = "kueue.x-k8s.io/pod-group-total-count"
+	LabelKueuePodGroupPodIndex   = "kueue.x-k8s.io/pod-group-pod-index"
 
 	KindJob         = "Job"
 	KindJobSet      = "JobSet"
@@ -831,8 +840,7 @@ func NormalizeFallbackPolicy(raw string) string {
 	return FallbackColdRestart
 }
 
-// SanitizeDNSName normalizes s into a valid RFC 1123 Kubernetes resource name (<= 63 chars).
-func SanitizeDNSName(s string) string {
+func sanitizeDNSRaw(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	if s == "" {
 		return ""
@@ -850,7 +858,12 @@ func SanitizeDNSName(s string) string {
 			lastDash = true
 		}
 	}
-	res := strings.Trim(b.String(), "-")
+	return strings.Trim(b.String(), "-")
+}
+
+// SanitizeDNSName normalizes s into a valid RFC 1123 Kubernetes resource name (<= 63 chars).
+func SanitizeDNSName(s string) string {
+	res := sanitizeDNSRaw(s)
 	if len(res) <= 63 {
 		return res
 	}
@@ -858,6 +871,37 @@ func SanitizeDNSName(s string) string {
 	suffix := hex.EncodeToString(sum[:4])
 	prefix := strings.TrimRight(res[:63-1-len(suffix)], "-")
 	return prefix + "-" + suffix
+}
+
+// sanitizeDNSNameWithReplicaSuffix normalizes "<base>-<replicaIdx>" into a valid
+// RFC 1123 name (<= 63 chars) while preserving the trailing "-<replica>" suffix
+// even when truncation and hashing occur. Preserving the suffix guarantees Pass-1
+// and Pass-2 webhook reinvocation remain idempotent after the webhook stamps
+// hibernaut.gke.io/workload-key="<ns>/<hibernautName>" onto the Pod.
+func sanitizeDNSNameWithReplicaSuffix(base, replicaIdx string) string {
+	cleanReplica := sanitizeDNSRaw(replicaIdx)
+	if cleanReplica == "" {
+		return SanitizeDNSName(base)
+	}
+	res := sanitizeDNSRaw(base + "-" + cleanReplica)
+	if len(res) <= 63 {
+		return res
+	}
+	sum := sha1.Sum([]byte(res))
+	hash8 := hex.EncodeToString(sum[:4])
+	tail := "-" + hash8 + "-" + cleanReplica
+	if len(tail) >= 62 {
+		return SanitizeDNSName(res)
+	}
+	prefix := strings.TrimRight(res[:63-len(tail)], "-")
+	if prefix == "" {
+		return SanitizeDNSName(res)
+	}
+	return prefix + tail
+}
+
+func podGroupDefaultHibernautName(pgName, replicaIdx string) string {
+	return sanitizeDNSNameWithReplicaSuffix("podgroup-"+strings.TrimSpace(pgName), replicaIdx)
 }
 
 // FixedPodMigrationName computes the deterministic Hibernaut CR name for a
@@ -1151,23 +1195,207 @@ func ResolvePodTarget(pod *corev1.Pod) (Target, bool) {
 		return Target{}, false
 	}
 
-	// 5. Standalone Pod (no controller OwnerReferences) with explicit same-namespace workload-key.
-	// Unsupported controllers (Deployment/ReplicaSet, DaemonSet, LeaderWorkerSet, un-opted-in
-	// StatefulSet, etc.) intentionally return false here so multiple replicas never collide on
-	// a single Hibernaut CR.
-	if len(pod.OwnerReferences) == 0 && explicitKey != "" {
-		if smName, ok := standaloneKeyForNamespace(ns, explicitKey); ok {
+	// 4b. Upstream Kueue PodGroup Pod (kueue.x-k8s.io/pod-group-name label).
+	// Built-in unsupported controllers (Deployment/ReplicaSet, DaemonSet, un-opted-in StatefulSet,
+	// Slurm NodeSet, or LeaderWorkerSet without explicit replica-index + workload-key) remain blocked.
+	if pgName := strings.TrimSpace(labels[LabelKueuePodGroupName]); pgName != "" {
+		if hasBlockedOwnerForCustomPod(pod, explicitKey) {
+			return Target{}, false
+		}
+		replicaIdx := ExtractReplicaIndex(pod.Labels, pod.Annotations)
+		totalCount, hasTotalCount := podGroupTotalCount(pod.Labels, pod.Annotations)
+		if hasTotalCount && totalCount > 1 && replicaIdx == "" {
+			// Fail closed so multi-pod PodGroup replicas never collide on a single Hibernaut CR.
+			return Target{}, false
+		}
+		if replicaIdx == "" {
+			if totalCount == 1 || explicitKey != "" {
+				replicaIdx = "0"
+			} else {
+				return Target{}, false
+			}
+		}
+		var smName string
+		var logicalKey string
+		cleanReplica := sanitizeDNSRaw(replicaIdx)
+		if explicitKey != "" {
+			baseKey, ok := standaloneKeyForNamespace(ns, explicitKey)
+			if !ok {
+				return Target{}, false
+			}
+			if cleanReplica != "" && !strings.HasSuffix(baseKey, "-"+cleanReplica) {
+				smName = sanitizeDNSNameWithReplicaSuffix(baseKey, cleanReplica)
+			} else {
+				smName = baseKey
+			}
+			logicalKey = BuildLogicalKey(ns, smName, "", ns+"/"+smName)
+		} else {
+			smName = podGroupDefaultHibernautName(pgName, replicaIdx)
+			logicalKey = BuildLogicalKey(ns, smName, "", "")
+		}
+		if smName == "" {
+			return Target{}, false
+		}
+		return Target{
+			Namespace:     ns,
+			HibernautName: smName,
+			LogicalKey:    logicalKey,
+			WorkloadKind:  KindPod,
+			WorkloadName:  pod.Name,
+			ReplicaKey:    replicaIdx,
+		}, true
+	}
+
+	// 5. Explicit same-namespace workload-key Pod (standalone OR custom/external CRD OwnerReferences).
+	// Built-in unsupported controllers (Deployment/ReplicaSet, DaemonSet, un-opted-in StatefulSet,
+	// Slurm NodeSet, or LeaderWorkerSet without explicit replica-index + workload-key) remain blocked.
+	if explicitKey != "" {
+		if hasBlockedOwnerForCustomPod(pod, explicitKey) {
+			return Target{}, false
+		}
+		if baseKey, ok := standaloneKeyForNamespace(ns, explicitKey); ok {
+			replicaIdx := ExtractReplicaIndex(pod.Labels, pod.Annotations)
+			cleanReplica := sanitizeDNSRaw(replicaIdx)
+			smName := baseKey
+			effectiveLogicalOverride := explicitKey
+			if cleanReplica != "" && !strings.HasSuffix(baseKey, "-"+cleanReplica) {
+				smName = sanitizeDNSNameWithReplicaSuffix(baseKey, cleanReplica)
+				effectiveLogicalOverride = ns + "/" + smName
+			}
 			return Target{
 				Namespace:     ns,
 				HibernautName: smName,
-				LogicalKey:    BuildLogicalKey(ns, smName, "", explicitKey),
+				LogicalKey:    BuildLogicalKey(ns, smName, "", effectiveLogicalOverride),
 				WorkloadKind:  KindPod,
 				WorkloadName:  pod.Name,
+				ReplicaKey:    replicaIdx,
 			}, true
 		}
 	}
 
 	return Target{}, false
+}
+
+// IsValidReplicaIndex reports whether raw is a non-empty DNS-safe replica discriminator token.
+func IsValidReplicaIndex(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 32 {
+		return false
+	}
+	if strings.Contains(s, "/") || strings.Contains(s, "\\") || strings.Contains(s, "..") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		isValid := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-'
+		if !isValid {
+			return false
+		}
+	}
+	return s[0] != '-' && s[len(s)-1] != '-'
+}
+
+// ExplicitReplicaIndex extracts an explicit hibernaut.gke.io/replica-index from annotations or labels.
+func ExplicitReplicaIndex(labels, annotations map[string]string) string {
+	if annotations != nil {
+		if v := strings.TrimSpace(annotations[AnnotationReplicaIndex]); IsValidReplicaIndex(v) {
+			return strings.ToLower(v)
+		}
+	}
+	if labels != nil {
+		if v := strings.TrimSpace(labels[LabelReplicaIndex]); IsValidReplicaIndex(v) {
+			return strings.ToLower(v)
+		}
+	}
+	return ""
+}
+
+// ExtractReplicaIndex resolves a deterministic replica discriminator in precedence order:
+// hibernaut.gke.io/replica-index (annotation then label), kueue.x-k8s.io/pod-group-pod-index,
+// and batch.kubernetes.io/job-completion-index.
+func ExtractReplicaIndex(labels, annotations map[string]string) string {
+	if v := ExplicitReplicaIndex(labels, annotations); v != "" {
+		return v
+	}
+	if labels != nil {
+		if v := strings.TrimSpace(labels[LabelKueuePodGroupPodIndex]); IsValidReplicaIndex(v) {
+			return strings.ToLower(v)
+		}
+	}
+	if annotations != nil {
+		if v := strings.TrimSpace(annotations[LabelKueuePodGroupPodIndex]); IsValidReplicaIndex(v) {
+			return strings.ToLower(v)
+		}
+	}
+	if labels != nil {
+		if v := strings.TrimSpace(labels[LabelCompletionIndex]); IsValidReplicaIndex(v) {
+			return strings.ToLower(v)
+		}
+	}
+	if annotations != nil {
+		if v := strings.TrimSpace(annotations[LabelCompletionIndex]); IsValidReplicaIndex(v) {
+			return strings.ToLower(v)
+		}
+	}
+	return ""
+}
+
+func podGroupTotalCount(labels, annotations map[string]string) (int, bool) {
+	if annotations != nil {
+		if n, ok := parsePodGroupTotalCount(annotations[LabelKueuePodGroupTotalCount]); ok {
+			return n, true
+		}
+	}
+	if labels != nil {
+		if n, ok := parsePodGroupTotalCount(labels[LabelKueuePodGroupTotalCount]); ok {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func parsePodGroupTotalCount(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func hasTotalCountOneOrExplicitKey(labels, annotations map[string]string) bool {
+	if totalCount, ok := podGroupTotalCount(labels, annotations); ok && totalCount == 1 {
+		return true
+	}
+	return ExplicitWorkloadKey(labels, annotations) != ""
+}
+
+func hasBlockedOwnerForCustomPod(pod *corev1.Pod, explicitKey string) bool {
+	if pod == nil {
+		return false
+	}
+	for _, ref := range pod.OwnerReferences {
+		kind := strings.TrimSpace(ref.Kind)
+		apiVer := strings.TrimSpace(ref.APIVersion)
+		switch kind {
+		case "ReplicaSet", "Deployment", "DaemonSet", "ReplicationController", KindStatefulSet, KindJob, KindJobSet, KindPyTorchJob, "NodeSet":
+			return true
+		case "LeaderWorkerSet":
+			if explicitKey == "" || ExplicitReplicaIndex(pod.Labels, pod.Annotations) == "" {
+				return true
+			}
+		}
+		if strings.Contains(apiVer, "slinky.slurm.net") {
+			return true
+		}
+		if strings.Contains(apiVer, "leaderworkerset.x-k8s.io") && (explicitKey == "" || ExplicitReplicaIndex(pod.Labels, pod.Annotations) == "") {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveFixedIdentityPodName(pod *corev1.Pod, ownerName string) string {
@@ -1226,7 +1454,7 @@ func DetectUnsupportedPodOwner(pod *corev1.Pod) (unsupported bool, ownerKind, ow
 			continue
 		}
 		switch kind {
-		case "ReplicaSet", "Deployment":
+		case "ReplicaSet", "Deployment", "ReplicationController":
 			return true, kind, name, fmt.Sprintf(
 				"Pod is owned by %s/%s (%s), which uses fungible stateless replicas without deterministic per-replica identity; use batch/v1 Job, JobSet, PyTorchJob, or opt-in StatefulSet instead",
 				ns, name, kind,
@@ -1264,10 +1492,40 @@ func DetectUnsupportedPodOwner(pod *corev1.Pod) (unsupported bool, ownerKind, ow
 				"Pod OwnerReference %s %s/%s does not match workload labels on Pod",
 				kind, ns, name,
 			)
-		default:
+		case "LeaderWorkerSet":
 			return true, kind, name, fmt.Sprintf(
-				"Pod is owned by unsupported controller %s %s/%s; supported owners are Job, JobSet, PyTorchJob, opt-in StatefulSet, or standalone Pod with %s",
-				kind, ns, name, AnnotationWorkloadKey,
+				"Pod is owned by LeaderWorkerSet %s/%s without both %s and %s; provide an explicit workload-key and replica-index per Pod to avoid replica collisions",
+				ns, name, AnnotationWorkloadKey, AnnotationReplicaIndex,
+			)
+		case "NodeSet":
+			return true, kind, name, fmt.Sprintf(
+				"Pod is owned by Slinky Slurm %s %s/%s, which is unsupported",
+				kind, ns, name,
+			)
+		default:
+			if strings.Contains(strings.TrimSpace(ref.APIVersion), "slinky.slurm.net") {
+				return true, kind, name, fmt.Sprintf(
+					"Pod is owned by Slinky Slurm %s %s/%s (%s), which is unsupported",
+					kind, ns, name, ref.APIVersion,
+				)
+			}
+			if pgName := strings.TrimSpace(pod.Labels[LabelKueuePodGroupName]); pgName != "" && ExtractReplicaIndex(pod.Labels, pod.Annotations) == "" {
+				if totalCount, ok := podGroupTotalCount(pod.Labels, pod.Annotations); ok && totalCount > 1 {
+					return true, kind, name, fmt.Sprintf(
+						"Multi-pod Kueue PodGroup %s/%s (total-count=%d) is missing a deterministic replica discriminator (%s, %s, or %s)",
+						ns, pgName, totalCount, AnnotationReplicaIndex, LabelKueuePodGroupPodIndex, LabelCompletionIndex,
+					)
+				}
+				if !hasTotalCountOneOrExplicitKey(pod.Labels, pod.Annotations) {
+					return true, kind, name, fmt.Sprintf(
+						"Kueue PodGroup %s/%s is missing both %s=\"1\" and a deterministic replica discriminator (%s, %s, or %s)",
+						ns, pgName, LabelKueuePodGroupTotalCount, AnnotationReplicaIndex, LabelKueuePodGroupPodIndex, LabelCompletionIndex,
+					)
+				}
+			}
+			return true, kind, name, fmt.Sprintf(
+				"Pod is owned by custom controller %s %s/%s without %s; set %s (and %s for multi-worker groups) or use Job, JobSet, PyTorchJob, or opt-in StatefulSet",
+				kind, ns, name, AnnotationWorkloadKey, AnnotationWorkloadKey, AnnotationReplicaIndex,
 			)
 		}
 	}
@@ -1279,6 +1537,20 @@ func DetectUnsupportedPodOwner(pod *corev1.Pod) (unsupported bool, ownerKind, ow
 		podLabel = "<unnamed>"
 	}
 	if pod.Labels != nil {
+		if pgName := strings.TrimSpace(pod.Labels[LabelKueuePodGroupName]); pgName != "" && ExtractReplicaIndex(pod.Labels, pod.Annotations) == "" {
+			if totalCount, ok := podGroupTotalCount(pod.Labels, pod.Annotations); ok && totalCount > 1 {
+				return true, KindPod, podLabel, fmt.Sprintf(
+					"Multi-pod Kueue PodGroup %s/%s (total-count=%d) Pod %s is missing a deterministic replica discriminator (%s, %s, or %s)",
+					ns, pgName, totalCount, podLabel, AnnotationReplicaIndex, LabelKueuePodGroupPodIndex, LabelCompletionIndex,
+				)
+			}
+			if !hasTotalCountOneOrExplicitKey(pod.Labels, pod.Annotations) {
+				return true, KindPod, podLabel, fmt.Sprintf(
+					"Kueue PodGroup %s/%s Pod %s is missing both %s=\"1\" and a deterministic replica discriminator (%s, %s, or %s)",
+					ns, pgName, podLabel, LabelKueuePodGroupTotalCount, AnnotationReplicaIndex, LabelKueuePodGroupPodIndex, LabelCompletionIndex,
+				)
+			}
+		}
 		for _, k := range []string{
 			LabelJobSetName,
 			LabelPyTorchJobName,
@@ -1480,6 +1752,12 @@ func ShouldPreserveSnapshotOnDelete(sm *unstructured.Unstructured) bool {
 	if phase == "Completed" {
 		return false
 	}
+	wlKind, _, _ := unstructured.NestedString(sm.Object, "spec", "workloadKind")
+	isOwnerlessKindPod := strings.TrimSpace(wlKind) == KindPod || (strings.TrimSpace(wlKind) == "" && len(sm.GetOwnerReferences()) == 0)
+	hasExternalFinalizersOnly := len(sm.GetFinalizers()) > 0 && !slices.Contains(sm.GetFinalizers(), "hibernaut.gke.io/gcs-cleanup")
+	if isOwnerlessKindPod && len(sm.GetOwnerReferences()) == 0 && sm.GetDeletionTimestamp() != nil && !hasExternalFinalizersOnly {
+		return false
+	}
 	if crossCluster, _, _ := unstructured.NestedBool(sm.Object, "status", "crossCluster"); crossCluster {
 		return true
 	}
@@ -1490,7 +1768,7 @@ func ShouldPreserveSnapshotOnDelete(sm *unstructured.Unstructured) bool {
 			return true
 		}
 	}
-	if kueueEvicted || phase == "Suspended" {
+	if !isOwnerlessKindPod && (kueueEvicted || phase == "Suspended") {
 		return true
 	}
 	return false
@@ -1587,6 +1865,31 @@ func HasExplicitWorkloadKey(obj metav1.Object) bool {
 	return false
 }
 
+// PodHasExplicitWorkloadKey reports whether pod explicitly opted into cross-run
+// continuation via hibernaut.gke.io/workload-key, accounting for webhook-injected
+// KindPod workloads where the webhook stamps hibernaut.gke.io/workload-key equal
+// to "<namespace>/<migration-name>" onto the Pod.
+func PodHasExplicitWorkloadKey(pod *corev1.Pod, target Target) bool {
+	if pod == nil {
+		return false
+	}
+	if HasExplicitWorkloadKey(pod) {
+		return true
+	}
+	if target.WorkloadKind != KindPod {
+		return false
+	}
+	if pod.Annotations != nil && pod.Annotations[AnnotationDisownedOnPreemption] == "true" {
+		return false
+	}
+	if pgName := strings.TrimSpace(pod.Labels[LabelKueuePodGroupName]); pgName != "" {
+		return target.HibernautName != "" && target.HibernautName != podGroupDefaultHibernautName(pgName, target.ReplicaKey)
+	}
+	// Non-PodGroup KindPod targets (standalone Pods and custom/external CRD Pods)
+	// can only resolve via Rule 5 when an explicit workload-key was provided.
+	return target.HibernautName != ""
+}
+
 // OriginalArgsEnv preserves an ENTRYPOINT-only container's original Args across
 // warm-restore proxy command substitution so Pass-2 webhook reinvocation and
 // ComputePodSpecFingerprint stay invariant.
@@ -1670,4 +1973,153 @@ func ComputePodSpecFingerprint(kind string, spec *corev1.PodSpec) string {
 			i, strings.TrimSpace(c.Name), strings.TrimSpace(c.Image), gpuVal, hasCmd, argv)
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// StripContainerIDScheme strips any CRI scheme prefix (for example "containerd://")
+// from a Kubernetes containerID string.
+func StripContainerIDScheme(cid string) string {
+	cid = strings.TrimSpace(cid)
+	if idx := strings.Index(cid, "://"); idx >= 0 {
+		cid = cid[idx+3:]
+	}
+	return strings.TrimSpace(cid)
+}
+
+// IsValidRestoredContainerID reports whether raw (after stripping any CRI scheme prefix)
+// is a syntactically safe container ID token suitable for AnnotationRestoredContainer.
+func IsValidRestoredContainerID(raw string) bool {
+	clean := StripContainerIDScheme(raw)
+	if clean == "" || len(clean) > 128 {
+		return false
+	}
+	for i := 0; i < len(clean); i++ {
+		c := clean[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_' || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// RestoredTargetContainerName returns the checkpointed target container name for pod
+// (pod.Spec.Containers[0].Name when present, falling back to Status.ContainerStatuses[0].Name
+// only when Spec.Containers is empty).
+func RestoredTargetContainerName(pod *corev1.Pod) string {
+	if pod == nil {
+		return ""
+	}
+	if len(pod.Spec.Containers) > 0 && strings.TrimSpace(pod.Spec.Containers[0].Name) != "" {
+		return strings.TrimSpace(pod.Spec.Containers[0].Name)
+	}
+	if len(pod.Status.ContainerStatuses) > 0 {
+		return strings.TrimSpace(pod.Status.ContainerStatuses[0].Name)
+	}
+	return ""
+}
+
+// FormatRestoredContainerIdentity encodes the target container's restart count, container ID,
+// and prior terminated container ID at restore completion into a compact deterministic string
+// stored in AnnotationRestoredContainer so post-restore exit detection relies on container
+// identity and restart counts rather than cross-node wall-clock comparisons.
+// When explicitCID is provided and differs from the Pod status's current ContainerID (for
+// example when kubelet has not yet published container #2's Running status after a crash),
+// the stale ContainerStatus RestartCount is intentionally omitted and the prior container ID
+// is recorded as lastTermCID so the healthy restarted container is never misclassified.
+func FormatRestoredContainerIdentity(pod *corev1.Pod, explicitCID string) string {
+	if pod == nil {
+		return ""
+	}
+	targetName := RestoredTargetContainerName(pod)
+	cid := StripContainerIDScheme(explicitCID)
+	var restartCount int32 = -1
+	var lastTermCID string
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if targetName != "" && cs.Name != targetName {
+			continue
+		}
+		statusCID := StripContainerIDScheme(cs.ContainerID)
+		var stateTermCID, lastStateTermCID string
+		if cs.State.Terminated != nil {
+			stateTermCID = StripContainerIDScheme(cs.State.Terminated.ContainerID)
+		}
+		if cs.LastTerminationState.Terminated != nil {
+			lastStateTermCID = StripContainerIDScheme(cs.LastTerminationState.Terminated.ContainerID)
+		}
+		if cid == "" {
+			restartCount = cs.RestartCount
+			cid = statusCID
+			if lastStateTermCID != "" && lastStateTermCID != cid {
+				lastTermCID = lastStateTermCID
+			}
+		} else if statusCID == cid && (stateTermCID == "" || stateTermCID == cid) {
+			restartCount = cs.RestartCount
+			if lastStateTermCID != "" && lastStateTermCID != cid {
+				lastTermCID = lastStateTermCID
+			}
+		} else {
+			// Pod status lags behind CRI container creation: omit the stale RestartCount
+			// and capture the prior container ID as lastTermCID.
+			for _, candidate := range []string{stateTermCID, statusCID, lastStateTermCID} {
+				if candidate != "" && candidate != cid {
+					lastTermCID = candidate
+					break
+				}
+			}
+		}
+		break
+	}
+	if restartCount < 0 && cid == "" && lastTermCID == "" {
+		return ""
+	}
+	var parts []string
+	if restartCount >= 0 {
+		parts = append(parts, fmt.Sprintf("rc=%d", restartCount))
+	}
+	if cid != "" {
+		parts = append(parts, "cid="+cid)
+	}
+	if lastTermCID != "" {
+		parts = append(parts, "last="+lastTermCID)
+	}
+	return strings.Join(parts, ";")
+}
+
+// ParseRestoredContainerIdentity parses AnnotationRestoredContainer produced by
+// FormatRestoredContainerIdentity. restartCount is -1 when omitted.
+func ParseRestoredContainerIdentity(raw string) (restartCount int32, containerID string, lastTermCID string, ok bool) {
+	restartCount = -1
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return -1, "", "", false
+	}
+	for _, part := range strings.Split(raw, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		k, v, found := strings.Cut(part, "=")
+		if !found {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch strings.TrimSpace(k) {
+		case "rc":
+			if n, err := strconv.ParseInt(v, 10, 32); err == nil && n >= 0 {
+				restartCount = int32(n)
+				ok = true
+			}
+		case "cid":
+			if clean := StripContainerIDScheme(v); clean != "" {
+				containerID = clean
+				ok = true
+			}
+		case "last":
+			if clean := StripContainerIDScheme(v); clean != "" {
+				lastTermCID = clean
+				ok = true
+			}
+		}
+	}
+	return restartCount, containerID, lastTermCID, ok
 }

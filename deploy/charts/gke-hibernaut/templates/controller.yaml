@@ -11,14 +11,53 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+{{- $storageProvider := include "gke-hibernaut.storageProvider" . -}}
 {{- $explicitBucket := (.Values.gcs.bucket | default "" | trim) -}}
 {{- $localBucket := (.Values.gcs.localBucket | default "" | trim) -}}
-{{- $effectiveBucket := required "Either gcs.bucket or gcs.localBucket is required (for example: --set gcs.bucket=my-hibernaut-checkpoints)" (coalesce $explicitBucket $localBucket) -}}
-{{- $stateBucketExplicit := ternary "true" "false" (ne $explicitBucket "") -}}
+{{- $effectiveBucket := "" -}}
+{{- $gcsProtocol := "auto" -}}
+{{- $s3Bucket := "" -}}
+{{- $s3CredSecret := "" -}}
+{{- $s3Map := dict -}}
+{{- if and (hasKey .Values "storage") (kindIs "map" .Values.storage) (hasKey .Values.storage "s3") (kindIs "map" .Values.storage.s3) -}}
+{{- $s3Map = .Values.storage.s3 -}}
+{{- end -}}
+{{- $s3ForcePathStyle := include "gke-hibernaut.boolStrOrDefault" (dict "map" $s3Map "key" "forcePathStyle" "default" false) -}}
+{{- $s3AllowInsecureHTTP := include "gke-hibernaut.boolStrOrDefault" (dict "map" $s3Map "key" "allowInsecureHTTP" "default" false) -}}
+{{- if eq $storageProvider "s3" -}}
+{{- $s3Bucket = required "storage.s3.bucket is required when storage.provider=s3 (for example: --set storage.s3.bucket=my-hibernaut-checkpoints)" (.Values.storage.s3.bucket | default "" | trim) -}}
+{{- $s3CredSecret = required "storage.s3.credentialsSecretRef.name is required when storage.provider=s3" (.Values.storage.s3.credentialsSecretRef.name | default "" | trim) -}}
+{{- $effectiveBucket = $s3Bucket -}}
+{{- else -}}
+{{- $effectiveBucket = required "Either gcs.bucket or gcs.localBucket is required (for example: --set gcs.bucket=my-hibernaut-checkpoints)" (coalesce $explicitBucket $localBucket) -}}
+{{- $gcsProtocol = include "gke-hibernaut.gcsProtocol" . -}}
+{{- end -}}
+{{- $stateBucketExplicit := ternary "true" "false" (or (eq $storageProvider "s3") (ne $explicitBucket "")) -}}
 {{- $ctrlGSA := default .Values.workloadIdentity.gcpServiceAccount .Values.workloadIdentity.controllerGcpServiceAccount -}}
 {{- include "gke-hibernaut.validateExtraEnv" (dict "scope" "controller" "extraEnv" .Values.controller.extraEnv) }}
-{{- if and .Values.controller.multiKueueStockoutHold (hasKey .Values.controller.multiKueueStockoutHold "holdDuration") }}
-{{- include "gke-hibernaut.validateStockoutHoldDuration" .Values.controller.multiKueueStockoutHold.holdDuration }}
+{{- include "gke-hibernaut.validateMaxFallbackSnapshots" .Values.controller.maxFallbackSnapshots }}
+{{- include "gke-hibernaut.validateMaxSnapshotAge" .Values.controller.maxSnapshotAge }}
+{{- include "gke-hibernaut.validateFailedSnapshotTTLHours" .Values.controller.failedSnapshotTTLHours }}
+{{- include "gke-hibernaut.validateDefaultCrossClusterStockoutEvictAfter" .Values.controller.defaultCrossClusterStockoutEvictAfter }}
+{{- include "gke-hibernaut.validateSuspendedPodRetentionSeconds" .Values.controller.suspendedPodRetentionSeconds }}
+{{- $stockoutHoldDur := "45s" -}}
+{{- $stockoutMaxHoldRaw := "15m" -}}
+{{- $stockoutBackoffFactor := "2.0" -}}
+{{- if and .Values.controller.multiKueueStockoutHold (kindIs "map" .Values.controller.multiKueueStockoutHold) -}}
+{{- if hasKey .Values.controller.multiKueueStockoutHold "holdDuration" -}}
+{{- include "gke-hibernaut.validateStockoutHoldDuration" .Values.controller.multiKueueStockoutHold.holdDuration -}}
+{{- $stockoutHoldDur = include "gke-hibernaut.effectiveStockoutHoldDuration" .Values.controller.multiKueueStockoutHold.holdDuration -}}
+{{- end -}}
+{{- if hasKey .Values.controller.multiKueueStockoutHold "maxHoldDuration" -}}
+{{- include "gke-hibernaut.validateStockoutMaxHoldDuration" (dict "base" $stockoutHoldDur "max" .Values.controller.multiKueueStockoutHold.maxHoldDuration) -}}
+{{- $stockoutMaxHoldRaw = include "gke-hibernaut.effectiveStockoutMaxHoldDurationRaw" .Values.controller.multiKueueStockoutHold.maxHoldDuration -}}
+{{- end -}}
+{{- if hasKey .Values.controller.multiKueueStockoutHold "backoffFactor" -}}
+{{- include "gke-hibernaut.validateStockoutBackoffFactor" .Values.controller.multiKueueStockoutHold.backoffFactor -}}
+{{- if not (kindIs "invalid" .Values.controller.multiKueueStockoutHold.backoffFactor) -}}
+{{- $stockoutBackoffFactor = trim (toString .Values.controller.multiKueueStockoutHold.backoffFactor) -}}
+{{- end -}}
+{{- end -}}
 {{- end }}
 apiVersion: apps/v1
 kind: Deployment
@@ -61,6 +100,8 @@ spec:
             preference:
               matchExpressions:
               - key: cloud.google.com/gke-accelerator
+                operator: DoesNotExist
+              - key: nvidia.com/gpu.present
                 operator: DoesNotExist
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -122,28 +163,102 @@ spec:
         {{- end }}
         - name: HIBERNAUT_ORPHAN_SWEEP_GRACE
           value: {{ .Values.controller.orphanSweepGraceSeconds | quote }}
+        {{- $failedSnapTTL := "24" -}}
+        {{- if and (hasKey .Values.controller "failedSnapshotTTLHours") (not (kindIs "invalid" .Values.controller.failedSnapshotTTLHours)) -}}
+        {{- $rawTTL := trim (toString .Values.controller.failedSnapshotTTLHours) -}}
+        {{- if ne $rawTTL "" -}}
+        {{- $failedSnapTTL = $rawTTL -}}
+        {{- end -}}
+        {{- end }}
         - name: HIBERNAUT_FAILED_SNAPSHOT_TTL_HOURS
-          value: {{ .Values.controller.failedSnapshotTTLHours | default 24 | quote }}
+          value: {{ $failedSnapTTL | quote }}
+        {{- $maxFallback := 1 -}}
+        {{- if and (hasKey .Values.controller "maxFallbackSnapshots") (not (kindIs "invalid" .Values.controller.maxFallbackSnapshots)) -}}
+        {{- $maxFallback = int (trim (toString .Values.controller.maxFallbackSnapshots)) -}}
+        {{- end }}
+        - name: HIBERNAUT_DEFAULT_MAX_FALLBACK_SNAPSHOTS
+          value: {{ $maxFallback | quote }}
+        {{- $maxSnapAge := "" -}}
+        {{- if and (hasKey .Values.controller "maxSnapshotAge") (not (kindIs "invalid" .Values.controller.maxSnapshotAge)) -}}
+        {{- $maxSnapAge = trim (toString .Values.controller.maxSnapshotAge) -}}
+        {{- end }}
+        {{- if ne $maxSnapAge "" }}
+        - name: HIBERNAUT_DEFAULT_MAX_SNAPSHOT_AGE
+          value: {{ $maxSnapAge | quote }}
+        {{- end }}
+        - name: HIBERNAUT_SUSPENDED_POD_RETENTION_SECONDS
+          value: {{ include "gke-hibernaut.effectiveSuspendedPodRetentionSeconds" .Values.controller.suspendedPodRetentionSeconds | quote }}
         - name: HIBERNAUT_REGIONAL_EGRESS_BUDGET_GBPS
           value: {{ .Values.controller.regionalEgressBudgetGbps | default 200 | quote }}
         - name: HIBERNAUT_ESTIMATED_NODE_RESTORE_GBPS
           value: {{ .Values.controller.estimatedNodeRestoreGbps | default 80 | quote }}
+        {{- $stockoutEvictAfter := "10m" -}}
+        {{- if and (hasKey .Values.controller "defaultCrossClusterStockoutEvictAfter") (not (kindIs "invalid" .Values.controller.defaultCrossClusterStockoutEvictAfter)) -}}
+        {{- $rawEvict := trim (toString .Values.controller.defaultCrossClusterStockoutEvictAfter) -}}
+        {{- if ne $rawEvict "" -}}
+        {{- $stockoutEvictAfter = $rawEvict -}}
+        {{- end -}}
+        {{- end }}
         - name: HIBERNAUT_DEFAULT_CROSS_CLUSTER_STOCKOUT_EVICT_AFTER
-          value: {{ .Values.controller.defaultCrossClusterStockoutEvictAfter | default "10m" | quote }}
+          value: {{ $stockoutEvictAfter | quote }}
         {{- if and .Values.controller.multiKueueStockoutHold (include "gke-hibernaut.bool" .Values.controller.multiKueueStockoutHold.enabled) }}
         - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED
           value: "true"
         - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_DURATION
-          value: {{ .Values.controller.multiKueueStockoutHold.holdDuration | default "45s" | quote }}
+          value: {{ $stockoutHoldDur | quote }}
+        - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_MAX_HOLD_DURATION
+          value: {{ include "gke-hibernaut.effectiveStockoutMaxHoldDuration" (dict "base" $stockoutHoldDur "max" $stockoutMaxHoldRaw) | quote }}
+        - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_BACKOFF_FACTOR
+          value: {{ $stockoutBackoffFactor | quote }}
         {{- end }}
         - name: WEBHOOK_NAME
           value: {{ .Values.controller.webhookName | quote }}
         - name: WEBHOOK_SERVICE_NAME
           value: "hibernaut-controller"
+        - name: HIBERNAUT_STORAGE_PROVIDER
+          value: {{ $storageProvider | quote }}
+        {{- if eq $storageProvider "s3" }}
+        - name: S3_BUCKET
+          value: {{ $s3Bucket | quote }}
+        - name: S3_REGION
+          value: {{ .Values.storage.s3.region | default "us-east-1" | quote }}
+        {{- if .Values.storage.s3.endpoint }}
+        - name: S3_ENDPOINT
+          value: {{ .Values.storage.s3.endpoint | quote }}
+        {{- end }}
+        - name: S3_FORCE_PATH_STYLE
+          value: {{ $s3ForcePathStyle }}
+        - name: S3_ALLOW_INSECURE_HTTP
+          value: {{ $s3AllowInsecureHTTP }}
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: {{ $s3CredSecret | quote }}
+              key: {{ .Values.storage.s3.credentialsSecretRef.accessKeyIdKey | default "AWS_ACCESS_KEY_ID" | quote }}
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ $s3CredSecret | quote }}
+              key: {{ .Values.storage.s3.credentialsSecretRef.secretAccessKeyKey | default "AWS_SECRET_ACCESS_KEY" | quote }}
+        {{- if .Values.storage.s3.credentialsSecretRef.sessionTokenKey }}
+        - name: AWS_SESSION_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: {{ $s3CredSecret | quote }}
+              key: {{ .Values.storage.s3.credentialsSecretRef.sessionTokenKey | quote }}
+              optional: true
+        {{- end }}
+        {{- if .Values.gcs.allowedBuckets }}
+        - name: S3_ALLOWED_BUCKETS
+          value: {{ join "," .Values.gcs.allowedBuckets | quote }}
+        {{- end }}
+        {{- else }}
         - name: GCS_BUCKET
           value: {{ $effectiveBucket | quote }}
         - name: GCS_STATE_BUCKET_EXPLICIT
           value: {{ $stateBucketExplicit | quote }}
+        - name: GCS_PROTOCOL
+          value: {{ $gcsProtocol | quote }}
         {{- if $localBucket }}
         - name: GCS_LOCAL_BUCKET
           value: {{ $localBucket | quote }}
@@ -151,6 +266,7 @@ spec:
         {{- if .Values.gcs.allowedBuckets }}
         - name: GCS_ALLOWED_BUCKETS
           value: {{ join "," .Values.gcs.allowedBuckets | quote }}
+        {{- end }}
         {{- end }}
         - name: GCS_PREFIX
           value: {{ .Values.gcs.prefix | quote }}
@@ -188,24 +304,24 @@ spec:
         - name: HIBERNAUT_CUINTERPOSE_CARRIERS_FOR_ALL
           value: {{ include "gke-hibernaut.boolStr" .Values.controller.cuInterposeCarriersForAll }}
         - name: ENABLE_CAPACITY_ADVISOR
-          value: {{ include "gke-hibernaut.boolStr" .Values.controller.capacityAdvisor.enabled }}
+          value: {{ if eq $storageProvider "s3" }}"false"{{ else }}{{ include "gke-hibernaut.boolStr" .Values.controller.capacityAdvisor.enabled }}{{ end }}
         {{- if (include "gke-hibernaut.bool" .Values.metrics.enabled) }}
         - name: METRICS_ADDR
           value: {{ printf ":%d" (int .Values.metrics.controllerPort) | quote }}
         {{- end }}
         - name: GCP_REQUIRE_WORKLOAD_IDENTITY
-          value: {{ include "gke-hibernaut.boolStr" .Values.workloadIdentity.requireWorkloadIdentity }}
-        {{- if $ctrlGSA }}
+          value: {{ if eq $storageProvider "s3" }}"false"{{ else }}{{ include "gke-hibernaut.boolStr" .Values.workloadIdentity.requireWorkloadIdentity }}{{ end }}
+        {{- if and (ne $storageProvider "s3") $ctrlGSA }}
         - name: GCP_SERVICE_ACCOUNT
           value: {{ $ctrlGSA | quote }}
         {{- end }}
-        {{- if .Values.workloadIdentity.workloadIdentityPool }}
+        {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.workloadIdentityPool }}
         - name: GCP_WORKLOAD_IDENTITY_POOL
           value: {{ .Values.workloadIdentity.workloadIdentityPool | quote }}
         - name: GCP_KSA_TOKEN_FILE
           value: "/var/run/secrets/hibernaut.gke.io/wi/token"
         {{- end }}
-        {{- if .Values.workloadIdentity.workloadIdentityProvider }}
+        {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.workloadIdentityProvider }}
         - name: GCP_WORKLOAD_IDENTITY_PROVIDER
           value: {{ .Values.workloadIdentity.workloadIdentityProvider | quote }}
         {{- end }}
@@ -235,7 +351,7 @@ spec:
         volumeMounts:
         - name: tmp
           mountPath: /tmp
-        {{- if .Values.workloadIdentity.workloadIdentityPool }}
+        {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.workloadIdentityPool }}
         - name: wi-ksa-token
           mountPath: /var/run/secrets/hibernaut.gke.io/wi
           readOnly: true
@@ -245,7 +361,7 @@ spec:
       volumes:
       - name: tmp
         emptyDir: {}
-      {{- if .Values.workloadIdentity.workloadIdentityPool }}
+      {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.workloadIdentityPool }}
       - name: wi-ksa-token
         projected:
           sources:

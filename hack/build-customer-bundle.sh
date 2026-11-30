@@ -54,8 +54,8 @@ fi
 
 SOURCE_SHA="${SOURCE_COMMIT_OVERRIDE:-}"
 if [[ -z "${SOURCE_SHA}" && "${GIT_TOP_MATCH}" == "1" ]]; then
-  if [[ -z "$(git -C "${REPO_ROOT}" status --porcelain -- cmd pkg third_party Dockerfile ':(exclude)third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/gpu-tests')" ]]; then
-    SOURCE_SHA="$(git -C "${REPO_ROOT}" log -n 1 --format=%h --abbrev=12 -- cmd pkg third_party Dockerfile ':(exclude)third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/gpu-tests')"
+  if [[ -z "$(git -C "${REPO_ROOT}" status --porcelain -- cmd pkg third_party Dockerfile ':(exclude)third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/gpu-tests' ':(exclude)*_test.go')" ]]; then
+    SOURCE_SHA="$(git -C "${REPO_ROOT}" log -n 1 --format=%h --abbrev=12 -- cmd pkg third_party Dockerfile ':(exclude)third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/gpu-tests' ':(exclude)*_test.go')"
   fi
   if [[ -z "${SOURCE_SHA}" ]]; then
     SOURCE_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD)"
@@ -88,6 +88,8 @@ mkdir -p "${STAGE_DIR}"
 # Copy customer-facing top-level files
 for top_file in \
   .gitignore \
+  .dockerignore \
+  .gcloudignore \
   VERSION \
   LICENSE \
   NOTICE \
@@ -108,6 +110,11 @@ for top_file in \
     cp -p "${REPO_ROOT}/${top_file}" "${STAGE_DIR}/${top_file}"
   fi
 done
+
+if [[ -f "${REPO_ROOT}/.github/dependabot.yml" ]]; then
+  mkdir -p "${STAGE_DIR}/.github"
+  cp -p "${REPO_ROOT}/.github/dependabot.yml" "${STAGE_DIR}/.github/dependabot.yml"
+fi
 
 printf '%s\n' "${SOURCE_SHA}" > "${STAGE_DIR}/SOURCE_COMMIT"
 
@@ -149,7 +156,7 @@ if [[ -d "${REPO_ROOT}/test" ]]; then
   if [[ -f "${REPO_ROOT}/test/collect_debug_test.py" ]]; then
     cp -p "${REPO_ROOT}/test/collect_debug_test.py" "${STAGE_DIR}/test/collect_debug_test.py"
   fi
-  for live_item in README.md single_digest_gates.py single_digest_gates_test.py preshare_gates.py drivers; do
+  for live_item in README.md single_digest_gates.py single_digest_gates_test.py drivers; do
     if [[ -e "${REPO_ROOT}/test/live/${live_item}" ]]; then
       cp -a "${REPO_ROOT}/test/live/${live_item}" "${STAGE_DIR}/test/live/${live_item}"
     fi
@@ -183,6 +190,8 @@ EXTRACTED_DIR="${VERIFY_TMP}/${BUNDLE_NAME}"
   test ! -e .git
   test ! -e docs/internal
   test ! -e test/live/results
+  test -f .dockerignore
+  test -f .gcloudignore
   bash hack/verify-compliance.sh --customer-bundle
   "${HELM_BIN}" lint --strict \
     --set image.repository=example.pkg.dev/customer-project/gke-hibernaut/gke-hibernaut \

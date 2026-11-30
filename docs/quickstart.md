@@ -1,43 +1,69 @@
-# Quickstart Guide (`v0.1.1`)
+# Quickstart Guide (`v0.1.2`)
 
-> [!IMPORTANT]
-> **Experimental Scope & Trust-Domain Isolation (`v0.1.1`, `v1alpha1` API):**
-> - This is not an officially supported Google product. GKE Hibernaut (`v0.1.1`) is an experimental open-source project intended for evaluation and non-production-critical workloads; it is not intended for production-critical use and is provided "AS IS" without warranties or SLAs under the Apache 2.0 License.
-> - Checkpoints capture full container process RAM, GPU VRAM, environment variables, in-memory Kubernetes ServiceAccount tokens, and writable rootfs state into Google Cloud Storage (GCS).
-> - Because `hibernaut-agent` holds bucket-wide `roles/storage.objectAdmin` and the cluster's `manifest-hmac-key`, **separate or mutually untrusted trust domains MUST use separate GKE clusters, separate GCS buckets, and separate HMAC Secrets** (`agent.nodeSelector` + node taints within one cluster isolate cooperative teams, not hostile tenants). All GPU node pools and NAP defaults must use a dedicated minimal node Service Account with `GKE_METADATA` enabled (see [`docs/security-model.md`](./security-model.md)).
+This guide installs Hibernaut on a GKE Standard cluster that stores checkpoints in Cloud Storage, then checkpoints and warm-restores a Spot GPU training Job. You enable the required APIs and IAM bindings, build the runtime image in your own project, install the Helm chart, and trigger a preemption to confirm that training resumes from the checkpoint. Sections 1 to 4 are the core path; Sections 5 to 8 cover optional Kueue, MultiKueue, image caching, workload, and tuning topics.
 
-This guide walks through enabling Google Cloud APIs on a fresh or existing project, bootstrapping a GKE Standard cluster so Workload Identity Federation (`${PROJECT_ID}.svc.id.goog`) is provisioned before IAM binding, building the self-contained **GKE Hibernaut** (`v0.1.1`) runtime image in your Google Cloud project (via Google Cloud Build with SLSA provenance and SBOMs, or via local Docker BuildKit), installing with Helm, launching a `1-GPU` or `2-GPU` Spot workload, and verifying both simulated and GCE Spot VM preemption warm restores.
+Running on another Kubernetes distribution or using S3-compatible object storage (such as AWS S3 or MinIO) without Google Cloud? See [Section 9](#9-alternative-setup-generic-kubernetes--s3--minio).
+
+> [!NOTE]
+> **Experimental Open-Source Project (`v0.1.2`, `v1alpha1` API):** The `hibernaut.gke.io/v1alpha1` API can change between releases. Before you upgrade an existing installation, read [Upgrade GKE Hibernaut](./upgrading.md).
 
 ---
 
 ## Prerequisites
 
-| Requirement | Minimum / Expected Configuration | Notes |
-| :--- | :--- | :--- |
-| **GKE Cluster & Node Version** | **GKE Standard `>= 1.36.0-gke.3204000`** (for `ComputeClass` `kubeletConfig`) or **`>= 1.35.0-gke.1171000`** (with [`deploy/cluster/system-config.yaml`](../deploy/cluster/system-config.yaml)) | Configures `120 s` total kubelet shutdown grace / `5 s` critical-pod grace (`115 s` non-critical grace, yielding an effective **`min(110 s, 115 s - 8 s) = 107 s` minus detection lag** GCE Spot capture budget). Without declarative grace fields, nodes default to GKE's `30 s / 15 s` window (`nonCrit <= 30 s` adapts capture budget to `nonCrit - 2 s` and emits `KubeletShutdownGraceTooShort` + `hibernaut_kubelet_grace_insufficient=1`). |
-| **Linux `cgroup v2` Unified Hierarchy** | **Linux `cgroup v2` unified hierarchy** (`GKE COS cgroupv2` / `UBUNTU_CONTAINERD`, default on modern GKE `1.34+`) | Required for zero-execution-window `cgroup.freeze` capture barriers, dynamic evacuation/restore `memory.max` elevation, and CRIU process restoration. Legacy `cgroup v1` nodes are not supported. |
-| **GPU Drivers & OS** | `UBUNTU_CONTAINERD` (or `COS_CONTAINERD` on `H200`/`B200`) with **GKE-managed NVIDIA drivers (`R580+`)** | Expects `/home/kubernetes/bin/nvidia` host layout. Operator-managed NVIDIA drivers (`gpu-operator`) and CPU-only nodes (`nvidia.com/gpu == 0`) are not supported in `v0.1.1`. |
-| **Minimal Node Service Account & `GKE_METADATA`** | Dedicated minimal node IAM Service Account (`--workload-metadata=GKE_METADATA`) | **Never** run GPU node pools or NAP defaults with the GCE `default` Service Account. Grant only GKE node baseline roles plus `roles/artifactregistry.reader` on your Artifact Registry repository. |
-| **Workload Namespace Pod Security (`baseline`)** | Namespace Pod Security Admission `baseline` with **`pod-security.kubernetes.io/enforce-version: "v1.33"`** on Kubernetes `1.34+` / GKE `1.35+` (`1.36+` / `1.37+`) | On Kubernetes `1.34+`, `KEP-4940` blocks `httpGet.host` and `tcpSocket.host` on probes and lifecycle hooks under `baseline:latest` because `kubelet` originates probes from the **node host network namespace** (preventing node-originated blind SSRF and `NetworkPolicy` egress bypass). Pinning `enforce-version: "v1.33"` allows Hibernaut's `127.0.0.1:18443` `preStop` hook across that namespace (use a `ValidatingAdmissionPolicy` if you want to block non-Hibernaut probe `host` fields; see [`docs/security-model.md` Section 4.1](./security-model.md#41-why-prestophttpget-12700118443--psa-enforce-version-v133-are-used-and-kep-4940-ssrf-risk)). [`hack/setup-tester-namespace.sh`](../hack/setup-tester-namespace.sh) (`--email <user@domain>` required) pins `enforce-version: "v1.33"` automatically. |
-| **Workload Identity Federation** | Enabled (`--workload-pool=<PROJECT_ID>.svc.id.goog`) | Required by default (`workloadIdentity.requireWorkloadIdentity: true`). Create the GKE cluster with `--workload-pool` **before** binding `principal://...` IAM policies on a fresh GCP project. Pass `--set workloadIdentity.workloadIdentityPool=<FLEET_HOST_PROJECT>.svc.id.goog` when using a cross-project Fleet pool, or `--set workloadIdentity.requireWorkloadIdentity=false` on VM-SA-only dev clusters. |
-| **Regional GCS Snapshot Bucket** | Co-located in the **same region** as GPU nodes (`--uniform-bucket-level-access`) | Grant `roles/storage.objectAdmin` to `hibernaut-controller-sa` and `hibernaut-agent-sa`, and attach [`deploy/gcs-lifecycle.json`](../deploy/gcs-lifecycle.json) (30-day safety-net TTL). |
-| **Custom Compute Classes** | `cloud.google.com/v1` `ComputeClass` CRD enabled (standard on GKE `1.30+`) | Turnkey homogeneous `hibernaut-spot-*` classes are rendered by Helm (or [`deploy/manifests/computeclasses.yaml`](../deploy/manifests/computeclasses.yaml)). |
-| **Client CLI Tools** | `helm` (**`v3.14+` recommended**), `kubectl`, `gcloud` (plus `docker` **`>= 24`** BuildKit & GNU `make` if building locally via Docker BuildKit) | Optional ecosystem CRDs if testing those integrations: [Kueue](https://kueue.sigs.k8s.io/) **`0.19.10+ / 0.20+` (`v1beta2` API; set `waitForPodsReady.timeout >= 30m` for large `8-GPU` shapes and enable `kubeflow.org/pytorchjob` in `kueue-manager-config`)** / MultiKueue, [JobSet](https://jobset.sigs.k8s.io/) (`v1alpha2`), or Kubeflow `PyTorchJob` (`kubeflow.org/v1`). |
+| Requirement | Details |
+| :--- | :--- |
+| GKE version | GKE Standard `1.36.0-gke.3204000` or later, where the turnkey ComputeClasses set the kubelet shutdown grace period. GKE Standard `1.35.0-gke.1171000` or later also works with manual node pools that use [`deploy/cluster/system-config.yaml`](../deploy/cluster/system-config.yaml) (see [Preemption scenarios](./preemption.md#spot-vm-preemption-on-manual-node-pools)). Both set a 120 s shutdown grace period with 5 s for critical Pods, which gives a capture budget of about 107 s on Spot VMs. GKE Autopilot is not supported. |
+| Node OS | `UBUNTU_CONTAINERD` or `COS_CONTAINERD` node images with `cgroup v2`. Nodes with `cgroup v1` are not supported. |
+| GPUs and drivers | NVIDIA datacenter GPUs with compute capability 8.0 or later and GKE-managed R580 or later drivers. CPU-only workloads are not supported. |
+| Workload Identity Federation | Enabled on the cluster (`--workload-pool=<YOUR_GCP_PROJECT_ID>.svc.id.goog`). Required when `storage.provider` is `"gcs"`, the default. Section 1.2 enables it. |
+| Node service account | A dedicated minimal node service account with `--workload-metadata=GKE_METADATA`, instead of the Compute Engine default service account. Section 1.2 creates it. |
+| Pod Security Admission | On Kubernetes 1.34 and later, workload namespaces that enforce `baseline` must pin `pod-security.kubernetes.io/enforce-version: "v1.33"` so that kubelet accepts Hibernaut's loopback `preStop` hook (see [`security-model.md` Section 4.1](./security-model.md#41-why-prestophttpget-12700118443--psa-enforce-version-v133-are-used-and-kep-4940-ssrf-risk)). Section 4 sets these labels. |
+| Snapshot bucket | A regional Cloud Storage bucket in the same region as your GPU nodes, which Section 1.4 creates, or a Zonal Rapid Storage bucket (see [Checkpoint storage](./storage.md#use-a-zonal-rapid-storage-bucket)). |
+| Client tools | `gcloud`, `kubectl`, and `helm` 3.14 or later. To build the image locally instead of with Cloud Build, Docker 24 or later with BuildKit, and GNU `make`. |
+| Optional components | [Kueue](https://kueue.sigs.k8s.io/) `0.19.10+` or `0.20+` (`v1beta2` API), [JobSet](https://jobset.sigs.k8s.io/) (`v1alpha2`), or the Kubeflow Training Operator (`kubeflow.org/v1` PyTorchJob), if you run those workload types. |
 
 > [!IMPORTANT]
-> **Never Mix GPU Architectures Inside One `ComputeClass` & Align `ComputeClass` Zones with NAP:**
-> NVIDIA `cuda-checkpoint` requires **identical GPU architecture and GPU count** across Spot hops (`L4 -> L4`, `A100-40GB -> A100-40GB`, `H100 -> H100`, `B200 -> B200`). Never combine different GPU families inside a single `ComputeClass` priority list if you expect warm checkpoint restore; cross-family fallback (for example `L4 -> A100`) intentionally trips `GatePreflight` / `GateInspect` (`gpu-model` mismatch) and forces a clean step-0 `ColdRestart` rather than a warm restore.
-> - **Bottom-Up Shape Priority Order (`1g -> 2g -> 4g -> 8g`):** Turnkey multi-shape Hibernaut `ComputeClass`es (`hibernaut-spot-l4`, `hibernaut-spot-rtx-pro-6000`, `hibernaut-spot-a100`, `hibernaut-spot-a100-80gb`, `hibernaut-spot-h100`) order priorities **bottom-up (`1g -> 2g -> 4g -> 8g`)** so sub-node `1-GPU`, `2-GPU`, and `4-GPU` workloads provision the smallest fitting VM shape first rather than over-provisioning `8-GPU` hosts, while `8-GPU` workloads automatically skip smaller shapes by resource request and match `8g`. On `hibernaut-spot-l4` (and `hibernaut-flex-start-l4`), the `1-GPU` tier cascades across `g2-standard-12` (`48 GiB`), `g2-standard-16` (`64 GiB`), and `g2-standard-8` (`32 GiB`, when Pod memory requests fit) before `2g/4g/8g` shapes to avoid single-shape zonal Spot stockouts.
-> - **Zone Allowlist Alignment (`computeClasses.zones` + GKE `--autoprovisioning-locations`):** Configure GKE `--autoprovisioning-locations` across all GPU-capable zones in `${REGION}`, and if you restrict `computeClasses.zones` (for example `computeClasses.zones: ["us-central1-a", "us-central1-c"]`), update `--autoprovisioning-locations` to match the exact same zone set.
-> - **`a2-ultragpu` (`hibernaut-spot-a100-80gb`) `NVSwitch` Topology Rule:** On GCE `A2 Ultra`, `a2-ultragpu-1g` (`non-NVSwitch`) and `a2-ultragpu-2g/4g/8g` (`NVSwitch`) have distinct `NVSwitch` fabric topology. Warm restore requires matching both GPU count and `NVSwitch` topology across hops (`1g -> 1g`, `2g -> 2g`, `4g -> 4g`, `8g -> 8g`), so `1-GPU` jobs on `hibernaut-spot-a100-80gb` should also pin `node.kubernetes.io/instance-type: a2-ultragpu-1g`.
+> **Keep one GPU architecture per ComputeClass or node pool.** `cuda-checkpoint` restores only onto the same GPU model and GPU count. If a ComputeClass falls back from one GPU family to another, for example from L4 to A100, the restore fails the compatibility check and the workload falls back to a cold restart.
+>
+> - The turnkey multi-shape ComputeClasses order machine shapes from small to large (1, 2, 4, then 8 GPUs), so each workload gets the smallest shape that fits its GPU request. On `hibernaut-spot-l4`, the 1-GPU tier tries `g2-standard-12`, `g2-standard-16`, and `g2-standard-8` before larger shapes, which reduces single-shape Spot stockouts.
+> - If you restrict `computeClasses.zones`, set the cluster's `--autoprovisioning-locations` to the same zones.
+> - On `hibernaut-spot-a100-80gb`, `a2-ultragpu-1g` has a different NVSwitch topology than the 2, 4, and 8 GPU shapes, so pin 1-GPU jobs to it with `node.kubernetes.io/instance-type: a2-ultragpu-1g`.
+
+### Get the source
+
+Clone the repository and run every command in this guide from the root of the clone:
+
+```bash
+git clone https://github.com/gke-labs/hibernaut.git
+cd hibernaut
+```
+
+(If you have an offline source archive instead, extract it and change into the extracted directory; [Section 2.2](#2-build-the-runtime-image-in-your-gcp-project) shows the command.)
+
+### Variables used in this guide
+
+The commands use the following shell variables. Each section sets the variables it introduces, so run the sections in order in one shell session.
+
+| Variable | Value | Set in |
+| :--- | :--- | :--- |
+| `PROJECT_ID`, `PROJECT_NUMBER` | Your Google Cloud project ID and its project number | Section 1.1 |
+| `REGION` | Region for the cluster, bucket, and Artifact Registry repository (`us-central1` in this guide) | Section 1.1 |
+| `CLUSTER_NAME` | GKE Standard cluster name (`hibernaut-eval`) | Section 1.1 |
+| `SNAPSHOT_BUCKET` | Regional Cloud Storage bucket that stores checkpoints | Section 1.1 |
+| `AR_REPO`, `IMAGE_REPO` | Artifact Registry repository and the `gke-hibernaut` image path | Section 1.1 |
+| `NODE_SA` | Minimal service account for GKE nodes | Section 1.2 |
+| `BUILDER_SA`, `CB_STAGE_BUCKET` | Cloud Build service account and staging bucket | Section 2.1 |
+| `HIBERNAUT_DIGEST` | `sha256:` digest of the image that you build | Section 2.2 |
+| `WORKLOAD_NS` | Namespace for the example training Job (`ml-spot`) | Section 4 |
+| `HB_NAME`, `JOB_NAME` | `Hibernaut` resource and Job names used to verify the restore | Sections 4.1 and 4.2 |
 
 ---
 
 ## 1. Enable Google Cloud APIs, Bootstrap GKE & Bind Workload Identity IAM
 
 > [!WARNING]
-> **Blank-Project Step Order Matters (`Enable APIs -> Create GKE Cluster -> Bind WIF IAM`):**
-> On a brand-new GCP project, the Workload Identity Pool `${PROJECT_ID}.svc.id.goog` **does not exist until the first GKE cluster with `--workload-pool=${PROJECT_ID}.svc.id.goog` is created** (running `principal://...` IAM bindings beforehand fails with `HTTPError 400: Identity Pool does not exist`). Always execute Sections `1.1 -> 1.2 -> 1.4` in order on fresh projects (if you already have a running GKE Standard `>= 1.36` cluster with Workload Identity enabled, run `1.1` and skip `gcloud container clusters create` in `1.2`).
+> **Run Sections 1.1, 1.2, and 1.4 in order on a new project.** The Workload Identity pool `${PROJECT_ID}.svc.id.goog` does not exist until you create the first GKE cluster with `--workload-pool`, so IAM bindings to `principal://...` members fail before that with `HTTPError 400: Identity Pool does not exist`. If you already have a GKE Standard 1.36 or later cluster with Workload Identity enabled, run Section 1.1 and skip `gcloud container clusters create` in Section 1.2.
 
 ### 1.1 Enable Required Google Cloud APIs
 
@@ -68,7 +94,7 @@ export PROJECT_NUMBER="$(gcloud projects describe "${PROJECT_ID}" --format='valu
 
 ### 1.2 Create a Minimal Node Service Account & Bootstrap the GKE Standard Cluster
 
-Create a dedicated least-privilege GKE node VM Service Account (passing `--project="${PROJECT_ID}"` and `--condition=None` so bindings succeed non-interactively in organizations with conditional project IAM policies) and create a GKE Standard cluster with `--workload-pool="${PROJECT_ID}.svc.id.goog"`, `--workload-metadata=GKE_METADATA`, and `--autoprovisioning-service-account` / `--autoprovisioning-locations` (turnkey Hibernaut `ComputeClass` objects use GKE `nodePoolAutoCreation` natively on GKE `1.33.3+` without enabling cluster-wide `--enable-autoprovisioning`):
+Create a dedicated node service account with minimal roles, then create a GKE Standard cluster with Workload Identity Federation (`--workload-pool`), `--workload-metadata=GKE_METADATA`, and the auto-provisioning service account and zones that the turnkey ComputeClasses use. The commands pass `--project="${PROJECT_ID}"` and `--condition=None` so that they run without prompts in organizations with conditional IAM policies. The ComputeClasses create GPU node pools through `nodePoolAutoCreation` (GKE 1.33.3 or later), so you do not need cluster-wide `--enable-autoprovisioning`:
 
 ```bash
 export NODE_SA_NAME="hibernaut-node-sa"
@@ -112,20 +138,20 @@ gcloud container clusters get-credentials "${CLUSTER_NAME}" \
   --region="${REGION}"
 ```
 
-*(Optional Cluster-Wide NAP Note: Hibernaut's turnkey `ComputeClass` objects auto-create GPU node pools directly via `spec.nodePoolAutoCreation.enabled: true` without enabling cluster-wide `--enable-autoprovisioning`. If you separately enable cluster-level Node Auto-Provisioning via `--enable-autoprovisioning --min-cpu=... --max-cpu=... --min-memory=... --max-memory=...` for non-`ComputeClass` Pods, also pass `--max-accelerator=type=nvidia-l4,count=8` or your target GPU SKU and count; omitting `--max-accelerator` caps cluster-level GPU autoprovisioning at `0`.)*
+If you also enable cluster-wide node auto-provisioning for other Pods (`--enable-autoprovisioning` with `--min-cpu`, `--max-cpu`, `--min-memory`, and `--max-memory`), add `--max-accelerator=type=nvidia-l4,count=8` or your GPU type and count. Without `--max-accelerator`, cluster-wide auto-provisioning creates no GPU nodes.
 
 ### 1.3 Enterprise Landing Zone & `GKE_METADATA` Workload GCS IAM Notes
 
 > [!NOTE]
-> **Locked-Down Enterprise GCP Organizations & `GKE_METADATA` Dataset Access:**
-> - **Shared VPC / `SERVICE_PRODUCERS` PSC & Custom Firewall Rules:** In Shared VPC or Private Service Connect (`SERVICE_PRODUCERS`) landing zones, ensure the GKE subnet has sufficient secondary Pod/Service IP ranges for autoscaled GPU nodes and that any custom control-plane-to-node firewall rules permit TCP `8443` (`hibernaut-webhook`) and `10250` (`kubelet`).
-> - **Organization SSH / Metadata Policies (`block-project-ssh-keys=TRUE`):** Hibernaut never uses SSH (`hibernaut-agent` communicates exclusively over Kubernetes API TLS, node loopback `127.0.0.1`, and GCS HTTPS), so `constraints/compute.disableSerialPortAccess`, OS Login, Shielded VMs, and `block-project-ssh-keys=TRUE` work out of the box without exceptions.
-> - **Private Nodes Without External IPs:** Enable **Private Google Access** on the GKE subnet so nodes reach `storage.googleapis.com` and `${REGION}-docker.pkg.dev` privately, and configure **Cloud NAT** (or an Artifact Registry remote repository mirror) if pulling public upstream container images such as `pytorch/pytorch` onto private GPU nodes.
-> - **`GKE_METADATA` Workload Pod KSA IAM (`roles/storage.objectViewer`):** Because `--workload-metadata=GKE_METADATA` prevents user training containers from inheriting the node VM Service Account's credentials, any workload container or dataloader that reads datasets, tokenizers, or base weights from GCS **must** bind `roles/storage.objectViewer` (or bucket-specific permissions) to the **workload Pod's Kubernetes ServiceAccount** (`principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/${WORKLOAD_NS}/sa/<WORKLOAD_KSA>`), separate from Hibernaut's own `hibernaut-system` ServiceAccounts.
+> **Notes for locked-down organizations:**
+> - **Shared VPC and Private Service Connect:** Make sure that the GKE subnet has enough secondary Pod and Service ranges for autoscaled GPU nodes, and that custom control-plane-to-node firewall rules allow TCP `8443` (`z-hibernaut-webhook`) and `10250` (kubelet).
+> - **SSH and metadata policies:** Hibernaut does not use SSH. `hibernaut-agent` talks only to the Kubernetes API over TLS, to node loopback `127.0.0.1`, and to Cloud Storage over HTTPS, so OS Login, Shielded VMs, `constraints/compute.disableSerialPortAccess`, and `block-project-ssh-keys=TRUE` need no exceptions.
+> - **Private nodes without external IPs:** Enable Private Google Access on the GKE subnet so that nodes reach `storage.googleapis.com` and `${REGION}-docker.pkg.dev`, and configure Cloud NAT or an Artifact Registry remote repository to pull public images such as `pytorch/pytorch`.
+> - **Dataset access from workloads:** With `GKE_METADATA`, training containers do not inherit the node service account's credentials. Grant `roles/storage.objectViewer`, or bucket-specific roles, for your datasets, tokenizers, and base weights to the workload Pod's Kubernetes ServiceAccount (`principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/${WORKLOAD_NS}/sa/<WORKLOAD_KSA>`). These grants are separate from Hibernaut's own ServiceAccounts in `hibernaut-system`.
 
 ### 1.4 Create the Regional GCS Snapshot Bucket, Bind Workload Identity IAM & Configure Artifact Registry
 
-Create a regional GCS bucket in the **exact same region** as your GKE GPU nodes for maximum streaming bandwidth (and zero cross-region egress charges), attach the 30-day safety-net TTL rule ([`deploy/gcs-lifecycle.json`](../deploy/gcs-lifecycle.json)), grant Workload Identity + Spot Capacity Advisor IAM, and create your regional Artifact Registry repository:
+Create the snapshot bucket in the same region as your GPU nodes, for full streaming bandwidth and no cross-region egress charges. Then attach the 30-day safety-net lifecycle rule ([`deploy/gcs-lifecycle.json`](../deploy/gcs-lifecycle.json)), grant the Workload Identity and Spot Capacity Advisor IAM roles, and create the Artifact Registry repository:
 
 ```bash
 gcloud storage buckets create "gs://${SNAPSHOT_BUCKET}" \
@@ -171,7 +197,7 @@ gcloud artifacts repositories add-iam-policy-binding "${AR_REPO}" \
   --role="roles/artifactregistry.reader"
 ```
 
-*(GCS Object Layout Note: With default `gcs.prefix: "hibernaut"` and `gcs.namespaceIsolation: true`, snapshot chunks, `manifest.yaml`, and `gcs-index.json` are written under `gs://${SNAPSHOT_BUCKET}/hibernaut/ns/<namespace>/<4hex>-snap-.../`, while small HMAC-signed `WorkloadState` pointers are written under `gs://${SNAPSHOT_BUCKET}/hibernaut/workloads/<namespace>__<workload-key>/state.json`.)*
+With the default `gcs.prefix: "hibernaut"` and `gcs.namespaceIsolation: true`, Hibernaut writes snapshot chunks, `manifest.yaml`, and `gcs-index.json` under `gs://${SNAPSHOT_BUCKET}/hibernaut/ns/<namespace>/<4hex>-snap-.../`, and small HMAC-signed workload state files under `gs://${SNAPSHOT_BUCKET}/hibernaut/workloads/<namespace>__<workload-key>/state.json`.
 
 ---
 
@@ -179,9 +205,12 @@ gcloud artifacts repositories add-iam-policy-binding "${AR_REPO}" \
 
 ### 2.1 Create a Dedicated Least-Privilege Cloud Build Service Account (Recommended for Cloud Build)
 
-Rather than granting build roles to the default Compute Engine service account, create a dedicated `hibernaut-builder-sa` IAM Service Account with the exact permissions required by Cloud Build:
-- `roles/logging.logWriter` for `cloudbuild.yaml`'s default `CLOUD_LOGGING_ONLY` mode, `roles/artifactregistry.writer` on your Artifact Registry repository, and `roles/storage.objectViewer` + optional `roles/storage.objectCreator` on the Cloud Build staging bucket (so `_SBOM_GCS_URI` never touches the runtime snapshot bucket; if overriding `--gcs-log-dir="gs://<LOG_BUCKET>/..."`, also grant `storage.buckets.get` such as `roles/storage.legacyBucketReader` on `<LOG_BUCKET>`).
-- The caller running `gcloud builds submit --service-account=...` also needs `cloudbuild.builds.create` (for example `roles/cloudbuild.builds.editor`) on the project and `roles/iam.serviceAccountUser` (`iam.serviceAccounts.actAs`) on `hibernaut-builder-sa`:
+Create a dedicated `hibernaut-builder-sa` service account for Cloud Build instead of granting build roles to the Compute Engine default service account. It needs these roles:
+- `roles/logging.logWriter`, for the `CLOUD_LOGGING_ONLY` logging mode that `cloudbuild.yaml` uses.
+- `roles/artifactregistry.writer` on your Artifact Registry repository.
+- `roles/storage.objectViewer` and, for SBOM uploads, `roles/storage.objectCreator` on the Cloud Build staging bucket, so that build artifacts never touch the snapshot bucket. If you pass a custom `--gcs-log-dir="gs://<LOG_BUCKET>/..."`, also grant `storage.buckets.get` on that bucket, for example with `roles/storage.legacyBucketReader`.
+
+The principal that runs `gcloud builds submit` needs `cloudbuild.builds.create` on the project (for example through `roles/cloudbuild.builds.editor`) and `roles/iam.serviceAccountUser` on `hibernaut-builder-sa`:
 
 ```bash
 export BUILDER_SA_NAME="hibernaut-builder-sa"
@@ -227,19 +256,19 @@ gcloud storage buckets add-iam-policy-binding "gs://${CB_STAGE_BUCKET}" \
 #   --role="roles/iam.serviceAccountUser"
 ```
 
-### 2.2 Build & Push `gke-hibernaut:v0.1.1` (Cloud Build or Local Docker BuildKit)
+### 2.2 Build & Push `gke-hibernaut:v0.1.2` (Cloud Build or Local Docker BuildKit)
 
-1. **Clone the GitHub repository (or extract the offline evaluation archive):**
+1. **Start from the root of your clone.** If you have not cloned the repository yet (see [Get the source](#get-the-source)), run:
    ```bash
    git clone https://github.com/gke-labs/hibernaut.git
    cd hibernaut
-   # Or if starting from an offline evaluation archive:
-   # tar -xzf gke-hibernaut-v0.1.1-poc.tar.gz && cd gke-hibernaut-v0.1.1
+   # Or, from an offline source archive:
+   # tar -xzf gke-hibernaut-v0.1.2-poc.tar.gz && cd gke-hibernaut-v0.1.2
    ```
-   *(Note: Both git checkouts and the `.git`-free evaluation archive stamp `VERSION` and `SOURCE_COMMIT` automatically via `cloudbuild.yaml` and `Makefile`.)*
+   Git checkouts and offline source archives both stamp `VERSION` and `SOURCE_COMMIT` automatically through `cloudbuild.yaml` and the `Makefile`.
 
-2. **Build and push via Google Cloud Build (Option 1, recommended) OR local Docker BuildKit (Option 2):**
-   - **Option 1 - Google Cloud Build (`cloudbuild.yaml`):** Defaults to `E2_HIGHCPU_32` (`timeout: 2400s`; on brand-new GCP projects capped at a default `10`-vCPU regional Cloud Build worker quota, pass `--machine-type=e2-highcpu-8` on the CLI with zero file edits), automatically stamps `VERSION` (`0.1.1`) and `SOURCE_COMMIT`, emits **verified Google Cloud Build SLSA provenance** (`options.requestedVerifyOption: VERIFIED`), and generates **SPDX (`gke-hibernaut-v0.1.1.spdx.json`) and CycloneDX (`gke-hibernaut-v0.1.1.cdx.json`) SBOMs** via `syft` (uploaded under `<_SBOM_GCS_URI>/<BUILD_ID>/` when `_SBOM_GCS_URI` is set):
+2. **Build and push the image with Cloud Build (Option 1, recommended) or local Docker BuildKit (Option 2):**
+   - **Option 1 - Google Cloud Build (`cloudbuild.yaml`):** The build runs on `E2_HIGHCPU_32` with a 2400 s timeout. On a new project with the default 10-vCPU Cloud Build quota, add `--machine-type=e2-highcpu-8` to the command; no file edits are needed. The build stamps `VERSION` (`0.1.2`) and `SOURCE_COMMIT`, records verified SLSA provenance (`options.requestedVerifyOption: VERIFIED`), and uses `syft` to generate SPDX (`gke-hibernaut-v0.1.2.spdx.json`) and CycloneDX (`gke-hibernaut-v0.1.2.cdx.json`) SBOMs, which it uploads under `<_SBOM_GCS_URI>/<BUILD_ID>/` when you set `_SBOM_GCS_URI`:
      ```bash
      # Tip: add `--machine-type=e2-highcpu-8` below if your new GCP project has a 10-vCPU Cloud Build quota.
      gcloud builds submit \
@@ -247,22 +276,22 @@ gcloud storage buckets add-iam-policy-binding "gs://${CB_STAGE_BUCKET}" \
        --config=cloudbuild.yaml \
        --gcs-source-staging-dir="gs://${CB_STAGE_BUCKET}/source" \
        --service-account="projects/${PROJECT_ID}/serviceAccounts/${BUILDER_SA}" \
-       --substitutions="_IMAGE_REPO=${IMAGE_REPO},_SBOM_GCS_URI=gs://${CB_STAGE_BUCKET}/sbom/v0.1.1" \
+       --substitutions="_IMAGE_REPO=${IMAGE_REPO},_SBOM_GCS_URI=gs://${CB_STAGE_BUCKET}/sbom/v0.1.2" \
        .
      ```
-     *(Note on SBOM Scope: `syft` inventories the final `runtime` image's `ubuntu:24.04` `.deb` packages and compiled Go module metadata. Source-built C and Rust components compiled in multi-stage builder containers - upstream CRIU snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b`, `CuInterpose` `Cargo.lock` Rust crates, and static C helpers - are inventoried in [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) and `/legal/CRIU/` inside the image.)*
+     SBOM scope: `syft` inventories the `ubuntu:24.04` packages and Go modules in the final image. Components compiled from source in the builder stages (the upstream CRIU snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b`, the `CuInterpose` Rust crates from `Cargo.lock`, and static C helpers) are listed in [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) and in `/legal/CRIU/` inside the image.
    - **Option 2 - Local Docker BuildKit (`linux/amd64` workstation with Docker `>= 24`):**
      ```bash
      gcloud auth configure-docker "${REGION}-docker.pkg.dev"
      make docker-build IMAGE_REPO="${IMAGE_REPO}"
-     docker push "${IMAGE_REPO}:v0.1.1"
+     docker push "${IMAGE_REPO}:v0.1.2"
      ```
-   - **Upstream Artifacts & Build Network Requirements:** [`Dockerfile`](../Dockerfile) requires internet egress during build to pull digest-pinned multi-stage builders (`golang:1.27.3`, `ubuntu:24.04`, `gcc:15.2.0-bookworm`, `rust:1.95.0-slim-bookworm`, and `nvcr.io/nvidia/cuda-dl-base` used exclusively at compile time for CUDA C headers `cuda.h` and driver link stubs), Ubuntu/Go/Cargo dependencies, and the SHA-256-pinned archive `https://github.com/checkpoint-restore/criu/archive/f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b.tar.gz` (**upstream CRIU development snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b`, post-`v4.2.1`, `v4.2.1-dev`**). If your Cloud Build environment uses a private Worker Pool without public internet NAT, mirror those upstream builder digests or use Option 2 on a workstation with internet access.
+   - **Build network access:** The [`Dockerfile`](../Dockerfile) needs internet access during the build to pull digest-pinned builder images (`golang:1.27.3`, `ubuntu:24.04`, `gcc:15.2.0-bookworm`, `rust:1.95.0-slim-bookworm`, and `nvcr.io/nvidia/cuda-dl-base`, which supplies CUDA headers and driver link stubs at compile time only), Ubuntu, Go, and Cargo packages, and the SHA-256-pinned archive `https://github.com/checkpoint-restore/criu/archive/f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b.tar.gz` (upstream CRIU development snapshot after `v4.2.1`). If your Cloud Build private pool has no internet access, mirror these inputs or use Option 2 on a workstation with internet access.
 
 3. **Retrieve the immutable `@sha256:...` image digest and (for Cloud Build) verify SLSA provenance:**
    ```bash
    export HIBERNAUT_DIGEST="$(gcloud artifacts docker images describe \
-     "${IMAGE_REPO}:v0.1.1" \
+     "${IMAGE_REPO}:v0.1.2" \
      --format='value(image_summary.digest)')"
    echo "HIBERNAUT_DIGEST=${HIBERNAUT_DIGEST}"
 
@@ -278,7 +307,7 @@ gcloud storage buckets add-iam-policy-binding "gs://${CB_STAGE_BUCKET}" \
 ## 3. Install & Safely Upgrade GKE Hibernaut with Helm
 
 > [!WARNING]
-> **Single Shared Install Per Cluster:** Always check `helm status gke-hibernaut -n hibernaut-system` and `kubectl get mutatingwebhookconfigurations,crd | grep hibernaut` (webhook name: `hibernaut-webhook`, CRD: `hibernauts.hibernaut.gke.io`) before installing. Never install multiple releases on the same cluster and never run `kubectl apply -f deploy/manifests/install.yaml` on top of a Helm-managed cluster. On shared clusters with non-Hibernaut GPU pools, scope `agent.nodeSelector` per [`docs/shared-cluster.md`](./shared-cluster.md).
+> **Single Shared Install Per Cluster:** Always check `helm status gke-hibernaut -n hibernaut-system` and `kubectl get mutatingwebhookconfigurations,crd | grep hibernaut` (webhook name: `z-hibernaut-webhook`, CRD: `hibernauts.hibernaut.gke.io`) before installing. Never install multiple releases on the same cluster and never run `kubectl apply -f deploy/manifests/install.yaml` on top of a Helm-managed cluster. On shared clusters with non-Hibernaut GPU pools, scope `agent.nodeSelector` per [`docs/shared-cluster.md`](./shared-cluster.md).
 
 Create `my-values.yaml` holding your cluster-specific settings so future upgrades never depend on `--reuse-values`, apply the `Hibernaut` CRD, and install into `hibernaut-system`:
 
@@ -286,7 +315,7 @@ Create `my-values.yaml` holding your cluster-specific settings so future upgrade
 # my-values.yaml
 image:
   repository: "us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut"
-  tag: "v0.1.1"
+  tag: "v0.1.2"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 gcs:
   bucket: "<YOUR_GCS_SNAPSHOT_BUCKET>"
@@ -308,7 +337,7 @@ helm upgrade --install gke-hibernaut ./deploy/charts/gke-hibernaut \
   -f my-values.yaml
 ```
 
-*(Note: Setting `agent.nodeSelector` scopes the privileged `hibernaut-agent` DaemonSet to dedicated Hibernaut GPU nodes and automatically propagates `hibernaut-enabled: "true"` into all Helm-rendered `ComputeClass` `spec.nodePoolConfig.nodeLabels`. Use a non-reserved node label key such as `hibernaut-enabled=true` because GKE Warden `custom-compute-class-limitation` forbids `gke.io`, `kubernetes.io`, `k8s.io`, and `cloud.google.com` substrings in `ComputeClass` `nodeLabels`; workload Pod opt-in still uses `hibernaut.gke.io/enabled: "true"`. On Kubernetes `1.34+` / GKE `1.35+`, any workload namespace enforcing `pod-security.kubernetes.io/enforce: baseline` **must** also set `pod-security.kubernetes.io/enforce-version: "v1.33"` via `kubectl label namespace <WORKLOAD_NS> pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/enforce-version=v1.33 --overwrite`, or by provisioning namespaces with [`hack/setup-tester-namespace.sh`](../hack/setup-tester-namespace.sh) passing `--email <user@domain>`.)*
+`agent.nodeSelector` limits the privileged `hibernaut-agent` DaemonSet to Hibernaut GPU nodes, and the chart adds the same `hibernaut-enabled: "true"` label to the node pools that the turnkey ComputeClasses create. Choose a label key without the `gke.io`, `kubernetes.io`, `k8s.io`, or `cloud.google.com` substrings, because GKE rejects those in ComputeClass `nodeLabels`. Workload Pods still opt in with the `hibernaut.gke.io/enabled: "true"` label. Workload namespaces that enforce Pod Security Admission `baseline` on Kubernetes 1.34 or later also need `pod-security.kubernetes.io/enforce-version: "v1.33"`; Section 4 sets it, and [`hack/setup-tester-namespace.sh`](../hack/setup-tester-namespace.sh) sets it for team namespaces.
 
 ### 3.1 Why Immutable `image.digest` Pinning Is Required
 
@@ -328,61 +357,50 @@ kubectl get validatingadmissionpolicies | grep hibernaut
 
 ### 3.3 Safe Helm Upgrade Recipe (`Apply CRD First` & `Avoid --reuse-values`)
 
-> [!WARNING]
-> **Always Apply `crds/hibernauts.yaml` Before `helm upgrade`, and Do NOT Use `--reuse-values`:**
-> 1. Helm 3 does not upgrade CRDs in `crds/`. Skipping `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml` before `helm upgrade` leaves `kube-apiserver` with an older schema that drops newly added `Hibernaut.status` fields (`hibernaut-controller` detects this on `/status` read-back and emits **`Warning StaleHibernautCRDSchema`**).
-> 2. Passing `--reuse-values` preserves the previous release's `image.tag` and `image.digest`, **silently keeping old `hibernaut-controller` and `hibernaut-agent` pods running**! Also ensure any custom `extraEnv` does not set chart-managed or reserved keys (`HIBERNAUT_CAPTURE_SPILLOVER_DIR`, `GOMEMLIMIT`, `GCS_CONCURRENCY`, `HIBERNAUT_REQUIRE_MANIFEST_HMAC`, `HIBERNAUT_CHUNK_SHA256`, `HIBERNAUT_USE_LOCAL_BUCKET`, `HIBERNAUT_ENABLE_POD_SLICE_CGROUP_STAGE`, `CRIU_LIBS_DIR`, `CUDA_CHECKPOINT_JOB_FILE`); configure first-class Helm values (`agent.ephemeralStaging.mountPath`, `agent.goMemLimitMiB`, `gcs.uploadConcurrency` / `gcs.downloadConcurrency`) instead.
+Use the same values file for every upgrade. [Upgrade GKE Hibernaut](./upgrading.md) has the full procedure, version-specific notes, and rollback steps. The essentials are:
 
-1. **Apply the updated CRD before running `helm upgrade`:**
-   ```bash
-   kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml
-   ```
-2. **Upgrade using `-f my-values.yaml` (Primary Recommended) or `--reset-then-reuse-values` (Secondary Alternative, Helm `>= 3.14`):**
-   - **Primary Recommended (`-f my-values.yaml`):** Update `image.repository`, `image.tag` (`v0.1.1`), and `image.digest` in `my-values.yaml`, then run:
-     ```bash
-     helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut -n hibernaut-system -f my-values.yaml
-     ```
-   - **Secondary Inline-Values Alternative (`--reset-then-reuse-values`, Requires Helm `>= 3.14`):**
-     ```bash
-     helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut -n hibernaut-system \
-       --reset-then-reuse-values \
-       --set image.repository="${IMAGE_REPO}" \
-       --set image.tag="v0.1.1" \
-       --set image.digest="${HIBERNAUT_DIGEST}"
-     ```
-3. **Verify Running Pod `imageID` Digests After Every Upgrade:**
-   ```bash
-   kubectl get pods -n hibernaut-system -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.containerStatuses[0].imageID}{"\n"}{end}'
-   ```
-4. **In-Place Upgrades Changing `CuInterpose` (`CuInterposeVersionSkew`):**
-   - Any in-place upgrade across releases that updates `CuInterpose` (`libcuinterpose.so` / `libcuinterpose_core.so`, such as `v0.1.0 -> v0.1.1`, rolling back `v0.1.1 -> v0.1.0`, or running mixed digests across MultiKueue worker clusters) leaves non-`CuInterpose` `/dev/shm` `tmpfs` checkpoints warm-restorable, while already-running GPU pods continue training uninterrupted across `helm upgrade` and emit a **`CuInterposeVersionSkew` `Warning` `Event`**.
-   - On their next preemption, those already-running GPU pods recover automatically via a fast (`< 0.5s` `4 KiB` `manifest.yaml` preflight) **one-time `ColdRestartFallback`** with **`0` wasted snapshot chunk downloads**, resuming from their latest application-level checkpoint and warm-restoring normally on all subsequent preemptions (upgrade all MultiKueue worker clusters together before cross-cluster failover).
+- **Apply the CRD first.** Helm does not upgrade CRDs in the chart's `crds/` directory, so run `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml` before every `helm upgrade`. If you skip this step, `hibernaut-controller` emits `Warning StaleHibernautCRDSchema`.
+- **Upgrade from `my-values.yaml`, not with `--reuse-values`.** Set `image.repository`, `image.tag` (`v0.1.2`), and `image.digest` in `my-values.yaml`, then run `helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut -n hibernaut-system -f my-values.yaml`. `--reuse-values` keeps the previous image tag and digest, so the old controller and agent keep running. If you manage values on the command line, use `--reset-then-reuse-values` (Helm 3.14 or later) with `--set image.repository="${IMAGE_REPO}" --set image.tag="v0.1.2" --set image.digest="${HIBERNAUT_DIGEST}"`.
+- **Verify the running image digests** after every upgrade:
+
+  ```bash
+  kubectl get pods -n hibernaut-system -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.containerStatuses[0].imageID}{"\n"}{end}'
+  ```
+
+An upgrade that changes `CuInterpose` lets running GPU Pods keep training, and each of them cold-restarts once at its next preemption. See [CuInterpose version skew](./upgrading.md#cuinterpose-version-skew).
 
 ---
 
 ## 4. Launch & Preempt a Spot GPU Workload
 
-Provision an isolated evaluation namespace (`tester-alice` in this example) or label your workload namespace for PSA `baseline` `v1.33`, then apply:
-- **Default Runnable Quickstart Manifest:** **[`examples/workloads/pytorch-spot-1gpu-job.yaml`](../examples/workloads/pytorch-spot-1gpu-job.yaml)** - a `1x NVIDIA L4` Spot `Job` with `limits.memory: 28Gi`, runnable out-of-the-box on brand-new GCP projects with a `1`-GPU Spot `L4` quota and fitting all three `1-GPU` fallback shapes (`g2-standard-12`, `g2-standard-16`, and `g2-standard-8` at `28.81 GiB` allocatable memory) on `hibernaut-spot-l4`. When adapting this manifest to larger custom models that may schedule onto `g2-standard-8`, keep steady-state host RAM `<= 24 GiB` (`limits.memory: 24Gi`) to avoid node-level OOM before a snapshot commits.
-- **Multi-GPU DDP Alternative:** **[`examples/workloads/pytorch-spot-job.yaml`](../examples/workloads/pytorch-spot-job.yaml)** - a `2x NVIDIA L4` PyTorch `torchrun` DDP Spot `Job` on `g2-standard-24`, running `120` training steps over ~4 minutes at `2 s/step` with `64Gi` memory headroom.
+Create a workload namespace (`ml-spot`) with Pod Security Admission `baseline` pinned to `v1.33`, then apply one of the runnable examples (see [`examples/README.md`](../examples/README.md) for the complete catalog including Kueue `Pod`/`PodGroup`, MultiKueue, and multi-GPU PyTorch FSDP):
+- **Default Runnable Quickstart Manifest:** **[`examples/workloads/pytorch-spot-1gpu-job.yaml`](../examples/workloads/pytorch-spot-1gpu-job.yaml)** - a `1x NVIDIA L4` Spot `Job` with `limits.memory: 28Gi`, runnable on new GCP projects with a Spot quota of 1 L4 GPU.
+- **Multi-GPU FSDP / DDP Alternatives:** **[`examples/spot-pytorch-fsdp-job.yaml`](../examples/spot-pytorch-fsdp-job.yaml)** or **[`examples/workloads/pytorch-spot-job.yaml`](../examples/workloads/pytorch-spot-job.yaml)**.
 
 ```bash
-bash ./hack/setup-tester-namespace.sh --ldap alice --email alice@example.com
-export WORKLOAD_NS="tester-alice"
+export WORKLOAD_NS="ml-spot"
+kubectl create namespace "${WORKLOAD_NS}" --dry-run=client -o yaml | kubectl apply -f -
+kubectl label namespace "${WORKLOAD_NS}" \
+  pod-security.kubernetes.io/enforce=baseline \
+  pod-security.kubernetes.io/enforce-version=v1.33 \
+  --overwrite
+
+# Optional (shared multi-team clusters): provision a quota-scoped namespace + RBAC binding:
+# bash ./hack/setup-tester-namespace.sh --principal alice --iam-member alice@example.com --max-gpus 16
 
 # Default runnable 1-GPU Spot Job (fits g2-standard-12, g2-standard-16, and g2-standard-8):
 kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/pytorch-spot-1gpu-job.yaml
 
-# Optional 2-GPU PyTorch DDP Spot Job alternative (when >= 2 Spot L4 GPUs are available):
-# kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/pytorch-spot-job.yaml
+# Optional 2-GPU PyTorch FSDP Spot Job alternative (when >= 2 Spot L4 GPUs are available):
+# kubectl apply -n "${WORKLOAD_NS}" -f ./examples/spot-pytorch-fsdp-job.yaml
 kubectl get hibernauts -n "${WORKLOAD_NS}" -w
 ```
 
-Wait until the `Job` Pod is `Running` and `kubectl logs -n "${WORKLOAD_NS}" job/pytorch-spot-1gpu` (or `job/pytorch-ddp-2gpu-spot` for the 2-GPU alternative) prints steady training steps (`[Step 005/120] ...`).
+Wait until the `Job` Pod is `Running` and `kubectl logs -n "${WORKLOAD_NS}" job/pytorch-spot-1gpu` (or `job/spot-pytorch-fsdp-2gpu` for the 2-GPU FSDP alternative) prints steady training steps (`[Step 005/120] ...`).
 
 ### 4.1 Simulated Preemption Capture (`trigger-preemption` on `Hibernaut` CR)
 
-To test live GPU + CPU checkpoint and warm restore **without** terminating the underlying GCE Spot VM, set `hibernaut.gke.io/trigger-preemption=true` (literal `"true"`, **not** a timestamp) on the **`Hibernaut` CR** (not the `Pod`):
+To test a checkpoint and warm restore without terminating the Spot VM, set the annotation `hibernaut.gke.io/trigger-preemption=true` on the `Hibernaut` resource, not on the Pod. The value must be the literal string `"true"`, not a timestamp:
 
 ```bash
 HB_NAME="$(kubectl get hibernauts -n "${WORKLOAD_NS}" -o jsonpath='{.items[0].metadata.name}')"
@@ -390,15 +408,15 @@ kubectl annotate hibernaut -n "${WORKLOAD_NS}" "${HB_NAME}" \
   hibernaut.gke.io/trigger-preemption=true --overwrite
 ```
 
-- **Why annotate `Hibernaut` with literal `true` (instead of `Pod` or `Hibernaut.spec`)?** `ValidatingAdmissionPolicy` `hibernaut-pod-annotation-guard` blocks non-system users from setting internal `hibernaut.gke.io/*` annotations directly on `Pod` objects, and `hibernaut-spec-guard` locks `Hibernaut.spec` immutable to `hibernaut-controller-sa`. Annotating `metadata.annotations` on the `Hibernaut` CR in your namespace is permitted for namespace editors; node-local `hibernaut-agent` watches the `Hibernaut` CR for the Pod on its node, drives an in-place checkpoint without cordoning the node, and clears the annotation after capture completes.
-- **Capture & Restore Budget Note:** Simulated eviction (`trigger-preemption=true`, `kubectl delete pod`, or Kueue preemption) uses **`min(300 s, terminationGracePeriodSeconds - 10 s)`** rather than the `120 s` GCE Spot VM hardware clock.
+- **Why the `Hibernaut` resource and not the Pod?** The `hibernaut-pod-annotation-guard` admission policy stops users from setting `hibernaut.gke.io/*` annotations on Pods, and `hibernaut-spec-guard` lets only `hibernaut-controller-sa` change `Hibernaut.spec`. Namespace editors can annotate the `Hibernaut` resource's metadata. The agent on the Pod's node sees the annotation, checkpoints the Pod in place without cordoning the node, and removes the annotation when the capture completes.
+- **Capture budget:** Simulated evictions (`trigger-preemption=true`, `kubectl delete pod`, or Kueue preemption) use `min(300 s, terminationGracePeriodSeconds - 10 s)` instead of the 120 s Spot VM shutdown clock.
 
 ### 4.2 GCE Spot VM Maintenance Preemption (`simulate-maintenance-event`)
 
-To test against the GCE Spot `120 s` host shutdown clock (effective capture budget **`min(110 s, 115 s - 8 s) = 107 s` minus GCE preemption detection lag** on `120 s / 5 s` `ComputeClass` nodes):
+To test against the real 120 s Spot VM shutdown clock, simulate a maintenance event on the node. On ComputeClass nodes (120 s shutdown grace, 5 s for critical Pods), the capture budget is `min(110 s, 115 s - 8 s) = 107 s` minus the preemption detection lag:
 
 ```bash
-export JOB_NAME="pytorch-spot-1gpu" # or "pytorch-ddp-2gpu-spot" for the 2-GPU DDP alternative
+export JOB_NAME="pytorch-spot-1gpu" # or "spot-pytorch-fsdp-2gpu" for the 2-GPU FSDP alternative
 POD_NAME="$(kubectl get pods -n "${WORKLOAD_NS}" -l "job-name=${JOB_NAME}" -o jsonpath='{.items[0].metadata.name}')"
 NODE_NAME="$(kubectl get pod -n "${WORKLOAD_NS}" "${POD_NAME}" -o jsonpath='{.spec.nodeName}')"
 ZONE="$(kubectl get node "${NODE_NAME}" -o jsonpath='{.metadata.labels.topology\.kubernetes\.io/zone}')"
@@ -408,144 +426,105 @@ gcloud compute instances simulate-maintenance-event "${NODE_NAME}" \
   --zone="${ZONE}"
 ```
 
-`hibernaut-agent` detects `preempted=TRUE` (or `PreparingForShutdown` / `DisruptionTarget`) within `500 ms`, cordons the node via `/internal/agent-action`, blocks kubelet's `SIGTERM` behind `/prestop`, streams GPU VRAM + process RAM to `gs://${SNAPSHOT_BUCKET}/hibernaut/`, and disowns the Pod so a replacement Pod warm-restores on a healthy Spot GPU node.
+`hibernaut-agent` detects `preempted=TRUE` (or `PreparingForShutdown` or `DisruptionTarget`) within 500 ms, asks the controller to cordon the node, holds kubelet's `SIGTERM` behind the `/prestop` hook, and streams GPU memory and process RAM to `gs://${SNAPSHOT_BUCKET}/hibernaut/`. It then detaches the Pod from its Job, so that the preemption does not count as a Job failure, and a replacement Pod warm-restores on a healthy Spot GPU node.
 
-### 4.3 Expected Pass Signals & Cleanup
+<a id="43-expected-pass-signals--cleanup"></a>
 
-Verify that the workload warm-restored cleanly with zero lost steps and zero cold restarts:
+### 4.3 Expected Pass Signals
+
+Check the `Hibernaut` resource, its events, and the training log:
 
 ```bash
+export JOB_NAME="${JOB_NAME:-pytorch-spot-1gpu}"
 kubectl get hibernaut -n "${WORKLOAD_NS}" "${HB_NAME}" -o wide
 kubectl describe hibernaut -n "${WORKLOAD_NS}" "${HB_NAME}"
 kubectl logs -n "${WORKLOAD_NS}" -l "job-name=${JOB_NAME}" --tail=50
 ```
 
-Expected pass indicators:
-1. **`Hibernaut` Events** show the full progression: `PreemptionDetected` -> `SnapshotSaved` -> `RestoreStarted` -> `RestoreSucceeded`.
-2. **`Hibernaut` Status** reports `PHASE: Resumed` after warm checkpoint restore (or `Completed` once all steps finish; `Running` is the initial pre-preemption phase), `coldRestartCount: 0` (or unset), and `lastSnapshotID` populated.
-3. **Training Logs & Container Status** show step numbers continuing monotonically from the exact post-checkpoint step with `0` VRAM/parameter checksum errors and `restartCount: 0` on the replacement Pod.
+A successful warm restore shows the following:
 
-Clean up when finished (`--wait=true` ensures `hibernaut.gke.io/gcs-cleanup` purges GCS snapshots cleanly) so `ComputeClass` GPU nodes scale back down to `0` after the ~10 minute GKE cluster autoscaler idle window:
+1. The `Hibernaut` resource records these events, in order:
+   1. `PreemptionDetected`
+   2. `SnapshotSaved`
+   3. `RestoreStarted`
+   4. `RestoreSucceeded`
+2. The status reports `PHASE: Resumed` (or `Completed` after all steps finish; `Running` is the phase before the first preemption), a `coldRestartCount` of 0 or unset, and a populated `lastSnapshotID`.
+3. Training continues from the step after the checkpoint, the log shows no `VRAM checksum mismatch` error, and the replacement Pod reports `restartCount: 0`.
 
-```bash
-kubectl delete -n "${WORKLOAD_NS}" -f ./examples/workloads/pytorch-spot-1gpu-job.yaml --wait=true
-```
+If the events differ, see [Troubleshooting and uninstall](./troubleshooting-and-uninstall.md).
+
+### 4.4 Clean up
+
+1. Delete the example Job. With `--wait=true`, the command returns after Hibernaut deletes the Job's snapshots from the bucket (the `hibernaut.gke.io/gcs-cleanup` finalizer). ComputeClass GPU nodes scale down to 0 after about 10 minutes of idle time.
+
+   ```bash
+   kubectl delete -n "${WORKLOAD_NS}" -f ./examples/workloads/pytorch-spot-1gpu-job.yaml --wait=true
+   ```
+
+2. To remove Hibernaut and keep the cluster, follow the [ordered uninstall runbook](./troubleshooting-and-uninstall.md#3-ordered-clean-uninstall-runbook).
+
+3. To delete everything that this guide created, delete the cluster, the snapshot bucket, the Artifact Registry repository, and the node service account:
+
+   ```bash
+   gcloud container clusters delete "${CLUSTER_NAME}" \
+     --project="${PROJECT_ID}" \
+     --region="${REGION}" \
+     --quiet
+   gcloud storage rm --recursive "gs://${SNAPSHOT_BUCKET}"
+   gcloud artifacts repositories delete "${AR_REPO}" \
+     --project="${PROJECT_ID}" \
+     --location="${REGION}" \
+     --quiet
+   gcloud iam service-accounts delete "${NODE_SA}" \
+     --project="${PROJECT_ID}" \
+     --quiet
+   ```
+
+   If you created the Cloud Build service account and the Capacity Advisor role, delete them too. Other builds in the project can share the Cloud Build staging bucket (`gs://${CB_STAGE_BUCKET}`), so this guide does not delete it.
+
+   ```bash
+   gcloud iam service-accounts delete "${BUILDER_SA}" \
+     --project="${PROJECT_ID}" \
+     --quiet
+   gcloud iam roles delete hibernautCapacityAdvisor \
+     --project="${PROJECT_ID}" \
+     --quiet
+   ```
+
+### What's next
+
+- [Preemption scenarios](./preemption.md): Spot VMs with or without ComputeClasses, Kueue priority preemption, and PriorityClass preemption.
+- [Workload integration guide](./workloads.md): JobSet, PyTorchJob, Kueue Pods and PodGroups, custom controllers, StatefulSets, and Indexed sweeps.
+- [Run Hibernaut with MultiKueue](./multikueue.md): continue workloads across regional clusters.
+- [Checkpoint storage](./storage.md): Zonal Rapid Storage, snapshot retention, and S3-compatible storage.
+- [Upgrade GKE Hibernaut](./upgrading.md): upgrade and roll back safely.
 
 ---
 
 ## 5. Kueue (`v1beta2`), MultiKueue & Plain `PriorityClass` Preemption Setup (Optional)
 
 ### 5.1 Single-Cluster Kueue & Shared-Cluster Namespace Onboarding (`--with-kueue`)
-- **Enable `kubeflow.org/pytorchjob` & Set `waitForPodsReady.timeout >= 30m` in `kueue-manager-config`:**
-  1. Ensure `kubeflow.org/pytorchjob` is listed under `integrations.frameworks` in `ConfigMap/kueue-manager-config` (`kueue-system`) alongside `batch/job` and `jobset.x-k8s.io/jobset` (restart `deploy/kueue-controller-manager -n kueue-system` after editing).
-  2. When `waitForPodsReady` is enabled in `kueue-manager-config`, set **`waitForPodsReady.timeout: 30m` (or `>= 30m`)** for large `8-GPU` shapes so cold Spot GPU VM provisioning plus Hibernaut's auto-scaled warm-restore budget (`max(300s, min(1800s, 90s + tmpfsGiB / 3.5 + spilledMiB / 100))`, capped at `30m` unless `HIBERNAUT_DOWNLOAD_MIN_MBPS` adds its uncapped floor) never triggers premature `PodsReadyTimeout` eviction mid-restore.
-- **Provision `LocalQueue` via `hack/setup-tester-namespace.sh --with-kueue`:** On clusters with a `ClusterQueue`, pass `--with-kueue` (along with required `--email <user@domain>`) when provisioning a namespace (`bash ./hack/setup-tester-namespace.sh --ldap alice --email alice@example.com --with-kueue`) so `LocalQueue` (`lq-hibernaut`) is created in `tester-alice` automatically.
-- **Kueue `WorkloadPriorityClass` (`Supported`) vs. Plain `kube-scheduler` `PriorityClass` (`Experimental`):**
-  - **Kueue `WorkloadPriorityClass` (`withinClusterQueue: LowerPriority`):** **`Supported`** preemption path. Preempted jobs checkpoint in-place without cordoning the GPU node and transition to `PHASE: Suspended` until Kueue re-admits quota.
-  - **Plain `kube-scheduler` `PriorityClass` (`scheduling.k8s.io/v1`):** **`Experimental`** in `v0.1.1`. When `kube-scheduler` evicts a lower-priority Hibernaut GPU Pod (`DisruptionTarget` / API preemption without host VM shutdown), `hibernaut-agent` checkpoints the Pod in-place without cordoning the healthy GPU node so the higher-priority Pod starts immediately and the replacement lower-priority Pod warm-restores once capacity frees up.
+
+Hibernaut works with Kueue `0.19.10+` or `0.20+` (`v1beta2` API). When Kueue preempts a lower-priority workload, Hibernaut checkpoints it in place without cordoning the node, and the `Hibernaut` resource stays `Suspended` until Kueue admits the workload again. Before you start, add the `pod` and `kubeflow.org/pytorchjob` integrations to Kueue if you use those workload types, and set `waitForPodsReady.timeout` to at least `30m` so that Kueue does not evict large workloads while they restore.
+
+On a shared cluster with a `ClusterQueue`, you can create a team namespace and a `LocalQueue` (`lq-hibernaut`) in one step:
+
+```bash
+bash ./hack/setup-tester-namespace.sh --principal alice --iam-member alice@example.com --with-kueue
+```
+
+For complete walkthroughs, see [Kueue priority preemption](./preemption.md#kueue-priority-preemption) and, for clusters without Kueue, [PriorityClass preemption (Experimental)](./preemption.md#priorityclass-preemption-experimental).
 
 ### 5.2 MultiKueue Cross-Region Setup (`kueue.x-k8s.io/v1beta2`)
 
-When running Hibernaut (`Job`, `JobSet`, or single-Pod `PyTorchJob`) across multiple regional worker clusters managed by Kueue `MultiKueue`, follow all six operational guardrails below:
+MultiKueue dispatches workloads from a manager cluster to regional worker clusters. With Hibernaut installed on every worker, a workload that is evicted after a regional Spot stockout continues from its last checkpoint on another worker. A working setup needs:
 
-1. **Manager `integrations.frameworks` Must Match the CRD Intersection Across All Workers:** In `ConfigMap/kueue-manager-config` (`kueue-system`) on the MultiKueue **manager** cluster, enable **only** framework APIs whose CRDs are installed on **every** registered worker cluster. For example, if `kubeflow.org/pytorchjob` is enabled in `integrations.frameworks` on the manager while any worker cluster lacks the Kubeflow `PyTorchJob` CRD, Kueue's MultiKueue client marks that `MultiKueueCluster` `Active=False` (`ClientConnectionFailed: no matches for kind "PyTorchJob"`) and stops dispatching all workloads to it. Either install the Kubeflow Training Operator CRD across every worker cluster or restrict `integrations.frameworks` on the manager to the common CRD intersection (`batch/job`, `jobset.x-k8s.io/jobset`).
-2. **Matching `ResourceFlavor`s (`cloud.google.com/compute-class`), Verified GPU Zones & Single-Zone Priority Isolation:**
-   - Create identical `ResourceFlavor` objects on both the manager cluster and every worker cluster with `spec.nodeLabels` matching your target Hibernaut `ComputeClass` (`cloud.google.com/compute-class: hibernaut-spot-l4`, `hibernaut-spot-h100`, etc.) so Kueue quota flavors align 1:1 with GKE `ComputeClass` autoscaling.
-   - Configure GKE Node Auto-Provisioning `--autoprovisioning-locations` across **verified GPU-capable zones only** in each worker cluster's region (and match `computeClasses.zones` if set) so a single-zone Spot stockout fails over intra-region first before consuming the `10m` cross-cluster stockout timer. Never include a zone in `location.zones` that lacks the requested `gpu.type` (which causes GCE regional MIG resize errors), and when authoring custom multi-zone `ComputeClass` definitions, list verified GPU zones as **separate single-zone `spec.priorities[]` entries** so an `OutOfResources` event in one zone immediately falls through to sibling zones without putting a combined multi-zone priority entry into `ProvisioningConstrained` cooldown.
-3. **Bucket Topology (`gcs.bucket`, `gcs.localBucket` & `gcs.allowedBuckets`) & Shared Manifest HMAC Secret:**
-   - Point `gcs.bucket` on every worker cluster to a **shared** bucket accessible (`roles/storage.objectAdmin`) by all MultiKueue worker clusters (used for small `hibernaut/workloads/<namespace>__<key>/state.json` `WorkloadState` pointers), set `gcs.localBucket` on each worker cluster to a **regional** bucket (`roles/storage.objectAdmin`) co-located in that worker cluster's region for peak local `hibernaut/ns/<namespace>/<4hex>-snap-.../` chunk streaming bandwidth, and list all peer regional buckets in `gcs.allowedBuckets` (`--set 'gcs.allowedBuckets={bucket-usc1,bucket-use1}'`) with read access (`roles/storage.objectViewer`) so cross-cluster restores can read snapshots committed in peer regions (orphan sweep and blocking `Hibernaut` GC enforce deletions strictly on `{effectiveBucket, localBucket}` while treating peer `gcs.allowedBuckets` as read-only reference sources; `403`/`404` on peer best-effort cleanup emits `Warning GCSCleanupPeerBucketSkipped` without blocking finalizer removal). Leaving `gcs.bucket` unset while using `hibernaut.gke.io/cross-cluster: "true"` emits `Warning CrossClusterBucketUnset`.
-   - Manifest HMAC signing (`gcs.requireSignedManifests=true`) and namespace path isolation (`gcs.namespaceIsolation=true`) are enabled by default. Create a shared HMAC Secret in `hibernaut-system` on each worker cluster before installing (rotations reload dynamically with **zero controller/agent restarts**):
+- **Buckets:** one shared `gcs.bucket` for workload state on every worker, a regional `gcs.localBucket` on each worker for snapshot data, and every peer regional bucket listed in `gcs.allowedBuckets` with read access.
+- **A shared HMAC Secret:** the same `hibernaut-manifest-hmac` Secret on every worker, referenced by `gcs.manifestHmacSecretRef.name`.
+- **Matching configuration:** identical `ResourceFlavor` objects and ComputeClasses, manager `integrations.frameworks` limited to CRDs that every worker has installed, and aligned GKE node versions across workers.
+- **Stockout handling:** Hibernaut evicts a stocked-out workload after `controller.defaultCrossClusterStockoutEvictAfter` (`10m` by default) and holds that worker's `LocalQueue` with geometric backoff (`45s` at first, up to `controller.multiKueueStockoutHold.maxHoldDuration`, `15m` by default).
 
-     ```bash
-     HMAC_KEY="$(openssl rand -hex 32)"
-     kubectl create namespace hibernaut-system --dry-run=client -o yaml | kubectl apply -f -
-     kubectl -n hibernaut-system create secret generic hibernaut-manifest-hmac \
-       --from-literal=manifest-hmac-key="${HMAC_KEY}"
-     ```
-
-     Then set `gcs.manifestHmacSecretRef.name: "hibernaut-manifest-hmac"` in `my-values.yaml`.
-4. **Manager Cluster Kueue `v1beta2` Reference Configuration (Including `ResourceFlavor`):** On **Kueue `0.19.10+ / 0.20+` (`v1beta2` API)**, configure `ResourceFlavor` (`cloud.google.com/compute-class`), worker kubeconfig sources under `MultiKueueCluster.spec.clusterSource.kubeConfig`, and `MultiKueue` admission checks via `ClusterQueue.spec.admissionChecksStrategy.admissionChecks`:
-
-   ```yaml
-   apiVersion: kueue.x-k8s.io/v1beta2
-   kind: ResourceFlavor
-   metadata:
-     name: hibernaut-spot-l4-rf
-   spec:
-     nodeLabels:
-       cloud.google.com/compute-class: hibernaut-spot-l4
-   ---
-   apiVersion: kueue.x-k8s.io/v1beta2
-   kind: MultiKueueCluster
-   metadata:
-     name: worker-usc1
-   spec:
-     clusterSource:
-       kubeConfig:
-         locationType: Secret
-         location: worker-usc1-kubeconfig
-   ---
-   apiVersion: kueue.x-k8s.io/v1beta2
-   kind: MultiKueueConfig
-   metadata:
-     name: hibernaut-multikueue-cfg
-   spec:
-     clusters:
-     - worker-usc1
-     - worker-use1
-   ---
-   apiVersion: kueue.x-k8s.io/v1beta2
-   kind: AdmissionCheck
-   metadata:
-     name: hibernaut-multikueue
-   spec:
-     controllerName: kueue.x-k8s.io/multikueue
-     parameters:
-       apiGroup: kueue.x-k8s.io
-       kind: MultiKueueConfig
-       name: hibernaut-multikueue-cfg
-   ---
-   apiVersion: kueue.x-k8s.io/v1beta2
-   kind: ClusterQueue
-   metadata:
-     name: cq-hibernaut-multikueue
-   spec:
-     namespaceSelector: {}
-     admissionChecksStrategy:
-       admissionChecks:
-       - name: hibernaut-multikueue
-     resourceGroups:
-     - coveredResources: ["cpu", "memory", "nvidia.com/gpu"]
-       flavors:
-       - name: hibernaut-spot-l4-rf
-         resources:
-         - name: "cpu"
-           nominalQuota: 128
-         - name: "memory"
-           nominalQuota: 512Gi
-         - name: "nvidia.com/gpu"
-           nominalQuota: 16
-   ```
-
-   > **Worker Kubeconfig Credential Lifetime:** Build each worker kubeconfig `Secret` from a long-lived credential (for example a `kubernetes.io/service-account-token` `Secret` for the worker cluster's MultiKueue `ServiceAccount`, bound to minimal MultiKueue RBAC rather than `cluster-admin`), or rotate it well before expiry. `kubectl create token` issues short-lived tokens (`1h` by default); once expired, `MultiKueueCluster` turns `Active=False` (`ClientConnectionFailed`) and MultiKueue stops dispatching to that worker.
-
-5. **Default MultiKueue-Only Stockout Hold (`multiKueueStockoutHold.enabled: true`), `3+` Worker `holdDuration` Tuning, Separate Per-Flavor `LocalQueue`s & Permanent MultiKueue Job Deletion (`purge-on-delete: "true"`):**
-   - **Stockout Eviction & MultiKueue-Only Re-Admission Cooldown (`45s` Default, up to `5m`):**
-     - `controller.defaultCrossClusterStockoutEvictAfter: "10m"` applies automatically to `MultiKueue` (`kueue.x-k8s.io/multikueue-origin`) and `hibernaut.gke.io/cross-cluster: "true"` Kueue workloads (single-cluster Kueue workloads can also set explicit `hibernaut.gke.io/stockout-evict-after`; plain non-Kueue `Job`s emit `Warning StockoutAnnotationIgnored`).
-     - By default (`controller.multiKueueStockoutHold.enabled: true`, `holdDuration: "45s"` clamped to `5s..5m`, granting `get/list/watch/update` without `patch` on `kueue.x-k8s.io/localqueues`), **strictly when a MultiKueue / `cross-cluster` worker workload** evicts after regional stockout (never touching single-cluster Kueue `LocalQueue`s), `hibernaut-controller` places that worker's `LocalQueue` on `stopPolicy: Hold` for `holdDuration` **before** setting `Evicted=True`. This allows the MultiKueue manager to dispatch the workload to a healthy peer region instead of re-admitting onto the same lowest-RTT stocked-out cluster, while preserving any operator `Hold` or `HoldAndDrain` policy set prior to stockout (an operator `Hold` re-asserted mid-window is cleared when `holdDuration` expires).
-     - **Tuning for `3+` Worker Fleets & Per-Flavor Queues:** When `3+` MultiKueue worker clusters span multiple regions where two low-RTT workers can stock out simultaneously, increase `--set controller.multiKueueStockoutHold.holdDuration=5m` (and optionally lower `defaultCrossClusterStockoutEvictAfter`, for example `"3m"`, so `holdDuration` exceeds one peer's stockout probe window). Use **separate `LocalQueue`s per GPU flavor** on MultiKueue workers so holding one stocked-out GPU flavor does not pause unrelated flavors, and before downgrading `--set controller.multiKueueStockoutHold.enabled=false` (read-only `localqueues` RBAC), verify no active hold is mid-window (`kubectl get localqueues -A -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,STOP_POLICY:.spec.stopPolicy,HOLD_UNTIL:.metadata.annotations.hibernaut\.gke\.io/stockout-hold-until'`).
-   - **Permanently Deleting a Running MultiKueue Job (`hibernaut.gke.io/purge-on-delete: "true"`):** Because MultiKueue mirrors deletions from the manager cluster by deleting the worker mirror `Job`/`JobSet`/`PyTorchJob` (which normally triggers a cross-cluster failover checkpoint on the worker), set `hibernaut.gke.io/purge-on-delete: "true"` before permanently cancelling a MultiKueue job so worker mirror deletion skips failover checkpointing and purges GCS state cleanly:
-     ```bash
-     # Run against the active worker cluster before deleting on the MultiKueue manager
-     # (or include hibernaut.gke.io/purge-on-delete: "true" on the workload annotations):
-     kubectl annotate hibernaut -n "${WORKLOAD_NS}" "${HB_NAME}" \
-       hibernaut.gke.io/purge-on-delete="true" --overwrite
-     kubectl --context="${MANAGER_CONTEXT}" delete job -n "${WORKLOAD_NS}" "${JOB_NAME}"
-     ```
-6. **Align GKE Node Pool Patch Versions (Kernel & NVIDIA Driver ABI) Across MultiKueue Worker Fleets:**
-   - Warm checkpoint/restore across nodes and regions (`GatePreflight` + `GateInspect`) requires matching Linux kernel (`uname -r`) and NVIDIA GPU driver versions between the source capture node and the target restore node.
-   - Because GKE release channels (`RAPID`, `REGULAR`, `STABLE`) roll out node patch versions wave-by-wave across geographic regions (for example `1.37.1-gke.2097000` running `6.8.0-1062-gke` / `580.65.06` in one region while another region has already advanced to `1.37.1-gke.3020000` running `6.8.0-1066-gke` / `580.178.04`), a cross-region MultiKueue failover across mismatched node patch waves safely triggers Hibernaut's fast `< 6s` `manifest.yaml` compatibility preflight refusal (`ColdRestartFallback: restore refused as incompatible: kernel-version ...; driver-version ...`, downloading **`0` snapshot chunks**).
-   - To maximize cross-region **warm-restore** continuity (rather than safe `ColdRestart` fallback across patch waves), align GKE node pool patch versions across all MultiKueue worker clusters in a `MultiKueueConfig` (via static GKE patch version pinning or coordinated GKE maintenance exclusions/windows).
+[Run Hibernaut with MultiKueue](./multikueue.md) has the complete setup, including manager configuration, verification, and cleanup.
 
 ---
 
@@ -618,32 +597,137 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
 
 ## 7. Multi-Process Launchers (`mp.spawn` & Single-Node `Ray`), CUDA Graphs (`NCCL_NVLS_ENABLE=0`), `Supported` Workloads & Experimental Profiles
 
-- **Zero-Config Multi-Process Launchers (`torchrun`, `torch.multiprocessing.spawn` / `mp.spawn` & Single-Node `Ray`):**
-  - On every checkpoint and restore pass, `cuinterpose-coordinator` automatically counts active carrier-bearing GPU processes (`active_peers`, up to `64` local processes for fractional-GPU `Ray` actors, ignoring `0`-byte CPU helper processes such as `raylet`, `gcs_server`, and `@ray.remote` CPU workers while `libcuinterpose.so` defers loading `libcuinterpose_core.so` until `cuInit`) and propagates that live peer count into `libcuinterpose_core.so` (`DYNAMIC_PEER_COUNT`).
-  - Both `torchrun` and non-`torchrun` launchers (`mp.spawn`, single-node `ray.init(num_gpus=N)` with `@ray.remote(num_gpus=1)` or fractional/multi-GPU actors, and custom Python `multiprocessing` scripts) size per-rank host bounce buffers elastically out-of-the-box without manual `LOCAL_WORLD_SIZE` configuration (`512 MiB` per rank = `4 GiB` aggregate ceiling when net free cgroup/host RAM is `<= 32 GiB`, clamping down to `16-256 MiB` in ultra-tight cgroups and scaling elastically up to `2,048 MiB` per rank = `16 GiB` aggregate on unconstrained `>= 68 GiB`-headroom `8-GPU` hosts). Set `CUINTERPOSE_SIDECAR_WINDOW_MIB=512` to enforce a `4 GiB` `8-GPU` cap on large-RAM hosts, and never set `LOCAL_WORLD_SIZE` or `NPROC_PER_NODE` below active GPU process count (`CuInterpose` clamps up to `max(explicit_env, active_peers)` with a warning).
-  - If your single-node `Ray` script dynamically spawns new `@ray.remote` actors after a cross-node Spot restore changes the Pod IP, set `env: [{name: RAY_ENABLE_WINDOWS_OR_OSX_CLUSTER, value: "0"}]` in your Pod YAML (or `export RAY_ENABLE_WINDOWS_OR_OSX_CLUSTER=0` in shell) **from initial container launch before `ray.init()`** (note: this applies to all workers in that Ray instance and binds Ray internal services and metrics/dashboard endpoints to `127.0.0.1` instead of Pod IP).
-- **CUDA Graphs on Multi-GPU `H100` / `H200` / `B200` (`NCCL_NVLS_ENABLE=0`):** Private `CUDAGraph` allocations (including `>= 2 MiB` pre-graph carrier demotions) warm-restore cleanly, whereas CUDA Graphs combined with P2P, IPC, or NVLS multicast buffers (`cuMulticastCreate` / `cuMulticastBindMem`) fail closed during inspection to `ColdRestart`. When using CUDA Graphs alongside NCCL on multi-GPU `H100`, `H200`, or `B200` nodes, set `NCCL_NVLS_ENABLE: "0"` in the workload container `env`.
-- **Single-Node `JobSet`, Single-Pod Kubeflow `PyTorchJob` & `readOnlyRootFilesystem: true` (`Supported`):**
-  - **`JobSet` (`jobset.x-k8s.io/v1alpha2`):** Apply [`examples/workloads/jobset-spot.yaml`](../examples/workloads/jobset-spot.yaml) (`kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/jobset-spot.yaml`). Single-node `replicatedJobs` (`replicas: 1`, `parallelism: 1`, `completions: 1`) create a deterministic `Hibernaut` CR (`<jobset>-<replicatedJob>-0`).
-  - **Kubeflow `PyTorchJob` (`kubeflow.org/v1`, Single-Pod `1..8` GPUs Only):** Apply [`examples/workloads/pytorchjob-spot.yaml`](../examples/workloads/pytorchjob-spot.yaml) (`kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/pytorchjob-spot.yaml`). Single-Pod `Master` (`replicas: 1`, zero `Worker` replicas, `1..8` GPUs) creates `<pytorchjob>-master-0`; `hibernaut-controller` attaches its `PyTorchJob` informer lazily within `60 s` even when the Kubeflow Training Operator CRD is installed after Hibernaut. Multi-Pod `PyTorchJob`s are bypassed fail-open (`MultiNodeUnsupported`).
-  - **`readOnlyRootFilesystem: true` GPU Pods:** GPU pods with `securityContext.readOnlyRootFilesystem: true` are **Supported** (`mountinfo`-verified root `EROFS` handling with isolated per-container `hibernaut-tmp*` and `hibernaut-criu-work*` `emptyDir` mounts).
-- **Independent `Indexed` `Job` and `JobSet` Sweeps (`hibernaut.gke.io/independent-tasks: "true"`):** Multi-pod workloads (`parallelism > 1` or `replicas > 1`) default to fail-open bypass (`Warning MultiNodeUnsupported`) so multi-node gang jobs never suffer partial single-rank restores. When running **independent single-node `Indexed` (`completionMode: Indexed`) `Job` or `JobSet` arrays / hyperparameter sweeps** with `parallelism > 1` (no cross-pod `MASTER_ADDR` / gang collective state), set `hibernaut.gke.io/independent-tasks: "true"` on the `Job` or `JobSet` metadata or Pod template annotations so each task index gets its own independent `Hibernaut` CR and isolated failure handling (`NonIndexed` multi-pod `Job`s and multi-Pod `PyTorchJob`s bypass fail-open).
-- **Opted-In `apps/v1` `StatefulSet`, Plain `PriorityClass` Preemption & DWS Flex-Start (`Experimental`):** Single-node independent `StatefulSet` pods (`0..replicas-1`) are available as **Experimental** when explicitly opted in via `hibernaut.gke.io/allow-statefulset: "true"` (`podManagementPolicy: Parallel` recommended; emits `StatefulSetPVCWarning` if RWO PVCs are attached), alongside plain `kube-scheduler` `PriorityClass` preemption and opt-in DWS Flex-Start `ComputeClass`es (`--set computeClasses.flexStartClasses=true` or `--set computeClasses.flexStartFallback=true`).
+Hibernaut supports the following workload types. Each one needs the `hibernaut.gke.io/enabled: "true"` Pod label. The [Workload integration guide](./workloads.md) lists the full contract and test procedure for each type.
+
+| Workload type | Status | Example |
+| :--- | :--- | :--- |
+| `batch/v1` Job, one Pod at a time | Supported | [`pytorch-spot-1gpu-job.yaml`](../examples/workloads/pytorch-spot-1gpu-job.yaml) |
+| JobSet, single node | Supported | [`jobset-spot.yaml`](../examples/workloads/jobset-spot.yaml) |
+| Kubeflow PyTorchJob, single Pod with 1 to 8 GPUs | Supported | [`pytorchjob-spot.yaml`](../examples/workloads/pytorchjob-spot.yaml) |
+| Kueue Pod and PodGroup | Supported | [`kueue-pod-job.yaml`](../examples/kueue-pod-job.yaml) |
+| Custom controller or standalone Pod (`hibernaut.gke.io/workload-key`) | Supported | [`workload-key-pod.yaml`](../examples/workloads/workload-key-pod.yaml) |
+| StatefulSet (`hibernaut.gke.io/allow-statefulset: "true"`) | Experimental | [`statefulset-spot.yaml`](../examples/workloads/statefulset-spot.yaml) |
+| Indexed Job or JobSet sweep (`hibernaut.gke.io/independent-tasks: "true"`) | Experimental | [`indexed-sweep-job.yaml`](../examples/workloads/indexed-sweep-job.yaml) |
+
+These notes apply to all workload types:
+
+- **Multi-process launchers:** `torchrun`, `torch.multiprocessing.spawn` (`mp.spawn`), and single-node Ray need no extra configuration. Hibernaut discovers up to 64 GPU processes per Pod. Do not set `LOCAL_WORLD_SIZE` or `NPROC_PER_NODE` below the number of GPU processes.
+- **CUDA Graphs:** When you combine CUDA Graphs with NCCL on multi-GPU H100, H200, or B200 nodes, set `NCCL_NVLS_ENABLE: "0"` in the container environment.
+- **Read-only root filesystems:** GPU Pods with `securityContext.readOnlyRootFilesystem: true` are supported.
+- **DWS Flex-Start (Experimental):** To use the Flex-Start ComputeClasses, set `computeClasses.flexStartClasses=true` or `computeClasses.flexStartFallback=true`.
+
+For Ray settings after a cross-node restore, see [Multi-process launchers and CUDA Graphs](./workloads.md#multi-process-launchers-and-cuda-graphs).
 
 ---
 
 ## 8. Key Helm Values & Runtime Environment Tuning Summary
 
-See **[`docs/configuration.md`](./configuration.md)** for all **`96` leaf Helm values** in [`deploy/charts/gke-hibernaut/values.yaml`](../deploy/charts/gke-hibernaut/values.yaml), validated `controller.extraEnv` / `agent.extraEnv` runtime knobs, workload-Pod `SNAPSHOT_RESTORE_*` vs `CUINTERPOSE_*` environment variables, and FAQ links ([`docs/known-issues.md` Section 6](./known-issues.md#6-frequently-asked-questions-faq)).
+Most installations change only the values in the following table. [`docs/configuration.md`](./configuration.md) documents every Helm value, the validated `extraEnv` runtime settings, and the workload Pod labels and annotations. The [FAQ](./known-issues.md#6-frequently-asked-questions-faq) answers common tuning questions.
 
-| Helm Value / Environment Variable | Default | Component | Behavior & When to Tune |
-| :--- | :--- | :--- | :--- |
-| **`gcs.chunkSizeMiB`** (`GCS_CHUNK_SIZE_MIB`) | `64` (`64 MiB`) | `hibernaut-agent` | Target uncompressed chunk size for `pages-*.img` and `carriers/*.bin` GCS objects. Setting `0` enables physical NIC link-speed autotuning (`32 MiB` on `<= 50 Gbps` NICs, `64 MiB` above `50 Gbps`). |
-| **`gcs.uploadConcurrency`** & **`gcs.downloadConcurrency`** | `0` (autotuned) | `hibernaut-agent` | Parallel GCS chunk upload/download workers on `hibernaut-agent`. Autotunes by NIC link speed, vCPU count, and host RAM (`64`-worker upload / `96`-worker download floor on `>= 10 Gbps` VMs; `352`-`384` upload / `224`-`256` download across `32` HTTP/1.1 shards on `>= 1 TiB` GPU hosts). |
-| **`CUINTERPOSE_SIDECAR_WRITE_THREADS`** & **`CUINTERPOSE_SIDECAR_WRITE_STRIPE_MIB`** | `4` (`1..8`) & `256` (`16..256 MiB`) | Workload container (`libcuinterpose_core.so`) | Parallel pre-spawned `cuinterpose-io*` writer threads per GPU process and contiguous carrier stripe / `.wm` watermark commit granularity during `DtoH` sidecar evacuation (`4` threads x `64 MiB` sub-slices per `256 MiB` stripe, with `2 MiB` `MADV_POPULATE_WRITE` `tmpfs` sub-chunk pre-faulting; spawns `32` writer threads across `8` GPUs inside the workload cgroup, so set `CUINTERPOSE_SIDECAR_WRITE_THREADS=1` + `CUINTERPOSE_SIDECAR_WRITE_MMAP=0` if CPU contention arises on tight CPU-limited Pods). |
-| **`CUINTERPOSE_CARRIER_THROTTLE_TIMEOUT_SECS`** | `90` (`90s`; `0` disables) | Workload container (`libcuinterpose_core.so`) | Maximum seconds `libcuinterpose_core.so` waits under live node `MemAvailable` / pod-cgroup `tmpfs` carrier staging backpressure before aborting capture cleanly rather than risking host OOM. |
-| **`CUINTERPOSE_UPLOADER_RESERVE_MIB`** | Auto-propagated (`1024 MiB` fallback) | Workload container (`libcuinterpose_core.so`) | Host RAM reserve (in `MiB`) set aside for `gcsstore` upload/compression buffers when `libcuinterpose_core.so` sizes `CuInterpose` `tmpfs` carrier staging headroom (propagated automatically from `hibernaut-agent`). |
-| **`agent.ephemeralStaging.mountPath`** (`HIBERNAUT_EPHEMERAL_STAGING_DIR`) | `/ephemeral-staging` | `hibernaut-agent` | Node-local NVMe / ephemeral disk directory used for capture and restore spillover when combined process RAM + GPU VRAM exceeds `/checkpoints` `tmpfs` headroom. |
-| **`agent.restoreTimeoutSeconds`**, **`agent.restoreTimeoutStrict`**, **`HIBERNAUT_SPILLOVER_RESTORE_MIN_MBPS`** & **`HIBERNAUT_DOWNLOAD_MIN_MBPS`** | `300` (`300s`), `false`, `100` (`100 MiB/s`), unset | `hibernaut-agent` | End-to-end warm-restore budget (`max(base, min(1800 s, 90 s + tmpfsGiB / 3.5 + spilledMiB / HIBERNAUT_SPILLOVER_RESTORE_MIN_MBPS))`, or strict `restoreTimeoutSeconds` when `restoreTimeoutStrict: true`). |
-| **`SNAPSHOT_RESTORE_WAIT_TIMEOUT_SECONDS`**, **`SNAPSHOT_RESTORE_QUEUE_TIMEOUT_SECONDS`**, **`SNAPSHOT_MAX_RESTORE_TIMEOUT_SECONDS`** | `900` (`15m`), `1800` (`30m`), `1800` (`30m`) | `snapshot-restore-proxy` (in-Pod PID 1) | Controls how long `/snapshot-control/snapshot-restore-proxy` waits for initial restore control (`900s`) and extends its deadline on live `.restore-heartbeat` updates up to `max(3600s, queueTimeout + 2*maxRestoreTimeout)` (`90m` at defaults, capped at `4h`). |
-| **`HIBERNAUT_INCOMPATIBLE_ACCEL_PENDING_TIMEOUT`** & **`HIBERNAUT_ORPHAN_SWEEP_TIMEOUT`** | `3m` & `30s` | `hibernaut-controller` | Bounds how long an incompatible-accelerator warm-restore Pod stays `Pending` before falling back (`3m`) and bounds each periodic `sweepOrphanSnapshots` GCS pass (`30s`). |
+| Helm value | Default | When to change it |
+| :--- | :--- | :--- |
+| `storage.provider`, `gcs.protocol` | `"gcs"`, `"auto"` | Set `storage.provider: "s3"` for S3-compatible storage ([Section 9](#9-alternative-setup-generic-kubernetes--s3--minio)). Keep `gcs.protocol: "auto"` so that Zonal Rapid Storage buckets switch to the XML API automatically. |
+| `controller.maxFallbackSnapshots`, `controller.maxSnapshotAge` | `1`, `""` (no age limit) | Set `maxFallbackSnapshots: 0` to delete the restored snapshot after the workload is verified `Resumed`. Set `maxSnapshotAge`, for example `"4h"`, so that Hibernaut does not restore older snapshots; the workload follows its fallback policy instead. |
+| `gcs.uploadConcurrency`, `gcs.downloadConcurrency` | `0` (autotuned) | Usually leave at `0`. Autotuning uses 64 upload workers on 10 to 32 Gbps NICs, 96 at 32 Gbps or faster or on hosts with at least 256 GiB of RAM, and 352 to 384 on hosts with at least 1 TiB. Download workers start at 64 and rise to 96 at 32 Gbps, 128 with at least 256 GiB of RAM, and 224 to 256 with at least 1 TiB. |
+| `agent.ephemeralStaging.mountPath` | `/ephemeral-staging` | Point it at node-local NVMe or another ephemeral disk when process RAM plus GPU memory exceeds the `tmpfs` staging headroom. |
+| `agent.restoreTimeoutSeconds`, `agent.restoreTimeoutStrict` | `300`, `false` | The restore budget grows from `300` up to `1800` seconds with snapshot size. Set `restoreTimeoutStrict: true` to enforce exactly `restoreTimeoutSeconds`. |
+
+---
+
+## 9. Alternative Setup: Generic Kubernetes + S3 / MinIO
+
+Hibernaut can store checkpoints in S3-compatible object storage (`storage.provider: "s3"`) instead of Cloud Storage. In `v0.1.2`, S3 mode is verified end to end with in-cluster MinIO on GKE GPU nodes, plus AWS Signature Version 4 unit tests that cover the HTTP 501 fallback for conditional deletes. It is not yet benchmarked on AWS S3 or on non-GKE Kubernetes distributions. On GKE, prefer Cloud Storage, because S3 mode turns off the GCE metadata server preemption check.
+
+### Before you begin
+
+- **GPU driver layout:** `hibernaut-agent` mounts the host NVIDIA driver (R570 or later; R580 or later on GKE) from `agent.nvidiaDriverHostPath` (default `/home/kubernetes/bin/nvidia`), expecting `lib64/libcuda.so.1` and `bin/nvidia-smi`, and workload containers must see the same driver at `/usr/local/nvidia`. Warm restore checks that the container's `libcuda.so.1` is the same file, by device and inode, as the host driver. Override `agent.nvidiaDriverHostPath` if your nodes install that driver layout elsewhere (for example `/opt/nvidia`). Driver layouts that place `libcuda.so.1` outside `lib64/libcuda.so.1` (such as NVIDIA GPU Operator under `/run/nvidia/driver/usr/lib/x86_64-linux-gnu`) are not supported in `v0.1.2` (see [Known limitations](./known-issues.md#33-known-limitations-v012)).
+- **Nodes:** Linux nodes with `containerd` and `cgroup v2`. GPU nodes must carry the `nvidia.com/gpu.present=true` label (NVIDIA GPU Operator or Node Feature Discovery) or the `cloud.google.com/gke-accelerator` label (GKE).
+- **Kubelet shutdown grace:** Set `shutdownGracePeriodSeconds: 120` and `shutdownGracePeriodCriticalPodsSeconds: 5` on GPU nodes. With a shorter grace period, Hibernaut limits the capture budget to the non-critical grace period minus 2 seconds and emits `KubeletShutdownGraceTooShort`.
+- **Storage and registry:** An S3 bucket, an access key with permission to read, write, list, and delete objects in it, and a container registry that your nodes can pull from.
+
+### What changes in S3 mode
+
+- Hibernaut makes no Google Cloud API, Workload Identity, or GCE metadata server (`169.254.169.254`) calls. Workload Identity enforcement and the Spot Capacity Advisor are off.
+- The chart skips the GKE ComputeClasses and their `cloud.google.com` RBAC rule unless you set `computeClasses.forceRender: true`, so schedule GPU workloads with your own node selectors.
+- Preemption detection relies on kubelet graceful node shutdown, the `DisruptionTarget` Pod condition, and, on non-GKE clusters, the `karpenter.sh/disrupted` taint. The 500 ms GCE metadata check is off, even on GKE nodes.
+- Only `hibernaut-controller` and `hibernaut-agent` mount the S3 credentials Secret. Workload Pods never receive it.
+- These `gcs.*` values still apply: `prefix`, `namespaceIsolation`, `requireSignedManifests`, `manifestHmacSecretRef.*`, `allowedBuckets` (used as the S3 bucket allowlist), `chunkSizeMiB`, `httpTransports`, `tcpBufferMiB`, `uploadConcurrency`, `downloadConcurrency`, `maxCompressedInflightMiB`, and `liveChunkTailing`. Only `gcs.bucket`, `gcs.localBucket`, and `gcs.protocol` are specific to Cloud Storage.
+
+### 9.1 Create the S3 Credentials Secret & Install with Helm
+
+1. **Build and push the runtime image** to your registry with Option 2 in [Section 2](#2-build-the-runtime-image-in-your-gcp-project), using your own registry path:
+
+   ```bash
+   export IMAGE_REPO="<YOUR_IMAGE_REPO>"
+   make docker-build IMAGE_REPO="${IMAGE_REPO}"
+   docker push "${IMAGE_REPO}:v0.1.2"
+   ```
+
+   `docker push` prints the image digest (`sha256:...`). You need it in step 3.
+
+2. **Create the `hibernaut-system` namespace and the Secret that holds the S3 credentials:**
+
+   ```bash
+   kubectl create namespace hibernaut-system --dry-run=client -o yaml | kubectl apply -f -
+   kubectl -n hibernaut-system create secret generic hibernaut-s3-creds \
+     --from-literal=AWS_ACCESS_KEY_ID="<YOUR_ACCESS_KEY_ID>" \
+     --from-literal=AWS_SECRET_ACCESS_KEY="<YOUR_SECRET_ACCESS_KEY>"
+   ```
+
+3. **Edit [`examples/s3-minio-values.yaml`](../examples/s3-minio-values.yaml):** set `image.repository`, `image.digest`, `storage.s3.bucket`, and `storage.s3.region`. For AWS S3, set `storage.s3.endpoint: ""`, `forcePathStyle: false`, and `allowInsecureHTTP: false`. For in-cluster MinIO, set `endpoint: "http://minio.minio.svc:9000"`, `forcePathStyle: true`, and `allowInsecureHTTP: true`. Then apply the CRD and install:
+
+   ```bash
+   kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml
+   helm upgrade --install gke-hibernaut ./deploy/charts/gke-hibernaut \
+     --namespace hibernaut-system \
+     -f examples/s3-minio-values.yaml
+   ```
+
+### 9.2 Verify it worked
+
+1. Wait for the controller and the agent to roll out:
+
+   ```bash
+   kubectl -n hibernaut-system rollout status deploy/hibernaut-controller
+   kubectl -n hibernaut-system rollout status ds/hibernaut-agent
+   ```
+
+2. Create a workload namespace with Pod Security Admission `baseline` pinned to `v1.33`:
+
+   ```bash
+   export WORKLOAD_NS="ml-spot"
+   kubectl create namespace "${WORKLOAD_NS}" --dry-run=client -o yaml | kubectl apply -f -
+   kubectl label namespace "${WORKLOAD_NS}" \
+     pod-security.kubernetes.io/enforce=baseline \
+     pod-security.kubernetes.io/enforce-version=v1.33 \
+     --overwrite
+   ```
+
+3. Run the cloud-neutral 1-GPU example (it requests `nvidia.com/gpu: "1"` with no GKE ComputeClass or cloud-specific selectors):
+
+   ```bash
+   kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/pytorch-generic-gpu-job.yaml
+   kubectl get hibernauts -n "${WORKLOAD_NS}" -w
+   ```
+
+   If your GPU nodes need a custom node selector or tolerations, copy [`examples/workloads/pytorch-generic-gpu-job.yaml`](../examples/workloads/pytorch-generic-gpu-job.yaml) and add them before you apply it.
+
+4. When `kubectl logs -n "${WORKLOAD_NS}" job/pytorch-generic-gpu` shows training steps, trigger a checkpoint:
+
+   ```bash
+   HB_NAME="$(kubectl get hibernauts -n "${WORKLOAD_NS}" -o jsonpath='{.items[0].metadata.name}')"
+   kubectl annotate hibernaut -n "${WORKLOAD_NS}" "${HB_NAME}" \
+     hibernaut.gke.io/trigger-preemption=true --overwrite
+   ```
+
+5. Check the result as described in [Section 4.3](#43-expected-pass-signals): the `SnapshotSaved` and `RestoreSucceeded` events, the `Resumed` phase, and training steps that continue after the checkpoint. The snapshot objects are stored under the `hibernaut/` prefix in your bucket.
+
+### 9.3 Clean up
+
+Delete the example Job:
+
+```bash
+kubectl delete -n "${WORKLOAD_NS}" -f ./examples/workloads/pytorch-generic-gpu-job.yaml --wait=true
+```
+
+To remove Hibernaut, follow the [ordered uninstall runbook](./troubleshooting-and-uninstall.md#3-ordered-clean-uninstall-runbook), which also covers S3 object cleanup.

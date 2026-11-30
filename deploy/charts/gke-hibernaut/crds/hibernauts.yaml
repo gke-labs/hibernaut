@@ -148,9 +148,13 @@ spec:
                 type: string
               snapshotBucket:
                 type: string
+              lastSnapshotCreatedAt:
+                type: string
               previousSnapshotID:
                 type: string
               previousSnapshotBucket:
+                type: string
+              previousSnapshotCreatedAt:
                 type: string
               inProgressSnapshotID:
                 type: string

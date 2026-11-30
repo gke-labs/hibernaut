@@ -259,7 +259,7 @@ func Run(cfg Config) int {
 		log.Error(err, "Cannot inspect control directory", "exit_reason", "control_dir_inspect_error")
 		return podcontract.RestoreProxyErrorExitCode
 	} else if done {
-		if prior.failed && isColdRestartSentinel(cfg.ControlDir) {
+		if isColdRestartSentinel(cfg.ControlDir) {
 			return execColdRestart(cfg)
 		}
 		log.Info("Restore already used by an earlier container; restores are not repeatable",

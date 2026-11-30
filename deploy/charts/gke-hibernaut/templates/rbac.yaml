@@ -11,7 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-{{ $ctrlGSA := default .Values.workloadIdentity.gcpServiceAccount .Values.workloadIdentity.controllerGcpServiceAccount -}}
+{{ $storageProvider := include "gke-hibernaut.storageProvider" . -}}
+{{- $renderComputeClasses := include "gke-hibernaut.renderComputeClasses" . -}}
+{{- $ctrlGSA := default .Values.workloadIdentity.gcpServiceAccount .Values.workloadIdentity.controllerGcpServiceAccount -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -19,7 +21,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "gke-hibernaut.labels" . | nindent 4 }}
-  {{- if $ctrlGSA }}
+  {{- if and (ne $storageProvider "s3") $ctrlGSA }}
   annotations:
     iam.gke.io/gcp-service-account: {{ $ctrlGSA | quote }}
   {{- end }}
@@ -31,7 +33,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "gke-hibernaut.labels" . | nindent 4 }}
-  {{- if .Values.workloadIdentity.gcpServiceAccount }}
+  {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.gcpServiceAccount }}
   annotations:
     iam.gke.io/gcp-service-account: {{ .Values.workloadIdentity.gcpServiceAccount | quote }}
   {{- end }}
@@ -114,9 +116,11 @@ rules:
   {{- else }}
   verbs: ["get", "list", "watch"]
   {{- end }}
+{{- if or (eq $storageProvider "gcs") $renderComputeClasses }}
 - apiGroups: ["cloud.google.com"]
   resources: ["computeclasses"]
   verbs: ["get", "list", "watch"]
+{{- end }}
 - apiGroups: ["hibernaut.gke.io"]
   resources: ["hibernauts", "hibernauts/status"]
   verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
@@ -224,6 +228,9 @@ rules:
 - apiGroups: ["kubeflow.org"]
   resources: ["pytorchjobs"]
   verbs: ["get"]
+- apiGroups: ["kueue.x-k8s.io"]
+  resources: ["workloads"]
+  verbs: ["get", "list"]
 - apiGroups: ["resource.k8s.io"]
   resources: ["resourceclaims", "resourceslices"]
   verbs: ["get", "list"]
