@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Gate 1 reference smoke test driver (smoke legs 1A and 1D; full gate records in test/live/results/)."""
+"""Gate 1 reference smoke test driver (smoke legs 1A and 1D)."""
 
 from __future__ import annotations
 

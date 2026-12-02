@@ -111,14 +111,70 @@ for quickstart_doc in ("README.md", "docs/quickstart.md"):
             errors.append(f"{quickstart_doc} my-values.yaml image.tag example out of sync with VERSION ({tag})")
         if f'"${{IMAGE_REPO}}:{tag}"' not in qd_text:
             errors.append(f"{quickstart_doc} IMAGE_REPO tag example out of sync with VERSION ({tag})")
+        want_clone = f"git clone --branch {tag} https://github.com/gke-labs/hibernaut.git"
+        min_clones = 2 if quickstart_doc == "docs/quickstart.md" else 1
+        if qd_text.count(want_clone) < min_clones:
+            errors.append(f"{quickstart_doc} pinned git clone --branch command out of sync with VERSION ({tag})")
+
+preemption_path = root / "docs/preemption.md"
+if preemption_path.is_file():
+    if f"git clone --branch {tag} https://github.com/gke-labs/hibernaut.git" not in preemption_path.read_text(encoding="utf-8"):
+        errors.append(f"docs/preemption.md pinned git clone --branch command out of sync with VERSION ({tag})")
+
+cfg_doc_path = root / "docs/configuration.md"
+if cfg_doc_path.is_file():
+    cfg_doc_text = cfg_doc_path.read_text(encoding="utf-8")
+    if (
+        f"# Configuration & Helm Values Reference (`{tag}`)" not in cfg_doc_text
+        or f"| `image.tag` | `{tag}` | `{tag}` | `--set image.tag={tag}` |" not in cfg_doc_text
+        or f'tag: "{tag}"' not in cfg_doc_text
+        or f'| `image.tag` | `string` | `"{tag}"` |' not in cfg_doc_text
+    ):
+        errors.append(f"docs/configuration.md heading or image.tag examples out of sync with VERSION ({tag})")
+
+sec_doc_path = root / "docs/security-model.md"
+if sec_doc_path.is_file():
+    sec_doc_text = sec_doc_path.read_text(encoding="utf-8")
+    if (
+        f"# Security & Data-Handling Architecture Guide (`{tag}`)" not in sec_doc_text
+        or f"Mode (`{tag}`)" not in sec_doc_text
+        or f"## 3. `{tag}` Capture & Restore Confinement Architecture" not in sec_doc_text
+    ):
+        errors.append(f"docs/security-model.md versioned headings out of sync with VERSION ({tag})")
+
+shared_doc_path = root / "docs/shared-cluster.md"
+if shared_doc_path.is_file():
+    if f'tag: "{tag}"' not in shared_doc_path.read_text(encoding="utf-8"):
+        errors.append(f"docs/shared-cluster.md image.tag example out of sync with VERSION ({tag})")
+
+troubleshoot_path = root / "docs/troubleshooting-and-uninstall.md"
+if troubleshoot_path.is_file():
+    ts_text = troubleshoot_path.read_text(encoding="utf-8")
+    if (
+        f"# Troubleshooting & Clean Uninstall Guide (`{tag}`)" not in ts_text
+        or f"### 2.1 Safe Helm Upgrade Recipe (Upgrading to `{tag}`)" not in ts_text
+    ):
+        errors.append(f"docs/troubleshooting-and-uninstall.md versioned headings out of sync with VERSION ({tag})")
+
+examples_readme_path = root / "examples/README.md"
+if examples_readme_path.is_file():
+    if f"- Hibernaut {tag} installed in the `hibernaut-system`" not in examples_readme_path.read_text(encoding="utf-8"):
+        errors.append(f"examples/README.md prerequisite version out of sync with VERSION ({tag})")
 
 if customer_bundle_mode:
     for forbidden_dir in (".git", "docs/internal", "test/live/results"):
         if (root / forbidden_dir).exists():
             errors.append(f"Customer bundle must not contain '{forbidden_dir}'")
-    for req_top in ("CONTRIBUTING.md", "CODE_OF_CONDUCT.md"):
+    for req_top in (
+        "CONTRIBUTING.md",
+        "CODE_OF_CONDUCT.md",
+        ".github/workflows/ci.yml",
+        ".github/ISSUE_TEMPLATE/config.yml",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+        "hack/check-go-test-skips.py",
+    ):
         if not (root / req_top).is_file():
-            errors.append(f"Customer bundle missing required open-source governance file '{req_top}' at archive root")
+            errors.append(f"Customer bundle missing required file '{req_top}' at archive root")
     if not re.search(r'^\s*digest:\s*""\s*$', values_yaml, flags=re.MULTILINE):
         errors.append("Customer bundle deploy/charts/gke-hibernaut/values.yaml must clear image.digest to \"\"")
     install_yaml_path = root / "deploy/manifests/install.yaml"
@@ -148,7 +204,7 @@ else:
                 walked.append(p_obj)
     files = walked
 
-spdx_exts = {".go", ".c", ".h", ".rs", ".sh", ".yaml", ".yml", ".proto", ".tpl", ".ldscript", ".toml"}
+spdx_exts = {".go", ".c", ".h", ".rs", ".sh", ".py", ".yaml", ".yml", ".proto", ".tpl", ".ldscript", ".toml"}
 spdx_names = {"Makefile", "Dockerfile"}
 spdx_skip_prefixes = ("third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/Cargo.lock",)
 
@@ -387,10 +443,161 @@ for rel in files:
                 if m:
                     errors.append(f"{rel_str}: shipped file contains {desc}: '{m.group(0)}'")
 
-    if rel_str.startswith("third_party/") and "github.com/GoogleCloudPlatform/gke-hibernaut" in text:
+    if rel_str.startswith("third_party/") and (
+        "github.com/gke-labs/hibernaut" in text
+        or "github.com/GoogleCloudPlatform/gke-hibernaut" in text
+    ):
         errors.append(
-            f"{rel_str}: violates one-way third_party/ boundary (references github.com/GoogleCloudPlatform/gke-hibernaut)"
+            f"{rel_str}: violates one-way third_party/ boundary (references first-party Hibernaut module path)"
         )
+
+    if (
+        not is_self_script
+        and rel_str not in {"go.sum", "go.work.sum"}
+        and "github.com/GoogleCloudPlatform/gke-hibernaut" in text
+    ):
+        errors.append(
+            f"{rel_str}: contains deprecated Go module path github.com/GoogleCloudPlatform/gke-hibernaut (use github.com/gke-labs/hibernaut)"
+        )
+
+# 6b. Verify every -X <module>/pkg/buildinfo.* ldflags target in Dockerfile and Makefile matches go.mod
+go_mod_path = root / "go.mod"
+if go_mod_path.is_file():
+    mod_m = re.search(r"^module\s+(\S+)\s*$", go_mod_path.read_text(encoding="utf-8"), flags=re.MULTILINE)
+    if not mod_m:
+        errors.append("go.mod: missing module directive")
+    else:
+        expected_mod = mod_m.group(1)
+        for ld_rel in ("Dockerfile", "Makefile"):
+            ld_path = root / ld_rel
+            if not ld_path.is_file():
+                continue
+            ld_text = ld_path.read_text(encoding="utf-8")
+            ld_matches = re.findall(r"-X\s+([^\s\"']+)/pkg/buildinfo\.[A-Za-z0-9_]+", ld_text)
+            if not ld_matches:
+                errors.append(f"{ld_rel}: missing -X <module>/pkg/buildinfo.* ldflags")
+            for mod_prefix in ld_matches:
+                if mod_prefix != expected_mod:
+                    errors.append(
+                        f"{ld_rel}: -X {mod_prefix}/pkg/buildinfo.* does not match go.mod module {expected_mod}"
+                    )
+
+# 6c. GitHub Actions workflow security checks (.github/workflows/*.yml / *.yaml)
+wf_dir = root / ".github/workflows"
+if wf_dir.is_dir():
+    wf_files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
+    sha_pin_re = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+@[0-9a-f]{40}$")
+    for wfp in wf_files:
+        rel_wf = wfp.relative_to(root).as_posix()
+        wf_text = wfp.read_text(encoding="utf-8")
+        if "pull_request_target" in wf_text:
+            errors.append(f"{rel_wf}: forbidden trigger pull_request_target")
+        try:
+            wf_doc = yaml.safe_load(wf_text)
+        except Exception as exc:
+            errors.append(f"{rel_wf}: YAML parse failed: {exc}")
+            continue
+        if not isinstance(wf_doc, dict):
+            errors.append(f"{rel_wf}: expected top-level YAML mapping")
+            continue
+        if "permissions" not in wf_doc:
+            errors.append(f"{rel_wf}: missing top-level 'permissions' block")
+        else:
+            top_perms = wf_doc.get("permissions")
+            if top_perms == "write-all" or (isinstance(top_perms, dict) and any(v == "write" for v in top_perms.values())):
+                errors.append(f"{rel_wf}: top-level permissions must be read-only or empty")
+        triggers = wf_doc.get("on") if "on" in wf_doc else wf_doc.get(True)
+        if isinstance(triggers, dict) and "pull_request_target" in triggers:
+            errors.append(f"{rel_wf}: forbidden pull_request_target trigger")
+        elif isinstance(triggers, list) and "pull_request_target" in triggers:
+            errors.append(f"{rel_wf}: forbidden pull_request_target trigger")
+        elif isinstance(triggers, str) and triggers == "pull_request_target":
+            errors.append(f"{rel_wf}: forbidden pull_request_target trigger")
+        jobs = wf_doc.get("jobs")
+        if isinstance(jobs, dict):
+            for job_name, job_cfg in jobs.items():
+                if not isinstance(job_cfg, dict):
+                    continue
+                jperms = job_cfg.get("permissions")
+                if jperms == "write-all" or (isinstance(jperms, dict) and any(v == "write" for v in jperms.values())):
+                    errors.append(f"{rel_wf}: job '{job_name}' permissions must be read-only")
+                if isinstance(job_cfg.get("uses"), str) and not sha_pin_re.match(job_cfg["uses"]):
+                    errors.append(f"{rel_wf}: job '{job_name}' uses '{job_cfg['uses']}' is not pinned to a 40-hex commit SHA")
+                for step in job_cfg.get("steps") or []:
+                    if not isinstance(step, dict):
+                        continue
+                    uses_val = step.get("uses")
+                    if isinstance(uses_val, str) and not sha_pin_re.match(uses_val):
+                        errors.append(f"{rel_wf}: job '{job_name}' uses '{uses_val}' is not pinned to a 40-hex commit SHA")
+                    run_val = step.get("run")
+                    if isinstance(run_val, str) and re.search(r"\$\{\{\s*github\.(?:event|head_ref)\b", run_val):
+                        errors.append(
+                            f"{rel_wf}: job '{job_name}' run block references untrusted github.event/head_ref expression"
+                        )
+
+# 6d. Self-re-exec -test.run= integrity check across all *_test.go files
+test_files_by_dir: dict[pathlib.Path, list[pathlib.Path]] = {}
+for rel in files:
+    if rel.name.endswith("_test.go"):
+        test_files_by_dir.setdefault(rel.parent, []).append(rel)
+
+func_test_re = re.compile(r"^func\s+(Test[A-Za-z0-9_]+)\s*\(", flags=re.MULTILINE)
+test_run_re = re.compile(r"-test\.run=\^([A-Za-z0-9_]+)(?:\$|/)")
+for pkg_dir, pkg_test_files in sorted(test_files_by_dir.items()):
+    defined_tests: set[str] = set()
+    file_texts: dict[pathlib.Path, str] = {}
+    for tf in pkg_test_files:
+        t_txt = tf.read_text(encoding="utf-8")
+        file_texts[tf] = t_txt
+        for m in func_test_re.finditer(t_txt):
+            defined_tests.add(m.group(1))
+    for tf, t_txt in sorted(file_texts.items()):
+        for lineno, line in enumerate(t_txt.splitlines(), 1):
+            for m in test_run_re.finditer(line):
+                target_test = m.group(1)
+                if target_test not in defined_tests:
+                    errors.append(
+                        f"{tf.as_posix()}:{lineno}: -test.run=^{target_test} does not match any func {target_test}( in {pkg_dir.as_posix()}"
+                    )
+
+# 6e. Naming hygiene rules: ban round-coded filenames, Go Test* names (CRC32C-safe), Python test_ names,
+# and public references to excluded test/live/results/ in shipped live drivers.
+round_coded_filename_re = re.compile(r"(?:^|/)(?:alpha|rc|v0?1|wave|m)\d+_|_rc\d+_", flags=re.IGNORECASE)
+round_coded_go_test_re = re.compile(
+    r"(?:(?<![A-Z])(?:Alpha|RC|Wave|Round|Milestone|Batch|Gate)\d+"
+    r"|(?<![A-Z])V0?0?1\d+"
+    r"|(?<![A-Z])(?:SEC|REL|PERF|IND|CTL|RT|CKPT|JBP|Workgroup)\d+"
+    r"|(?<![A-Z])Track[ABC0-9](?=[A-Z]|$)"
+    r"|(?<![A-Z])(?:X8|N8|M\d{2}|P[0-2][0-9])(?=[A-Z]|$)"
+    r"|(?<![A-Z])R1[0-9](?=[A-Z]|$)"
+    r"|(?<![A-Z])NewBug\d+|(?<![A-Z])Bug\d+)"
+)
+round_coded_py_test_re = re.compile(
+    r"^\s*def\s+(test_(?:round|v012|rc\d|alpha|wave)[A-Za-z0-9_]*)\s*\(",
+    flags=re.MULTILINE | re.IGNORECASE,
+)
+for rel in files:
+    rel_str = rel.as_posix()
+    if not is_shipped_bundle_file(rel_str):
+        continue
+    if round_coded_filename_re.search(rel_str):
+        errors.append(f"{rel_str}: shipped filename contains round-coded prefix/token")
+    if rel.name.endswith("_test.go"):
+        t_txt = rel.read_text(encoding="utf-8")
+        for m in func_test_re.finditer(t_txt):
+            tname = m.group(1)
+            tok_m = round_coded_go_test_re.search(tname)
+            if tok_m:
+                errors.append(f"{rel_str}: Go test '{tname}' contains round-coded token '{tok_m.group(0)}'")
+    if rel.suffix == ".py":
+        p_txt = rel.read_text(encoding="utf-8")
+        for m in round_coded_py_test_re.finditer(p_txt):
+            errors.append(f"{rel_str}: Python test '{m.group(1)}' contains round-coded prefix")
+        if (
+            rel_str == "test/live/single_digest_gates.py"
+            or rel_str.startswith("test/live/drivers/")
+        ) and "test/live/results/" in p_txt:
+            errors.append(f"{rel_str}: shipped live driver references excluded test/live/results/ directory")
 
 # 7. Structural multi-document YAML check on deploy/manifests/*.yaml
 manifest_paths = sorted((root / "deploy/manifests").glob("*.yaml"))

@@ -1,0 +1,1046 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package main
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	admissionv1 "k8s.io/api/admission/v1"
+	batchv1 "k8s.io/api/batch/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+
+	"github.com/gke-labs/hibernaut/pkg/workload"
+)
+
+func (c *Controller) handleMutatePods(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var review admissionv1.AdmissionReview
+	if err := json.Unmarshal(body, &review); err != nil || review.Request == nil {
+		http.Error(w, "invalid admission review", http.StatusBadRequest)
+		return
+	}
+
+	resp := c.mutatePod(r.Context(), review.Request)
+	resp.UID = review.Request.UID
+	outReview := admissionv1.AdmissionReview{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "admission.k8s.io/v1",
+			Kind:       "AdmissionReview",
+		},
+		Response: resp,
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(outReview)
+}
+
+func podIsTerminatingOrActiveForMigration(p *corev1.Pod, smName string) bool {
+	if p == nil || !podMatchesMigration(p, smName) {
+		return false
+	}
+	if p.DeletionTimestamp != nil && p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed {
+		return true
+	}
+	if p.Status.Phase == corev1.PodRunning && p.Annotations[workload.AnnotationDisownedOnPreemption] != "true" {
+		return true
+	}
+	return false
+}
+
+func (c *Controller) hasTerminatingPodForMigration(ctx context.Context, ns, smName string) bool {
+	smName = strings.TrimSpace(smName)
+	if c == nil || c.clientset == nil || smName == "" {
+		return false
+	}
+	if c.listersReady() {
+		pods, err := c.listPodsForMigrationReadOnly(ctx, ns, smName)
+		if err != nil {
+			c.log.Error(err, "Pod index lookup failed in hasTerminatingPodForMigration; failing closed", "namespace", ns, "hibernaut", smName)
+			return true
+		}
+		for _, p := range pods {
+			if podIsTerminatingOrActiveForMigration(p, smName) {
+				return true
+			}
+		}
+		return false
+	}
+	return c.hasTerminatingPodForMigrationLive(ctx, ns, smName)
+}
+
+func (c *Controller) hasTerminatingPodForMigrationLive(ctx context.Context, ns, smName string) bool {
+	smName = strings.TrimSpace(smName)
+	if c == nil || c.clientset == nil || smName == "" {
+		return false
+	}
+	// 17.6 / Filter with hibernaut.gke.io/migration=<smName> (stamped by mutatePod
+	// and preserved by StripControllerTracking across disown) so shared namespaces do not issue
+	// unfiltered whole-namespace Pod lists, while still failing closed on any Pod List error.
+	list, err := c.clientset.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
+		LabelSelector: workload.LabelMigration + "=" + smName,
+	})
+	if err != nil {
+		c.log.Error(err, "Pod list failed in hasTerminatingPodForMigration; failing closed", "namespace", ns, "hibernaut", smName)
+		return true
+	}
+	for i := range list.Items {
+		if podIsTerminatingOrActiveForMigration(&list.Items[i], smName) {
+			return true
+		}
+	}
+	return false
+}
+
+func findControllerOwnerRefInSlice(refs []metav1.OwnerReference, kind string) (metav1.OwnerReference, bool) {
+	for _, ref := range refs {
+		if ref.Kind == kind &&
+			ref.Controller != nil && *ref.Controller &&
+			ref.BlockOwnerDeletion != nil && *ref.BlockOwnerDeletion &&
+			strings.TrimSpace(ref.Name) != "" && ref.UID != "" {
+			return ref, true
+		}
+	}
+	return metav1.OwnerReference{}, false
+}
+
+func effectivePodServiceAccountName(sa string) string {
+	sa = strings.TrimSpace(sa)
+	if sa == "" {
+		return "default"
+	}
+	return sa
+}
+
+func extractJobSetReplicaPodSpec(liveJS *unstructured.Unstructured, pod *corev1.Pod) (*corev1.PodSpec, bool) {
+	if liveJS == nil {
+		return nil, false
+	}
+	repJobs, found, _ := unstructured.NestedSlice(liveJS.Object, "spec", "replicatedJobs")
+	if !found || len(repJobs) == 0 {
+		return nil, false
+	}
+	wantRep := ""
+	if pod != nil && pod.Labels != nil {
+		wantRep = strings.TrimSpace(pod.Labels[workload.LabelReplicatedJobName])
+	}
+	for _, rawRJ := range repJobs {
+		rj, ok := rawRJ.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		rjName, _ := rj["name"].(string)
+		if wantRep != "" && strings.TrimSpace(rjName) != wantRep {
+			continue
+		}
+		if spec, ok := podSpecFromUnstructured(rj, "template", "spec", "template", "spec"); ok {
+			return &spec, true
+		}
+	}
+	return nil, false
+}
+
+func extractPyTorchJobReplicaPodSpec(livePTJ *unstructured.Unstructured, pod *corev1.Pod) (*corev1.PodSpec, bool) {
+	if livePTJ == nil {
+		return nil, false
+	}
+	repSpecs, found, _ := unstructured.NestedMap(livePTJ.Object, "spec", "pytorchReplicaSpecs")
+	if !found || len(repSpecs) == 0 {
+		return nil, false
+	}
+	wantType := "master"
+	if pod != nil && pod.Labels != nil {
+		if rt := strings.TrimSpace(pod.Labels[workload.LabelPyTorchReplicaType]); rt != "" {
+			wantType = rt
+		}
+	}
+	for rType, rawSpec := range repSpecs {
+		if !strings.EqualFold(strings.TrimSpace(rType), wantType) {
+			continue
+		}
+		specMap, ok := rawSpec.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if spec, ok := podSpecFromUnstructured(specMap, "template", "spec"); ok {
+			return &spec, true
+		}
+	}
+	return nil, false
+}
+
+func verifyPodMatchesTemplateAndCR(target workload.Target, pod *corev1.Pod, ownerSpec *corev1.PodSpec, existingSM *unstructured.Unstructured, checkExistingSMFP bool) string {
+	if pod == nil {
+		return ""
+	}
+	if ownerSpec != nil && (len(ownerSpec.Containers) > 0 || strings.TrimSpace(ownerSpec.ServiceAccountName) != "") {
+		podSA := effectivePodServiceAccountName(pod.Spec.ServiceAccountName)
+		ownerSA := effectivePodServiceAccountName(ownerSpec.ServiceAccountName)
+		if podSA != ownerSA {
+			return fmt.Sprintf("Pod serviceAccountName %q does not match %s %s/%s template serviceAccountName %q",
+				podSA, target.WorkloadKind, target.Namespace, target.WorkloadName, ownerSA)
+		}
+		if len(ownerSpec.Containers) > 0 {
+			podFP := workload.ComputePodSpecFingerprint(target.WorkloadKind, &pod.Spec)
+			ownerFP := workload.ComputePodSpecFingerprint(target.WorkloadKind, ownerSpec)
+			if podFP != ownerFP {
+				return fmt.Sprintf("Pod container specification fingerprint does not match live %s %s/%s PodTemplateSpec",
+					target.WorkloadKind, target.Namespace, target.WorkloadName)
+			}
+		}
+	}
+	if checkExistingSMFP && existingSM != nil && len(pod.Spec.Containers) > 0 {
+		crFP, _, _ := unstructured.NestedString(existingSM.Object, "spec", "specFingerprint")
+		crFP = strings.TrimSpace(crFP)
+		if crFP != "" {
+			podFP := workload.ComputePodSpecFingerprint(target.WorkloadKind, &pod.Spec)
+			if podFP != crFP {
+				return fmt.Sprintf("Pod specification fingerprint does not match existing Hibernaut %s/%s spec.specFingerprint",
+					target.Namespace, existingSM.GetName())
+			}
+		}
+	}
+	return ""
+}
+
+func existingSMBelongsToLiveOwner(existingSM *unstructured.Unstructured, kind, name string, liveUID types.UID) bool {
+	if existingSM == nil {
+		return false
+	}
+	specKind, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadKind")
+	if specKind != "" && specKind != kind {
+		return false
+	}
+	for _, ref := range existingSM.GetOwnerReferences() {
+		if ref.Kind == kind && ref.Name == name && ref.UID != "" {
+			return liveUID == "" || ref.UID == liveUID
+		}
+	}
+	return true
+}
+
+func (c *Controller) lookupLiveDirectOwnerWithSpec(ctx context.Context, target workload.Target, pod *corev1.Pod) (ownerUID types.UID, ownerSpec *corev1.PodSpec, found bool, checked bool, jobSetOwner string, err error) {
+	kubeClient := c.webhookKubeClient()
+	dynClient := c.webhookDynamicClient()
+	var wantUID types.UID
+	if pod != nil {
+		if ref, ok := workload.FindControllerOwnerRef(pod, target.WorkloadKind); ok && ref.Name == target.WorkloadName {
+			wantUID = ref.UID
+		}
+	}
+	switch target.WorkloadKind {
+	case workload.KindPyTorchJob:
+		if pod != nil {
+			if cachedPTJ := c.getCachedPyTorchJobReadOnly(target.Namespace, target.WorkloadName); cachedPTJ != nil && (wantUID == "" || cachedPTJ.GetUID() == wantUID) {
+				spec, _ := extractPyTorchJobReplicaPodSpec(cachedPTJ, pod)
+				if verifyPodMatchesTemplateAndCR(target, pod, spec, nil, false) == "" {
+					return cachedPTJ.GetUID(), spec, true, true, "", nil
+				}
+			}
+		}
+		if dynClient == nil {
+			return "", nil, false, false, "", nil
+		}
+		ptj, gErr := dynClient.Resource(pyTorchJobGVR).Namespace(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
+		if gErr != nil {
+			if apierrors.IsNotFound(gErr) || meta.IsNoMatchError(gErr) {
+				return "", nil, false, true, "", nil
+			}
+			return "", nil, false, true, "", gErr
+		}
+		spec, _ := extractPyTorchJobReplicaPodSpec(ptj, pod)
+		return ptj.GetUID(), spec, true, true, "", nil
+	case workload.KindJob:
+		if pod != nil {
+			if cachedJob := c.getCachedJobReadOnly(target.Namespace, target.WorkloadName); cachedJob != nil && (wantUID == "" || cachedJob.UID == wantUID) {
+				var jsOwner string
+				if jsRef, ok := findControllerOwnerRefInSlice(cachedJob.OwnerReferences, workload.KindJobSet); ok {
+					jsOwner = jsRef.Name
+				}
+				spec := cachedJob.Spec.Template.Spec
+				if jsOwner == "" && verifyPodMatchesTemplateAndCR(target, pod, &spec, nil, false) == "" {
+					return cachedJob.UID, &spec, true, true, "", nil
+				}
+			}
+		}
+		if kubeClient == nil {
+			return "", nil, false, false, "", nil
+		}
+		job, gErr := kubeClient.BatchV1().Jobs(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
+		if gErr != nil {
+			if apierrors.IsNotFound(gErr) {
+				return "", nil, false, true, "", nil
+			}
+			return "", nil, false, true, "", gErr
+		}
+		if jsRef, ok := findControllerOwnerRefInSlice(job.OwnerReferences, workload.KindJobSet); ok {
+			jobSetOwner = jsRef.Name
+		}
+		spec := job.Spec.Template.Spec
+		return job.UID, &spec, true, true, jobSetOwner, nil
+	case workload.KindStatefulSet:
+		if pod != nil {
+			if cachedSTS := c.getCachedStatefulSetReadOnly(target.Namespace, target.WorkloadName); cachedSTS != nil && (wantUID == "" || cachedSTS.UID == wantUID) {
+				spec := cachedSTS.Spec.Template.Spec
+				if verifyPodMatchesTemplateAndCR(target, pod, &spec, nil, false) == "" {
+					return cachedSTS.UID, &spec, true, true, "", nil
+				}
+			}
+		}
+		if kubeClient == nil {
+			return "", nil, false, false, "", nil
+		}
+		sts, gErr := kubeClient.AppsV1().StatefulSets(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
+		if gErr != nil {
+			if apierrors.IsNotFound(gErr) {
+				return "", nil, false, true, "", nil
+			}
+			return "", nil, false, true, "", gErr
+		}
+		spec := sts.Spec.Template.Spec
+		return sts.UID, &spec, true, true, "", nil
+	}
+	return "", nil, false, false, "", nil
+}
+
+func (c *Controller) lookupLiveDirectOwner(ctx context.Context, target workload.Target, ownerAPIVersion string) (ownerUID types.UID, found bool, checked bool, jobSetOwner string, err error) {
+	uid, _, f, ch, js, e := c.lookupLiveDirectOwnerWithSpec(ctx, target, nil)
+	return uid, f, ch, js, e
+}
+
+func (c *Controller) verifyIncomingPodOwnerChain(ctx context.Context, target workload.Target, pod *corev1.Pod, existingSM *unstructured.Unstructured) (liveOwnerUID types.UID, spoofReason string, err error) {
+	if c == nil || pod == nil {
+		return "", "", nil
+	}
+	kubeClient := c.webhookKubeClient()
+	dynClient := c.webhookDynamicClient()
+
+	switch target.WorkloadKind {
+	case workload.KindJobSet:
+		podJobRef, ok := workload.FindControllerOwnerRef(pod, workload.KindJob)
+		if !ok {
+			return "", fmt.Sprintf("JobSet Pod is missing controller OwnerReference to child Job %q", target.JobName), nil
+		}
+		var liveJob *batchv1.Job
+		if cachedJob := c.getCachedJobReadOnly(target.Namespace, podJobRef.Name); cachedJob != nil && (podJobRef.UID == "" || cachedJob.UID == podJobRef.UID) {
+			liveJob = cachedJob
+		}
+		if liveJob == nil && kubeClient != nil {
+			if j, jErr := kubeClient.BatchV1().Jobs(target.Namespace).Get(ctx, podJobRef.Name, metav1.GetOptions{}); jErr == nil {
+				liveJob = j
+			} else if !apierrors.IsNotFound(jErr) {
+				return "", "", jErr
+			}
+		}
+		var liveJS *unstructured.Unstructured
+		var wantJSUID types.UID
+		if liveJob != nil {
+			if jsRef, hasJS := findControllerOwnerRefInSlice(liveJob.OwnerReferences, workload.KindJobSet); hasJS && jsRef.Name == target.WorkloadName {
+				wantJSUID = jsRef.UID
+			}
+		}
+		if cachedJS := c.getCachedJobSetReadOnly(target.Namespace, target.WorkloadName); cachedJS != nil && (wantJSUID == "" || cachedJS.GetUID() == wantJSUID) {
+			liveJS = cachedJS
+		}
+		if liveJS == nil && dynClient != nil {
+			if js, jsErr := dynClient.Resource(jobSetGVR).Namespace(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{}); jsErr == nil {
+				liveJS = js
+			} else if !apierrors.IsNotFound(jsErr) && !meta.IsNoMatchError(jsErr) {
+				return "", "", jsErr
+			}
+		}
+		if liveJob != nil {
+			if liveJob.UID != "" && liveJob.UID != podJobRef.UID {
+				return "", fmt.Sprintf("Pod controller Job %s/%s UID %q does not match live Job UID %q", target.Namespace, podJobRef.Name, podJobRef.UID, liveJob.UID), nil
+			}
+			jsRef, hasJS := findControllerOwnerRefInSlice(liveJob.OwnerReferences, workload.KindJobSet)
+			if !hasJS || jsRef.Name != target.WorkloadName {
+				return "", fmt.Sprintf("child Job %s/%s does not have controller OwnerReference to JobSet %q", target.Namespace, podJobRef.Name, target.WorkloadName), nil
+			}
+			if dynClient != nil && liveJS == nil {
+				return "", fmt.Sprintf("JobSet %s/%s not found for child Job %q", target.Namespace, target.WorkloadName, podJobRef.Name), nil
+			}
+			if liveJS != nil && liveJS.GetUID() != "" && liveJS.GetUID() != jsRef.UID {
+				return "", fmt.Sprintf("child Job %s/%s OwnerReference UID %q does not match live JobSet %s UID %q", target.Namespace, podJobRef.Name, jsRef.UID, target.WorkloadName, liveJS.GetUID()), nil
+			}
+			resolvedUID := jsRef.UID
+			if liveJS != nil {
+				resolvedUID = cmp.Or(liveJS.GetUID(), jsRef.UID)
+			}
+			var ownerSpec *corev1.PodSpec
+			if len(liveJob.Spec.Template.Spec.Containers) > 0 || strings.TrimSpace(liveJob.Spec.Template.Spec.ServiceAccountName) != "" {
+				s := liveJob.Spec.Template.Spec
+				ownerSpec = &s
+			} else if jsSpec, ok := extractJobSetReplicaPodSpec(liveJS, pod); ok {
+				ownerSpec = jsSpec
+			} else {
+				s := liveJob.Spec.Template.Spec
+				ownerSpec = &s
+			}
+			sameExisting := existingSMBelongsToLiveOwner(existingSM, workload.KindJobSet, target.WorkloadName, resolvedUID)
+			if mismatch := verifyPodMatchesTemplateAndCR(target, pod, ownerSpec, existingSM, sameExisting); mismatch != "" {
+				return "", mismatch, nil
+			}
+			return resolvedUID, "", nil
+		}
+		if kubeClient != nil || liveJS != nil {
+			return "", fmt.Sprintf("JobSet child Job %s/%s not found for JobSet %q", target.Namespace, podJobRef.Name, target.WorkloadName), nil
+		}
+		if existingSM != nil {
+			specKind, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadKind")
+			specName, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadName")
+			if (specKind != "" && specKind != workload.KindJobSet) || (specName != "" && specName != target.WorkloadName) {
+				return "", fmt.Sprintf("Pod collides with existing %s Hibernaut %s/%s", cmp.Or(specKind, "controller"), target.Namespace, existingSM.GetName()), nil
+			}
+			if len(existingSM.GetOwnerReferences()) > 0 {
+				return "", fmt.Sprintf("JobSet child Job %s/%s not found for owned Hibernaut %s/%s", target.Namespace, podJobRef.Name, target.Namespace, existingSM.GetName()), nil
+			}
+			if mismatch := verifyPodMatchesTemplateAndCR(target, pod, nil, existingSM, true); mismatch != "" {
+				return "", mismatch, nil
+			}
+		}
+		return "", "", nil
+
+	case workload.KindPyTorchJob, workload.KindJob, workload.KindStatefulSet:
+		podRef, ok := workload.FindControllerOwnerRef(pod, target.WorkloadKind)
+		if !ok || podRef.Name != target.WorkloadName {
+			return "", fmt.Sprintf("Pod is missing matching controller OwnerReference to %s %q", target.WorkloadKind, target.WorkloadName), nil
+		}
+		liveUID, ownerSpec, foundLive, checkedLive, jsOwner, lErr := c.lookupLiveDirectOwnerWithSpec(ctx, target, pod)
+		if lErr != nil {
+			return "", "", lErr
+		}
+		if foundLive {
+			if liveUID != "" && liveUID != podRef.UID {
+				return "", fmt.Sprintf("Pod controller %s %s/%s UID %q does not match live %s UID %q", target.WorkloadKind, target.Namespace, target.WorkloadName, podRef.UID, target.WorkloadKind, liveUID), nil
+			}
+			if target.WorkloadKind == workload.KindJob && jsOwner != "" {
+				return "", fmt.Sprintf("Job %s/%s belongs to JobSet %q rather than standalone Job", target.Namespace, target.WorkloadName, jsOwner), nil
+			}
+			resolvedUID := cmp.Or(liveUID, podRef.UID)
+			sameExisting := existingSMBelongsToLiveOwner(existingSM, target.WorkloadKind, target.WorkloadName, resolvedUID)
+			if mismatch := verifyPodMatchesTemplateAndCR(target, pod, ownerSpec, existingSM, sameExisting); mismatch != "" {
+				return "", mismatch, nil
+			}
+			return resolvedUID, "", nil
+		}
+		if checkedLive {
+			return "", fmt.Sprintf("%s %s/%s not found for Pod controller OwnerReference %q", target.WorkloadKind, target.Namespace, target.WorkloadName, podRef.UID), nil
+		}
+		if existingSM != nil {
+			specKind, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadKind")
+			specName, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadName")
+			if (specKind != "" && specKind != target.WorkloadKind) || (specName != "" && specName != target.WorkloadName) {
+				return "", fmt.Sprintf("Pod collides with existing %s Hibernaut %s/%s", cmp.Or(specKind, "controller"), target.Namespace, existingSM.GetName()), nil
+			}
+			for _, ref := range existingSM.GetOwnerReferences() {
+				if ref.UID != "" && ref.UID != podRef.UID {
+					return "", fmt.Sprintf("%s %s/%s not found while Hibernaut %q is bound to owner UID %q", target.WorkloadKind, target.Namespace, target.WorkloadName, existingSM.GetName(), ref.UID), nil
+				}
+			}
+			if mismatch := verifyPodMatchesTemplateAndCR(target, pod, nil, existingSM, true); mismatch != "" {
+				return "", mismatch, nil
+			}
+		}
+		return podRef.UID, "", nil
+
+	case workload.KindPod:
+		if len(pod.OwnerReferences) > 0 {
+			if unsup, _, _, unsupReason := workload.DetectUnsupportedPodOwner(pod); unsup {
+				return "", unsupReason, nil
+			}
+			for _, ref := range pod.OwnerReferences {
+				switch ref.Kind {
+				case workload.KindJob, workload.KindJobSet, workload.KindPyTorchJob, workload.KindStatefulSet,
+					"ReplicaSet", "Deployment", "DaemonSet", "ReplicationController":
+					return "", fmt.Sprintf("workload-key Pod cannot bypass built-in controller owner %s/%s", ref.Kind, ref.Name), nil
+				}
+			}
+			if _, ok := workload.ResolvePodTarget(pod); !ok {
+				return "", "custom-owner Pod must set hibernaut.gke.io/workload-key or kueue.x-k8s.io/pod-group-name", nil
+			}
+		}
+		if existingSM != nil {
+			specKind, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadKind")
+			if (specKind != "" && specKind != workload.KindPod) || len(existingSM.GetOwnerReferences()) > 0 {
+				return "", fmt.Sprintf("standalone workload-key Pod cannot attach to %s-backed Hibernaut %s/%s", cmp.Or(specKind, "controller"), target.Namespace, existingSM.GetName()), nil
+			}
+			existingPhase, _, _ := unstructured.NestedString(existingSM.Object, "status", "phase")
+			existingCleaned, _, _ := unstructured.NestedBool(existingSM.Object, "status", "gcCleanedUp")
+			existingCompleted := existingPhase == "Completed" || existingCleaned
+			if !existingCompleted {
+				existingCompleted, _ = c.hibernautWorkloadCompleted(ctx, existingSM)
+			}
+			if !existingCompleted {
+				if mismatch := verifyPodMatchesTemplateAndCR(target, pod, nil, existingSM, true); mismatch != "" {
+					return "", mismatch, nil
+				}
+			}
+			activePod, _, _ := unstructured.NestedString(existingSM.Object, "status", "activePod")
+			activePod = strings.TrimSpace(activePod)
+			if kubeClient != nil && activePod != "" && activePod != strings.TrimSpace(pod.Name) {
+				if otherPod, oErr := kubeClient.CoreV1().Pods(target.Namespace).Get(ctx, activePod, metav1.GetOptions{}); oErr == nil && otherPod != nil {
+					if otherPod.DeletionTimestamp == nil &&
+						otherPod.Status.Phase != corev1.PodSucceeded &&
+						otherPod.Status.Phase != corev1.PodFailed &&
+						otherPod.Annotations[workload.AnnotationDisownedOnPreemption] != "true" &&
+						c.isNodeReachableForRunningPod(ctx, otherPod.Spec.NodeName, 20*time.Second) {
+						return "", fmt.Sprintf("standalone workload-key %q is already bound to active Pod %s/%s", target.LogicalKey, target.Namespace, activePod), nil
+					}
+				}
+			}
+		}
+		return "", "", nil
+	}
+	return "", "", nil
+}
+
+func (c *Controller) resolveLiveWorkloadOwnerUID(ctx context.Context, target workload.Target, ownerAPIVersion string) (types.UID, error) {
+	if c == nil || target.WorkloadName == "" {
+		return "", nil
+	}
+	switch target.WorkloadKind {
+	case workload.KindJobSet:
+		if dynClient := c.webhookDynamicClient(); dynClient != nil {
+			js, err := dynClient.Resource(jobSetGVR).Namespace(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
+			if err != nil {
+				if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+					return "", nil
+				}
+				return "", err
+			}
+			if js != nil && js.GetDeletionTimestamp() == nil {
+				return js.GetUID(), nil
+			}
+		}
+	default:
+		uid, found, _, _, err := c.lookupLiveDirectOwner(ctx, target, ownerAPIVersion)
+		if err != nil {
+			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+				return "", nil
+			}
+			return "", err
+		}
+		if found {
+			return uid, nil
+		}
+	}
+	return "", nil
+}
+
+func (c *Controller) evaluateHibernautWorkloadOwnerMatch(ctx context.Context, sm *unstructured.Unstructured, target workload.Target, pod *corev1.Pod) (matches bool, recreated bool, spoofReason string, err error) {
+	liveUID, reason, vErr := c.verifyIncomingPodOwnerChain(ctx, target, pod, sm)
+	if vErr != nil {
+		return false, false, "", vErr
+	}
+	if reason != "" {
+		return false, false, reason, nil
+	}
+	if sm == nil {
+		return true, false, "", nil
+	}
+	specKind, _, _ := unstructured.NestedString(sm.Object, "spec", "workloadKind")
+	specName, _, _ := unstructured.NestedString(sm.Object, "spec", "workloadName")
+	if target.WorkloadKind == workload.KindPod {
+		smPhase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
+		smCleaned, _, _ := unstructured.NestedBool(sm.Object, "status", "gcCleanedUp")
+		smCompleted := smPhase == "Completed" || smCleaned
+		if !smCompleted {
+			smCompleted, _ = c.hibernautWorkloadCompleted(ctx, sm)
+		}
+		if smCompleted &&
+			pod != nil &&
+			pod.DeletionTimestamp == nil &&
+			pod.Status.Phase != corev1.PodSucceeded &&
+			pod.Status.Phase != corev1.PodFailed {
+			return false, true, "", nil
+		}
+		return true, false, "", nil
+	}
+	if specKind != "" && specKind != target.WorkloadKind {
+		// Previous CR had a different kind; check if previous owner still exists before resetting.
+		prevTarget := workload.Target{
+			Namespace:    target.Namespace,
+			WorkloadKind: specKind,
+			WorkloadName: specName,
+		}
+		var prevOwnerAPIVer string
+		for _, ref := range sm.GetOwnerReferences() {
+			if ref.Kind == specKind {
+				prevOwnerAPIVer = ref.APIVersion
+				break
+			}
+		}
+		if specKind == workload.KindPod {
+			return false, false, fmt.Sprintf("Hibernaut %s/%s is already bound to active %s %q", target.Namespace, sm.GetName(), specKind, specName), nil
+		}
+		prevLiveUID, prevErr := c.resolveLiveWorkloadOwnerUID(ctx, prevTarget, prevOwnerAPIVer)
+		if prevErr != nil {
+			return false, false, "", prevErr
+		}
+		if prevLiveUID != "" {
+			return false, false, fmt.Sprintf("Hibernaut %s/%s is already bound to active %s %q", target.Namespace, sm.GetName(), specKind, specName), nil
+		}
+		return false, true, "", nil
+	}
+	for _, ref := range sm.GetOwnerReferences() {
+		if ref.Kind == target.WorkloadKind && ref.Name == target.WorkloadName && ref.UID != "" {
+			if liveUID != "" && ref.UID != liveUID {
+				return false, true, "", nil
+			}
+			return true, false, "", nil
+		}
+	}
+	return true, false, "", nil
+}
+
+func (c *Controller) resetStaleHibernautForRecreatedWorkload(ctx context.Context, sm *unstructured.Unstructured, target workload.Target, pod *corev1.Pod, isDryRun bool) (*unstructured.Unstructured, error) {
+	dynClient := c.webhookDynamicClient()
+	if c == nil || (dynClient == nil && !isDryRun) {
+		return nil, fmt.Errorf("missing dynamic client")
+	}
+	if isDryRun {
+		skipStateHydration := false
+		if sm != nil {
+			if preserve, _ := c.shouldPreserveSnapshotsOnDelete(ctx, sm); !preserve {
+				skipStateHydration = true
+			}
+		}
+		return c.synthesizeHibernautFromPod(ctx, target, pod, skipStateHydration)
+	}
+	ns := strings.TrimSpace(target.Namespace)
+	if ns == "" && sm != nil {
+		ns = strings.TrimSpace(sm.GetNamespace())
+	}
+	skipStateHydration := false
+	if sm != nil {
+		now := c.now()
+		failedTTL := c.effectiveFailedSnapshotTTL()
+		forcePurge := sm.GetAnnotations()[workload.AnnotationPurgeOnDelete] == "true" || sm.GetLabels()[workload.AnnotationPurgeOnDelete] == "true"
+		// Never carry a completed run's WorkloadState or failed-TTL
+		// snapshot retention over to a recreated workload.
+		preserve, completedReason := c.shouldPreserveSnapshotsOnDelete(ctx, sm)
+		skipStateHydration = !preserve
+		protectFailed := !forcePurge && completedReason == "" && isWithinFailedSnapshotTTL(sm, failedTTL, now)
+		if protectFailed {
+			c.recordFailedSnapshotProtection(sm, now)
+		} else if completedReason != "" {
+			c.clearFailedSnapshotProtectionForHibernaut(sm)
+		}
+		logicalKey, validKey := validatedCRLogicalKey(sm, ns+"/"+sm.GetName())
+		if gcs := c.currentGCSClient(); gcs != nil && !preserve {
+			// Delete the WorkloadState in owned bucket(s) before enqueuing any snapshot
+			// deletion, and keep the finalizer (fail the admission so it is retried) when that
+			// delete fails, so this path never leaves a state.json that references deleted snapshots.
+			if dErr := c.deleteOwnedWorkloadState(ctx, gcs, sm, logicalKey, validKey); dErr != nil {
+				c.log.Error(dErr, "Keeping stale Hibernaut and its finalizer because deleting its GCS WorkloadState failed; retrying",
+					"hibernaut", sm.GetName(), "namespace", ns, "logicalKey", logicalKey)
+				return nil, fmt.Errorf("delete WorkloadState %s of stale Hibernaut %s/%s: %w", logicalKey, ns, sm.GetName(), dErr)
+			}
+			if !protectFailed {
+				var extraBuckets []string
+				for _, bf := range []string{"snapshotBucket", "previousSnapshotBucket", "inProgressSnapshotBucket"} {
+					if bv, _, _ := unstructured.NestedString(sm.Object, "status", bf); strings.TrimSpace(bv) != "" {
+						extraBuckets = append(extraBuckets, strings.TrimSpace(bv))
+					}
+				}
+				seen := make(map[string]bool)
+				for _, sf := range []string{"lastSnapshotID", "previousSnapshotID", "inProgressSnapshotID"} {
+					sid, _, _ := unstructured.NestedString(sm.Object, "status", sf)
+					sid = strings.TrimSpace(sid)
+					if sid != "" && !seen[sid] {
+						seen[sid] = true
+						c.enqueueAsyncSnapshotDelete(ctx, ns, sid, extraBuckets...)
+					}
+				}
+			}
+		}
+		curSM := sm
+		var remainingFinals []string
+		for fAttempt := 0; fAttempt < 3; fAttempt++ {
+			remaining, hadGC := removeGCFinalizerOnly(curSM.GetFinalizers())
+			remainingFinals = remaining
+			if !hadGC {
+				break
+			}
+			clean := curSM.DeepCopy()
+			clean.SetFinalizers(remaining)
+			updated, uErr := dynClient.Resource(hibernautGVR).Namespace(ns).Update(ctx, clean, metav1.UpdateOptions{})
+			if uErr == nil {
+				if updated != nil {
+					curSM = updated
+					remainingFinals, _ = removeGCFinalizerOnly(updated.GetFinalizers())
+				}
+				break
+			}
+			if apierrors.IsNotFound(uErr) {
+				curSM = nil
+				remainingFinals = nil
+				break
+			}
+			if apierrors.IsConflict(uErr) {
+				latest, gErr := dynClient.Resource(hibernautGVR).Namespace(ns).Get(ctx, sm.GetName(), metav1.GetOptions{})
+				if gErr == nil && latest != nil && latest.GetUID() == sm.GetUID() {
+					curSM = latest
+					if fAttempt < 2 {
+						continue
+					}
+				}
+			}
+			return nil, fmt.Errorf("remove %s finalizer from stale Hibernaut %s/%s: %w", gcFinalizer, ns, sm.GetName(), uErr)
+		}
+		// Request Delete even when external finalizers remain so real kube-apiserver sets
+		// metadata.deletionTimestamp and wakes external finalizer controllers rather than
+		// deadlocking forever, then return a retryable error until those finalizers finish.
+		if curSM != nil && curSM.GetDeletionTimestamp() == nil {
+			smUID := curSM.GetUID()
+			delOpts := metav1.DeleteOptions{}
+			if smUID != "" {
+				delOpts.Preconditions = &metav1.Preconditions{UID: &smUID}
+			}
+			if dErr := dynClient.Resource(hibernautGVR).Namespace(ns).Delete(ctx, sm.GetName(), delOpts); dErr != nil && !apierrors.IsNotFound(dErr) {
+				return nil, fmt.Errorf("delete stale Hibernaut %s/%s: %w", ns, sm.GetName(), dErr)
+			}
+		}
+		if len(remainingFinals) > 0 {
+			return nil, fmt.Errorf("stale Hibernaut %s/%s retains external finalizers %v; deletion requested, retrying after external finalization", ns, sm.GetName(), remainingFinals)
+		}
+		if _, _, prevOwnerUID := hibernautParentWorkload(sm); prevOwnerUID != "" {
+			c.forgetKindPodCompletion(ns, sm.GetName(), prevOwnerUID)
+		}
+		c.forgetKindPodCompletion(ns, sm.GetName(), "")
+		c.forgetKindPodCompletion(ns, sm.GetName(), kindPodEffectiveOwnerUID(pod))
+		c.pruneRateLimitedWarningsForHibernaut(ns, sm.GetName())
+	}
+	return c.ensureHibernautFromPodWithHydration(ctx, target, pod, false, skipStateHydration)
+}
+
+func (c *Controller) buildDesiredMigrationFromPod(ctx context.Context, target workload.Target, pod *corev1.Pod) (desiredMigration, error) {
+	dynClient := c.webhookDynamicClient()
+	kubeClient := c.webhookKubeClient()
+	var ownerAPIVer string
+	var ownerUID types.UID
+	parentLabels := map[string]string{}
+	parentAnns := map[string]string{}
+
+	var ownerTemplateLabels, ownerTemplateAnns map[string]string
+	switch target.WorkloadKind {
+	case workload.KindJobSet:
+		var wantUID types.UID
+		if pod != nil {
+			if ref, ok := workload.FindControllerOwnerRef(pod, workload.KindJobSet); ok && ref.Name == target.WorkloadName {
+				wantUID = ref.UID
+			}
+		}
+		js := c.getCachedJobSetReadOnly(target.Namespace, target.WorkloadName)
+		if js != nil && wantUID != "" && js.GetUID() != wantUID {
+			js = nil
+		}
+		if js == nil && dynClient != nil {
+			fetched, gErr := dynClient.Resource(jobSetGVR).Namespace(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
+			if gErr != nil {
+				if !apierrors.IsNotFound(gErr) && !meta.IsNoMatchError(gErr) {
+					return desiredMigration{}, fmt.Errorf("get parent JobSet %s/%s: %w", target.Namespace, target.WorkloadName, gErr)
+				}
+			} else {
+				js = fetched
+			}
+		}
+		if js != nil {
+			ownerAPIVer = cmp.Or(strings.TrimSpace(js.GetAPIVersion()), "jobset.x-k8s.io/v1alpha2")
+			ownerUID = js.GetUID()
+			parentLabels = js.GetLabels()
+			parentAnns = js.GetAnnotations()
+		}
+	case workload.KindPyTorchJob:
+		var wantUID types.UID
+		if pod != nil {
+			if ref, ok := workload.FindControllerOwnerRef(pod, workload.KindPyTorchJob); ok && ref.Name == target.WorkloadName {
+				wantUID = ref.UID
+			}
+		}
+		ptj := c.getCachedPyTorchJobReadOnly(target.Namespace, target.WorkloadName)
+		if ptj != nil && wantUID != "" && ptj.GetUID() != wantUID {
+			ptj = nil
+		}
+		if ptj == nil && dynClient != nil {
+			fetched, gErr := dynClient.Resource(pyTorchJobGVR).Namespace(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
+			if gErr != nil {
+				if !apierrors.IsNotFound(gErr) && !meta.IsNoMatchError(gErr) {
+					return desiredMigration{}, fmt.Errorf("get parent PyTorchJob %s/%s: %w", target.Namespace, target.WorkloadName, gErr)
+				}
+			} else {
+				ptj = fetched
+			}
+		}
+		if ptj != nil {
+			ownerAPIVer = cmp.Or(strings.TrimSpace(ptj.GetAPIVersion()), "kubeflow.org/v1")
+			ownerUID = ptj.GetUID()
+			parentLabels = ptj.GetLabels()
+			parentAnns = ptj.GetAnnotations()
+		}
+	case workload.KindJob:
+		var wantUID types.UID
+		if pod != nil {
+			if ref, ok := workload.FindControllerOwnerRef(pod, workload.KindJob); ok && ref.Name == target.WorkloadName {
+				wantUID = ref.UID
+			}
+		}
+		job := c.getCachedJobReadOnly(target.Namespace, target.WorkloadName)
+		if job != nil && wantUID != "" && job.UID != wantUID {
+			job = nil
+		}
+		if job == nil && kubeClient != nil {
+			fetched, gErr := kubeClient.BatchV1().Jobs(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
+			if gErr != nil {
+				if !apierrors.IsNotFound(gErr) {
+					return desiredMigration{}, fmt.Errorf("get parent Job %s/%s: %w", target.Namespace, target.WorkloadName, gErr)
+				}
+			} else {
+				job = fetched
+			}
+		}
+		if job != nil {
+			ownerAPIVer = "batch/v1"
+			ownerUID = job.UID
+			parentLabels = job.Labels
+			parentAnns = job.Annotations
+			ownerTemplateLabels = job.Spec.Template.Labels
+			ownerTemplateAnns = job.Spec.Template.Annotations
+		}
+	case workload.KindStatefulSet:
+		var wantUID types.UID
+		if pod != nil {
+			if ref, ok := workload.FindControllerOwnerRef(pod, workload.KindStatefulSet); ok && ref.Name == target.WorkloadName {
+				wantUID = ref.UID
+			}
+		}
+		sts := c.getCachedStatefulSetReadOnly(target.Namespace, target.WorkloadName)
+		if sts != nil && wantUID != "" && sts.UID != wantUID {
+			sts = nil
+		}
+		if sts == nil && kubeClient != nil {
+			fetched, gErr := kubeClient.AppsV1().StatefulSets(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
+			if gErr != nil {
+				if !apierrors.IsNotFound(gErr) {
+					return desiredMigration{}, fmt.Errorf("get parent StatefulSet %s/%s: %w", target.Namespace, target.WorkloadName, gErr)
+				}
+			} else {
+				sts = fetched
+			}
+		}
+		if sts != nil {
+			ownerAPIVer = "apps/v1"
+			ownerUID = sts.UID
+			parentLabels = sts.Labels
+			parentAnns = sts.Annotations
+			ownerTemplateLabels = sts.Spec.Template.Labels
+			ownerTemplateAnns = sts.Spec.Template.Annotations
+		}
+	case workload.KindPod:
+		ownerAPIVer = "v1"
+		if pod != nil {
+			ownerUID = pod.UID
+			if effRef := kindPodEffectiveOwnerRef(pod); effRef != nil {
+				ownerAPIVer = cmp.Or(strings.TrimSpace(effRef.APIVersion), "v1")
+				ownerUID = effRef.UID
+			}
+		}
+	}
+
+	var podLabels, podAnns map[string]string
+	podAlreadyInjected := false
+	var specFP string
+	if pod != nil {
+		podLabels = pod.Labels
+		podAnns = pod.Annotations
+		podAlreadyInjected = pod.Annotations != nil && pod.Annotations["hibernaut.gke.io/injected"] == "true"
+		specFP = workload.ComputePodSpecFingerprint(target.WorkloadKind, &pod.Spec)
+	}
+	mergedLabels := mergeStringMaps(parentLabels, podLabels)
+	mergedAnns := mergeStringMaps(parentAnns, podAnns)
+	tLabels, tAnns := extractTrackingMetadata(mergedLabels, mergedAnns)
+	tAnns = c.sanitizeTrackingAnnotations(tAnns)
+	explicitKey := workload.ExplicitWorkloadKey(mergedLabels, mergedAnns)
+	hasExplicitKey := workload.PodHasExplicitWorkloadKey(pod, target) ||
+		workload.ExplicitWorkloadKey(mergeStringMaps(parentLabels, ownerTemplateLabels), mergeStringMaps(parentAnns, ownerTemplateAnns)) != "" ||
+		(!podAlreadyInjected && workload.ExplicitWorkloadKey(podLabels, podAnns) != "") ||
+		(explicitKey != "" && explicitKey != target.Namespace+"/"+target.HibernautName)
+	logicalKey := workload.BuildLogicalKey(target.Namespace, target.HibernautName, target.ReplicaKey, explicitKey)
+	if target.WorkloadKind == workload.KindPod && strings.TrimSpace(target.LogicalKey) != "" {
+		logicalKey = strings.TrimSpace(target.LogicalKey)
+	}
+	var activePodName string
+	var activePodUID types.UID
+	if pod != nil {
+		activePodName = pod.Name
+		activePodUID = pod.UID
+	}
+	fb := workload.NormalizeFallbackPolicy(mergedAnns[workload.AnnotationFallbackPolicy])
+
+	return desiredMigration{
+		Namespace:            target.Namespace,
+		Name:                 target.HibernautName,
+		LogicalKey:           logicalKey,
+		WorkloadKind:         target.WorkloadKind,
+		WorkloadName:         target.WorkloadName,
+		OwnerAPIVer:          ownerAPIVer,
+		OwnerUID:             ownerUID,
+		ActivePodName:        activePodName,
+		ActivePodUID:         activePodUID,
+		FallbackPolicy:       fb,
+		PrebuiltWorkloadName: extractPrebuiltWorkloadName(mergedLabels, mergedAnns),
+		ExplicitWorkloadKey:  hasExplicitKey,
+		SpecFingerprint:      specFP,
+		CrossCluster:         hasCrossClusterMetadata(tLabels, tAnns),
+		Labels:               tLabels,
+		Annotations:          tAnns,
+	}, nil
+}
+
+func (c *Controller) synthesizeHibernautFromPod(ctx context.Context, target workload.Target, pod *corev1.Pod, skipStateHydration bool) (*unstructured.Unstructured, error) {
+	dm, dmErr := c.buildDesiredMigrationFromPod(ctx, target, pod)
+	if dmErr != nil {
+		return nil, dmErr
+	}
+	hydCtx, cancel := context.WithTimeout(ctx, webhookHydrationTimeout)
+	defer cancel()
+	newSM, status, _, err := c.buildHydratedHibernautInMemory(hydCtx, dm, skipStateHydration)
+	if err != nil {
+		return nil, err
+	}
+	_ = unstructured.SetNestedMap(newSM.Object, status, "status")
+	return newSM, nil
+}
+
+func (c *Controller) ensureHibernautFromPod(ctx context.Context, target workload.Target, pod *corev1.Pod, isDryRun bool) (*unstructured.Unstructured, error) {
+	return c.ensureHibernautFromPodWithHydration(ctx, target, pod, isDryRun, false)
+}
+
+func (c *Controller) ensureHibernautFromPodWithHydration(ctx context.Context, target workload.Target, pod *corev1.Pod, isDryRun, skipStateHydration bool) (*unstructured.Unstructured, error) {
+	if !isDryRun {
+		c.clearHydrationBackoff(target.Namespace + "/" + target.HibernautName)
+	}
+	dynClient := c.webhookDynamicClient()
+	if dynClient != nil {
+		sm, err := dynClient.Resource(hibernautGVR).Namespace(target.Namespace).Get(ctx, target.HibernautName, metav1.GetOptions{})
+		if err == nil {
+			return sm, nil
+		}
+		if !apierrors.IsNotFound(err) {
+			return nil, err
+		}
+	} else if !isDryRun {
+		return nil, fmt.Errorf("missing webhook dynamic client")
+	}
+	if isDryRun {
+		return c.synthesizeHibernautFromPod(ctx, target, pod, skipStateHydration)
+	}
+	dm, dmErr := c.buildDesiredMigrationFromPod(ctx, target, pod)
+	if dmErr != nil {
+		return nil, dmErr
+	}
+	return c.createHibernautWithClientAndTimeout(ctx, dynClient, dm, pod, webhookHydrationTimeout, skipStateHydration, false)
+}
+
+func prependLDPreload(envs []corev1.EnvVar, libPath string) []corev1.EnvVar {
+	for i := range envs {
+		if envs[i].Name == "LD_PRELOAD" {
+			cur := strings.TrimSpace(envs[i].Value)
+			if strings.Contains(cur, libPath) {
+				return envs
+			}
+			if cur == "" {
+				envs[i].Value = libPath
+			} else {
+				envs[i].Value = libPath + ":" + cur
+			}
+			return envs
+		}
+	}
+	return append(envs, corev1.EnvVar{
+		Name:  "LD_PRELOAD",
+		Value: libPath,
+	})
+}
+
+func extendContainerProbesForWarmRestore(c *corev1.Container, minWindowSec int32) string {
+	if c == nil || minWindowSec <= 0 {
+		return ""
+	}
+	var execWarn string
+	if c.StartupProbe != nil {
+		sp := c.StartupProbe.DeepCopy()
+		period := sp.PeriodSeconds
+		if period <= 0 {
+			period = 10
+			sp.PeriodSeconds = period
+		}
+		initialDelay := max(int32(0), sp.InitialDelaySeconds)
+		failThresh := max(int32(1), sp.FailureThreshold)
+		if initialDelay+period*failThresh < minWindowSec {
+			rem := minWindowSec - initialDelay
+			needed := (rem + period - 1) / period
+			if needed > sp.FailureThreshold {
+				sp.FailureThreshold = needed
+			}
+		}
+		c.StartupProbe = sp
+		if sp.Exec != nil {
+			execWarn = fmt.Sprintf("Container %q configures an exec startupProbe on a warm-restored Pod; prefer httpGet or tcpSocket probes so kubelet does not spawn extra processes during CRIU restore", c.Name)
+		}
+		return execWarn
+	}
+	if c.LivenessProbe != nil {
+		if c.LivenessProbe.Exec != nil {
+			lp := c.LivenessProbe.DeepCopy()
+			if lp.InitialDelaySeconds < minWindowSec {
+				lp.InitialDelaySeconds = minWindowSec
+			}
+			c.LivenessProbe = lp
+			return fmt.Sprintf("Container %q configures an exec livenessProbe without a startupProbe on a warm-restored Pod; extended livenessProbe.initialDelaySeconds to %ds, and prefer httpGet or tcpSocket probes", c.Name, lp.InitialDelaySeconds)
+		}
+		sp := c.LivenessProbe.DeepCopy()
+		if sp.InitialDelaySeconds < 0 {
+			sp.InitialDelaySeconds = 0
+		}
+		period := sp.PeriodSeconds
+		if period <= 0 {
+			period = 10
+			sp.PeriodSeconds = period
+		}
+		needed := (minWindowSec + period - 1) / period
+		if needed > sp.FailureThreshold {
+			sp.FailureThreshold = needed
+		}
+		c.StartupProbe = sp
+	}
+	return ""
+}

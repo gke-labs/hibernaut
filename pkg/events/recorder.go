@@ -28,7 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/metrics"
+	"github.com/gke-labs/hibernaut/pkg/metrics"
 )
 
 var eventSeq atomic.Uint64

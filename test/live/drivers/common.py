@@ -14,8 +14,7 @@
 """Shared parameterized helpers for GKE Hibernaut reference live smoke test drivers.
 
 Note: The modules under `test/live/drivers/` are parameterized reference smoke tests
-covering representative live cluster legs. The full internal release-candidate gate
-records live under `test/live/results/`.
+covering representative live cluster legs.
 """
 
 from __future__ import annotations
@@ -660,7 +659,6 @@ def build_dry_run_report(
         "gate": gate_key,
         "name": gate_name,
         "suite_role": "reference-smoke-test",
-        "full_gate_records_dir": "test/live/results/",
         "mode": "dry-run",
         "status": "NOT_RUN",
         "passed": None,
@@ -750,8 +748,8 @@ def execute_smoke_gate(
                     "status": "SKIPPED_UNIMPLEMENTED_IN_SMOKE_DRIVER",
                     "passed": False,
                     "reason": (
-                        f"Leg {code} belongs to the full internal gate specification (recorded under "
-                        f"test/live/results/) and is not automated in this reference smoke driver; "
+                        f"Leg {code} belongs to the extended verification specification and is not "
+                        f"automated in this reference smoke driver; "
                         f"pass --legs with implemented smoke legs ({','.join(available_smoke_legs)})."
                     ),
                 }
@@ -777,7 +775,6 @@ def execute_smoke_gate(
         "gate": gate_key,
         "name": gate_name,
         "suite_role": "reference-smoke-test",
-        "full_gate_records_dir": "test/live/results/",
         "mode": "live-run",
         "status": "PASS" if all_passed else "FAIL",
         "passed": all_passed,

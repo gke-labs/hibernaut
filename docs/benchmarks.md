@@ -4,6 +4,9 @@ This page reports measured checkpoint and restore times for GKE Hibernaut on GKE
 
 **Test platform:** GKE Standard 1.37 (Ubuntu and Container-Optimized OS containerd node images), GKE-managed NVIDIA R580 or later drivers, CRIU built from upstream development snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b` (after v4.2.1), and the `v0.1.2-rc.1` release candidate build for all `v0.1.2` results.
 
+> [!NOTE]
+> `v0.1.3` contains zero runtime, CRIU, CUDA, or storage-engine changes relative to `v0.1.2` (verified via AST declaration parity and targeted live GKE regression), so the `v0.1.2` 9-SKU benchmark and 48 h Spot soak results below apply directly to `v0.1.3`.
+
 ---
 
 ## 1. Summary and methodology

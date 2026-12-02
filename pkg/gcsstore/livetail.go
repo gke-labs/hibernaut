@@ -38,8 +38,8 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/klauspost/compress/zstd"
 
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/metrics"
 	"github.com/ai-dynamo/snapshot/agent/pkg/nsmount"
+	"github.com/gke-labs/hibernaut/pkg/metrics"
 )
 
 const (

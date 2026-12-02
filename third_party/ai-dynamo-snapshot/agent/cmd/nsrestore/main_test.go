@@ -243,7 +243,7 @@ func TestCustomStorageOptionsValidateDescriptors(t *testing.T) {
 	}
 }
 
-func TestRC13SEC6RestoreRequiresStagingMntNsFDFlag(t *testing.T) {
+func TestRestoreRequiresStagingMntNsFDFlag(t *testing.T) {
 	if rawArgs := os.Getenv("SNAPSHOT_TEST_NSRESTORE_STAGING_REQ"); rawArgs != "" {
 		os.Args = append([]string{"nsrestore"}, strings.Split(rawArgs, "|")...)
 		main()
@@ -268,7 +268,7 @@ func TestRC13SEC6RestoreRequiresStagingMntNsFDFlag(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestRC13SEC6RestoreRequiresStagingMntNsFDFlag$")
+			cmd := exec.Command(os.Args[0], "-test.run=^TestRestoreRequiresStagingMntNsFDFlag$")
 			cmd.Env = append(os.Environ(), "SNAPSHOT_TEST_NSRESTORE_STAGING_REQ="+tc.args)
 			out, err := cmd.CombinedOutput()
 			if err == nil {
@@ -519,7 +519,7 @@ func TestExtractCRIUTmpfsFDFlag(t *testing.T) {
 	}
 }
 
-func TestRC16M18HostCgroupFDValidation(t *testing.T) {
+func TestHostCgroupFDValidation(t *testing.T) {
 	if rawArgs := os.Getenv("SNAPSHOT_TEST_NSRESTORE_HOST_CGROUP_FD"); rawArgs != "" {
 		os.Args = append([]string{"nsrestore"}, strings.Split(rawArgs, "|")...)
 		main()
@@ -527,7 +527,7 @@ func TestRC16M18HostCgroupFDValidation(t *testing.T) {
 	}
 
 	ckptDir := t.TempDir()
-	lowCmd := exec.Command(os.Args[0], "-test.run=^TestRC16M18HostCgroupFDValidation$")
+	lowCmd := exec.Command(os.Args[0], "-test.run=^TestHostCgroupFDValidation$")
 	lowCmd.Env = append(os.Environ(), "SNAPSHOT_TEST_NSRESTORE_HOST_CGROUP_FD=--checkpoint-path="+ckptDir+"|--host-cgroup-fd=2")
 	if out, err := lowCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "--host-cgroup-fd must be >= 3") {
 		t.Fatalf("expected --host-cgroup-fd=2 to fail closed, err=%v out=%s", err, out)
@@ -543,7 +543,7 @@ func TestRC16M18HostCgroupFDValidation(t *testing.T) {
 	}
 	defer regFile.Close()
 
-	nonDirCmd := exec.Command(os.Args[0], "-test.run=^TestRC16M18HostCgroupFDValidation$")
+	nonDirCmd := exec.Command(os.Args[0], "-test.run=^TestHostCgroupFDValidation$")
 	nonDirCmd.Env = append(os.Environ(), "SNAPSHOT_TEST_NSRESTORE_HOST_CGROUP_FD=--checkpoint-path="+ckptDir+"|--host-cgroup-fd=3")
 	nonDirCmd.ExtraFiles = []*os.File{regFile}
 	if out, err := nonDirCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "--host-cgroup-fd 3 is not a directory") {

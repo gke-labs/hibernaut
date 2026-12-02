@@ -1,4 +1,4 @@
-# Configuration & Helm Values Reference (`v0.1.2`)
+# Configuration & Helm Values Reference (`v0.1.3`)
 
 This reference lists every Helm value in [`deploy/charts/gke-hibernaut/values.yaml`](../deploy/charts/gke-hibernaut/values.yaml) (114 leaf keys), the advanced `extraEnv` tuning variables, the environment variables you can set on workload containers, and the Pod labels and annotations that Hibernaut reads. For task-oriented guidance, see [`storage.md`](./storage.md), [`multikueue.md`](./multikueue.md), [`workloads.md`](./workloads.md), and [`upgrading.md`](./upgrading.md).
 
@@ -20,8 +20,8 @@ The following table lists the image values and how to set them:
 | Helm value | Default in `values.yaml` | Recommended value | `--set` flag | Effect |
 | :--- | :--- | :--- | :--- | :--- |
 | `image.repository` | `""` (required) | `${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/gke-hibernaut` | `--set image.repository=${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/gke-hibernaut` | Image path for `hibernaut-controller`, `hibernaut-agent`, and `HIBERNAUT_INIT_IMAGE`. |
-| `image.tag` | `v0.1.2` | `v0.1.2` | `--set image.tag=v0.1.2` | Renders `<repository>:<tag>@<digest>`, or `<repository>:<tag>` only when `image.allowTagOnly=true` and `image.digest` is empty. |
-| `image.digest` | Release source archives: `""`. Development branches of this repository can pin the release build digest (`v0.1.2-rc.1`: `sha256:b35cb00a048b232689ae767d300113916825642aa8595a2a53c05fb96ff3b5b1`). | `sha256:<YOUR_BUILT_IMAGE_DIGEST>` | `--set image.digest=sha256:<YOUR_BUILT_IMAGE_DIGEST>` | Pulls by immutable digest for the controller, the agent, and injected init containers. When you build into your own registry, always set the digest of your build; a pinned upstream digest does not exist in your registry. |
+| `image.tag` | `v0.1.3` | `v0.1.3` | `--set image.tag=v0.1.3` | Renders `<repository>:<tag>@<digest>`, or `<repository>:<tag>` only when `image.allowTagOnly=true` and `image.digest` is empty. |
+| `image.digest` | Release source archives: `""`. Development branches of this repository can pin a release build digest (for example `sha256:<64-hex>`). | `sha256:<YOUR_BUILT_IMAGE_DIGEST>` | `--set image.digest=sha256:<YOUR_BUILT_IMAGE_DIGEST>` | Pulls by immutable digest for the controller, the agent, and injected init containers. When you build into your own registry, always set the digest of your build; a pinned upstream digest does not exist in your registry. |
 | `image.allowTagOnly` | `false` | `false` | `--set image.allowTagOnly=false` | Keep `false` on evaluation and shared clusters. Set `true` only for local development with mutable tags. |
 | `image.pullPolicy` | `IfNotPresent` | `IfNotPresent` | `--set image.pullPolicy=IfNotPresent` | Avoids repeated pulls once the image is cached on the node or on a secondary boot disk. |
 
@@ -31,7 +31,7 @@ Keep your values in a file such as `my-values.yaml`, so that every later `helm u
 # my-values.yaml
 image:
   repository: "us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut"
-  tag: "v0.1.2"
+  tag: "v0.1.3"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
   pullPolicy: IfNotPresent
 
@@ -55,7 +55,7 @@ agent:
 | Helm Value | Type | Default | Target Component | Description |
 | :--- | :---: | :--- | :--- | :--- |
 | `image.repository` | `string` | `""` *(required)* | Controller, Agent, InitContainers | Container image repository for all Hibernaut components (for example `us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut`). |
-| `image.tag` | `string` | `"v0.1.2"` | Controller, Agent, InitContainers | Container image tag rendered into `<repository>:<tag>@<digest>` (or `<repository>:<tag>` when `allowTagOnly=true`). |
+| `image.tag` | `string` | `"v0.1.3"` | Controller, Agent, InitContainers | Container image tag rendered into `<repository>:<tag>@<digest>` (or `<repository>:<tag>` when `allowTagOnly=true`). |
 | `image.digest` | `string` | `""` in release source archives (development branches can pin the release build digest) *(required unless `allowTagOnly=true`)* | Controller, Agent, InitContainers | Immutable `sha256:<64-hex>` digest of the image you built. Required on all evaluation and shared clusters. |
 | `image.allowTagOnly` | `bool` | `false` | Helm template validation | Explicit opt-in permitting an empty `image.digest` (`<repository>:<tag>`) strictly for local unpublished dev builds. |
 | `image.pullPolicy` | `string` | `"IfNotPresent"` | Controller, Agent | Kubernetes `imagePullPolicy` on `hibernaut-controller` and `hibernaut-agent`. |
@@ -142,7 +142,7 @@ This section covers 27 keys: 10 `storage.*` keys and 17 `gcs.*` keys. Despite th
 
 | Helm Value | Type | Default | Env Var / Manifest Target | Description |
 | :--- | :---: | :--- | :--- | :--- |
-| `agent.gpuNodesOnly` | `bool` | `true` | `DaemonSet` `nodeAffinity` (`cloud.google.com/gke-accelerator Exists` or `nvidia.com/gpu.present=true`) | Scopes `hibernaut-agent` to GPU nodes. Keep `true` in `v0.1.2` (CPU-only workloads are unsupported). |
+| `agent.gpuNodesOnly` | `bool` | `true` | `DaemonSet` `nodeAffinity` (`cloud.google.com/gke-accelerator Exists` or `nvidia.com/gpu.present=true`) | Scopes `hibernaut-agent` to GPU nodes. Keep `true` in `v0.1.3` (CPU-only workloads are unsupported). |
 | `agent.nodeSelector` | `map[string]string` | `{}` | `DaemonSet.nodeSelector`, `HIBERNAUT_AGENT_NODE_SELECTOR`, `ComputeClass.nodeLabels` | Scopes `hibernaut-agent` and opted-in Pods to dedicated GPU pools (for example `{"hibernaut-enabled": "true"}`). **Required on shared clusters with non-Hibernaut GPU pools**; avoid `gke.io`/`kubernetes.io`/`k8s.io`/`cloud.google.com` keys. |
 | `agent.nvidiaDriverHostPath` | `string` | `"/home/kubernetes/bin/nvidia"` | `DaemonSet` volume `nvidia-install-dir-host` (`hostPath.path`, mounted `ro` at `/usr/local/nvidia`) | Host directory containing the NVIDIA driver installation (`lib64/libcuda.so.1` and `bin/nvidia-smi`). Defaults to GKE's path; override on Kubernetes distributions that install host drivers elsewhere (must be an absolute normalized path). |
 | `agent.autoPatchKubelet` | `bool` | `false` | `HIBERNAUT_AUTO_PATCH_KUBELET` | **Deprecated.** Keep `false`; configure `120 s / 5 s` `GracefulNodeShutdown` via Hibernaut `ComputeClass`es or `deploy/cluster/system-config.yaml`. |
@@ -204,6 +204,17 @@ This section covers 27 keys: 10 `storage.*` keys and 17 `gcs.*` keys. Despite th
 | `computeClasses.nodeLabels` | `map[string]string` | `{}` | `spec.nodePoolConfig.nodeLabels` | Additional node labels merged onto auto-created `ComputeClass` node pools alongside `agent.nodeSelector` (`nodeLabels` wins on collision). |
 | `computeClasses.secondaryBootDisks` | `list[object]` | `[]` | `storage.secondaryBootDisks` + `imageStreaming` | Optional GKE Secondary Boot Disks (`{diskImageName, project, mode: CONTAINER_IMAGE_CACHE}`) accelerating cold Spot node container pulls. |
 | `computeClasses.classOverrides` | `map[string]object` | `{}` | Per-class `ComputeClass` overrides | Per-`ComputeClass` overrides keyed by class name (for example `classOverrides.hibernaut-spot-h200.secondaryBootDisks`). |
+
+### 2.8 Additional Optional Override Keys (`values.schema.json`)
+
+The Helm chart includes [`deploy/charts/gke-hibernaut/values.schema.json`](../deploy/charts/gke-hibernaut/values.schema.json) to reject unknown key typos at `helm template`, `helm lint`, and `helm install`/`helm upgrade` time (Helm 3.16+ also supports `--skip-schema-validation` if an override escape hatch is needed). In addition to the 114 default leaf keys in `values.yaml`, the chart templates and schema accept the following optional override keys:
+
+| Helm Value | Type | Default | Description |
+| :--- | :---: | :--- | :--- |
+| `nameOverride` | `string` | `""` (`Chart.Name`) | Overrides the chart name helper (`gke-hibernaut.name`) truncated to 63 characters. |
+| `computeClasses.imageStreaming` | `bool` | Auto (`true` when `secondaryBootDisks` is set) | Explicitly enables or disables `spec.nodePoolConfig.imageStreaming.enabled` on rendered `ComputeClass` resources. |
+| `computeClasses.overrides` | `map[string]object` | `{}` | Alias for `computeClasses.classOverrides` evaluated before `classOverrides` (supports `secondaryBootDisks`, `nodeLabels`, `gvnic`, `bundledLocalSSD`, `optionalLocalSSD`, `driverVersion`, and `flexStartFallback`). |
+| `computeClasses.hibernaut-spot-*` | `object` | unset | Direct per-class override block keyed by Spot `ComputeClass` name (for example `computeClasses.hibernaut-spot-h200.gvnic: false`); evaluated with the same supported fields as `computeClasses.classOverrides`. |
 
 ---
 
@@ -335,7 +346,7 @@ Hibernaut reads the following keys. Set Pod keys in the workload's Pod template.
 | Key | Where | Meaning |
 | :--- | :--- | :--- |
 | `hibernaut.gke.io/bypassed` | Pod annotation | `"true"` when Hibernaut admitted the Pod unchanged and does not checkpoint it. See [Unsupported workloads and bypass](./workloads.md#unsupported-workloads-and-bypass). |
-| `hibernaut.gke.io/snapshot-bucket` | Pod annotation | Bucket that holds the snapshot to restore. The controller sets it during warm restores; a user-set value is kept only if the bucket is allowed, and it does not select the upload bucket in `v0.1.2`. See [`storage.md`](./storage.md#how-hibernaut-chooses-buckets). |
+| `hibernaut.gke.io/snapshot-bucket` | Pod annotation | Bucket that holds the snapshot to restore. The controller sets it during warm restores; a user-set value is kept only if the bucket is allowed, and it does not select the upload bucket in `v0.1.3`. See [`storage.md`](./storage.md#how-hibernaut-chooses-buckets). |
 | `hibernaut.gke.io/restore-from` | Pod annotation | Snapshot that the replacement Pod restores from. |
 | `hibernaut.gke.io/gcs-cleanup` | Finalizer on the `Hibernaut` resource | Makes sure Hibernaut deletes the resource's snapshots and `WorkloadState` before the resource goes away. |
 | `hibernaut.gke.io/stockout-hold-until` | `LocalQueue` annotation | End of an active MultiKueue stockout hold on that queue. |

@@ -5,7 +5,27 @@ All notable changes to **GKE Hibernaut** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.1.3] - 2026-12-02
+
+Pre-public repository hygiene, module path alignment (`github.com/gke-labs/hibernaut`), Helm values JSON Schema validation, GitHub Actions CI, and zero-behavior-change domain file organization. This release introduces zero runtime, CRIU, CUDA, CRD, or storage-engine behavior changes relative to `v0.1.2`.
+
+### Upgrade notes
+
+1. No CRD schema or webhook changes are required when upgrading from `v0.1.2` to `v0.1.3` (when upgrading from `v0.1.1`, follow the `v0.1.2` upgrade steps below first).
+2. `deploy/charts/gke-hibernaut/values.schema.json` now rejects unknown or misspelled Helm keys at install/upgrade time (users who intentionally pass custom keys on Helm `>= 3.16` can pass `--skip-schema-validation`).
+3. Set `image.tag: "v0.1.3"` and the matching `image.digest` in `my-values.yaml`, and upgrade with `-f my-values.yaml`. Do not use `--reuse-values`.
+
+### Added
+
+- Helm values JSON Schema (`deploy/charts/gke-hibernaut/values.schema.json`, Draft-07) rejecting unknown or misspelled configuration keys across root and fixed-structure sections while keeping permissive scalar unions for existing templates and S3/GCS installs (users who intentionally pass custom keys on Helm `>= 3.16` can opt out with `--skip-schema-validation`), plus `home` and `sources` metadata in `Chart.yaml` and hidden-key documentation in `docs/configuration.md`.
+- GitHub Actions CI workflow (`.github/workflows/ci.yml`) with 40-hex SHA-pinned GitHub-owned actions, read-only permissions, `go` (fmt/tidy/vet/build/race tests with `hack/check-go-test-skips.py` skip-budget enforcement), `repo` (Helm lint, manifest parity, compliance, `.git`-free source archive build), and `helm-compat` (Helm `v3.14.4`) jobs, plus Dependabot `github-actions` updates and GitHub issue/pull request templates redirecting security vulnerability reports to `https://g.co/vulnz`.
+- `make verify-fmt` and `make verify-tidy` targets wired into `make check`.
+
+### Changed
+
+- Aligned the Go module path to `github.com/gke-labs/hibernaut`, defaulted unstamped `pkg/buildinfo.Version` to `"dev"`, and included root `go.mod` and `go.sum` in `SOURCE_COMMIT` provenance tracking.
+- Pinned customer installation `git clone` commands to `--branch v0.1.3` and wired them along with secondary versioned doc headings into `hack/set-version.sh` and `hack/verify-compliance.sh`.
+- Renamed Go and Python test files, test functions, and live gate drivers (`tier-a-regressions`, `tier-b-8gpu`) to descriptive domain names, and split `cmd/hibernaut-agent/main.go`, `cmd/hibernaut-controller/main.go`, and `pkg/gcsstore/gcsstore.go` into domain-scoped files with zero behavior changes.
 
 ## [0.1.2] - 2026-11-30
 

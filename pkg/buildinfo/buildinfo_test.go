@@ -21,8 +21,8 @@ import (
 )
 
 func TestBuildInfoSummary(t *testing.T) {
-	require.Equal(t, "0.1.0-rc.10", Version)
-	require.Equal(t, "0.1.0-rc.10", EffectiveVersion())
+	require.Equal(t, "dev", Version)
+	require.Equal(t, "dev", EffectiveVersion())
 	require.NotEmpty(t, EffectiveGitCommit())
-	require.Contains(t, Summary("hibernaut-controller"), "hibernaut-controller 0.1.0-rc.10")
+	require.Contains(t, Summary("hibernaut-controller"), "hibernaut-controller dev")
 }

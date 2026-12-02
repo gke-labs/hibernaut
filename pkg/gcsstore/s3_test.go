@@ -737,7 +737,7 @@ func TestS3AndGCSSSRFDialRedirectListAndEncodedRedaction(t *testing.T) {
 	}
 }
 
-func TestV012ReviewFixesLoopbackSSRFMetadataPoolSplitBucketInjectionBodyRedactionAndRange200(t *testing.T) {
+func TestS3LoopbackSSRFMetadataPoolSplitBucketInjectionBodyRedactionAndRange200(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Storage data-plane HTTP client blocks loopback and metadata IPs in production,
@@ -846,7 +846,7 @@ func TestV012ReviewFixesLoopbackSSRFMetadataPoolSplitBucketInjectionBodyRedactio
 	}
 }
 
-func TestV012Round3AuditWorkloadStateClockSkewAndRangeHardening(t *testing.T) {
+func TestS3WorkloadStateClockSkewAndRangeHardening(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. SaveWorkloadStateExcludingSnapshots must never resurrect an intentionally pruned/expired
@@ -1049,7 +1049,7 @@ func TestV012Round3AuditWorkloadStateClockSkewAndRangeHardening(t *testing.T) {
 	}
 }
 
-func TestV012Round4LiveTailErrorRedactsS3Secrets(t *testing.T) {
+func TestLiveTailErrorRedactsS3Secrets(t *testing.T) {
 	secretVal := "s3cr3t-livetail-body-token-999"
 	sessVal := "s3ss10n-livetail-body-token-888"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1084,7 +1084,7 @@ func TestV012Round4LiveTailErrorRedactsS3Secrets(t *testing.T) {
 	}
 }
 
-func TestV012Round5ReviewS3SSRFZoneIDAndSliceCRC(t *testing.T) {
+func TestS3SSRFZoneIDAndSliceCRC(t *testing.T) {
 	// 1. IPv6 zone-qualified link-local, metadata, and production loopback URLs must be rejected
 	// by ValidateStorageEndpointURL and recognized by isLoopbackHost.
 	zoneCases := []struct {
@@ -1160,7 +1160,7 @@ func TestV012Round5ReviewS3SSRFZoneIDAndSliceCRC(t *testing.T) {
 	}
 }
 
-func TestV012Round6ReviewS3ConflictLiveTailCRCAndIPv6PathStyle(t *testing.T) {
+func TestS3ConflictLiveTailCRCAndIPv6PathStyle(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. AWS S3 HTTP 409 ConditionalRequestConflict during concurrent conditional PUTs
@@ -1367,7 +1367,7 @@ func TestV012Round6ReviewS3ConflictLiveTailCRCAndIPv6PathStyle(t *testing.T) {
 	})
 }
 
-func TestV012Round8S3StatusErrorsNameS3Backend(t *testing.T) {
+func TestS3StatusErrorsNameS3Backend(t *testing.T) {
 	ctx := context.Background()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")
@@ -1433,7 +1433,7 @@ func TestV012Round8S3StatusErrorsNameS3Backend(t *testing.T) {
 	}
 }
 
-func TestV012Round10MergeKeepsKnownSnapshotCreatedAts(t *testing.T) {
+func TestWorkloadStateMergeKeepsKnownSnapshotCreatedAts(t *testing.T) {
 	tA := "2026-11-26T08:00:00Z"
 	tB := "2026-11-26T09:00:00Z"
 	existing := &WorkloadState{
@@ -1531,7 +1531,7 @@ func TestV012Round10MergeKeepsKnownSnapshotCreatedAts(t *testing.T) {
 	}
 }
 
-func TestV012Round12OperationAborted409RetryAndEndpointQueryFragmentReject(t *testing.T) {
+func TestS3OperationAborted409RetryAndEndpointQueryFragmentReject(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. S3 HTTP 409 <Code>OperationAborted</Code> MUST be classified as retryable alongside

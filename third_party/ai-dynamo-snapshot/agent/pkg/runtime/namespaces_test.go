@@ -157,7 +157,7 @@ func TestNormalizeProcessGroupKillErrorReportsFinishedProcess(t *testing.T) {
 	}
 }
 
-func TestRC14SEC3CommandConfinedInNamespacesFailsClosedWhenHelperMissing(t *testing.T) {
+func TestCommandConfinedInNamespacesFailsClosedWhenHelperMissing(t *testing.T) {
 	origHelper := ConfinedNsenterHelperPath
 	origAllowFallback := AllowUnconfinedNsenterFallbackForTest
 	t.Cleanup(func() {

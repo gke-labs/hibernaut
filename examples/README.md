@@ -4,7 +4,7 @@ This directory contains Kubernetes manifests and Helm values files that show Hib
 
 ## Prerequisites
 
-- Hibernaut v0.1.2 installed in the `hibernaut-system` namespace. See [`docs/quickstart.md`](../docs/quickstart.md).
+- Hibernaut v0.1.3 installed in the `hibernaut-system` namespace. See [`docs/quickstart.md`](../docs/quickstart.md).
 - A workload namespace with Pod Security Admission `baseline` pinned to `v1.33`, which Kubernetes 1.34 and later need for the Hibernaut `preStop` hook:
 
   ```bash

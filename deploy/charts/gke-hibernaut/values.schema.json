@@ -1,0 +1,349 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "GKE Hibernaut Helm Chart Values",
+  "description": "Strict key validation with permissive scalar unions so chart template fail messages and case-insensitive values stay authoritative.",
+  "type": "object",
+  "additionalProperties": false,
+  "definitions": {
+    "chartBool": {
+      "type": ["boolean", "string", "number", "null"]
+    },
+    "chartInt": {
+      "type": ["integer", "number", "string", "null"]
+    },
+    "chartString": {
+      "type": ["string", "number", "boolean", "null"]
+    },
+    "freeObject": {
+      "type": ["object", "null"],
+      "additionalProperties": true
+    },
+    "secondaryBootDisksList": {
+      "type": ["array", "null"],
+      "items": {
+        "type": "object",
+        "additionalProperties": true
+      }
+    },
+    "computeClassOverride": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "secondaryBootDisks": { "$ref": "#/definitions/secondaryBootDisksList" },
+        "nodeLabels": { "$ref": "#/definitions/freeObject" },
+        "gvnic": { "$ref": "#/definitions/chartBool" },
+        "bundledLocalSSD": { "$ref": "#/definitions/chartBool" },
+        "optionalLocalSSD": { "$ref": "#/definitions/chartBool" },
+        "driverVersion": { "$ref": "#/definitions/chartString" },
+        "flexStartFallback": { "$ref": "#/definitions/chartBool" }
+      }
+    }
+  },
+  "properties": {
+    "global": { "$ref": "#/definitions/freeObject" },
+    "nameOverride": { "$ref": "#/definitions/chartString" },
+    "image": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "repository": { "$ref": "#/definitions/chartString" },
+        "tag": { "$ref": "#/definitions/chartString" },
+        "digest": { "$ref": "#/definitions/chartString" },
+        "allowTagOnly": { "$ref": "#/definitions/chartBool" },
+        "pullPolicy": { "$ref": "#/definitions/chartString" }
+      }
+    },
+    "storage": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "s3": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "bucket": { "$ref": "#/definitions/chartString" },
+            "region": { "$ref": "#/definitions/chartString" },
+            "endpoint": { "$ref": "#/definitions/chartString" },
+            "forcePathStyle": { "$ref": "#/definitions/chartBool" },
+            "allowInsecureHTTP": { "$ref": "#/definitions/chartBool" },
+            "credentialsSecretRef": {
+              "type": ["object", "null"],
+              "additionalProperties": false,
+              "properties": {
+                "name": { "$ref": "#/definitions/chartString" },
+                "accessKeyIdKey": { "$ref": "#/definitions/chartString" },
+                "secretAccessKeyKey": { "$ref": "#/definitions/chartString" },
+                "sessionTokenKey": { "$ref": "#/definitions/chartString" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "gcs": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "bucket": { "$ref": "#/definitions/chartString" },
+        "localBucket": { "$ref": "#/definitions/chartString" },
+        "allowedBuckets": {
+          "type": ["array", "string", "null"],
+          "items": {
+            "type": "string"
+          }
+        },
+        "prefix": { "$ref": "#/definitions/chartString" },
+        "protocol": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "namespaceIsolation": { "$ref": "#/definitions/chartBool" },
+        "requireSignedManifests": { "$ref": "#/definitions/chartBool" },
+        "manifestHmacSecretRef": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "name": { "$ref": "#/definitions/chartString" },
+            "key": { "$ref": "#/definitions/chartString" },
+            "previousKey": { "$ref": "#/definitions/chartString" }
+          }
+        },
+        "chunkSizeMiB": { "$ref": "#/definitions/chartInt" },
+        "httpTransports": { "$ref": "#/definitions/chartInt" },
+        "tcpBufferMiB": { "$ref": "#/definitions/chartInt" },
+        "uploadConcurrency": { "$ref": "#/definitions/chartInt" },
+        "downloadConcurrency": { "$ref": "#/definitions/chartInt" },
+        "maxCompressedInflightMiB": { "$ref": "#/definitions/chartInt" },
+        "liveChunkTailing": { "$ref": "#/definitions/chartBool" }
+      }
+    },
+    "workloadIdentity": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "requireWorkloadIdentity": { "$ref": "#/definitions/chartBool" },
+        "gcpServiceAccount": { "$ref": "#/definitions/chartString" },
+        "controllerGcpServiceAccount": { "$ref": "#/definitions/chartString" },
+        "workloadIdentityPool": { "$ref": "#/definitions/chartString" },
+        "workloadIdentityProvider": { "$ref": "#/definitions/chartString" }
+      }
+    },
+    "controller": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "replicas": { "$ref": "#/definitions/chartInt" },
+        "pdb": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/chartBool" },
+            "minAvailable": { "$ref": "#/definitions/chartInt" }
+          }
+        },
+        "webhookName": { "$ref": "#/definitions/chartString" },
+        "orphanSweepGraceSeconds": { "$ref": "#/definitions/chartInt" },
+        "failedSnapshotTTLHours": {
+          "type": ["number", "string", "boolean", "null"]
+        },
+        "maxFallbackSnapshots": { "$ref": "#/definitions/chartInt" },
+        "maxSnapshotAge": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "suspendedPodRetentionSeconds": {
+          "type": ["integer", "number", "string", "boolean", "null"]
+        },
+        "regionalEgressBudgetGbps": { "$ref": "#/definitions/chartInt" },
+        "estimatedNodeRestoreGbps": { "$ref": "#/definitions/chartInt" },
+        "defaultCrossClusterStockoutEvictAfter": {
+          "type": ["string", "number", "boolean", "null"]
+        },
+        "multiKueueStockoutHold": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/chartBool" },
+            "holdDuration": {
+              "type": ["string", "number", "null"]
+            },
+            "maxHoldDuration": {
+              "type": ["string", "number", "null"]
+            },
+            "backoffFactor": {
+              "type": ["number", "string", "null"]
+            }
+          }
+        },
+        "cuInterposeCarriersForAll": { "$ref": "#/definitions/chartBool" },
+        "capacityAdvisor": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/chartBool" }
+          }
+        },
+        "extraEnv": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "nodeSelector": { "$ref": "#/definitions/freeObject" },
+        "tolerations": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "resources": { "$ref": "#/definitions/freeObject" }
+      }
+    },
+    "agent": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "gpuNodesOnly": { "$ref": "#/definitions/chartBool" },
+        "nodeSelector": { "$ref": "#/definitions/freeObject" },
+        "nvidiaDriverHostPath": { "$ref": "#/definitions/chartString" },
+        "autoPatchKubelet": { "$ref": "#/definitions/chartBool" },
+        "tmpfsSizePercent": { "$ref": "#/definitions/chartInt" },
+        "tmpfsHugepages": { "$ref": "#/definitions/chartBool" },
+        "tmpfsHugeMode": { "$ref": "#/definitions/chartString" },
+        "ephemeralStaging": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/chartBool" },
+            "mountPath": { "$ref": "#/definitions/chartString" },
+            "sizeLimit": { "$ref": "#/definitions/chartString" }
+          }
+        },
+        "prestageOnSchedule": { "$ref": "#/definitions/chartBool" },
+        "criuAutoDedup": { "$ref": "#/definitions/chartBool" },
+        "relaxMemcgOnEvacuate": { "$ref": "#/definitions/chartBool" },
+        "minHostAvailableMiB": { "$ref": "#/definitions/chartInt" },
+        "maxRestoreAttemptsPerSnapshot": { "$ref": "#/definitions/chartInt" },
+        "spotCaptureTimeoutSeconds": { "$ref": "#/definitions/chartInt" },
+        "restoreTimeoutSeconds": { "$ref": "#/definitions/chartInt" },
+        "restoreTimeoutStrict": { "$ref": "#/definitions/chartBool" },
+        "deferSourceKill": {
+          "type": ["string", "boolean", "null"]
+        },
+        "pauseNvmlCollectors": {
+          "type": ["string", "boolean", "null"]
+        },
+        "cudaCheckpointConcurrency": { "$ref": "#/definitions/chartInt" },
+        "goMemLimitMiB": { "$ref": "#/definitions/chartInt" },
+        "nodeMemoryBudgetMiB": { "$ref": "#/definitions/chartInt" },
+        "extraEnv": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "resources": { "$ref": "#/definitions/freeObject" }
+      }
+    },
+    "metrics": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "$ref": "#/definitions/chartBool" },
+        "controllerPort": { "$ref": "#/definitions/chartInt" },
+        "agentPort": { "$ref": "#/definitions/chartInt" },
+        "bindAllInterfaces": { "$ref": "#/definitions/chartBool" },
+        "podMonitoring": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/chartBool" },
+            "interval": { "$ref": "#/definitions/chartString" }
+          }
+        }
+      }
+    },
+    "networkPolicy": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "$ref": "#/definitions/chartBool" }
+      }
+    },
+    "rbac": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "criticalPodsQuota": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/chartBool" },
+            "pods": { "$ref": "#/definitions/chartInt" }
+          }
+        },
+        "statusValidatingAdmissionPolicy": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/chartBool" }
+          }
+        },
+        "specValidatingAdmissionPolicy": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/chartBool" }
+          }
+        },
+        "podValidatingAdmissionPolicy": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/chartBool" }
+          }
+        }
+      }
+    },
+    "computeClasses": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "patternProperties": {
+        "^hibernaut-spot-[a-z0-9-]+$": { "$ref": "#/definitions/computeClassOverride" }
+      },
+      "properties": {
+        "enabled": { "$ref": "#/definitions/chartBool" },
+        "forceRender": { "$ref": "#/definitions/chartBool" },
+        "gvnic": { "$ref": "#/definitions/chartBool" },
+        "bundledLocalSSD": { "$ref": "#/definitions/chartBool" },
+        "optionalLocalSSD": { "$ref": "#/definitions/chartBool" },
+        "driverVersion": { "$ref": "#/definitions/chartString" },
+        "flexStartFallback": { "$ref": "#/definitions/chartBool" },
+        "flexStartClasses": { "$ref": "#/definitions/chartBool" },
+        "shutdownGracePeriodSeconds": { "$ref": "#/definitions/chartInt" },
+        "shutdownGracePeriodCriticalPodsSeconds": { "$ref": "#/definitions/chartInt" },
+        "zones": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "string"
+          }
+        },
+        "nodeLabels": { "$ref": "#/definitions/freeObject" },
+        "secondaryBootDisks": { "$ref": "#/definitions/secondaryBootDisksList" },
+        "imageStreaming": { "$ref": "#/definitions/chartBool" },
+        "classOverrides": {
+          "type": ["object", "null"],
+          "additionalProperties": { "$ref": "#/definitions/computeClassOverride" }
+        },
+        "overrides": {
+          "type": ["object", "null"],
+          "additionalProperties": { "$ref": "#/definitions/computeClassOverride" }
+        }
+      }
+    }
+  }
+}

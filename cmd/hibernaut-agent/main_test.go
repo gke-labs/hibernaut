@@ -37,15 +37,19 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
+	goruntime "runtime"
 	rdebug "runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/go-logr/logr"
 	"golang.org/x/sys/unix"
@@ -64,19 +68,92 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/events"
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/gcsstore"
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/internalauth"
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/metrics"
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/workload"
 	"github.com/ai-dynamo/snapshot/agent/pkg/executor"
 	"github.com/ai-dynamo/snapshot/agent/pkg/nsmount"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/pkg/runtime"
 	"github.com/ai-dynamo/snapshot/agent/pkg/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
+	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gcsstore"
+	"github.com/gke-labs/hibernaut/pkg/internalauth"
+	"github.com/gke-labs/hibernaut/pkg/metrics"
+	"github.com/gke-labs/hibernaut/pkg/workload"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 )
+
+func installTestSeccompFailSyncfsEIO() error {
+	var auditArch, sysSyncfs uint32
+	switch goruntime.GOARCH {
+	case "amd64":
+		auditArch = 0xc000003e
+		sysSyncfs = uint32(unix.SYS_SYNCFS)
+	case "arm64":
+		auditArch = 0xc00000b7
+		sysSyncfs = uint32(unix.SYS_SYNCFS)
+	default:
+		return fmt.Errorf("unsupported arch for seccomp test: %s", goruntime.GOARCH)
+	}
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return fmt.Errorf("PR_SET_NO_NEW_PRIVS: %w", err)
+	}
+	filter := []unix.SockFilter{
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 4},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 3, K: auditArch},
+		{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: 0},
+		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, Jt: 0, Jf: 1, K: sysSyncfs},
+		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ERRNO | uint32(unix.EIO)},
+		{Code: unix.BPF_RET | unix.BPF_K, K: unix.SECCOMP_RET_ALLOW},
+	}
+	prog := unix.SockFprog{
+		Len:    uint16(len(filter)),
+		Filter: &filter[0],
+	}
+	if err := unix.Prctl(unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&prog)), 0, 0); err != nil {
+		return fmt.Errorf("PR_SET_SECCOMP: %w", err)
+	}
+	return nil
+}
+
+func TestMain(m *testing.M) {
+	if len(os.Args) == 4 && os.Args[1] == "--syncfs-mount-in-root" {
+		if os.Getenv("HIBERNAUT_TEST_SYNCFS_HANG_HELPER") == "1" {
+			signal.Ignore(syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+			time.Sleep(30 * time.Second)
+			os.Exit(0)
+		}
+		if os.Getenv("HIBERNAUT_TEST_SECCOMP_FAIL_SYNCFS") == "1" {
+			if err := installTestSeccompFailSyncfsEIO(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(2)
+			}
+		}
+		if err := runSyncfsMountInRootHelper(os.Args[2], os.Args[3]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if len(os.Args) == 3 && os.Args[1] == "--syncfs-mount-path" {
+		if os.Getenv("HIBERNAUT_TEST_SYNCFS_HANG_HELPER") == "1" {
+			signal.Ignore(syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+			time.Sleep(30 * time.Second)
+			os.Exit(0)
+		}
+		if os.Getenv("HIBERNAUT_TEST_SECCOMP_FAIL_SYNCFS") == "1" {
+			if err := installTestSeccompFailSyncfsEIO(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(2)
+			}
+		}
+		if err := runSyncfsMountPathHelper(os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
 
 func TestHasRestoredContainerExitedInPlace(t *testing.T) {
 	baseRestoredPod := func() *corev1.Pod {
@@ -684,7 +761,7 @@ func TestGCOrphanLocalArtifactsAndStagingHeadroom(t *testing.T) {
 	}
 }
 
-func TestV0010KubeletSkipRestartPrestopHMACAndControllerProxy(t *testing.T) {
+func TestKubeletSkipRestartPrestopHMACAndControllerProxy(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("declarative ComputeClass kubeletConfig (120s / 10s = 110s non-critical) skips rewrite and restart", func(t *testing.T) {
@@ -1014,7 +1091,7 @@ func (r *fakeTestRuntime) TerminateContainer(_ context.Context, containerID stri
 }
 func (r *fakeTestRuntime) Close() error { return nil }
 
-func TestV010Alpha2HardeningAndSpilloverGC(t *testing.T) {
+func TestAgentCaptureHardeningAndSpilloverGC(t *testing.T) {
 	t.Run("agent metrics server binds loopback by default", func(t *testing.T) {
 		if got := resolveAgentMetricsAddr("", ""); got != "127.0.0.1:2113" {
 			t.Fatalf("resolveAgentMetricsAddr(\"\",\"\") = %q, want 127.0.0.1:2113", got)
@@ -1204,7 +1281,7 @@ func TestV010Alpha2HardeningAndSpilloverGC(t *testing.T) {
 	})
 }
 
-func TestMilestone1UnsafeCheckpointForceKillAndNodeTimeline(t *testing.T) {
+func TestUnsafeCheckpointForceKillAndNodeTimeline(t *testing.T) {
 	t.Run("unsafe checkpoint failure unfreezes cgroup and force-kills container before cleanup even on Kueue suspend", func(t *testing.T) {
 		ctx := context.Background()
 
@@ -1814,7 +1891,7 @@ func (r *configurableTestRuntime) ResolveContainerIDByPod(ctx context.Context, p
 	return r.fakeTestRuntime.ResolveContainerIDByPod(ctx, podName, podNS, ctrName)
 }
 
-func TestMilestone2REL2RestoreRetryFallbackNeverDeletesSnapshots(t *testing.T) {
+func TestRestoreRetryFallbackNeverDeletesSnapshots(t *testing.T) {
 	ctx := context.Background()
 	origBackoff := restoreBackoffSleepFn
 	origSlotSleep := restoreSlotPollSleepFn
@@ -2099,7 +2176,7 @@ func TestMilestone2REL2RestoreRetryFallbackNeverDeletesSnapshots(t *testing.T) {
 	}
 }
 
-func TestMilestone2REL4bAndREL4cPreflightAndDynamicMemcgElevation(t *testing.T) {
+func TestPreflightAndDynamicMemcgElevation(t *testing.T) {
 	ctx := context.Background()
 	origCheckpointFn := checkpointExecutorFn
 	origMeminfo := hostProcMeminfoPath
@@ -2403,7 +2480,7 @@ func TestMilestone2REL4bAndREL4cPreflightAndDynamicMemcgElevation(t *testing.T) 
 	})
 }
 
-func TestMilestone2REL5DeadlinesUnlatchAndActiveRestoreLease(t *testing.T) {
+func TestDeadlinesUnlatchAndActiveRestoreLease(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("computeCaptureTimeout enforces 110s Spot deadline vs graceful terminationGrace-10s", func(t *testing.T) {
@@ -2881,7 +2958,7 @@ func TestEntrypointTmpfsHugeAlways(t *testing.T) {
 	}
 }
 
-func TestMilestone3CKPT5ConcurrentPreDumpMetadataAndZeroDisownSleep(t *testing.T) {
+func TestConcurrentPreDumpMetadataAndZeroDisownSleep(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("disownPodMetadataOnly completes without fixed 150ms sleep on both direct and controller-proxy paths", func(t *testing.T) {
@@ -3152,7 +3229,7 @@ func TestMilestone3CKPT5ConcurrentPreDumpMetadataAndZeroDisownSleep(t *testing.T
 	})
 }
 
-func TestMilestone3NODE3AsyncStartupWarmupAndKubeletActivePodGuard(t *testing.T) {
+func TestAsyncStartupWarmupAndKubeletActivePodGuard(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("startStartupWarmupAsync never blocks startup and warms auth secret, controller TLS, and GCS STS in background", func(t *testing.T) {
@@ -3460,7 +3537,7 @@ func TestMilestone3NODE3AsyncStartupWarmupAndKubeletActivePodGuard(t *testing.T)
 	})
 }
 
-func generateWave3TestCACertAndServerTLS(t *testing.T, commonName string) ([]byte, tls.Certificate) {
+func generateTestCACertAndServerTLS(t *testing.T, commonName string) ([]byte, tls.Certificate) {
 	t.Helper()
 	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -3513,7 +3590,7 @@ func generateWave3TestCACertAndServerTLS(t *testing.T, commonName string) ([]byt
 	return caPEM, tlsCert
 }
 
-func TestWave3SlurmAndPrivilegedRestorePreflightSkip(t *testing.T) {
+func TestSlurmAndPrivilegedRestorePreflightSkip(t *testing.T) {
 	ctx := context.Background()
 	origRestoreExec := restoreExecutorFn
 	origWriteSentinel := writeControlSentinelFn
@@ -3582,7 +3659,7 @@ func TestWave3SlurmAndPrivilegedRestorePreflightSkip(t *testing.T) {
 	}
 }
 
-func TestWave3AgentRestoreAuthorizationBucketAllowlistAndCASPromotion(t *testing.T) {
+func TestAgentRestoreAuthorizationBucketAllowlistAndCASPromotion(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("bucket allowlist and unauthorized restore-from rejection", func(t *testing.T) {
@@ -3966,7 +4043,7 @@ func TestWave3AgentRestoreAuthorizationBucketAllowlistAndCASPromotion(t *testing
 	})
 }
 
-func TestWave3AgentRestoreWaveQueueAndFailOpenGuard(t *testing.T) {
+func TestAgentRestoreWaveQueueAndFailOpenGuard(t *testing.T) {
 	ctx := context.Background()
 	origSlotSleep := restoreSlotPollSleepFn
 	defer func() { restoreSlotPollSleepFn = origSlotSleep }()
@@ -4111,7 +4188,7 @@ func TestWave3AgentRestoreWaveQueueAndFailOpenGuard(t *testing.T) {
 	})
 }
 
-func TestWave3AgentPreStopRaceColdRestartAtomicWriteAndCAPinning(t *testing.T) {
+func TestAgentPreStopRaceColdRestartAtomicWriteAndCAPinning(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("Race 1a and handlePreStop blocks on activeCapturePods when List fails and bounds request body", func(t *testing.T) {
@@ -4341,8 +4418,8 @@ func TestWave3AgentPreStopRaceColdRestartAtomicWriteAndCAPinning(t *testing.T) {
 	})
 
 	t.Run("strict CA pinning and transport rotation", func(t *testing.T) {
-		ca1PEM, tlsCert1 := generateWave3TestCACertAndServerTLS(t, "hibernaut-ca-1")
-		ca2PEM, tlsCert2 := generateWave3TestCACertAndServerTLS(t, "hibernaut-ca-2")
+		ca1PEM, tlsCert1 := generateTestCACertAndServerTLS(t, "hibernaut-ca-1")
+		ca2PEM, tlsCert2 := generateTestCACertAndServerTLS(t, "hibernaut-ca-2")
 
 		startServerWithCert := func(cert tls.Certificate) *httptest.Server {
 			s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -4426,7 +4503,7 @@ func TestWave3AgentPreStopRaceColdRestartAtomicWriteAndCAPinning(t *testing.T) {
 	})
 }
 
-func TestCrossWaveIntegrationGlue(t *testing.T) {
+func TestDualKeyHMACRotationAndActiveRestoreSnapshotProtection(t *testing.T) {
 	ctx := context.Background()
 	gcsClient, _ := newFakeAgentGCS(t, "test-bkt", "hibernaut")
 	gcsClient.NamespaceIsolation = true
@@ -4672,7 +4749,7 @@ func TestTerminalFailedAndUnrestoredPlaceholderCaptureGuards(t *testing.T) {
 	})
 }
 
-func TestWave3AgentLifecyclePrestopWatchdogAndFixedIdentity(t *testing.T) {
+func TestAgentLifecyclePrestopWatchdogAndFixedIdentity(t *testing.T) {
 	ctx := context.Background()
 	listKinds := map[schema.GroupVersionResource]string{
 		hibernautGVR:  "HibernautList",
@@ -5116,7 +5193,7 @@ func TestWave3AgentLifecyclePrestopWatchdogAndFixedIdentity(t *testing.T) {
 	})
 }
 
-func TestWave4MultiPodScalingMemcgRefCountedSlotsAndNodeReadyUncordon(t *testing.T) {
+func TestMultiPodScalingMemcgRefCountedSlotsAndNodeReadyUncordon(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("elevateMemcgForEvacuation skips 0-GPU pods, scales by VRAM/GPU count, and restoreMemcgLimits is idempotent", func(t *testing.T) {
@@ -5467,7 +5544,7 @@ func TestResolvePodContainerScopesByPodUIDAndTerminatesFixedIdentityPredecessor(
 	}
 }
 
-func TestWave2BD1AgentAutoClaimAndDeparture(t *testing.T) {
+func TestAgentAutoClaimAndDeparture(t *testing.T) {
 	ctx := context.Background()
 	listKinds := map[schema.GroupVersionResource]string{
 		hibernautGVR: "HibernautList",
@@ -5944,7 +6021,7 @@ func TestWave2BD1AgentAutoClaimAndDeparture(t *testing.T) {
 	})
 }
 
-func TestWave2BAgentHardening(t *testing.T) {
+func TestAgentRestoreAuthorizationPreStopLatchAndPromoteGuards(t *testing.T) {
 	ctx := context.Background()
 	listKinds := map[schema.GroupVersionResource]string{
 		hibernautGVR: "HibernautList",
@@ -6699,7 +6776,7 @@ func TestWave2BAgentHardening(t *testing.T) {
 	})
 }
 
-func TestV012KindPodKueueTerminationTargetAndCustomCRDCaptureIntent(t *testing.T) {
+func TestKindPodKueueTerminationTargetAndCustomCRDCaptureIntent(t *testing.T) {
 	origMeta := gceMetadataBaseURL
 	gceMetadataBaseURL = ""
 	t.Cleanup(func() { gceMetadataBaseURL = origMeta })
@@ -6891,7 +6968,7 @@ func TestV012KindPodKueueTerminationTargetAndCustomCRDCaptureIntent(t *testing.T
 	}
 }
 
-func TestV012ReviewFixesMaxSnapshotAgeFallbackNoDoubleCountAndEntrypointExpiry(t *testing.T) {
+func TestAgentMaxSnapshotAgeFallbackNoDoubleCountAndEntrypointExpiry(t *testing.T) {
 	ctx := context.Background()
 	origWrite := writeControlSentinelFn
 	origPollTimeout := restoreContainerPollTimeout
@@ -7457,7 +7534,7 @@ func TestV012ReviewFixesMaxSnapshotAgeFallbackNoDoubleCountAndEntrypointExpiry(t
 	})
 }
 
-func TestV012Round4ReviewAgentFixes(t *testing.T) {
+func TestAgentKindPodLogicalKeyExplicitKeyAndRestoreFailedRetry(t *testing.T) {
 	ctx := context.Background()
 	ctrlTrue := true
 
@@ -7700,7 +7777,7 @@ func TestV012Round4ReviewAgentFixes(t *testing.T) {
 	})
 }
 
-func TestV012Round6ReviewKindPodInPlaceRestartSkipsCapture(t *testing.T) {
+func TestKindPodInPlaceRestartSkipsCapture(t *testing.T) {
 	origMeta := gceMetadataBaseURL
 	gceMetadataBaseURL = ""
 	origRepoll := prestopShutdownRepollDelay
@@ -7777,11 +7854,11 @@ func TestV012Round6ReviewKindPodInPlaceRestartSkipsCapture(t *testing.T) {
 	}
 }
 
-// TestV012Round9WorkloadStateSnapshotCreatedAtMatchesSnapshotIDs verifies that the
+// TestWorkloadStateSnapshotCreatedAtMatchesSnapshotIDs verifies that the
 // agent-written WorkloadState never stamps a snapshot with a timestamp recorded for a different
 // snapshot (a stale CR after promoteNotFound) or with an invented "now" (pre-v0.1.2 status or
 // a nil CR), so maxSnapshotAge hydration on another cluster measures the real snapshot age.
-func TestV012Round9WorkloadStateSnapshotCreatedAtMatchesSnapshotIDs(t *testing.T) {
+func TestWorkloadStateSnapshotCreatedAtMatchesSnapshotIDs(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Date(2026, 11, 20, 8, 0, 0, 0, time.UTC).Format(time.RFC3339)
 	t1 := time.Date(2026, 11, 21, 8, 0, 0, 0, time.UTC).Format(time.RFC3339)
@@ -7879,9 +7956,9 @@ func TestV012Round9WorkloadStateSnapshotCreatedAtMatchesSnapshotIDs(t *testing.T
 	}
 }
 
-// TestV012Round9AgentStatusMessagesNameS3Backend verifies that agent failure status messages
+// TestAgentStatusMessagesNameS3Backend verifies that agent failure status messages
 // and Events name the configured object store instead of always saying GCS.
-func TestV012Round9AgentStatusMessagesNameS3Backend(t *testing.T) {
+func TestAgentStatusMessagesNameS3Backend(t *testing.T) {
 	gcsClient := gcsstore.NewClient("label-bkt", "hibernaut")
 	s3Client := gcsstore.NewClient("label-bkt", "hibernaut")
 	s3Client.Provider = gcsstore.StorageProviderS3
@@ -7930,10 +8007,10 @@ func TestV012Round9AgentStatusMessagesNameS3Backend(t *testing.T) {
 	}
 }
 
-// TestV012Round10CaptureSkipsContainerThatAlreadyCompleted verifies that a preemption signal
+// TestCaptureSkipsContainerThatAlreadyCompleted verifies that a preemption signal
 // arriving just after the workload container exited 0 on its own does not disown the finished
 // Pod or cold-restart it, so the parent Job counts the completion instead of re-running it.
-func TestV012Round10CaptureSkipsContainerThatAlreadyCompleted(t *testing.T) {
+func TestCaptureSkipsContainerThatAlreadyCompleted(t *testing.T) {
 	origExec := checkpointExecutorFn
 	origWait := containerExitStatusWait
 	origMeta := gceMetadataBaseURL
@@ -8083,9 +8160,9 @@ func TestV012Round10CaptureSkipsContainerThatAlreadyCompleted(t *testing.T) {
 	})
 }
 
-// TestV012Round10AgentBucketConfigErrorsNameS3Bucket verifies that agent bucket configuration
+// TestAgentBucketConfigErrorsNameS3Bucket verifies that agent bucket configuration
 // errors name S3_BUCKET as well as the GCS variables, since storage.provider=s3 sets S3_BUCKET.
-func TestV012Round10AgentBucketConfigErrorsNameS3Bucket(t *testing.T) {
+func TestAgentBucketConfigErrorsNameS3Bucket(t *testing.T) {
 	if _, _, err := resolveAgentBucketConfig("", ""); err == nil || !strings.Contains(err.Error(), "S3_BUCKET") {
 		t.Fatalf("resolveAgentBucketConfig(\"\", \"\") error = %v, want it to mention S3_BUCKET", err)
 	}
@@ -8114,10 +8191,10 @@ func TestV012Round10AgentBucketConfigErrorsNameS3Bucket(t *testing.T) {
 	}
 }
 
-// TestV012Round11AgentMaxSnapshotAgeEnforcement reproduces and verifies that hibernaut-agent
+// TestAgentMaxSnapshotAgeEnforcement reproduces and verifies that hibernaut-agent
 // enforces maxSnapshotAge across pending-restore resolution, failed-capture rollback, N-1 fallback,
 // direct restore authorization, and multi-ID annExpiredSnapshotID matching.
-func TestV012Round11AgentMaxSnapshotAgeEnforcement(t *testing.T) {
+func TestAgentMaxSnapshotAgeEnforcement(t *testing.T) {
 	ctx := context.Background()
 	staleTime := time.Now().UTC().Add(-4 * time.Hour)
 	freshTime := time.Now().UTC().Add(-5 * time.Minute)
@@ -8566,7 +8643,7 @@ func TestV012Round11AgentMaxSnapshotAgeEnforcement(t *testing.T) {
 	})
 }
 
-func TestV012Round12DeleteSnapshotBucketConfinementAndPeerTolerance(t *testing.T) {
+func TestDeleteSnapshotBucketConfinementAndPeerTolerance(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("S3_ALLOWED_BUCKETS", "peer-ro-bkt")
 
@@ -8628,7 +8705,7 @@ func TestV012Round12DeleteSnapshotBucketConfinementAndPeerTolerance(t *testing.T
 	}
 }
 
-func TestV012Round12OwnerlessKindPodColdRestartAndInPlaceFallback(t *testing.T) {
+func TestOwnerlessKindPodColdRestartAndInPlaceFallback(t *testing.T) {
 	ctx := context.Background()
 	origWriteSentinel := writeControlSentinelFn
 	origBackoffSleep := restoreBackoffSleepFn
@@ -8886,7 +8963,7 @@ func TestV012Round12OwnerlessKindPodColdRestartAndInPlaceFallback(t *testing.T) 
 	}
 }
 
-func TestV012Round12HostShutdownTaintsVsKueueVsCustomCRDDelete(t *testing.T) {
+func TestHostShutdownTaintsVsKueueVsCustomCRDDelete(t *testing.T) {
 	ctx := context.Background()
 	origMeta := gceMetadataBaseURL
 	origStop := hostSystemStateStoppingFn
@@ -9091,7 +9168,7 @@ func TestV012Round12HostShutdownTaintsVsKueueVsCustomCRDDelete(t *testing.T) {
 	}
 }
 
-func TestV012Round12AgentMaxSnapshotAgeStorageGCAndPreviousExpiry(t *testing.T) {
+func TestAgentMaxSnapshotAgeStorageGCAndPreviousExpiry(t *testing.T) {
 	ctx := context.Background()
 	origBackoff := restoreBackoffSleepFn
 	origSentinel := writeControlSentinelFn
@@ -9302,7 +9379,7 @@ func TestV012Round12AgentMaxSnapshotAgeStorageGCAndPreviousExpiry(t *testing.T) 
 	}
 }
 
-func TestV012Round13SnapshotControlFIFOSymlinkOExclAndCustomVol(t *testing.T) {
+func TestSnapshotControlFIFOSymlinkOExclAndCustomVol(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	origPodsDir := hostKubeletPodsDir
@@ -9401,7 +9478,7 @@ func TestV012Round13SnapshotControlFIFOSymlinkOExclAndCustomVol(t *testing.T) {
 	}
 }
 
-func TestV012Round13ControllerlessTerminalShortCircuitRequiresSentinel(t *testing.T) {
+func TestControllerlessTerminalShortCircuitRequiresSentinel(t *testing.T) {
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	origPodsDir := hostKubeletPodsDir
@@ -9501,7 +9578,7 @@ func TestV012Round13ControllerlessTerminalShortCircuitRequiresSentinel(t *testin
 	}
 }
 
-func TestV012Round13KueueNonControllerOwnerRefAndCustomCRD403DisruptionTarget(t *testing.T) {
+func TestKueueNonControllerOwnerRefAndCustomCRD403DisruptionTarget(t *testing.T) {
 	ctx := context.Background()
 	origMeta := gceMetadataBaseURL
 	origStop := hostSystemStateStoppingFn
@@ -9677,7 +9754,7 @@ func TestV012Round13KueueNonControllerOwnerRefAndCustomCRD403DisruptionTarget(t 
 	}
 }
 
-func TestV012Round13ResolvePendingRestoreNMinusOneFallbackAndPostRestoreExitUnlatch(t *testing.T) {
+func TestResolvePendingRestoreNMinusOneFallbackAndPostRestoreExitUnlatch(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. resolvePendingRestoreInfo must prefer restoreTargetSnapshotID (N-1) BEFORE checking exhaustedSnapshotID == lastSnap!
@@ -9904,7 +9981,7 @@ func TestV012Round13ResolvePendingRestoreNMinusOneFallbackAndPostRestoreExitUnla
 	}
 }
 
-func TestV012Round14ControllerlessExitIdentitySentinelAndParity(t *testing.T) {
+func TestControllerlessExitIdentitySentinelAndParity(t *testing.T) {
 	ctx := context.Background()
 
 	tmpDir := t.TempDir()

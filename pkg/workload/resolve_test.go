@@ -814,7 +814,7 @@ func TestIsSlurmPodAndHasPrivilegedContainer(t *testing.T) {
 	}
 }
 
-func TestSEC06BlockOwnerDeletionRequiredAndSpecFingerprintInvariance(t *testing.T) {
+func TestBlockOwnerDeletionRequiredAndSpecFingerprintInvariance(t *testing.T) {
 	isCtrl := true
 	blockFalse := false
 
@@ -920,7 +920,7 @@ func TestSEC06BlockOwnerDeletionRequiredAndSpecFingerprintInvariance(t *testing.
 	}
 }
 
-func TestSEC09PodRequiresSecurityBypass(t *testing.T) {
+func TestPodRequiresSecurityBypassCases(t *testing.T) {
 	cleanPod := &corev1.Pod{
 		Spec: corev1.PodSpec{
 			Containers: []corev1.Container{{
@@ -1087,7 +1087,7 @@ func TestSEC09PodRequiresSecurityBypass(t *testing.T) {
 	}
 }
 
-func TestREL02HasExplicitWorkloadKeyIgnoresWebhookDefault(t *testing.T) {
+func TestHasExplicitWorkloadKeyIgnoresWebhookDefault(t *testing.T) {
 	injectedDefault := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "team-a",
@@ -1117,7 +1117,7 @@ func TestREL02HasExplicitWorkloadKeyIgnoresWebhookDefault(t *testing.T) {
 	}
 }
 
-func TestRC11SEC1LoaderConfigAndTmpMountBypass(t *testing.T) {
+func TestLoaderConfigAndTmpMountBypass(t *testing.T) {
 	roTrue := true
 	roFalse := false
 
@@ -1415,7 +1415,7 @@ func TestRC11SEC1LoaderConfigAndTmpMountBypass(t *testing.T) {
 	}
 }
 
-func TestP01ReservedHibernautMountAndVolumeIsolation(t *testing.T) {
+func TestReservedHibernautMountAndVolumeIsolation(t *testing.T) {
 	roTrue := true
 	roFalse := false
 	sidecarAlways := corev1.ContainerRestartPolicyAlways
@@ -2070,7 +2070,7 @@ func TestResolvePodTargetKueuePodGroupAndCustomCRDOwners(t *testing.T) {
 	}
 }
 
-func TestV012ReviewFixesSlurmOwnerReasonAndGenericGPUNodeMatch(t *testing.T) {
+func TestSlurmOwnerReasonAndGenericGPUNodeMatch(t *testing.T) {
 	isCtrl := true
 
 	// 1. Slurm NodeSet Pod WITH explicit workload-key must still report Slurm-specific reason
@@ -2127,7 +2127,7 @@ func TestV012ReviewFixesSlurmOwnerReasonAndGenericGPUNodeMatch(t *testing.T) {
 	}
 }
 
-func TestV012Round4ReviewLongNameIdempotency(t *testing.T) {
+func TestResolveLongNameIdempotency(t *testing.T) {
 	isCtrl := true
 
 	// 1. Long Kueue PodGroup name (55 chars, valid RFC 1123 label) without explicit workload-key
@@ -2254,7 +2254,7 @@ func TestV012Round4ReviewLongNameIdempotency(t *testing.T) {
 	}
 }
 
-func TestV012Round12ShouldPreserveSnapshotOnDeleteKindPodVsMultiKueue(t *testing.T) {
+func TestShouldPreserveSnapshotOnDeleteKindPodVsMultiKueue(t *testing.T) {
 	now := metav1.Now()
 	isCtrl := true
 

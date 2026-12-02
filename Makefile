@@ -15,18 +15,18 @@
 .DEFAULT_GOAL := check
 .NOTPARALLEL:
 
-VERSION    ?= $(shell tr -d '[:space:]' < VERSION 2>/dev/null || echo 0.1.2)
-GIT_COMMIT := $(shell if [ -f SOURCE_COMMIT ]; then tr -d '[:space:]' < SOURCE_COMMIT; elif top="$$(git rev-parse --show-toplevel 2>/dev/null)" && [ -n "$$top" ] && [ "$$(cd "$$top" 2>/dev/null && pwd -P)" = "$$(pwd -P)" ]; then git log -n 1 --format=%h --abbrev=12 -- cmd pkg third_party Dockerfile ':(exclude)third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/gpu-tests' ':(exclude)*_test.go' 2>/dev/null || git rev-parse --short=12 HEAD 2>/dev/null || echo unknown; else echo unknown; fi)
+VERSION    ?= $(shell tr -d '[:space:]' < VERSION 2>/dev/null || echo 0.1.3)
+GIT_COMMIT := $(shell if [ -f SOURCE_COMMIT ]; then tr -d '[:space:]' < SOURCE_COMMIT; elif top="$$(git rev-parse --show-toplevel 2>/dev/null)" && [ -n "$$top" ] && [ "$$(cd "$$top" 2>/dev/null && pwd -P)" = "$$(pwd -P)" ]; then git log -n 1 --format=%h --abbrev=12 -- cmd pkg third_party Dockerfile go.mod go.sum ':(exclude)third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/gpu-tests' ':(exclude)*_test.go' 2>/dev/null || git rev-parse --short=12 HEAD 2>/dev/null || echo unknown; else echo unknown; fi)
 GOARCH     ?= amd64
 IMAGE_REPO ?= us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut
 IMAGE_TAG  ?= v$(VERSION)
 HELM       ?= $(shell command -v helm 2>/dev/null || echo $(HOME)/bin/helm)
 
 LDFLAGS := -w -s \
-  -X github.com/GoogleCloudPlatform/gke-hibernaut/pkg/buildinfo.Version=$(VERSION) \
-  -X github.com/GoogleCloudPlatform/gke-hibernaut/pkg/buildinfo.GitCommit=$(GIT_COMMIT)
+  -X github.com/gke-labs/hibernaut/pkg/buildinfo.Version=$(VERSION) \
+  -X github.com/gke-labs/hibernaut/pkg/buildinfo.GitCommit=$(GIT_COMMIT)
 
-.PHONY: build test cuinterpose-test gpu-tests vet fmt tidy helm-lint render-manifests verify-manifests \
+.PHONY: build test cuinterpose-test gpu-tests vet fmt verify-fmt tidy verify-tidy helm-lint render-manifests verify-manifests \
         verify-compliance customer-bundle set-version docker-build clean check
 
 build:
@@ -68,11 +68,24 @@ fmt:
 	$(MAKE) -C third_party/ai-dynamo-snapshot/api fmt
 	$(MAKE) -C third_party/ai-dynamo-snapshot/agent fmt
 
+verify-fmt:
+	@unfmt="$$(gofmt -l ./cmd ./pkg ./third_party/ai-dynamo-snapshot/api ./third_party/ai-dynamo-snapshot/agent)"; \
+	if [ -n "$$unfmt" ]; then \
+		echo "ERROR: unformatted Go files (run 'make fmt'):" >&2; \
+		echo "$$unfmt" >&2; \
+		exit 1; \
+	fi
+
 tidy:
 	GOWORK=off go mod tidy
 	$(MAKE) -C third_party/ai-dynamo-snapshot/api tidy
 	$(MAKE) -C third_party/ai-dynamo-snapshot/agent tidy
 	go work sync
+
+verify-tidy:
+	GOWORK=off go mod tidy -diff
+	(cd third_party/ai-dynamo-snapshot/api && GOWORK=off go mod tidy -diff)
+	(cd third_party/ai-dynamo-snapshot/agent && GOWORK=off go mod tidy -diff)
 
 helm-lint:
 	$(HELM) lint --strict --set image.repository=example.pkg.dev/lint-project/gke-hibernaut/gke-hibernaut --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 --set gcs.bucket=lint-placeholder-bucket deploy/charts/gke-hibernaut
@@ -105,4 +118,4 @@ docker-build:
 clean:
 	rm -rf bin dist .agent-bundle
 
-check: test cuinterpose-test vet helm-lint verify-manifests verify-compliance
+check: test cuinterpose-test verify-fmt verify-tidy vet helm-lint verify-manifests verify-compliance

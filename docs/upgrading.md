@@ -25,7 +25,7 @@ This runbook upgrades an existing Hibernaut installation in place with Helm, ver
    ```yaml
    image:
      repository: "<YOUR_IMAGE_REPO>"
-     tag: "v0.1.2"
+     tag: "v0.1.3"
      digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
    ```
 
@@ -49,7 +49,7 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
   --namespace hibernaut-system \
   --reset-then-reuse-values \
   --set image.repository="<YOUR_IMAGE_REPO>" \
-  --set image.tag=v0.1.2 \
+  --set image.tag=v0.1.3 \
   --set image.digest="sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 ```
 
@@ -82,6 +82,11 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
    ```
 
 ## Version-specific notes
+
+### From v0.1.2 to v0.1.3
+
+- **Zero CRD or runtime changes**: `v0.1.3` aligns the Go module path to `github.com/gke-labs/hibernaut`, adds Helm values schema validation, adds GitHub Actions CI, and reorganizes Go source and test files with zero behavior changes relative to `v0.1.2`. CuInterpose libraries are unchanged (zero `CuInterposeVersionSkew`).
+- **Helm values schema (`values.schema.json`)**: `helm upgrade` now rejects unknown or misspelled top-level and section keys. If you intentionally pass custom keys on Helm 3.16 or later, pass `--skip-schema-validation`.
 
 ### From v0.1.1 to v0.1.2
 

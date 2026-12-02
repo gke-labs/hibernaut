@@ -17,8 +17,7 @@
 Provides:
   1. Parameterized live execution (`--run`) and NOT_RUN dry-run planning (`--dry-run`)
      for the reference smoke test drivers under `test/live/drivers/` (`gate1`..`gate5`,
-     `rc15-tier-a`, and `rc15-tier-b-8gpu`). Full internal release-candidate gate records
-     are archived separately under `test/live/results/`. Live `--run` fails closed
+     `tier-a-regressions`, and `tier-b-8gpu`). Live `--run` fails closed
      (exit code 1, `passed: false`) if any requested leg is skipped or unimplemented.
   2. Re-exported canonical workload/probe manifest generators (`build_tripwire_job_manifest`,
      `build_cuinterpose_ab_job_manifest`) and `EXPECTED_RUNTIME_DIGEST` from `drivers.common`.
@@ -166,23 +165,23 @@ GATE_DEFINITIONS: dict[str, dict[str, Any]] = {
             "5B: NVIDIA H100-80GB (a3-highgpu-1g) live Spot warm restore",
         ],
     },
-    "rc15-tier-a": {
-        "name": "rc15-tier-a-targeted-regressions",
-        "driver_module": "rc15_tier_a_regressions",
+    "tier-a-regressions": {
+        "name": "tier-a-targeted-regressions",
+        "driver_module": "tier_a_regressions",
         "implemented_smoke_legs": ["T1"],
         "default_clusters": ["usc1", "use1"],
         "legs": [
             "T1: Sparse /dev/shm leg (64 MiB sizeLimit, 64 MiB sparse file with 4 KiB pages at 64 KiB stride, 0 ENOSPC)",
-            "T2: /tmp EXDEV & Cross-RC upgrade leg (ColdRestart + warm restore os.rename('/tmp/a', '/workspace/a') 0 EXDEV + rc.14 extMnt['/tmp'] compatibility)",
+            "T2: /tmp EXDEV & cross-release upgrade leg (ColdRestart + warm restore os.rename('/tmp/a', '/workspace/a') 0 EXDEV + legacy extMnt['/tmp'] compatibility)",
             "T3: GKE driver-label skew leg (cloud.google.com/gke-gpu-driver-version=default with 1 mismatched + 1 matching node -> warm restore)",
             "T4: Tight-memcg 8-GPU DDP restore leg (<1 GiB cgroup headroom above steady-state RSS -> 0 memcg OOMs)",
             "T5: Ubuntu 6.8 + COS 6.18 privileged-exec tripwire leg with positive/negative control",
             "T6: Ungraceful VM hard-reset (gcloud compute instances reset) syncfs durability leg on PD RWO and Filestore RWX",
         ],
     },
-    "rc15-tier-b-8gpu": {
-        "name": "rc15-tier-b-8gpu-datacenter-sweep",
-        "driver_module": "rc15_tier_b_8gpu_matrix",
+    "tier-b-8gpu": {
+        "name": "tier-b-8gpu-datacenter-sweep",
+        "driver_module": "tier_b_8gpu_matrix",
         "implemented_smoke_legs": ["B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9"],
         "default_clusters": ["usc1", "use5", "euw4"],
         "legs": [
@@ -578,7 +577,6 @@ def print_dry_run_plan(
         "harness": "test/live/single_digest_gates.py",
         "drivers_package": "test/live/drivers/",
         "suite_role": "reference-smoke-test",
-        "full_gate_records_dir": "test/live/results/",
         "mode": "dry-run",
         "status": "NOT_RUN",
         "passed": None,
@@ -766,7 +764,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--gate",
         choices=[*GATE_DEFINITIONS.keys(), "all", "standard-5"],
         default="standard-5",
-        help="Gate(s) to execute or preview: gate1..gate5, rc15-tier-a, rc15-tier-b-8gpu, standard-5, or all (default: standard-5).",
+        help="Gate(s) to execute or preview: gate1..gate5, tier-a-regressions, tier-b-8gpu, standard-5, or all (default: standard-5).",
     )
     parser.add_argument(
         "--legs",

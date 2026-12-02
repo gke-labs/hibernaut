@@ -226,7 +226,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
                 self.assertNotEqual(bad.returncode, 0)
                 self.assertIn("must be between 5s and 60m", bad.stderr)
 
-    def test_round12_s3_allowed_buckets_and_validation_guards(self) -> None:
+    def test_s3_allowed_buckets_and_validation_guards(self) -> None:
         # 1. S3 provider renders S3_ALLOWED_BUCKETS on both controller and agent from gcs.allowedBuckets.
         s3_cmd = [
             HELM_BIN,
@@ -321,7 +321,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             agent_cr_section,
         )
 
-    def test_round12_ignore_files_bundle_and_set_version_guards(self) -> None:
+    def test_ignore_files_bundle_and_set_version_guards(self) -> None:
         repo_root = CHART_DIR.parents[2]
         dockerignore = (repo_root / ".dockerignore").read_text(encoding="utf-8")
         gitignore = (repo_root / ".gitignore").read_text(encoding="utf-8")
@@ -373,8 +373,17 @@ class HelmChartStrictValuesTest(unittest.TestCase):
                         shutil.copy2(src_f, dst_dir / fn, follow_symlinks=False)
 
             orig_ver = (repo_root / "VERSION").read_text(encoding="utf-8").strip()
-            orig_readme = (repo_root / "README.md").read_text(encoding="utf-8")
-            orig_quickstart = (repo_root / "docs" / "quickstart.md").read_text(encoding="utf-8")
+            roundtrip_files = (
+                "README.md",
+                "docs/quickstart.md",
+                "docs/preemption.md",
+                "docs/configuration.md",
+                "docs/security-model.md",
+                "docs/shared-cluster.md",
+                "docs/troubleshooting-and-uninstall.md",
+                "examples/README.md",
+            )
+            orig_docs = {rel: (repo_root / rel).read_text(encoding="utf-8") for rel in roundtrip_files}
 
             env = dict(os.environ)
             env["HIBERNAUT_VERIFY_SET_VERSION_SCRATCH"] = "1"
@@ -395,6 +404,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             rm_txt = (scratch / "README.md").read_text(encoding="utf-8")
             self.assertIn('GKE Hibernaut (`v0.9.9`, `hibernaut.gke.io/v1alpha1`)', rm_txt)
             self.assertIn("## Quickstart (`v0.9.9`)", rm_txt)
+            self.assertIn("git clone --branch v0.9.9 https://github.com/gke-labs/hibernaut.git", rm_txt)
             self.assertIn("# tar -xzf gke-hibernaut-v0.9.9-poc.tar.gz && cd gke-hibernaut-v0.9.9", rm_txt)
             self.assertIn("Canonical Semantic Version (`0.9.9`)", rm_txt)
             self.assertIn('tag: "v0.9.9"', rm_txt)
@@ -403,12 +413,38 @@ class HelmChartStrictValuesTest(unittest.TestCase):
 
             qs_txt = (scratch / "docs" / "quickstart.md").read_text(encoding="utf-8")
             self.assertIn("Experimental Open-Source Project (`v0.9.9`, `v1alpha1` API)", qs_txt)
+            self.assertEqual(qs_txt.count("git clone --branch v0.9.9 https://github.com/gke-labs/hibernaut.git"), 2)
             self.assertIn("# tar -xzf gke-hibernaut-v0.9.9-poc.tar.gz && cd gke-hibernaut-v0.9.9", qs_txt)
             self.assertIn("gke-hibernaut-v0.9.9.spdx.json", qs_txt)
             self.assertIn("gke-hibernaut-v0.9.9.cdx.json", qs_txt)
             self.assertIn('tag: "v0.9.9"', qs_txt)
             self.assertIn('"${IMAGE_REPO}:v0.9.9"', qs_txt)
             self.assertIn("_SBOM_GCS_URI=gs://${CB_STAGE_BUCKET}/sbom/v0.9.9", qs_txt)
+
+            self.assertIn(
+                "git clone --branch v0.9.9 https://github.com/gke-labs/hibernaut.git",
+                (scratch / "docs/preemption.md").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "# Configuration & Helm Values Reference (`v0.9.9`)",
+                (scratch / "docs/configuration.md").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "# Security & Data-Handling Architecture Guide (`v0.9.9`)",
+                (scratch / "docs/security-model.md").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                'tag: "v0.9.9"',
+                (scratch / "docs/shared-cluster.md").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "# Troubleshooting & Clean Uninstall Guide (`v0.9.9`)",
+                (scratch / "docs/troubleshooting-and-uninstall.md").read_text(encoding="utf-8"),
+            )
+            self.assertIn(
+                "- Hibernaut v0.9.9 installed in the `hibernaut-system`",
+                (scratch / "examples/README.md").read_text(encoding="utf-8"),
+            )
 
             s3_txt = (scratch / "examples" / "s3-minio-values.yaml").read_text(encoding="utf-8")
             self.assertIn('tag: "v0.9.9"', s3_txt)
@@ -428,7 +464,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             self.assertEqual(vc.returncode, 0, msg=f"verify-compliance failed after set-version 0.9.9:\n{vc.stdout}\n{vc.stderr}")
 
             # Full prerelease round-trip (0.9.9-rc.2 -> orig_ver) must preserve -poc.tar.gz,
-            # .spdx.json / .cdx.json, and achieve byte-for-byte equality on README.md and docs/quickstart.md.
+            # .spdx.json / .cdx.json, pinned clone commands, and achieve byte-for-byte equality on all versioned docs.
             rt_env = dict(env)
             rt_env["SKIP_RENDER_MANIFESTS"] = "1"
             sv_rc = subprocess.run(
@@ -443,6 +479,8 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             qs_rc = (scratch / "docs" / "quickstart.md").read_text(encoding="utf-8")
             self.assertIn("# tar -xzf gke-hibernaut-v0.9.9-rc.2-poc.tar.gz && cd gke-hibernaut-v0.9.9-rc.2", rm_rc)
             self.assertIn("# tar -xzf gke-hibernaut-v0.9.9-rc.2-poc.tar.gz && cd gke-hibernaut-v0.9.9-rc.2", qs_rc)
+            self.assertIn("git clone --branch v0.9.9-rc.2 https://github.com/gke-labs/hibernaut.git", rm_rc)
+            self.assertIn("git clone --branch v0.9.9-rc.2 https://github.com/gke-labs/hibernaut.git", qs_rc)
             self.assertIn("gke-hibernaut-v0.9.9-rc.2.spdx.json", qs_rc)
             self.assertIn("gke-hibernaut-v0.9.9-rc.2.cdx.json", qs_rc)
 
@@ -454,18 +492,14 @@ class HelmChartStrictValuesTest(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(sv_back.returncode, 0, msg=sv_back.stderr)
-            self.assertEqual(
-                (scratch / "README.md").read_text(encoding="utf-8"),
-                orig_readme,
-                msg="README.md did not round-trip byte-for-byte across 0.9.9-rc.2 -> " + orig_ver,
-            )
-            self.assertEqual(
-                (scratch / "docs" / "quickstart.md").read_text(encoding="utf-8"),
-                orig_quickstart,
-                msg="docs/quickstart.md did not round-trip byte-for-byte across 0.9.9-rc.2 -> " + orig_ver,
-            )
+            for rel, want_txt in orig_docs.items():
+                self.assertEqual(
+                    (scratch / rel).read_text(encoding="utf-8"),
+                    want_txt,
+                    msg=f"{rel} did not round-trip byte-for-byte across 0.9.9-rc.2 -> {orig_ver}",
+                )
 
-    def test_round14_helm_sprig_default_fail_closed_and_security_docs(self) -> None:
+    def test_helm_sprig_default_fail_closed_and_security_docs(self) -> None:
         # 1. Explicit 0 and "" MUST fail closed instead of Sprig `| default` silently coercing to defaults.
         gcs_fail_cases = [
             ("--set", "storage.s3.forcePathStyle=0"),
@@ -581,7 +615,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
                     leaf_count += 1
         self.assertEqual(leaf_count, 114, msg=f"expected 114 leaf keys in values.yaml, got {leaf_count}")
 
-    def test_round15_helm_max_snapshot_age_stockout_zero_and_agent_failed_ttl(self) -> None:
+    def test_helm_max_snapshot_age_stockout_zero_and_agent_failed_ttl(self) -> None:
         # D1: validateMaxSnapshotAge fails closed on false, [], {} instead of Sprig `| default ""`
         # coercing falsy values to "", keeps null/""/0/"0"/"0s" valid, trims HIBERNAUT_DEFAULT_MAX_SNAPSHOT_AGE,
         # and removes dead helper validateGCSProtocol.
@@ -680,7 +714,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
         self.assertIn("S3 / MinIO", arch_doc)
         self.assertIn("Zonal Rapid Storage XML API", arch_doc)
 
-    def test_v012_round16_workgroup3_config_parity_and_validation(self):
+    def test_config_parity_and_validation_guards(self):
         # 3A: agent.minHostAvailableMiB=0 renders "0" instead of reverting to "4096".
         zero_min = helm_template("-s", "templates/agent-daemonset.yaml", "--set", "agent.minHostAvailableMiB=0")
         self.assertEqual(zero_min.returncode, 0, msg=zero_min.stderr)
@@ -804,6 +838,100 @@ class HelmChartStrictValuesTest(unittest.TestCase):
         self.assertIn('resourceNames: ["z-hibernaut-webhook"]', res.stdout)
         self.assertIn('name: WEBHOOK_NAME\n          value: "z-hibernaut-webhook"', res.stdout)
         self.assertGreater("z-hibernaut-webhook", "kueue-mutating-webhook-configuration")
+
+    def test_values_schema_typo_rejection_and_compatibility(self) -> None:
+        # 1. Unknown key typos must be rejected by values.schema.json (asserting only the
+        # property name so assertions stay portable across Helm 3.14 and 3.21 error wording).
+        typo_cases = [
+            ("controler.replicas=3", "controler"),
+            ("gcs.bukcet=example-snapshots-bucket", "bukcet"),
+            ("nameOverrid=custom-hibernaut", "nameOverrid"),
+            ("computeClasses.classOverrides.hibernaut-spot-h200.gvnc=false", "gvnc"),
+            ("agent.ephemeralStaging.sizelimit=10Gi", "sizelimit"),
+            ("storage.s3.credentialSecretRef.name=creds", "credentialSecretRef"),
+            ("computeClasses.hibernaut-flex-start-l4.gvnic=false", "hibernaut-flex-start-l4"),
+        ]
+        for expr, expected_prop in typo_cases:
+            with self.subTest(typo=expr):
+                res = helm_template("--set", expr)
+                self.assertNotEqual(
+                    res.returncode,
+                    0,
+                    msg=f"expected values.schema.json to reject typo {expr}, but render succeeded",
+                )
+                self.assertIn(expected_prop, res.stderr)
+
+        # computeClasses.zones must reject non-array scalars (toYaml expects a list).
+        bad_zones = helm_template("--set", "computeClasses.zones=us-central1-a")
+        self.assertNotEqual(bad_zones.returncode, 0, msg="expected computeClasses.zones scalar to fail")
+
+        # 2. Hidden override keys, case-insensitive S3, string gcs.allowedBuckets, and all example values files succeed.
+        compat_cases = [
+            ("--set", "nameOverride=custom-hibernaut"),
+            ("--set", "computeClasses.imageStreaming=true"),
+            ("--set", "computeClasses.overrides.hibernaut-spot-h200.gvnic=false"),
+            ("--set", "computeClasses.hibernaut-spot-h200.gvnic=false"),
+            ("--set", "gcs.allowedBuckets=peer-a"),
+            ("--set", "image.tag=20261202"),
+            ("--set", "gcs.prefix=2024"),
+            ("--set", "agent.ephemeralStaging.sizeLimit=1000000"),
+        ]
+        for args in compat_cases:
+            with self.subTest(compat=args):
+                ok = helm_template(*args)
+                self.assertEqual(ok.returncode, 0, msg=f"compat case {args} failed: {ok.stderr}")
+
+        s3_upper = subprocess.run(
+            [
+                HELM_BIN,
+                "template",
+                "gke-hibernaut",
+                str(CHART_DIR),
+                "--namespace",
+                "hibernaut-system",
+                "--set",
+                "image.repository=example.pkg.dev/project/repo/gke-hibernaut",
+                "--set",
+                f"image.digest={DUMMY_DIGEST}",
+                "--set",
+                "storage.provider=S3",
+                "--set",
+                "storage.s3.endpoint=https://s3.example.com",
+                "--set",
+                "storage.s3.bucket=test-s3-bucket",
+                "--set",
+                "storage.s3.credentialsSecretRef.name=s3-creds",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(s3_upper.returncode, 0, msg=f"case-insensitive storage.provider=S3 failed: {s3_upper.stderr}")
+        self.assertIn('name: HIBERNAUT_STORAGE_PROVIDER\n          value: "s3"', s3_upper.stdout)
+
+        examples_dir = REPO_ROOT / "examples"
+        example_values = sorted(examples_dir.glob("*values*.yaml"))
+        self.assertEqual(len(example_values), 3, msg=f"expected 3 examples/*values*.yaml files, got {example_values}")
+        for vf in example_values:
+            with self.subTest(example=vf.name):
+                res = subprocess.run(
+                    [
+                        HELM_BIN,
+                        "lint",
+                        "--strict",
+                        "-f",
+                        str(vf),
+                        "--set",
+                        "image.repository=example.pkg.dev/project/repo/gke-hibernaut",
+                        "--set",
+                        f"image.digest={DUMMY_DIGEST}",
+                        str(CHART_DIR),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, msg=f"helm lint failed for {vf.name}: {res.stdout}\n{res.stderr}")
 
 
 if __name__ == "__main__":

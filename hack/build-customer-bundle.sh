@@ -54,8 +54,8 @@ fi
 
 SOURCE_SHA="${SOURCE_COMMIT_OVERRIDE:-}"
 if [[ -z "${SOURCE_SHA}" && "${GIT_TOP_MATCH}" == "1" ]]; then
-  if [[ -z "$(git -C "${REPO_ROOT}" status --porcelain -- cmd pkg third_party Dockerfile ':(exclude)third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/gpu-tests' ':(exclude)*_test.go')" ]]; then
-    SOURCE_SHA="$(git -C "${REPO_ROOT}" log -n 1 --format=%h --abbrev=12 -- cmd pkg third_party Dockerfile ':(exclude)third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/gpu-tests' ':(exclude)*_test.go')"
+  if [[ -z "$(git -C "${REPO_ROOT}" status --porcelain -- cmd pkg third_party Dockerfile go.mod go.sum ':(exclude)third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/gpu-tests' ':(exclude)*_test.go')" ]]; then
+    SOURCE_SHA="$(git -C "${REPO_ROOT}" log -n 1 --format=%h --abbrev=12 -- cmd pkg third_party Dockerfile go.mod go.sum ':(exclude)third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/gpu-tests' ':(exclude)*_test.go')"
   fi
   if [[ -z "${SOURCE_SHA}" ]]; then
     SOURCE_SHA="$(git -C "${REPO_ROOT}" rev-parse --short=12 HEAD)"
@@ -111,9 +111,8 @@ for top_file in \
   fi
 done
 
-if [[ -f "${REPO_ROOT}/.github/dependabot.yml" ]]; then
-  mkdir -p "${STAGE_DIR}/.github"
-  cp -p "${REPO_ROOT}/.github/dependabot.yml" "${STAGE_DIR}/.github/dependabot.yml"
+if [[ -d "${REPO_ROOT}/.github" ]]; then
+  cp -a "${REPO_ROOT}/.github" "${STAGE_DIR}/.github"
 fi
 
 printf '%s\n' "${SOURCE_SHA}" > "${STAGE_DIR}/SOURCE_COMMIT"
@@ -134,6 +133,7 @@ done
 mkdir -p "${STAGE_DIR}/hack"
 for hack_file in \
   boilerplate.apache.txt \
+  check-go-test-skips.py \
   collect-debug.sh \
   collect_debug_test.py \
   chart_template_test.py \
@@ -192,6 +192,8 @@ EXTRACTED_DIR="${VERIFY_TMP}/${BUNDLE_NAME}"
   test ! -e test/live/results
   test -f .dockerignore
   test -f .gcloudignore
+  test -f .github/workflows/ci.yml
+  test -f hack/check-go-test-skips.py
   bash hack/verify-compliance.sh --customer-bundle
   "${HELM_BIN}" lint --strict \
     --set image.repository=example.pkg.dev/customer-project/gke-hibernaut/gke-hibernaut \

@@ -459,7 +459,7 @@ func TestGCSZonalAutoFallbackXMLAndZeroBucketGetIAM(t *testing.T) {
 	}
 }
 
-func TestV012ReviewFixesGCSXMLRange200AndOptionalSHA256(t *testing.T) {
+func TestGCSXMLRange200AndOptionalSHA256(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. hashFileSectionCRCAndOptionalSHA256 skips SHA-256 computation when wantSHA=false
@@ -509,7 +509,7 @@ func TestV012ReviewFixesGCSXMLRange200AndOptionalSHA256(t *testing.T) {
 	}
 }
 
-func TestV012Round7ReviewZonal501ImmediateXMLFallbackAndNo501Retry(t *testing.T) {
+func TestGCSZonal501ImmediateXMLFallbackAndNo501Retry(t *testing.T) {
 	ctx := context.Background()
 	ResetXMLBucketCacheForTest()
 	defer ResetXMLBucketCacheForTest()

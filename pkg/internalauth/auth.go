@@ -83,25 +83,25 @@ const (
 // and executed by hibernaut-controller after verifying the agent's bound KSA JWT
 // and node ownership via authentication.k8s.io/v1 TokenReview.
 type AgentActionRequest struct {
-	Action           string   `json:"action"`
-	NodeName         string   `json:"nodeName"`
-	Preempting       bool     `json:"preempting,omitempty"`
+	Action              string   `json:"action"`
+	NodeName            string   `json:"nodeName"`
+	Preempting          bool     `json:"preempting,omitempty"`
 	PodNamespace        string   `json:"podNamespace,omitempty"`
 	PodName             string   `json:"podName,omitempty"`
 	ExpectedPodUID      string   `json:"expectedPodUID,omitempty"`
 	RestoredContainerID string   `json:"restoredContainerId,omitempty"`
 	SnapshotID          string   `json:"snapshotId,omitempty"`
-	SnapshotIDs      []string `json:"snapshotIds,omitempty"`
-	DeletedObjects   int      `json:"deletedObjects,omitempty"`
-	ReclaimedBytes   int64    `json:"reclaimedBytes,omitempty"`
-	Reason           string   `json:"reason,omitempty"`
-	HibernautName    string   `json:"hibernautName,omitempty"`
-	AnnotationKeys   []string `json:"annotationKeys,omitempty"`
-	Audience         string   `json:"audience,omitempty"`
-	WantKernel       string   `json:"wantKernel,omitempty"`
-	WantDriver       string   `json:"wantDriver,omitempty"`
-	CallerNodeKernel string   `json:"callerNodeKernel,omitempty"`
-	CallerNodeDriver string   `json:"callerNodeDriver,omitempty"`
+	SnapshotIDs         []string `json:"snapshotIds,omitempty"`
+	DeletedObjects      int      `json:"deletedObjects,omitempty"`
+	ReclaimedBytes      int64    `json:"reclaimedBytes,omitempty"`
+	Reason              string   `json:"reason,omitempty"`
+	HibernautName       string   `json:"hibernautName,omitempty"`
+	AnnotationKeys      []string `json:"annotationKeys,omitempty"`
+	Audience            string   `json:"audience,omitempty"`
+	WantKernel          string   `json:"wantKernel,omitempty"`
+	WantDriver          string   `json:"wantDriver,omitempty"`
+	CallerNodeKernel    string   `json:"callerNodeKernel,omitempty"`
+	CallerNodeDriver    string   `json:"callerNodeDriver,omitempty"`
 }
 
 // AgentActionResponse is returned by POST /internal/agent-action.

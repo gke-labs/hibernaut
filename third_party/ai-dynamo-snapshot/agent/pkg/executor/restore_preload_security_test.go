@@ -1179,7 +1179,7 @@ func TestResumeStoppedProcessTreeWakesSubtreeAndCgroupTasks(t *testing.T) {
 	t.Fatalf("expected stopped tasks to resume from T state, got %c and %c", procState(pid1), procState(pid2))
 }
 
-func TestRC10SEC2VerifySafeReadOnlyRootOnLoaderEROFS(t *testing.T) {
+func TestVerifySafeReadOnlyRootOnLoaderEROFS(t *testing.T) {
 	origOpen := openLoaderConfigMountInfoFunc
 	t.Cleanup(func() { openLoaderConfigMountInfoFunc = origOpen })
 

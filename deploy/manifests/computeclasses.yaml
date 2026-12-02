@@ -34,9 +34,9 @@ kind: ComputeClass
 metadata:
   name: hibernaut-spot-l4
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.2
+    helm.sh/chart: gke-hibernaut-0.1.3
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.2"
+    app.kubernetes.io/version: "v0.1.3"
     app.kubernetes.io/managed-by: Helm
 spec:
   nodePoolAutoCreation:
@@ -112,9 +112,9 @@ kind: ComputeClass
 metadata:
   name: hibernaut-spot-rtx-pro-6000
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.2
+    helm.sh/chart: gke-hibernaut-0.1.3
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.2"
+    app.kubernetes.io/version: "v0.1.3"
     app.kubernetes.io/managed-by: Helm
 spec:
   nodePoolAutoCreation:
@@ -172,9 +172,9 @@ kind: ComputeClass
 metadata:
   name: hibernaut-spot-a100
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.2
+    helm.sh/chart: gke-hibernaut-0.1.3
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.2"
+    app.kubernetes.io/version: "v0.1.3"
     app.kubernetes.io/managed-by: Helm
 spec:
   nodePoolAutoCreation:
@@ -232,9 +232,9 @@ kind: ComputeClass
 metadata:
   name: hibernaut-spot-a100-mega
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.2
+    helm.sh/chart: gke-hibernaut-0.1.3
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.2"
+    app.kubernetes.io/version: "v0.1.3"
     app.kubernetes.io/managed-by: Helm
 spec:
   nodePoolAutoCreation:
@@ -265,9 +265,9 @@ kind: ComputeClass
 metadata:
   name: hibernaut-spot-a100-80gb
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.2
+    helm.sh/chart: gke-hibernaut-0.1.3
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.2"
+    app.kubernetes.io/version: "v0.1.3"
     app.kubernetes.io/managed-by: Helm
 spec:
   nodePoolAutoCreation:
@@ -329,9 +329,9 @@ kind: ComputeClass
 metadata:
   name: hibernaut-spot-h100
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.2
+    helm.sh/chart: gke-hibernaut-0.1.3
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.2"
+    app.kubernetes.io/version: "v0.1.3"
     app.kubernetes.io/managed-by: Helm
 spec:
   nodePoolAutoCreation:
@@ -393,9 +393,9 @@ kind: ComputeClass
 metadata:
   name: hibernaut-spot-h100-mega
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.2
+    helm.sh/chart: gke-hibernaut-0.1.3
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.2"
+    app.kubernetes.io/version: "v0.1.3"
     app.kubernetes.io/managed-by: Helm
 spec:
   nodePoolAutoCreation:
@@ -427,9 +427,9 @@ kind: ComputeClass
 metadata:
   name: hibernaut-spot-h200
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.2
+    helm.sh/chart: gke-hibernaut-0.1.3
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.2"
+    app.kubernetes.io/version: "v0.1.3"
     app.kubernetes.io/managed-by: Helm
 spec:
   nodePoolAutoCreation:
@@ -461,9 +461,9 @@ kind: ComputeClass
 metadata:
   name: hibernaut-spot-b200
   labels:
-    helm.sh/chart: gke-hibernaut-0.1.2
+    helm.sh/chart: gke-hibernaut-0.1.3
     app.kubernetes.io/part-of: gke-hibernaut
-    app.kubernetes.io/version: "v0.1.2"
+    app.kubernetes.io/version: "v0.1.3"
     app.kubernetes.io/managed-by: Helm
 spec:
   nodePoolAutoCreation:

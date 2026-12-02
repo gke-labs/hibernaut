@@ -1,0 +1,73 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Bug report
+description: Report a bug in GKE Hibernaut (do not report security vulnerabilities here)
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security vulnerabilities:** Do not report suspected security vulnerabilities in GitHub issues. Submit them exclusively through <https://g.co/vulnz> (see `SECURITY.md`).
+
+        **Sensitive data warning:** Never attach raw checkpoint chunks, GPU or process memory dumps, Kubernetes Secret payloads, or credentials. If you attach output from `hack/collect-debug.sh`, review the bundle first because container command lines, args, and Pod annotations are not automatically redacted.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Provide a clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include Hibernaut version, Kubernetes / GKE version, GPU type, and storage provider.
+      value: |
+        - Hibernaut version / commit (`--version` or `image.tag` + `image.digest`):
+        - Kubernetes / GKE version and node OS image (`COS_CONTAINERD` / `UBUNTU_CONTAINERD` / other):
+        - GPU type and count (e.g. `1x L4`, `8x H100`) and NVIDIA driver version:
+        - Storage provider (`gcs` regional / `gcs` Zonal Rapid / `s3`):
+        - Workload kind (`Job`, `JobSet`, `PyTorchJob`, `PodGroup`, `StatefulSet`, custom):
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Include Helm values overrides (redacted), workload manifest snippets, and exact steps.
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Logs and diagnostics
+      description: Paste relevant sanitized `kubectl describe` events, controller/agent logs, or summary notes from `hack/collect-debug.sh`.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: This is not a security vulnerability (security reports belong on https://g.co/vulnz).
+          required: true
+        - label: I have removed all credentials, tokens, raw checkpoint data, and memory dumps from this report.
+          required: true

@@ -124,11 +124,21 @@ if readme.is_file():
     replace_checked(readme, r'^(\s*tag:\s+")v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(")', rf"\g<1>{tag}\g<2>")
     replace_checked(
         readme,
+        r"(git clone --branch\s+)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(\s+https://github\.com/gke-labs/hibernaut\.git)",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        readme,
         r"(Canonical Semantic Version\s*\(`)[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
         rf"\g<1>{ver}\g<2>",
     )
 quickstart = root / "docs/quickstart.md"
 if quickstart.is_file():
+    replace_checked(
+        quickstart,
+        r"(git clone --branch\s+)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(\s+https://github\.com/gke-labs/hibernaut\.git)",
+        rf"\g<1>{tag}\g<2>",
+    )
     replace_checked(
         quickstart,
         r"^(#\s*Quickstart Guide\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
@@ -175,6 +185,78 @@ if quickstart.is_file():
     replace_checked(
         quickstart,
         r'(--set\s+image\.tag=")v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(")',
+        rf"\g<1>{tag}\g<2>",
+    )
+preemption = root / "docs/preemption.md"
+if preemption.is_file():
+    replace_checked(
+        preemption,
+        r"(git clone --branch\s+)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(\s+https://github\.com/gke-labs/hibernaut\.git)",
+        rf"\g<1>{tag}\g<2>",
+    )
+configuration = root / "docs/configuration.md"
+if configuration.is_file():
+    replace_checked(
+        configuration,
+        r"^(#\s*Configuration & Helm Values Reference\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        configuration,
+        r"^(\|\s*`image\.tag`\s*\|\s*`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\s*\|\s*`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\s*\|\s*`--set image\.tag=)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`)",
+        rf"\g<1>{tag}\g<2>{tag}\g<3>{tag}\g<4>",
+    )
+    replace_checked(
+        configuration,
+        r'^(\s*tag:\s+")v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(")',
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        configuration,
+        r'^(\|\s*`image\.tag`\s*\|\s*`string`\s*\|\s*`")v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?("`)',
+        rf"\g<1>{tag}\g<2>",
+    )
+security_model = root / "docs/security-model.md"
+if security_model.is_file():
+    replace_checked(
+        security_model,
+        r"^(#\s*Security & Data-Handling Architecture Guide\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        security_model,
+        r"(Mode\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        security_model,
+        r"^(##\s*3\.\s*`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\s*Capture & Restore Confinement Architecture)",
+        rf"\g<1>{tag}\g<2>",
+    )
+shared_cluster = root / "docs/shared-cluster.md"
+if shared_cluster.is_file():
+    replace_checked(
+        shared_cluster,
+        r'^(\s*tag:\s+")v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(")',
+        rf"\g<1>{tag}\g<2>",
+    )
+troubleshooting = root / "docs/troubleshooting-and-uninstall.md"
+if troubleshooting.is_file():
+    replace_checked(
+        troubleshooting,
+        r"^(#\s*Troubleshooting & Clean Uninstall Guide\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
+        rf"\g<1>{tag}\g<2>",
+    )
+    replace_checked(
+        troubleshooting,
+        r"^(###\s*2\.1\s*Safe Helm Upgrade Recipe\s*\(Upgrading to\s*`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
+        rf"\g<1>{tag}\g<2>",
+    )
+examples_readme = root / "examples/README.md"
+if examples_readme.is_file():
+    replace_checked(
+        examples_readme,
+        r"^(-\s*Hibernaut\s+)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(\s+installed in the\s+`hibernaut-system`)",
         rf"\g<1>{tag}\g<2>",
     )
 s3_example = root / "examples/s3-minio-values.yaml"

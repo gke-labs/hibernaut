@@ -2,7 +2,7 @@
 
 GKE Hibernaut checkpoints preemptible GPU training and batch workloads on Kubernetes (with GKE Standard as the primary tested platform and S3-compatible object storage for other clusters) and warm-restores them on replacement capacity, with no application code changes.
 
-> This is not an officially supported Google product. Eligibility for the [Google Open Source Software Vulnerability Rewards Program](https://bughunters.google.com/open-source-security) is determined by the [Google Open Source Software Vulnerability Reward Program Rules](https://bughunters.google.com/about/rules/open-source/google-open-source-software-vulnerability-reward-program-rules). GKE Hibernaut (`v0.1.2`, `hibernaut.gke.io/v1alpha1`) is open-source software licensed under the [Apache License 2.0](./LICENSE).
+> This is not an officially supported Google product. Eligibility for the [Google Open Source Software Vulnerability Rewards Program](https://bughunters.google.com/open-source-security) is determined by the [Google Open Source Software Vulnerability Reward Program Rules](https://bughunters.google.com/about/rules/open-source/google-open-source-software-vulnerability-reward-program-rules). GKE Hibernaut (`v0.1.3`, `hibernaut.gke.io/v1alpha1`) is open-source software licensed under the [Apache License 2.0](./LICENSE).
 
 ---
 
@@ -53,7 +53,7 @@ The primary tested platform is GKE Standard with Cloud Storage. Clusters outside
 
 ---
 
-## Quickstart (`v0.1.2`)
+## Quickstart (`v0.1.3`)
 
 These steps summarize the primary path: GKE Standard with a regional Cloud Storage bucket. The [quickstart guide](./docs/quickstart.md) has every command, including IAM setup, verification, and cleanup. To use manual node pools without ComputeClasses, see [Preemption scenarios](./docs/preemption.md#spot-vm-preemption-on-manual-node-pools). To use S3-compatible storage, see [Alternative Setup: Generic Kubernetes + S3 / MinIO](./docs/quickstart.md#9-alternative-setup-generic-kubernetes--s3--minio).
 
@@ -67,10 +67,10 @@ kubectl get mutatingwebhookconfigurations,crd | grep hibernaut
 1. **Get the source and set variables:**
 
    ```bash
-   git clone https://github.com/gke-labs/hibernaut.git
+   git clone --branch v0.1.3 https://github.com/gke-labs/hibernaut.git
    cd hibernaut
    # Or, from an offline source archive:
-   # tar -xzf gke-hibernaut-v0.1.2-poc.tar.gz && cd gke-hibernaut-v0.1.2
+   # tar -xzf gke-hibernaut-v0.1.3-poc.tar.gz && cd gke-hibernaut-v0.1.3
 
    export PROJECT_ID="<YOUR_GCP_PROJECT_ID>"
    export REGION="us-central1"
@@ -82,7 +82,7 @@ kubectl get mutatingwebhookconfigurations,crd | grep hibernaut
 
 2. **Create the cluster, bucket, and IAM bindings.** Follow [quickstart Section 1](./docs/quickstart.md#1-enable-google-cloud-apis-bootstrap-gke--bind-workload-identity-iam) to enable the APIs, create a minimal node service account and a GKE Standard cluster with Workload Identity Federation, create the snapshot bucket with its lifecycle rule, grant the bucket and Capacity Advisor roles, and create the Artifact Registry repository.
 
-3. **Build and push `gke-hibernaut:v0.1.2`** with Cloud Build. First create the build service account as described in [quickstart Section 2.1](./docs/quickstart.md#21-create-a-dedicated-least-privilege-cloud-build-service-account-recommended-for-cloud-build), which also sets `BUILDER_SA` and `CB_STAGE_BUCKET`. On a new project with the default 10-vCPU Cloud Build quota, add `--machine-type=e2-highcpu-8`:
+3. **Build and push `gke-hibernaut:v0.1.3`** with Cloud Build. First create the build service account as described in [quickstart Section 2.1](./docs/quickstart.md#21-create-a-dedicated-least-privilege-cloud-build-service-account-recommended-for-cloud-build), which also sets `BUILDER_SA` and `CB_STAGE_BUCKET`. On a new project with the default 10-vCPU Cloud Build quota, add `--machine-type=e2-highcpu-8`:
 
    ```bash
    gcloud builds submit \
@@ -90,23 +90,23 @@ kubectl get mutatingwebhookconfigurations,crd | grep hibernaut
      --config=cloudbuild.yaml \
      --gcs-source-staging-dir="gs://${CB_STAGE_BUCKET}/source" \
      --service-account="projects/${PROJECT_ID}/serviceAccounts/${BUILDER_SA}" \
-     --substitutions="_IMAGE_REPO=${IMAGE_REPO},_SBOM_GCS_URI=gs://${CB_STAGE_BUCKET}/sbom/v0.1.2" \
+     --substitutions="_IMAGE_REPO=${IMAGE_REPO},_SBOM_GCS_URI=gs://${CB_STAGE_BUCKET}/sbom/v0.1.3" \
      .
    ```
 
-   To build locally instead, run `make docker-build IMAGE_REPO="${IMAGE_REPO}"`, then `docker push "${IMAGE_REPO}:v0.1.2"`.
+   To build locally instead, run `make docker-build IMAGE_REPO="${IMAGE_REPO}"`, then `docker push "${IMAGE_REPO}:v0.1.3"`.
 
 4. **Install Hibernaut, pinned to the image digest:**
 
    ```bash
    export HIBERNAUT_DIGEST="$(gcloud artifacts docker images describe \
-     "${IMAGE_REPO}:v0.1.2" \
+     "${IMAGE_REPO}:v0.1.3" \
      --format='value(image_summary.digest)')"
 
    cat <<EOF > my-values.yaml
    image:
      repository: "${IMAGE_REPO}"
-     tag: "v0.1.2"
+     tag: "v0.1.3"
      digest: "${HIBERNAUT_DIGEST}"
    gcs:
      bucket: "${SNAPSHOT_BUCKET}"
@@ -179,7 +179,7 @@ Add the label `hibernaut.gke.io/enabled: "true"` under the Pod template's `metad
 | `hibernaut.gke.io/allow-statefulset` | StatefulSets | Opts StatefulSet Pods in (Experimental). |
 | `hibernaut.gke.io/workload-key`, `hibernaut.gke.io/replica-index` | Custom controllers and standalone Pods | Stable workload identity and replica discriminator. |
 
-The controller sets `hibernaut.gke.io/snapshot-bucket` during warm restores to route the restore to the bucket that holds the snapshot. In `v0.1.2`, it does not select the upload bucket. For every label and annotation, see [configuration Section 5](./docs/configuration.md#5-workload-pod-labels--annotations-reference).
+The controller sets `hibernaut.gke.io/snapshot-bucket` during warm restores to route the restore to the bucket that holds the snapshot. In `v0.1.3`, it does not select the upload bucket. For every label and annotation, see [configuration Section 5](./docs/configuration.md#5-workload-pod-labels--annotations-reference).
 
 The following excerpt shows the fields that a Job needs. For a complete, runnable manifest, see [`examples/workloads/pytorch-spot-1gpu-job.yaml`](./examples/workloads/pytorch-spot-1gpu-job.yaml).
 
@@ -218,7 +218,7 @@ spec:
 
 ## 9-SKU Benchmark Summary (`v0.1.2`)
 
-All 8 machine types measured in `v0.1.2` committed a VRAM-Max checkpoint (81% to 85% of GPU memory) under a real GCE Spot preemption within the 107 s budget, from 26.86 s on 8x L4 to 94.97 s on 16x A100 40GB. On 8x B200, a 1.2 TiB checkpoint committed in 87.57 s. `a2-ultragpu-8g` (Experimental) retains its `v0.1.1` baseline because `v0.1.2` Spot capacity was unavailable. Across 58 primary benchmark cycles (plus 6 `europe-west4` `1.42 TiB` re-run cycles), Hibernaut recorded 0 checksum errors and 0 NVIDIA Xid errors; 2 cycles at the largest profile (3.01 TiB) rolled back cleanly to the previous snapshot.
+`v0.1.3` introduces zero runtime, CRIU, CUDA, or storage-engine changes relative to `v0.1.2` (verified via AST parity and live GKE regression), so the `v0.1.2` measurements below apply directly to `v0.1.3`. All 8 machine types measured in `v0.1.2` committed a VRAM-Max checkpoint (81% to 85% of GPU memory) under a real GCE Spot preemption within the 107 s budget, from 26.86 s on 8x L4 to 94.97 s on 16x A100 40GB. On 8x B200, a 1.2 TiB checkpoint committed in 87.57 s. `a2-ultragpu-8g` (Experimental) retains its `v0.1.1` baseline because `v0.1.2` Spot capacity was unavailable. Across 58 primary benchmark cycles (plus 6 `europe-west4` `1.42 TiB` re-run cycles), Hibernaut recorded 0 checksum errors and 0 NVIDIA Xid errors; 2 cycles at the largest profile (3.01 TiB) rolled back cleanly to the previous snapshot.
 
 | Machine type (GPUs) | VRAM-Max stored | Real Spot save (margin) | VRAM-Max save / restore | Spot envelope (about 107 s) |
 | :--- | ---: | :--- | :--- | :--- |
@@ -240,7 +240,7 @@ For per-phase timings, Zonal Rapid Storage A/B results, release comparisons, and
 
 ---
 
-## Supported Configuration & Hardware Matrix (`v0.1.2`)
+## Supported Configuration & Hardware Matrix (`v0.1.3`)
 
 | Area | Supported | Experimental | Guide |
 | :--- | :--- | :--- | :--- |
@@ -264,9 +264,9 @@ For per-phase timings, Zonal Rapid Storage A/B results, release comparisons, and
 ### Storage & Volume Support
 
 - **Checkpoint storage:** Cloud Storage (`storage.provider: "gcs"`, the default) supports regional, multi-regional, and Zonal Rapid Storage buckets; `gcs.protocol: "auto"` selects the XML API for Zonal buckets. S3-compatible storage (`storage.provider: "s3"`) is verified end to end with in-cluster MinIO on GKE; start from [`examples/s3-minio-values.yaml`](./examples/s3-minio-values.yaml) and see [Checkpoint storage](./docs/storage.md#use-s3-compatible-storage).
-- **Volumes in workload Pods:** Pod-local `emptyDir`, Filestore and NFS (`ReadWriteMany`, recommended), Persistent Disk (`ReadWriteOnce`, including `subPath`; the disk must first detach from the preempted VM, which took 48 s to 314 s in tests), and read-only Cloud Storage FUSE. `hostPath` volumes in workload Pods are not supported. Managed Lustre and writable Cloud Storage FUSE are planned for `v0.1.4+`.
+- **Volumes in workload Pods:** Pod-local `emptyDir`, Filestore and NFS (`ReadWriteMany`, recommended), Persistent Disk (`ReadWriteOnce`, including `subPath`; the disk must first detach from the preempted VM, which took 48 s to 314 s in tests), and read-only Cloud Storage FUSE. `hostPath` volumes in workload Pods are not supported. Managed Lustre and writable Cloud Storage FUSE are planned for `v0.1.5+`.
 
-Hibernaut admits unsupported Pods unchanged and marks them with `hibernaut.gke.io/bypassed: "true"`. In `v0.1.2`, this includes multi-node gang training (multi-node Ray, multi-Pod LeaderWorkerSet or PyTorchJob, multi-node DDP), Slinky Slurm `NodeSet` and `slurmd` Pods, Deployments, ReplicaSets, DaemonSets, privileged or reserved-mount Pods, and bare Pods without `hibernaut.gke.io/workload-key` or `kueue.x-k8s.io/pod-group-name`. GKE Autopilot and CPU-only workloads are not supported.
+Hibernaut admits unsupported Pods unchanged and marks them with `hibernaut.gke.io/bypassed: "true"`. In `v0.1.3`, this includes multi-node gang training (multi-node Ray, multi-Pod LeaderWorkerSet or PyTorchJob, multi-node DDP), Slinky Slurm `NodeSet` and `slurmd` Pods, Deployments, ReplicaSets, DaemonSets, privileged or reserved-mount Pods, and bare Pods without `hibernaut.gke.io/workload-key` or `kueue.x-k8s.io/pod-group-name`. GKE Autopilot and CPU-only workloads are not supported.
 
 Operational guardrails: keep `/dev/shm` dense and under 512 MiB on Spot workloads, set `NCCL_NVLS_ENABLE=0` when you combine CUDA Graphs with NCCL on H100, H200, or B200 nodes, set `restartPolicy: Never` with `podReplacementPolicy: Failed`, and size workload state to the [Spot envelope](./docs/known-issues.md#2-9-sku-state-sizing-guide-against-the-107-s-gce-spot-preemption-budget). The [FAQ](./docs/known-issues.md#6-frequently-asked-questions-faq) answers common questions.
 
@@ -276,7 +276,7 @@ Operational guardrails: keep `/dev/shm` dense and under 512 MiB on Spot workload
 
 | Path | Purpose |
 | :--- | :--- |
-| [`VERSION`](./VERSION) | Canonical Semantic Version (`0.1.2`) synchronized across Helm, Go binaries, and container builds |
+| [`VERSION`](./VERSION) | Canonical Semantic Version (`0.1.3`) synchronized across Helm, Go binaries, and container builds |
 | [`cmd/hibernaut-controller/`](./cmd/hibernaut-controller) | Control plane: mutating webhook, `Hibernaut` reconciler, leader election, Kueue and MultiKueue stockout handling, and Spot Capacity Advisor |
 | [`cmd/hibernaut-agent/`](./cmd/hibernaut-agent) | Node agent: preemption detection, `preStop` checkpoints, warm restores, NVML collector pause, and `tmpfs` staging |
 | [`pkg/`](./pkg) | Shared Go packages, including [`gcsstore`](./pkg/gcsstore) (Cloud Storage JSON and XML, S3 SigV4, LiveTail, CRIU page server), [`workload`](./pkg/workload), [`internalauth`](./pkg/internalauth), [`events`](./pkg/events), [`metrics`](./pkg/metrics), and [`buildinfo`](./pkg/buildinfo) |
