@@ -29,7 +29,7 @@
 #     (default: /home/kubernetes/bin/nvidia), visible in workload containers at
 #     /usr/local/nvidia. Distributions that place libcuda.so.1 outside
 #     lib64/libcuda.so.1 (such as NVIDIA GPU Operator under /run/nvidia/driver)
-#     are not supported in v0.1.2 (see docs/known-issues.md Section 3.3).
+#     are not supported in v0.1.3 (see docs/known-issues.md Section 3.3).
 #   - Create the S3 credentials Secret in hibernaut-system. Only hibernaut-controller
 #     and hibernaut-agent mount it; workload Pods never receive it:
 #       kubectl create namespace hibernaut-system
@@ -45,7 +45,7 @@ image:
   # Your registry path for the image you built, for example
   # registry.example.com/team/gke-hibernaut.
   repository: "<YOUR_IMAGE_REPO>"
-  tag: "v0.1.2"
+  tag: "v0.1.3"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 
 storage:

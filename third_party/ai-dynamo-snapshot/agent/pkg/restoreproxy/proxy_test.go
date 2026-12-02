@@ -382,7 +382,7 @@ func TestForwardSignalSIGTERMRequiresActiveCheckpointInProgress(t *testing.T) {
 	})
 }
 
-func TestREL06cRestoreWaitTimeoutEnvAndFailFastExit(t *testing.T) {
+func TestRestoreWaitTimeoutEnvAndFailFastExit(t *testing.T) {
 	t.Run("RestoreWaitTimeoutFromEnv defaults to 900s and disables only on explicit 0", func(t *testing.T) {
 		_ = os.Unsetenv(RestoreWaitTimeoutSecondsEnv)
 		assert.Equal(t, 900*time.Second, RestoreWaitTimeoutFromEnv())
@@ -446,7 +446,7 @@ func newCapturingLogger() (logr.Logger, func() string) {
 	}
 }
 
-func TestRC10RT2ProgressHeartbeatExtensionAndHardCeiling(t *testing.T) {
+func TestProgressHeartbeatExtensionAndHardCeiling(t *testing.T) {
 	t.Run("ComputeMaxRestoreWaitCeiling enforces max(3600s, queueTimeout + 2*maxRestoreTimeout)", func(t *testing.T) {
 		assert.Equal(t, 1800*time.Second, DefaultQueueWaitTimeout)
 		assert.Equal(t, 5400*time.Second, resolveMaxRestoreWaitCeiling(Config{}, 900*time.Second))
@@ -616,7 +616,7 @@ func TestRC10RT2ProgressHeartbeatExtensionAndHardCeiling(t *testing.T) {
 	})
 }
 
-func TestRC10RT6ColdRestartBoundedPreExecTimeout(t *testing.T) {
+func TestColdRestartBoundedPreExecTimeout(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv(podcontract.ColdRestartCommandEnv, `["/bin/sh","-c","echo hi"]`)
 	failedPath := filepath.Join(dir, podcontract.RestoreFailedFile)
@@ -659,7 +659,7 @@ func TestRC10RT6ColdRestartBoundedPreExecTimeout(t *testing.T) {
 	assert.NoFileExists(t, completePath, "timed-out PreExecSetup goroutine must not write restore-complete")
 }
 
-func TestV012Round12ColdRestartSentinelSupersedesPriorRestoreComplete(t *testing.T) {
+func TestColdRestartSentinelSupersedesPriorRestoreComplete(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv(podcontract.ColdRestartCommandEnv, `["/bin/sh","-c","echo step0"]`)
 	completePath := filepath.Join(dir, podcontract.RestoreCompleteFile)

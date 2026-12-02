@@ -29,7 +29,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/metrics"
+	"github.com/gke-labs/hibernaut/pkg/metrics"
 )
 
 func buildTestJWT(issuer, audience string) string {
@@ -142,7 +142,7 @@ func TestWorkloadIdentityFallbackToMetadataServer(t *testing.T) {
 	require.Equal(t, "gke-metadata-server-token", tok)
 }
 
-func TestWave2DeterministicMetadataFallbackAndBoundTokenMinter(t *testing.T) {
+func TestDeterministicMetadataFallbackAndBoundTokenMinter(t *testing.T) {
 	ctx := context.Background()
 	issuer := "https://container.googleapis.com/v1/projects/test-proj/locations/europe-west4-a/clusters/spot-cluster"
 

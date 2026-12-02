@@ -36,7 +36,7 @@ FROM golang:${GO_VERSION}@${GO_IMAGE_DIGEST} AS go-builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.1.2
+ARG VERSION=0.1.3
 ARG GIT_COMMIT=unknown
 
 WORKDIR /workspace
@@ -51,7 +51,7 @@ COPY third_party/ai-dynamo-snapshot/api/ ./third_party/ai-dynamo-snapshot/api/
 COPY third_party/ai-dynamo-snapshot/agent/ ./third_party/ai-dynamo-snapshot/agent/
 
 RUN set -eu; \
-    LDFLAGS="-w -s -X github.com/GoogleCloudPlatform/gke-hibernaut/pkg/buildinfo.Version=${VERSION} -X github.com/GoogleCloudPlatform/gke-hibernaut/pkg/buildinfo.GitCommit=${GIT_COMMIT}"; \
+    LDFLAGS="-w -s -X github.com/gke-labs/hibernaut/pkg/buildinfo.Version=${VERSION} -X github.com/gke-labs/hibernaut/pkg/buildinfo.GitCommit=${GIT_COMMIT}"; \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="${LDFLAGS}" -o /out/hibernaut-controller ./cmd/hibernaut-controller; \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="${LDFLAGS}" -o /out/hibernaut-agent ./cmd/hibernaut-agent; \
     cd /workspace/third_party/ai-dynamo-snapshot/agent; \

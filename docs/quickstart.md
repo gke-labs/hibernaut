@@ -1,11 +1,11 @@
-# Quickstart Guide (`v0.1.2`)
+# Quickstart Guide (`v0.1.3`)
 
 This guide installs Hibernaut on a GKE Standard cluster that stores checkpoints in Cloud Storage, then checkpoints and warm-restores a Spot GPU training Job. You enable the required APIs and IAM bindings, build the runtime image in your own project, install the Helm chart, and trigger a preemption to confirm that training resumes from the checkpoint. Sections 1 to 4 are the core path; Sections 5 to 8 cover optional Kueue, MultiKueue, image caching, workload, and tuning topics.
 
 Running on another Kubernetes distribution or using S3-compatible object storage (such as AWS S3 or MinIO) without Google Cloud? See [Section 9](#9-alternative-setup-generic-kubernetes--s3--minio).
 
 > [!NOTE]
-> **Experimental Open-Source Project (`v0.1.2`, `v1alpha1` API):** The `hibernaut.gke.io/v1alpha1` API can change between releases. Before you upgrade an existing installation, read [Upgrade GKE Hibernaut](./upgrading.md).
+> **Experimental Open-Source Project (`v0.1.3`, `v1alpha1` API):** The `hibernaut.gke.io/v1alpha1` API can change between releases. Before you upgrade an existing installation, read [Upgrade GKE Hibernaut](./upgrading.md).
 
 ---
 
@@ -35,7 +35,7 @@ Running on another Kubernetes distribution or using S3-compatible object storage
 Clone the repository and run every command in this guide from the root of the clone:
 
 ```bash
-git clone https://github.com/gke-labs/hibernaut.git
+git clone --branch v0.1.3 https://github.com/gke-labs/hibernaut.git
 cd hibernaut
 ```
 
@@ -256,19 +256,19 @@ gcloud storage buckets add-iam-policy-binding "gs://${CB_STAGE_BUCKET}" \
 #   --role="roles/iam.serviceAccountUser"
 ```
 
-### 2.2 Build & Push `gke-hibernaut:v0.1.2` (Cloud Build or Local Docker BuildKit)
+### 2.2 Build & Push `gke-hibernaut:v0.1.3` (Cloud Build or Local Docker BuildKit)
 
 1. **Start from the root of your clone.** If you have not cloned the repository yet (see [Get the source](#get-the-source)), run:
    ```bash
-   git clone https://github.com/gke-labs/hibernaut.git
+   git clone --branch v0.1.3 https://github.com/gke-labs/hibernaut.git
    cd hibernaut
    # Or, from an offline source archive:
-   # tar -xzf gke-hibernaut-v0.1.2-poc.tar.gz && cd gke-hibernaut-v0.1.2
+   # tar -xzf gke-hibernaut-v0.1.3-poc.tar.gz && cd gke-hibernaut-v0.1.3
    ```
    Git checkouts and offline source archives both stamp `VERSION` and `SOURCE_COMMIT` automatically through `cloudbuild.yaml` and the `Makefile`.
 
 2. **Build and push the image with Cloud Build (Option 1, recommended) or local Docker BuildKit (Option 2):**
-   - **Option 1 - Google Cloud Build (`cloudbuild.yaml`):** The build runs on `E2_HIGHCPU_32` with a 2400 s timeout. On a new project with the default 10-vCPU Cloud Build quota, add `--machine-type=e2-highcpu-8` to the command; no file edits are needed. The build stamps `VERSION` (`0.1.2`) and `SOURCE_COMMIT`, records verified SLSA provenance (`options.requestedVerifyOption: VERIFIED`), and uses `syft` to generate SPDX (`gke-hibernaut-v0.1.2.spdx.json`) and CycloneDX (`gke-hibernaut-v0.1.2.cdx.json`) SBOMs, which it uploads under `<_SBOM_GCS_URI>/<BUILD_ID>/` when you set `_SBOM_GCS_URI`:
+   - **Option 1 - Google Cloud Build (`cloudbuild.yaml`):** The build runs on `E2_HIGHCPU_32` with a 2400 s timeout. On a new project with the default 10-vCPU Cloud Build quota, add `--machine-type=e2-highcpu-8` to the command; no file edits are needed. The build stamps `VERSION` (`0.1.3`) and `SOURCE_COMMIT`, records verified SLSA provenance (`options.requestedVerifyOption: VERIFIED`), and uses `syft` to generate SPDX (`gke-hibernaut-v0.1.3.spdx.json`) and CycloneDX (`gke-hibernaut-v0.1.3.cdx.json`) SBOMs, which it uploads under `<_SBOM_GCS_URI>/<BUILD_ID>/` when you set `_SBOM_GCS_URI`:
      ```bash
      # Tip: add `--machine-type=e2-highcpu-8` below if your new GCP project has a 10-vCPU Cloud Build quota.
      gcloud builds submit \
@@ -276,7 +276,7 @@ gcloud storage buckets add-iam-policy-binding "gs://${CB_STAGE_BUCKET}" \
        --config=cloudbuild.yaml \
        --gcs-source-staging-dir="gs://${CB_STAGE_BUCKET}/source" \
        --service-account="projects/${PROJECT_ID}/serviceAccounts/${BUILDER_SA}" \
-       --substitutions="_IMAGE_REPO=${IMAGE_REPO},_SBOM_GCS_URI=gs://${CB_STAGE_BUCKET}/sbom/v0.1.2" \
+       --substitutions="_IMAGE_REPO=${IMAGE_REPO},_SBOM_GCS_URI=gs://${CB_STAGE_BUCKET}/sbom/v0.1.3" \
        .
      ```
      SBOM scope: `syft` inventories the `ubuntu:24.04` packages and Go modules in the final image. Components compiled from source in the builder stages (the upstream CRIU snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b`, the `CuInterpose` Rust crates from `Cargo.lock`, and static C helpers) are listed in [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) and in `/legal/CRIU/` inside the image.
@@ -284,14 +284,14 @@ gcloud storage buckets add-iam-policy-binding "gs://${CB_STAGE_BUCKET}" \
      ```bash
      gcloud auth configure-docker "${REGION}-docker.pkg.dev"
      make docker-build IMAGE_REPO="${IMAGE_REPO}"
-     docker push "${IMAGE_REPO}:v0.1.2"
+     docker push "${IMAGE_REPO}:v0.1.3"
      ```
    - **Build network access:** The [`Dockerfile`](../Dockerfile) needs internet access during the build to pull digest-pinned builder images (`golang:1.27.3`, `ubuntu:24.04`, `gcc:15.2.0-bookworm`, `rust:1.95.0-slim-bookworm`, and `nvcr.io/nvidia/cuda-dl-base`, which supplies CUDA headers and driver link stubs at compile time only), Ubuntu, Go, and Cargo packages, and the SHA-256-pinned archive `https://github.com/checkpoint-restore/criu/archive/f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b.tar.gz` (upstream CRIU development snapshot after `v4.2.1`). If your Cloud Build private pool has no internet access, mirror these inputs or use Option 2 on a workstation with internet access.
 
 3. **Retrieve the immutable `@sha256:...` image digest and (for Cloud Build) verify SLSA provenance:**
    ```bash
    export HIBERNAUT_DIGEST="$(gcloud artifacts docker images describe \
-     "${IMAGE_REPO}:v0.1.2" \
+     "${IMAGE_REPO}:v0.1.3" \
      --format='value(image_summary.digest)')"
    echo "HIBERNAUT_DIGEST=${HIBERNAUT_DIGEST}"
 
@@ -315,7 +315,7 @@ Create `my-values.yaml` holding your cluster-specific settings so future upgrade
 # my-values.yaml
 image:
   repository: "us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut"
-  tag: "v0.1.2"
+  tag: "v0.1.3"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 gcs:
   bucket: "<YOUR_GCS_SNAPSHOT_BUCKET>"
@@ -360,7 +360,7 @@ kubectl get validatingadmissionpolicies | grep hibernaut
 Use the same values file for every upgrade. [Upgrade GKE Hibernaut](./upgrading.md) has the full procedure, version-specific notes, and rollback steps. The essentials are:
 
 - **Apply the CRD first.** Helm does not upgrade CRDs in the chart's `crds/` directory, so run `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml` before every `helm upgrade`. If you skip this step, `hibernaut-controller` emits `Warning StaleHibernautCRDSchema`.
-- **Upgrade from `my-values.yaml`, not with `--reuse-values`.** Set `image.repository`, `image.tag` (`v0.1.2`), and `image.digest` in `my-values.yaml`, then run `helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut -n hibernaut-system -f my-values.yaml`. `--reuse-values` keeps the previous image tag and digest, so the old controller and agent keep running. If you manage values on the command line, use `--reset-then-reuse-values` (Helm 3.14 or later) with `--set image.repository="${IMAGE_REPO}" --set image.tag="v0.1.2" --set image.digest="${HIBERNAUT_DIGEST}"`.
+- **Upgrade from `my-values.yaml`, not with `--reuse-values`.** Set `image.repository`, `image.tag` (`v0.1.3`), and `image.digest` in `my-values.yaml`, then run `helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut -n hibernaut-system -f my-values.yaml`. `--reuse-values` keeps the previous image tag and digest, so the old controller and agent keep running. If you manage values on the command line, use `--reset-then-reuse-values` (Helm 3.14 or later) with `--set image.repository="${IMAGE_REPO}" --set image.tag="v0.1.3" --set image.digest="${HIBERNAUT_DIGEST}"`.
 - **Verify the running image digests** after every upgrade:
 
   ```bash
@@ -636,11 +636,11 @@ Most installations change only the values in the following table. [`docs/configu
 
 ## 9. Alternative Setup: Generic Kubernetes + S3 / MinIO
 
-Hibernaut can store checkpoints in S3-compatible object storage (`storage.provider: "s3"`) instead of Cloud Storage. In `v0.1.2`, S3 mode is verified end to end with in-cluster MinIO on GKE GPU nodes, plus AWS Signature Version 4 unit tests that cover the HTTP 501 fallback for conditional deletes. It is not yet benchmarked on AWS S3 or on non-GKE Kubernetes distributions. On GKE, prefer Cloud Storage, because S3 mode turns off the GCE metadata server preemption check.
+Hibernaut can store checkpoints in S3-compatible object storage (`storage.provider: "s3"`) instead of Cloud Storage. In `v0.1.3`, S3 mode is verified end to end with in-cluster MinIO on GKE GPU nodes, plus AWS Signature Version 4 unit tests that cover the HTTP 501 fallback for conditional deletes. It is not yet benchmarked on AWS S3 or on non-GKE Kubernetes distributions. On GKE, prefer Cloud Storage, because S3 mode turns off the GCE metadata server preemption check.
 
 ### Before you begin
 
-- **GPU driver layout:** `hibernaut-agent` mounts the host NVIDIA driver (R570 or later; R580 or later on GKE) from `agent.nvidiaDriverHostPath` (default `/home/kubernetes/bin/nvidia`), expecting `lib64/libcuda.so.1` and `bin/nvidia-smi`, and workload containers must see the same driver at `/usr/local/nvidia`. Warm restore checks that the container's `libcuda.so.1` is the same file, by device and inode, as the host driver. Override `agent.nvidiaDriverHostPath` if your nodes install that driver layout elsewhere (for example `/opt/nvidia`). Driver layouts that place `libcuda.so.1` outside `lib64/libcuda.so.1` (such as NVIDIA GPU Operator under `/run/nvidia/driver/usr/lib/x86_64-linux-gnu`) are not supported in `v0.1.2` (see [Known limitations](./known-issues.md#33-known-limitations-v012)).
+- **GPU driver layout:** `hibernaut-agent` mounts the host NVIDIA driver (R570 or later; R580 or later on GKE) from `agent.nvidiaDriverHostPath` (default `/home/kubernetes/bin/nvidia`), expecting `lib64/libcuda.so.1` and `bin/nvidia-smi`, and workload containers must see the same driver at `/usr/local/nvidia`. Warm restore checks that the container's `libcuda.so.1` is the same file, by device and inode, as the host driver. Override `agent.nvidiaDriverHostPath` if your nodes install that driver layout elsewhere (for example `/opt/nvidia`). Driver layouts that place `libcuda.so.1` outside `lib64/libcuda.so.1` (such as NVIDIA GPU Operator under `/run/nvidia/driver/usr/lib/x86_64-linux-gnu`) are not supported in `v0.1.3` (see [Known limitations](./known-issues.md#33-known-limitations-v013)).
 - **Nodes:** Linux nodes with `containerd` and `cgroup v2`. GPU nodes must carry the `nvidia.com/gpu.present=true` label (NVIDIA GPU Operator or Node Feature Discovery) or the `cloud.google.com/gke-accelerator` label (GKE).
 - **Kubelet shutdown grace:** Set `shutdownGracePeriodSeconds: 120` and `shutdownGracePeriodCriticalPodsSeconds: 5` on GPU nodes. With a shorter grace period, Hibernaut limits the capture budget to the non-critical grace period minus 2 seconds and emits `KubeletShutdownGraceTooShort`.
 - **Storage and registry:** An S3 bucket, an access key with permission to read, write, list, and delete objects in it, and a container registry that your nodes can pull from.
@@ -660,7 +660,7 @@ Hibernaut can store checkpoints in S3-compatible object storage (`storage.provid
    ```bash
    export IMAGE_REPO="<YOUR_IMAGE_REPO>"
    make docker-build IMAGE_REPO="${IMAGE_REPO}"
-   docker push "${IMAGE_REPO}:v0.1.2"
+   docker push "${IMAGE_REPO}:v0.1.3"
    ```
 
    `docker push` prints the image digest (`sha256:...`). You need it in step 3.

@@ -143,7 +143,7 @@ func setupFakeProcFixupCgroup(t *testing.T) (cgBase, targetLeaf string) {
 	return cgBase, targetLeaf
 }
 
-func TestRC10SEC3Frozen1BarrierEINVALFallbackAndMaskVerification(t *testing.T) {
+func TestFrozen1BarrierEINVALFallbackAndMaskVerification(t *testing.T) {
 	const preMountInfo = `910 890 0:115 / / rw,relatime - overlay overlay rw
 911 910 0:116 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
 913 911 0:116 /sys /proc/sys ro,nosuid,nodev,noexec,relatime - proc proc rw

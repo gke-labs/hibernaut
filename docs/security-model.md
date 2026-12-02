@@ -1,4 +1,4 @@
-# Security & Data-Handling Architecture Guide (`v0.1.2`)
+# Security & Data-Handling Architecture Guide (`v0.1.3`)
 
 This guide describes the trust boundaries, privileges, host changes, confinement controls, and data handling of GKE Hibernaut (`hibernaut.gke.io/v1alpha1`) for security and platform engineering teams.
 
@@ -46,7 +46,7 @@ Never run Hibernaut GPU node pools (or GKE Node Auto-Provisioning defaults) with
 
 `hibernaut-agent` mounts a container-private `/run` (`emptyDir: Memory`), `/var/criu-work` (`emptyDir`), `/tmp` (`emptyDir`), `/dev/shm` (`emptyDir: Memory`), `/ephemeral-staging` (`emptyDir` when `agent.ephemeralStaging.enabled=true`), optional projected KSA token `wi-ksa-token` (`ro`), and the exact **10 `hostPath` volumes** below (never mounting host `/var/run` with `Bidirectional` propagation):
 
-| # | Volume Name | Host Path | Container Mount Path | Mode (`v0.1.2`) | `mountPropagation` | Purpose |
+| # | Volume Name | Host Path | Container Mount Path | Mode (`v0.1.3`) | `mountPropagation` | Purpose |
 | :-: | :--- | :--- | :--- | :---: | :---: | :--- |
 | 1 | `checkpoints` | `/var/lib/hibernaut/checkpoints` (`DirectoryOrCreate`) | `/checkpoints` | **`rw`** | `HostToContainer` | Node-local `0700` `huge=always` `tmpfs` staging for CRIU metadata, `CuInterpose` carriers, and `LiveTail`/restore chunks. |
 | 2 | `nvidia-install-dir-host` | `/home/kubernetes/bin/nvidia` *(default; configurable via `agent.nvidiaDriverHostPath`)* | `/usr/local/nvidia` | **`ro`** | `HostToContainer` | Host NVIDIA driver libraries (`libcuda.so.1`, `R570+` / `R580+` on GKE) and `cuda-checkpoint` utility verified by `(st_dev, st_ino)`. |
@@ -68,7 +68,7 @@ With `agent.autoPatchKubelet: false` (default; `/home/kubernetes/kubelet-config.
 
 ---
 
-## 3. `v0.1.2` Capture & Restore Confinement Architecture
+## 3. `v0.1.3` Capture & Restore Confinement Architecture
 
 ### 3.1 Exact Capture & Restore Confinement Controls
 1. **Post-Dump Cgroup Re-Freeze, FD-Pinned `openat2` Capture & Confined `O_PATH` `syncfs`:**

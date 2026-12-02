@@ -224,6 +224,11 @@ class SingleDigestGatesTest(unittest.TestCase):
         self.assertIsNone(drv_doc["passed"])
         self.assertIsNone(drv_doc["all_passed"])
         self.assertEqual(len(drv_doc["gates"]), 7)
+        gate_keys = {g["gate"] for g in drv_doc["gates"]}
+        self.assertIn("tier-a-regressions", gate_keys)
+        self.assertIn("tier-b-8gpu", gate_keys)
+        self.assertNotIn("rc15-tier-a", gate_keys)
+        self.assertNotIn("rc15-tier-b-8gpu", gate_keys)
         for gate_rep in drv_doc["gates"]:
             self.assertEqual(gate_rep["status"], "NOT_RUN")
             self.assertIsNone(gate_rep["passed"])

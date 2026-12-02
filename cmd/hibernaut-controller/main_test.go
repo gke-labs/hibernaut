@@ -62,12 +62,12 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/events"
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/gcsstore"
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/internalauth"
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/workload"
 	"github.com/ai-dynamo/snapshot/agent/pkg/nsmount"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
+	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gcsstore"
+	"github.com/gke-labs/hibernaut/pkg/internalauth"
+	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
 func TestMutatePodConsolidatedEngineAndEntrypointSupport(t *testing.T) {
@@ -816,7 +816,7 @@ func TestMutatePodCarriersForAllAndSnapshotBucketPropagation(t *testing.T) {
 	}
 }
 
-func TestV0010SecuritySupplyChainPrestopAndMultiPodGuardrail(t *testing.T) {
+func TestSecuritySupplyChainPrestopAndMultiPodGuardrail(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	listKinds := map[schema.GroupVersionResource]string{
@@ -1484,7 +1484,7 @@ func (s *fakeCtrlGCSServer) hasSnapshotIndex(bucket, _, _, snapID, containerName
 	return false
 }
 
-func TestMilestone2REL2MutatePodFallbackAndNodeAntiAffinity(t *testing.T) {
+func TestMutatePodFallbackAndNodeAntiAffinity(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	listKinds := map[schema.GroupVersionResource]string{
@@ -1621,7 +1621,7 @@ func TestMilestone2REL2MutatePodFallbackAndNodeAntiAffinity(t *testing.T) {
 	}
 }
 
-func TestMilestone2REL2FailedSnapshotTTLAndREL5ActiveRestoreLease(t *testing.T) {
+func TestFailedSnapshotTTLAndActiveRestoreLease(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	listKinds := map[schema.GroupVersionResource]string{
@@ -1746,7 +1746,7 @@ func TestMilestone2REL2FailedSnapshotTTLAndREL5ActiveRestoreLease(t *testing.T) 
 	}
 }
 
-func TestMilestone2REL4aTightMemoryLimitAdvisory(t *testing.T) {
+func TestTightMemoryLimitAdvisory(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	k8sClient := k8sfake.NewSimpleClientset(&batchv1.Job{
@@ -1839,7 +1839,7 @@ func TestMilestone2REL4aTightMemoryLimitAdvisory(t *testing.T) {
 	}
 }
 
-func TestMilestone2REL7RegionalRestoreBandwidthBudget(t *testing.T) {
+func TestRegionalRestoreBandwidthBudget(t *testing.T) {
 	curNow := time.Unix(1790050000, 0).UTC()
 	makeSlotPod := func(name, uid, node string, gpus int64) *corev1.Pod {
 		return &corev1.Pod{
@@ -2027,7 +2027,7 @@ func docHasEnvValue(doc, envName, wantVal string) bool {
 	return false
 }
 
-func TestMilestone3HelmValuesAndComputeClassSecondaryBootDisks(t *testing.T) {
+func TestHelmValuesAndComputeClassSecondaryBootDisks(t *testing.T) {
 	helmBin := resolveHelmBinaryForTest(t)
 	chartDir := filepath.Join("..", "..", "deploy", "charts", "gke-hibernaut")
 
@@ -2154,7 +2154,7 @@ func extractPatchedPodAnnotations(t *testing.T, patchBytes []byte) map[string]st
 	return nil
 }
 
-func TestWave3PodAnnotationLockdownAndBucketAllowlist(t *testing.T) {
+func TestPodAnnotationLockdownAndBucketAllowlist(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("GCS_ALLOWED_BUCKETS", "example-hibernaut-snapshots-euw4")
 
@@ -2356,7 +2356,7 @@ func TestWave3PodAnnotationLockdownAndBucketAllowlist(t *testing.T) {
 	}
 }
 
-func TestWave3FailClosedGCAndOrphanSweep(t *testing.T) {
+func TestFailClosedGCAndOrphanSweep(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	listKinds := map[schema.GroupVersionResource]string{
@@ -2553,7 +2553,7 @@ func TestWave3FailClosedGCAndOrphanSweep(t *testing.T) {
 	}
 }
 
-func TestWave3WatchdogDeadlineCordonCASAndAsyncDelete(t *testing.T) {
+func TestWatchdogDeadlineCordonCASAndAsyncDelete(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -2743,7 +2743,7 @@ func TestWave3WatchdogDeadlineCordonCASAndAsyncDelete(t *testing.T) {
 	}
 }
 
-func TestWave3FIFOAndHARestoreSlots(t *testing.T) {
+func TestFIFOAndHARestoreSlots(t *testing.T) {
 	ctx := context.Background()
 	curNow := time.Unix(1790500000, 0).UTC()
 	makeHAPod := func(name, uid, node string, gpus int64) *corev1.Pod {
@@ -2823,7 +2823,7 @@ func TestWave3FIFOAndHARestoreSlots(t *testing.T) {
 	}
 }
 
-func TestWave3TargetNodePendingPodRelaxationDisownTLSAndServerHardening(t *testing.T) {
+func TestTargetNodePendingPodRelaxationDisownTLSAndServerHardening(t *testing.T) {
 	ctx := context.Background()
 	baseNow := time.Unix(1790600000, 0).UTC()
 	curNow := baseNow
@@ -3373,7 +3373,7 @@ func TestFallbackFailTerminalEnforcementBlocksStep0RestartAndHaltsParentWorkload
 	}
 }
 
-func TestWave2AuthRotationMintWITokenAndContainerSeccompReadOnlyRoot(t *testing.T) {
+func TestAuthRotationMintWITokenAndContainerSeccompReadOnlyRoot(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Live Secret rotation preserves rotated manifest-hmac-key and previous-manifest-hmac-key across controller restarts.
@@ -3572,7 +3572,7 @@ func TestWave2AuthRotationMintWITokenAndContainerSeccompReadOnlyRoot(t *testing.
 	}
 }
 
-func TestWave3StatefulSetFixedPodIdentityBypassAndFailClosedAdmission(t *testing.T) {
+func TestStatefulSetFixedPodIdentityBypassAndFailClosedAdmission(t *testing.T) {
 	ctx := context.Background()
 	listKinds := map[schema.GroupVersionResource]string{
 		hibernautGVR:            "HibernautList",
@@ -4020,7 +4020,7 @@ func TestWave3StatefulSetFixedPodIdentityBypassAndFailClosedAdmission(t *testing
 	}
 }
 
-func TestWave4TokenReviewCacheZeroGPUSlotClaimTargetOrphanRefsAndDeadNodeCleanup(t *testing.T) {
+func TestTokenReviewCacheZeroGPUSlotClaimTargetOrphanRefsAndDeadNodeCleanup(t *testing.T) {
 	ctx := context.Background()
 	curNow := time.Date(2026, 11, 2, 15, 0, 0, 0, time.UTC)
 
@@ -4192,7 +4192,7 @@ func TestWave4TokenReviewCacheZeroGPUSlotClaimTargetOrphanRefsAndDeadNodeCleanup
 
 func trBodyKeep(b []byte) int { return len(b) }
 
-func TestWave2AD5OwnerBindingRegressions(t *testing.T) {
+func TestOwnerBindingRegressions(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
 	listKinds := map[schema.GroupVersionResource]string{
@@ -4540,7 +4540,7 @@ func TestWave2AD5OwnerBindingRegressions(t *testing.T) {
 	}
 }
 
-func TestWave2AD1ClaimAndSuspensionGuards(t *testing.T) {
+func TestClaimAndSuspensionGuards(t *testing.T) {
 	ctx := context.Background()
 	curNow := time.Date(2026, 11, 4, 8, 30, 0, 0, time.UTC)
 
@@ -4788,7 +4788,7 @@ func TestWave2AD1ClaimAndSuspensionGuards(t *testing.T) {
 	}
 }
 
-func TestWave2AControllerHardening(t *testing.T) {
+func TestControllerWatchdogTransientGCS503AndKueueV1Beta1Cache(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Transient HTTP 503 from GCS skips watchdog rollback/deletion of inProgressSnapshotID.
@@ -4951,7 +4951,7 @@ func TestWave2AControllerHardening(t *testing.T) {
 	}
 }
 
-func TestWave3RenderedManifestsAndValidatingAdmissionPolicies(t *testing.T) {
+func TestRenderedManifestsAndValidatingAdmissionPolicies(t *testing.T) {
 	manifestPath := filepath.Join("..", "..", "deploy", "manifests", "install.yaml")
 	raw, err := os.ReadFile(manifestPath)
 	if err != nil {

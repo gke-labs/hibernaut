@@ -11,10 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Parameterized live GKE reference smoke test drivers for GKE Hibernaut.
-
-Full internal release-candidate gate records are stored under `test/live/results/`.
-"""
+"""Parameterized live GKE reference smoke test drivers for GKE Hibernaut."""
 
 from __future__ import annotations
 
@@ -26,8 +23,8 @@ from .gate2_workloads_kueue_ab import run_gate2
 from .gate3_ha_8gpu_multikueue import run_gate3
 from .gate4_csi_gcsfuse_statefulset import run_gate4
 from .gate5_datacenter_skus import run_gate5
-from .rc15_tier_a_regressions import run_rc15_tier_a
-from .rc15_tier_b_8gpu_matrix import run_rc15_tier_b_8gpu
+from .tier_a_regressions import run_tier_a_regressions
+from .tier_b_8gpu_matrix import run_tier_b_8gpu
 
 DISPATCH_TABLE: dict[str, Callable[[DriverConfig], dict[str, Any]]] = {
     "gate1": run_gate1,
@@ -35,8 +32,8 @@ DISPATCH_TABLE: dict[str, Callable[[DriverConfig], dict[str, Any]]] = {
     "gate3": run_gate3,
     "gate4": run_gate4,
     "gate5": run_gate5,
-    "rc15-tier-a": run_rc15_tier_a,
-    "rc15-tier-b-8gpu": run_rc15_tier_b_8gpu,
+    "tier-a-regressions": run_tier_a_regressions,
+    "tier-b-8gpu": run_tier_b_8gpu,
 }
 
 __all__ = ["DISPATCH_TABLE", "DriverConfig", "EXPECTED_RUNTIME_DIGEST"]

@@ -33,7 +33,7 @@ import (
 
 	"github.com/go-logr/logr"
 
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/metrics"
+	"github.com/gke-labs/hibernaut/pkg/metrics"
 )
 
 const (

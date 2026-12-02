@@ -40,8 +40,8 @@ import (
 	"github.com/go-logr/logr"
 	"golang.org/x/sys/unix"
 
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/metrics"
 	"github.com/ai-dynamo/snapshot/agent/pkg/nsmount"
+	"github.com/gke-labs/hibernaut/pkg/metrics"
 )
 
 type faultKind string
@@ -1057,7 +1057,7 @@ func TestCollectHostTransferTelemetryMeminfoParsing(t *testing.T) {
 	}
 }
 
-func TestMilestone2FailClosedUploadResponseAndQueryFlags(t *testing.T) {
+func TestFailClosedUploadResponseAndQueryFlags(t *testing.T) {
 	ctx := context.Background()
 	fake := newFaultInjectingGCSServer(t)
 	fake.setPadMetadataBytes(9000)
@@ -1150,7 +1150,7 @@ func TestMilestone2FailClosedUploadResponseAndQueryFlags(t *testing.T) {
 	}
 }
 
-func TestMilestone2RetryAfterHonoredAndResilientFinishCommit(t *testing.T) {
+func TestRetryAfterHonoredAndResilientFinishCommit(t *testing.T) {
 	ctx := context.Background()
 	fake := newFaultInjectingGCSServer(t)
 	chunkSize := int64(64 * 1024)
@@ -1241,7 +1241,7 @@ func TestMilestone2RetryAfterHonoredAndResilientFinishCommit(t *testing.T) {
 	}
 }
 
-func TestMilestone2Immutable412IdempotencyVerification(t *testing.T) {
+func TestImmutable412IdempotencyVerification(t *testing.T) {
 	ctx := context.Background()
 	fake := newFaultInjectingGCSServer(t)
 	client := newTestGCSClient(fake.srv, "fault-bkt", "hibernaut", 64*1024)
@@ -1280,7 +1280,7 @@ func TestMilestone2Immutable412IdempotencyVerification(t *testing.T) {
 	}
 }
 
-func TestMilestone2ProgressStallWatchdogAbortsAndRetries(t *testing.T) {
+func TestProgressStallWatchdogAbortsAndRetries(t *testing.T) {
 	// Generous 10s caller context, 300ms progress stall watchdog vs 2.5s server stall
 	// (avoids false timeouts on 4 MiB -race io.ReadAll under CPU contention while still aborting 8x faster than server stall).
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1345,7 +1345,7 @@ func TestMilestone2ProgressStallWatchdogAbortsAndRetries(t *testing.T) {
 	}
 }
 
-func TestMilestone2StragglerTailHedgingFenceRaceSafe(t *testing.T) {
+func TestStragglerTailHedgingFenceRaceSafe(t *testing.T) {
 	ctx := context.Background()
 	fake := newFaultInjectingGCSServer(t)
 
@@ -1471,7 +1471,7 @@ func TestMilestone2StragglerTailHedgingFenceRaceSafe(t *testing.T) {
 	}
 }
 
-func TestMilestone2SidecarWatermarkFileAuthoritativeOverTHPBlocks(t *testing.T) {
+func TestSidecarWatermarkFileAuthoritativeOverTHPBlocks(t *testing.T) {
 	ctx := context.Background()
 	fake := newFaultInjectingGCSServer(t)
 	chunkSize := int64(128 * 1024)
@@ -1616,7 +1616,7 @@ func TestMilestone2SidecarWatermarkFileAuthoritativeOverTHPBlocks(t *testing.T) 
 	}
 }
 
-func TestMilestone2ShardedSnapshotIDsNamespaceIsolationAndLiveTailYield(t *testing.T) {
+func TestShardedSnapshotIDsNamespaceIsolationAndLiveTailYield(t *testing.T) {
 	ctx := context.Background()
 	defer SetLiveTailYield(false)
 

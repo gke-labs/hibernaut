@@ -36,19 +36,19 @@ const (
 	rc12LoaderSentinelRanMarker  = "AGENT_TEST_LOADER_SENTINEL_TRUNCATION_CASES_EXECUTED"
 )
 
-// TestRC12LoaderSentinelTruncatedBeforeUnmaskAndUnlink proves that bytes container root
+// TestLoaderSentinelTruncatedBeforeUnmaskAndUnlink proves that bytes container root
 // writes into a created 0400 loader-config sentinel through a separately opened
 // descriptor are truncated (through the agent's retained O_WRONLY creation descriptor)
 // before the empty-preload mask is unmounted and before the sentinel is unlinked, and
 // that the creation descriptor is closed on the success, error, and rollback paths. It
 // re-execs itself inside an unprivileged CLONE_NEWUSER|CLONE_NEWNS sandbox so real bind
 // mounts, ftruncate, and unlinkat run against a temporary container root.
-func TestRC12LoaderSentinelTruncatedBeforeUnmaskAndUnlink(t *testing.T) {
+func TestLoaderSentinelTruncatedBeforeUnmaskAndUnlink(t *testing.T) {
 	if os.Getenv(rc12LoaderSentinelSubtestEnv) == "1" {
-		runRC12LoaderSentinelSandbox(t)
+		runLoaderSentinelSandbox(t)
 		return
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestRC12LoaderSentinelTruncatedBeforeUnmaskAndUnlink$", "-test.v")
+	cmd := exec.Command(os.Args[0], "-test.run=^TestLoaderSentinelTruncatedBeforeUnmaskAndUnlink$", "-test.v")
 	cmd.Env = append(os.Environ(), rc12LoaderSentinelSubtestEnv+"=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
@@ -122,7 +122,7 @@ func newLoaderConfigFDs(t *testing.T, before []string) []string {
 	return out
 }
 
-func runRC12LoaderSentinelSandbox(t *testing.T) {
+func runLoaderSentinelSandbox(t *testing.T) {
 	if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); err != nil {
 		t.Fatalf("make / MS_PRIVATE: %v", err)
 	}

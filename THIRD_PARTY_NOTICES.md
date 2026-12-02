@@ -1,6 +1,6 @@
-# Third-Party Notices (`v0.1.2`)
+# Third-Party Notices (`v0.1.3`)
 
-GKE Hibernaut (`v0.1.2`) incorporates or interoperates with the following open-source and third-party components:
+GKE Hibernaut (`v0.1.3`) incorporates or interoperates with the following open-source and third-party components:
 
 ---
 

@@ -22,7 +22,7 @@ import (
 
 // Version and GitCommit are stamped at build time via -ldflags.
 var (
-	Version   = "0.1.0-rc.10"
+	Version   = "dev"
 	GitCommit = "unknown"
 )
 

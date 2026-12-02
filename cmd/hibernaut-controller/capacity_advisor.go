@@ -35,7 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/metrics"
+	"github.com/gke-labs/hibernaut/pkg/metrics"
 )
 
 const (

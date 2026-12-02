@@ -37,8 +37,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/events"
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/metrics"
+	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/metrics"
 )
 
 func writeFakeNVMLProcEntry(

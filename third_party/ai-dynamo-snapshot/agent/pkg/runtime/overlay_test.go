@@ -1453,7 +1453,7 @@ func TestApplyRootfsDiffPureGoFidelityAndThroughput(t *testing.T) {
 	}
 }
 
-func TestSEC05EmptyDirConfinementNoRootFSFallbackAndSubpathSymlinkRejected(t *testing.T) {
+func TestEmptyDirConfinementNoRootFSFallbackAndSubpathSymlinkRejected(t *testing.T) {
 	fakePodsRoot := filepath.Join(t.TempDir(), "var/lib/kubelet/pods")
 	origRoot := kubeletPodsRootDir
 	kubeletPodsRootDir = fakePodsRoot
@@ -1577,7 +1577,7 @@ func TestSEC05EmptyDirConfinementNoRootFSFallbackAndSubpathSymlinkRejected(t *te
 	})
 }
 
-func TestREL13bApplyRootfsDiffRejectsUnsupportedTarEntryTypes(t *testing.T) {
+func TestApplyRootfsDiffRejectsUnsupportedTarEntryTypes(t *testing.T) {
 	t.Run("unsupported tar header typeflag hits default error instead of silently dropping entry", func(t *testing.T) {
 		ckptDir := t.TempDir()
 		var buf bytes.Buffer
@@ -1666,7 +1666,7 @@ func TestREL13bApplyRootfsDiffRejectsUnsupportedTarEntryTypes(t *testing.T) {
 	})
 }
 
-func TestPERF07aApplyRootfsDiffCachesConfinedParentDirFDsWithoutLeaks(t *testing.T) {
+func TestApplyRootfsDiffCachesConfinedParentDirFDsWithoutLeaks(t *testing.T) {
 	ckptDir := t.TempDir()
 	targetRoot := t.TempDir()
 	archiveFile, err := os.Create(filepath.Join(ckptDir, rootfsDiffFilename))
@@ -1723,7 +1723,7 @@ func TestPERF07aApplyRootfsDiffCachesConfinedParentDirFDsWithoutLeaks(t *testing
 	}
 }
 
-func TestINDSEC4OverlayRejectsDeviceNodesAndStripsPrivilegeBits(t *testing.T) {
+func TestOverlayRejectsDeviceNodesAndStripsPrivilegeBits(t *testing.T) {
 	writeSingleArchive := func(t *testing.T, build func(tw *tar.Writer)) (string, string) {
 		t.Helper()
 		ckptDir := t.TempDir()
@@ -1835,9 +1835,9 @@ func TestINDSEC4OverlayRejectsDeviceNodesAndStripsPrivilegeBits(t *testing.T) {
 	})
 }
 
-func TestINDRC149bApplyRootfsDiffBlocksCrossMountIntraArchiveSymlink(t *testing.T) {
+func TestApplyRootfsDiffBlocksCrossMountIntraArchiveSymlink(t *testing.T) {
 	if os.Geteuid() != 0 && os.Getenv("HIBERNAUT_TEST_OVERLAY_XDEV_USERNS") != "1" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestINDRC149bApplyRootfsDiffBlocksCrossMountIntraArchiveSymlink$")
+		cmd := exec.Command(os.Args[0], "-test.run=^TestApplyRootfsDiffBlocksCrossMountIntraArchiveSymlink$")
 		cmd.Env = append(os.Environ(), "HIBERNAUT_TEST_OVERLAY_XDEV_USERNS=1")
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
@@ -1932,9 +1932,9 @@ func TestINDRC149bApplyRootfsDiffBlocksCrossMountIntraArchiveSymlink(t *testing.
 	_ = unix.Close(noXdevFD)
 }
 
-func TestINDRC149bApplyRootfsDiffAllowsWritableEmptyDirBindMountWhileBlockingSymlinkEscape(t *testing.T) {
+func TestApplyRootfsDiffAllowsWritableEmptyDirBindMountWhileBlockingSymlinkEscape(t *testing.T) {
 	if os.Geteuid() != 0 && os.Getenv("HIBERNAUT_TEST_OVERLAY_EMPTYDIR_XDEV_USERNS") != "1" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestINDRC149bApplyRootfsDiffAllowsWritableEmptyDirBindMountWhileBlockingSymlinkEscape$")
+		cmd := exec.Command(os.Args[0], "-test.run=^TestApplyRootfsDiffAllowsWritableEmptyDirBindMountWhileBlockingSymlinkEscape$")
 		cmd.Env = append(os.Environ(), "HIBERNAUT_TEST_OVERLAY_EMPTYDIR_XDEV_USERNS=1")
 		cmd.SysProcAttr = &syscall.SysProcAttr{
 			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,

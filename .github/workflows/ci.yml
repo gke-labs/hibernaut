@@ -1,0 +1,225 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  go:
+    name: Go Build, Vet, and Race Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Set up Go from go.mod
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            third_party/ai-dynamo-snapshot/api/go.sum
+            third_party/ai-dynamo-snapshot/agent/go.sum
+
+      - name: Prepare Ubuntu 24.04 runner (disk headroom and unprivileged userns)
+        run: |
+          set -euo pipefail
+          df -h / /tmp /mnt || true
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/share/swift \
+            /usr/local/share/boost \
+            /usr/share/miniconda
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          avail_gb="$(df -BG --output=avail /tmp | tail -n 1 | tr -dc '0-9')"
+          if [ "${avail_gb:-0}" -lt 22 ] && [ -d /mnt ]; then
+            mnt_gb="$(df -BG --output=avail /mnt | tail -n 1 | tr -dc '0-9')"
+            if [ "${mnt_gb:-0}" -ge 22 ]; then
+              sudo mkdir -p /mnt/ci-tmp
+              sudo chmod 1777 /mnt/ci-tmp
+              echo "TMPDIR=/mnt/ci-tmp" >> "${GITHUB_ENV}"
+            fi
+          fi
+          df -h / /tmp /mnt || true
+
+      - name: Install SHA256-verified Helm 3.21.2
+        run: |
+          set -euo pipefail
+          HELM_VER="v3.21.2"
+          HELM_SHA256="0a745198de24545d0055cd8414bc8d2ba10363ef5f5d38369ea1b399671cc083"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VER}-linux-amd64.tar.gz" -o "${tmp}/helm.tar.gz"
+          echo "${HELM_SHA256}  ${tmp}/helm.tar.gz" | sha256sum -c -
+          tar -xzf "${tmp}/helm.tar.gz" -C "${tmp}"
+          sudo install -m 0755 "${tmp}/linux-amd64/helm" /usr/local/bin/helm
+          helm version --short
+
+      - name: Verify formatting, module tidiness, and go vet
+        run: |
+          set -euo pipefail
+          make verify-fmt verify-tidy vet
+          go mod verify
+          (cd third_party/ai-dynamo-snapshot/api && go mod verify)
+          (cd third_party/ai-dynamo-snapshot/agent && go mod verify)
+
+      - name: Build binaries and verify version stamps
+        run: |
+          set -euo pipefail
+          go build ./...
+          make build
+          VER="$(tr -d '[:space:]' < VERSION)"
+          CTRL_VER="$(./bin/hibernaut-controller --version)"
+          AGENT_VER="$(./bin/hibernaut-agent --version)"
+          echo "Controller: ${CTRL_VER}"
+          echo "Agent: ${AGENT_VER}"
+          echo "${CTRL_VER}" | grep -Eq "^hibernaut-controller ${VER} \(commit=[0-9a-f]{12}\)$"
+          echo "${AGENT_VER}" | grep -Eq "^hibernaut-agent ${VER} \(commit=[0-9a-f]{12}\)$"
+
+      - name: Run Go race tests with skip-budget gate
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          rc=0
+          HELM=/usr/local/bin/helm go test -race -count=1 -json ./... > "${tmp}/root.json" || rc=$?
+          (cd third_party/ai-dynamo-snapshot/api && go test -race -count=1 -json ./... > "${tmp}/api.json") || rc=$?
+          (cd third_party/ai-dynamo-snapshot/agent && go test -race -count=1 -json ./... > "${tmp}/agent.json") || rc=$?
+          gate_rc=0
+          python3 -B hack/check-go-test-skips.py "${tmp}/root.json" "${tmp}/api.json" "${tmp}/agent.json" || gate_rc=$?
+          if [ "${rc}" -ne 0 ] || [ "${gate_rc}" -ne 0 ]; then
+            exit 1
+          fi
+
+  repo:
+    name: Helm Lint, Manifests, Compliance, and Customer Bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install Python PyYAML and SHA256-verified Helm 3.21.2
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml
+          HELM_VER="v3.21.2"
+          HELM_SHA256="0a745198de24545d0055cd8414bc8d2ba10363ef5f5d38369ea1b399671cc083"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VER}-linux-amd64.tar.gz" -o "${tmp}/helm.tar.gz"
+          echo "${HELM_SHA256}  ${tmp}/helm.tar.gz" | sha256sum -c -
+          tar -xzf "${tmp}/helm.tar.gz" -C "${tmp}"
+          sudo install -m 0755 "${tmp}/linux-amd64/helm" /usr/local/bin/helm
+          helm version --short
+
+      - name: Run Helm lint, manifest verification, and compliance checks
+        run: |
+          set -euo pipefail
+          HELM=/usr/local/bin/helm make helm-lint verify-manifests verify-compliance
+
+      - name: Build and verify .git-free customer bundle
+        run: |
+          set -euo pipefail
+          HELM=/usr/local/bin/helm bash hack/build-customer-bundle.sh
+
+  helm-compat:
+    name: Helm 3.14.4 Minimum-Version Compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Python PyYAML and SHA256-verified Helm 3.14.4
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml
+          HELM_VER="v3.14.4"
+          HELM_SHA256="a5844ef2c38ef6ddf3b5a8f7d91e7e0e8ebc39a38bb3fc8013d629c1ef29c259"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VER}-linux-amd64.tar.gz" -o "${tmp}/helm.tar.gz"
+          echo "${HELM_SHA256}  ${tmp}/helm.tar.gz" | sha256sum -c -
+          tar -xzf "${tmp}/helm.tar.gz" -C "${tmp}"
+          sudo install -m 0755 "${tmp}/linux-amd64/helm" /usr/local/bin/helm
+          helm version --short
+
+      - name: Lint GCS, S3, and example values files with Helm 3.14.4
+        run: |
+          set -euo pipefail
+          DUMMY_REPO="example.pkg.dev/lint-project/gke-hibernaut/gke-hibernaut"
+          DUMMY_DIGEST="sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          helm lint --strict \
+            --set "image.repository=${DUMMY_REPO}" \
+            --set "image.digest=${DUMMY_DIGEST}" \
+            --set gcs.bucket=lint-placeholder-bucket \
+            deploy/charts/gke-hibernaut
+          helm lint --strict \
+            --set "image.repository=${DUMMY_REPO}" \
+            --set "image.digest=${DUMMY_DIGEST}" \
+            --set storage.provider=s3 \
+            --set storage.s3.endpoint=https://s3.example.com \
+            --set storage.s3.bucket=lint-placeholder-bucket \
+            --set storage.s3.credentialsSecretRef.name=s3-creds \
+            deploy/charts/gke-hibernaut
+          for vf in examples/*values*.yaml; do
+            echo "Linting ${vf}..."
+            helm lint --strict -f "${vf}" \
+              --set "image.repository=${DUMMY_REPO}" \
+              --set "image.digest=${DUMMY_DIGEST}" \
+              deploy/charts/gke-hibernaut
+          done
+
+      - name: Run chart template tests under Helm 3.14.4
+        run: |
+          set -euo pipefail
+          HELM=/usr/local/bin/helm python3 -B hack/chart_template_test.py -v

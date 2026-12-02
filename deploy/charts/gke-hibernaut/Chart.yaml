@@ -15,8 +15,11 @@ apiVersion: v2
 name: gke-hibernaut
 description: Zero-code state-preserving checkpoint and restore for preemptible batch and AI workloads on GKE - GKE Hibernaut
 type: application
-version: 0.1.2
-appVersion: "v0.1.2"
+version: 0.1.3
+appVersion: "v0.1.3"
+home: https://github.com/gke-labs/hibernaut
+sources:
+  - https://github.com/gke-labs/hibernaut
 keywords:
   - gke
   - hibernaut

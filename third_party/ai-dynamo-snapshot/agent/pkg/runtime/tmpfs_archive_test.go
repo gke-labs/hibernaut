@@ -632,7 +632,7 @@ func TestExtractCRIUTmpfsArchiveAtFDAdversarialConfinement(t *testing.T) {
 	})
 }
 
-func TestRC14RT1Scattered4KiBStrideSparseNoBlockInflation(t *testing.T) {
+func TestScattered4KiBStrideSparseNoBlockInflation(t *testing.T) {
 	const (
 		logicalSize = 16 << 20 // 16 MiB logical
 		stride      = 64 << 10 // 64 KiB stride (4 KiB non-zero + 60 KiB hole)
@@ -755,7 +755,7 @@ func TestRC14RT1Scattered4KiBStrideSparseNoBlockInflation(t *testing.T) {
 	}
 }
 
-func TestRC14RT1Extract32GiBSparseGNUTarUnder500ms(t *testing.T) {
+func TestExtract32GiBSparseGNUTarUnder500ms(t *testing.T) {
 	tarPath, err := exec.LookPath("tar")
 	if err != nil {
 		t.Skip("GNU tar not found on PATH")

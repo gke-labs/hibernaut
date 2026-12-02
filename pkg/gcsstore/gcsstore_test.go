@@ -1045,7 +1045,7 @@ func TestSidecarChunkFullyWrittenRejectsInteriorHoleAndIsO1OnTmpfs(t *testing.T)
 	}
 }
 
-func TestV0010SignedManifestIndexNamespaceIsolationAndSuspendedRetention(t *testing.T) {
+func TestSignedManifestIndexNamespaceIsolationAndSuspendedRetention(t *testing.T) {
 	ctx := context.Background()
 	srv, backend := newFakeGCSServer(t)
 	chunkSize := int64(256 * 1024)
@@ -1195,7 +1195,7 @@ func TestV0010SignedManifestIndexNamespaceIsolationAndSuspendedRetention(t *test
 	})
 }
 
-func TestV010Alpha2ZeroElisionAdaptiveZstdSidecarPunchAndSpillover(t *testing.T) {
+func TestZeroElisionAdaptiveZstdSidecarPunchAndSpillover(t *testing.T) {
 	ctx := context.Background()
 	srv, backend := newFakeGCSServer(t)
 
@@ -1529,7 +1529,7 @@ func TestV010Alpha2ZeroElisionAdaptiveZstdSidecarPunchAndSpillover(t *testing.T)
 	})
 }
 
-func TestWave4DisjointMemoryPoolsStagingReservationAndLiveTailYieldRefs(t *testing.T) {
+func TestDisjointMemoryPoolsStagingReservationAndLiveTailYieldRefs(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("SetNodeMemoryBudgetBytes splits raw and compressed pools without self-deadlock", func(t *testing.T) {

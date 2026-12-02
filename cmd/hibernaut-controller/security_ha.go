@@ -51,14 +51,14 @@ import (
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/events"
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/gcsstore"
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/internalauth"
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/workload"
+	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gcsstore"
+	"github.com/gke-labs/hibernaut/pkg/internalauth"
+	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
 const (
-	defaultHibernautInitImage  = "gke-hibernaut:v0.1.2"
+	defaultHibernautInitImage  = "gke-hibernaut:v0.1.3"
 	leaderElectionLeaseName    = "hibernaut-controller-leader"
 	restoreSlotsConfigMapName  = "hibernaut-restore-slots"
 	restoreSlotWaiterStaleTTL  = 15 * time.Second

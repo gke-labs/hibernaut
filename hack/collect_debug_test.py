@@ -324,7 +324,7 @@ exit 0
                 stop_ev.set()
                 srv.shutdown()
 
-    def test_round12_s3_aws_sigv4_userinfo_and_v012_safe_env_redactions(self) -> None:
+    def test_s3_aws_sigv4_userinfo_and_safe_env_redactions(self) -> None:
         raw_log_and_headers = "\n".join(
             [
                 "Authorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261127/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024",

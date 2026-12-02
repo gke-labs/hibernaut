@@ -27,7 +27,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/GoogleCloudPlatform/gke-hibernaut/pkg/buildinfo"
+	"github.com/gke-labs/hibernaut/pkg/buildinfo"
 )
 
 var (

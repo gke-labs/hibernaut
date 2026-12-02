@@ -2078,7 +2078,7 @@ int main(int argc, char **argv) {
 	}, 2*time.Second, 5*time.Millisecond)
 }
 
-func TestSEC07CoordinatorWorkerTIDVerificationSeizesSpoofedCuInterposeComm(t *testing.T) {
+func TestCoordinatorWorkerTIDVerificationSeizesSpoofedCuInterposeComm(t *testing.T) {
 	restoreTIDs := map[int]bool{504: true}
 	verified := map[int]bool{501: true}
 
@@ -2137,7 +2137,7 @@ exit 1
 	require.False(t, loaded[pid][spoofedCommTID])
 }
 
-func TestINDSEC1SpoofedCudaThreadCommIsSeized(t *testing.T) {
+func TestSpoofedCudaThreadCommIsSeized(t *testing.T) {
 	if _, err := exec.LookPath("gcc"); err != nil {
 		t.Skip("gcc not available")
 	}
@@ -2310,7 +2310,7 @@ exit 1
 	})
 }
 
-func TestINDSEC2CommandConfinedInNamespacesDropsCapsAndSetsNoNewPrivs(t *testing.T) {
+func TestCommandConfinedInNamespacesDropsCapsAndSetsNoNewPrivs(t *testing.T) {
 	if os.Getenv("HIBERNAUT_INDSEC2_CHILD") == "1" {
 		nsenterBin := os.Getenv("HIBERNAUT_INDSEC2_NSENTER")
 		probeBin := os.Getenv("HIBERNAUT_INDSEC2_PROBE")
@@ -2441,7 +2441,7 @@ int main(void) {
 	out, err := exec.Command("gcc", "-static", "-O2", "-Wall", "-Werror", "-o", probeBin, probeSrc).CombinedOutput()
 	require.NoError(t, err, "compile probe: %s", string(out))
 
-	child := exec.Command(os.Args[0], "-test.run=^TestINDSEC2CommandConfinedInNamespacesDropsCapsAndSetsNoNewPrivs$", "-test.v")
+	child := exec.Command(os.Args[0], "-test.run=^TestCommandConfinedInNamespacesDropsCapsAndSetsNoNewPrivs$", "-test.v")
 	child.Env = append(os.Environ(),
 		"HIBERNAUT_INDSEC2_CHILD=1",
 		"HIBERNAUT_INDSEC2_NSENTER="+nsenterBin,
@@ -2459,7 +2459,7 @@ int main(void) {
 	require.NoError(t, err, "child failed:\n%s", string(childOut))
 }
 
-func TestRC16M05CoordinatorGuardCapAcrossExecAndPostPrctlDrop(t *testing.T) {
+func TestCoordinatorGuardCapAcrossExecAndPostPrctlDrop(t *testing.T) {
 	if os.Getenv("HIBERNAUT_TEST_CU_ENV_CHILD") == "1" {
 		nsenterBin := os.Getenv("HIBERNAUT_TEST_CU_ENV_NSENTER")
 		probeBin := os.Getenv("HIBERNAUT_TEST_CU_ENV_PROBE")
@@ -2609,7 +2609,7 @@ int main(void) {
 	out, err := exec.Command("gcc", "-static", "-O2", "-Wall", "-Werror", "-o", probeBin, probeSrc).CombinedOutput()
 	require.NoError(t, err, "compile m05 probe: %s", string(out))
 
-	child := exec.Command(os.Args[0], "-test.run=^TestRC16M05CoordinatorGuardCapAcrossExecAndPostPrctlDrop$", "-test.v")
+	child := exec.Command(os.Args[0], "-test.run=^TestCoordinatorGuardCapAcrossExecAndPostPrctlDrop$", "-test.v")
 	child.Env = append(os.Environ(),
 		"HIBERNAUT_TEST_CU_ENV_CHILD=1",
 		"HIBERNAUT_TEST_CU_ENV_NSENTER="+nsenterBin,
