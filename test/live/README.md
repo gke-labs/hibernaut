@@ -1,4 +1,4 @@
-# Live Cluster Smoke Tests (`test/live/`, `v0.1.3`)
+# Live Cluster Smoke Tests (`test/live/`, `v0.1.4`)
 
 This directory provides parameterized Python smoke-test drivers ([`single_digest_gates.py`](./single_digest_gates.py) and [`drivers/`](./drivers), unit-tested by [`single_digest_gates_test.py`](./single_digest_gates_test.py)) that automate representative end-to-end GKE Hibernaut verification legs against a user-supplied GKE Standard evaluation cluster and Artifact Registry repository.
 
@@ -32,15 +32,15 @@ python3 test/live/single_digest_gates.py --run --gate gate1 --legs 1A,1D \
   --project "${GCP_PROJECT}" \
   --cluster-prefix "${HIBERNAUT_CLUSTER_PREFIX}" \
   --bucket-prefix "${HIBERNAUT_BUCKET_PREFIX}" \
-  --image "us-central1-docker.pkg.dev/${GCP_PROJECT}/gke-hibernaut/gke-hibernaut:v0.1.3@sha256:<DIGEST>" \
-  --results-dir /tmp/hibernaut-smoke-results/v0.1.3
+  --image "us-central1-docker.pkg.dev/${GCP_PROJECT}/gke-hibernaut/gke-hibernaut:v0.1.4@sha256:<DIGEST>" \
+  --results-dir /tmp/hibernaut-smoke-results/v0.1.4
 
 # 3. Run offline unit tests for the smoke dispatcher, drivers, and sanitizer:
 python3 -B test/live/single_digest_gates_test.py
 
 # 4. Sanitize and verify exported JSON smoke results before sharing:
-python3 test/live/single_digest_gates.py --sanitize /tmp/hibernaut-smoke-results/v0.1.3
-python3 test/live/single_digest_gates.py --verify-results /tmp/hibernaut-smoke-results/v0.1.3 \
+python3 test/live/single_digest_gates.py --sanitize /tmp/hibernaut-smoke-results/v0.1.4
+python3 test/live/single_digest_gates.py --verify-results /tmp/hibernaut-smoke-results/v0.1.4 \
   --expected-digest sha256:<EXPECTED_DIGEST>
 ```
 

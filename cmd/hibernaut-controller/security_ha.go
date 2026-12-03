@@ -58,7 +58,7 @@ import (
 )
 
 const (
-	defaultHibernautInitImage  = "gke-hibernaut:v0.1.3"
+	defaultHibernautInitImage  = "gke-hibernaut:v0.1.4"
 	leaderElectionLeaseName    = "hibernaut-controller-leader"
 	restoreSlotsConfigMapName  = "hibernaut-restore-slots"
 	restoreSlotWaiterStaleTTL  = 15 * time.Second

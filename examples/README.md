@@ -1,10 +1,10 @@
 # Hibernaut runnable examples
 
-This directory contains Kubernetes manifests and Helm values files that show Hibernaut checkpointing and warm-restoring GPU workloads without application changes. Each file starts with comments that explain its purpose and how to run it.
+This directory contains Kubernetes manifests and Helm values files that show Hibernaut checkpointing and warm-restoring GPU workloads on GKE Standard with Cloud Storage, without application changes. The examples cover Spot VM preemption, Kueue priority preemption, and MultiKueue failover across regions. Each file starts with comments that explain its purpose and how to run it.
 
 ## Prerequisites
 
-- Hibernaut v0.1.3 installed in the `hibernaut-system` namespace. See [`docs/quickstart.md`](../docs/quickstart.md).
+- Hibernaut v0.1.4 installed in the `hibernaut-system` namespace. See [`docs/quickstart.md`](../docs/quickstart.md).
 - A workload namespace with Pod Security Admission `baseline` pinned to `v1.33`, which Kubernetes 1.34 and later need for the Hibernaut `preStop` hook:
 
   ```bash
@@ -18,6 +18,7 @@ This directory contains Kubernetes manifests and Helm values files that show Hib
 
 - Spot quota for the GPUs that each example requests. Most examples use the turnkey `hibernaut-spot-l4` ComputeClass and NVIDIA L4 GPUs.
 - For Kueue examples: Kueue 0.19.10 or later with the `kueue.x-k8s.io/v1beta2` API, a `LocalQueue` named `lq-hibernaut`, and the frameworks you use (`batch/job`, `pod`, `kubeflow.org/pytorchjob`) enabled under `integrations.frameworks`. See [Kueue priority preemption](../docs/preemption.md#kueue-priority-preemption).
+- For the MultiKueue example: a manager cluster and worker clusters, with Hibernaut installed on every worker. See [Run Hibernaut with MultiKueue](../docs/multikueue.md).
 
 ## Helm values files
 
@@ -29,20 +30,20 @@ Apply these files on top of your own values file with an extra `-f` flag:
 | [`multikueue-worker-values.yaml`](./multikueue-worker-values.yaml) | Configure one MultiKueue worker cluster: shared, regional, and peer buckets, the shared HMAC Secret, and stockout timing | [Run Hibernaut with MultiKueue](../docs/multikueue.md) |
 | [`s3-minio-values.yaml`](./s3-minio-values.yaml) | Store snapshots in S3-compatible storage, such as in-cluster MinIO | [Checkpoint storage](../docs/storage.md#use-s3-compatible-storage) |
 
-## Spot and preemption workloads
+## Preemption scenarios
 
-The following examples show each preemption path:
+The following examples show each scenario:
 
 | File | Scenario | GPUs | Guide |
 | :--- | :--- | :--- | :--- |
 | [`workloads/pytorch-spot-1gpu-job.yaml`](./workloads/pytorch-spot-1gpu-job.yaml) | Spot Job on the `hibernaut-spot-l4` ComputeClass; the quickstart default | 1 L4 | [Spot VM with ComputeClasses](../docs/preemption.md#spot-vm-preemption-with-computeclasses) |
-| [`workloads/pytorch-generic-gpu-job.yaml`](./workloads/pytorch-generic-gpu-job.yaml) | Cloud-neutral 1-GPU Job with no GKE ComputeClass or cloud-specific selectors (for `storage.provider: "s3"` or generic Kubernetes) | 1 GPU | [Generic Kubernetes + S3 / MinIO](../docs/quickstart.md#9-alternative-setup-generic-kubernetes--s3--minio) |
 | [`workloads/pytorch-spot-nodepool-job.yaml`](./workloads/pytorch-spot-nodepool-job.yaml) | Spot Job on a manual GKE node pool, without a ComputeClass | 1 L4 | [Spot VM on manual node pools](../docs/preemption.md#spot-vm-preemption-on-manual-node-pools) |
 | [`spot-pytorch-fsdp-job.yaml`](./spot-pytorch-fsdp-job.yaml) | `torchrun` FSDP training on Spot | 2 L4 | [Spot VM with ComputeClasses](../docs/preemption.md#spot-vm-preemption-with-computeclasses) |
 | [`workloads/pytorch-spot-job.yaml`](./workloads/pytorch-spot-job.yaml) | `torchrun` DDP training on Spot | 2 L4 | [Spot VM with ComputeClasses](../docs/preemption.md#spot-vm-preemption-with-computeclasses) |
 | [`workloads/kueue-priority-preemption.yaml`](./workloads/kueue-priority-preemption.yaml) | Kueue `WorkloadPriorityClass` preemption, checkpointed in place without a node cordon | 2 L4 | [Kueue priority preemption](../docs/preemption.md#kueue-priority-preemption) |
 | [`workloads/priorityclass-preemption.yaml`](./workloads/priorityclass-preemption.yaml) | Plain kube-scheduler `PriorityClass` preemption (Experimental) | 1 L4 | [PriorityClass preemption](../docs/preemption.md#priorityclass-preemption-experimental) |
 | [`multikueue-spot-job.yaml`](./multikueue-spot-job.yaml) | MultiKueue cross-region Spot Job with stockout eviction | 1 L4 | [Run Hibernaut with MultiKueue](../docs/multikueue.md) |
+| [`workloads/pytorch-generic-gpu-job.yaml`](./workloads/pytorch-generic-gpu-job.yaml) | Cloud-neutral 1-GPU Job with no GKE ComputeClass or cloud-specific selectors (for `storage.provider: "s3"` or generic Kubernetes) | 1 GPU | [Use S3-compatible storage](../docs/storage.md#use-s3-compatible-storage) |
 
 ## Workload types
 

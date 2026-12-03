@@ -5,6 +5,32 @@ All notable changes to **GKE Hibernaut** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-03
+
+Documentation-only release that reframes the guides around the three supported GKE scenarios and consolidates the S3-compatible storage setup. This release introduces zero runtime, CRIU, CUDA, CRD, Helm template, or storage-engine behavior changes relative to `v0.1.3` and `v0.1.2`, and adds no new third-party dependencies.
+
+### Upgrade notes
+
+1. No CRD schema, webhook, or runtime image changes are required when upgrading from `v0.1.3` to `v0.1.4` (existing `v0.1.3` installations do not need to redeploy; when upgrading from `v0.1.1` or `v0.1.2`, follow the `v0.1.2` and `v0.1.3` upgrade notes below).
+2. If you build and deploy `v0.1.4` from source, set `image.tag: "v0.1.4"` and the matching `image.digest` in `my-values.yaml`, and upgrade with `-f my-values.yaml`. Do not use `--reuse-values`.
+
+### Changed
+
+- Reframed `README.md`, `docs/quickstart.md`, `docs/architecture.md`, and `examples/README.md` around GKE Standard and Cloud Storage with equal upfront coverage of Spot VM preemption, Kueue priority preemption and workload mixing, and MultiKueue cross-region failover.
+- Consolidated the S3-compatible storage setup (`storage.provider: "s3"`, static credentials Secret, `make docker-build`, and `examples/s3-minio-values.yaml`) from `docs/quickstart.md` Section 9 into `docs/storage.md`, keeping the setup that needs no Google Cloud account complete in one place.
+- Replaced versioned future roadmap commitments across `docs/known-issues.md`, `README.md`, `docs/benchmarks.md`, `docs/security-model.md`, and `docs/troubleshooting-and-uninstall.md` with an unversioned Planned Areas of Work section that points to GitHub Issues and `CONTRIBUTING.md`.
+- Removed offline source archive commands and internal terminology from user-facing documentation.
+- Pinned `git clone --branch v0.1.4` across `docs/configuration.md`, `docs/multikueue.md`, `docs/storage.md`, `docs/upgrading.md`, and `docs/workloads.md`, and extended `hack/set-version.sh`, `hack/verify-compliance.sh`, and `hack/chart_template_test.py` to keep `docs/upgrading.md`, `docs/storage.md`, and `docs/known-issues.md` synchronized on future releases.
+- Grouped Dependabot updates in `.github/dependabot.yml` (`open-pull-requests-limit: 1` per ecosystem, monthly for Go, Cargo, and Docker, weekly for GitHub Actions, preserving the 7-day cooldown).
+
+### Fixed
+
+- The Cloud Build commands in the README and quickstart now pass `_GIT_COMMIT`. `.gcloudignore` excludes `.git`, and `cloudbuild.yaml` refuses release builds with an unknown commit.
+- Corrected the kubelet shutdown grace budget and `KubeletShutdownGraceTooShort` threshold descriptions in `docs/architecture.md`, `docs/known-issues.md`, and `docs/storage.md` to match `hibernaut-agent` behavior (warning and metric below 100 s; 8 s margin above 30 s and 2 s margin at 30 s or less).
+- Replaced the nonexistent `SnapshotFailed` event in `docs/troubleshooting-and-uninstall.md` with the actual capture-failure signals (`status.message`, `ColdRestartFallback`, `FallbackFailHalted`).
+- Removed "encrypted" from the checkpoint object store description in `docs/configuration.md`: Hibernaut signs checkpoints with HMAC, and encryption at rest comes from the storage service.
+- Removed a duplicate horizontal rule and a stale `v0.1.3` fix note in `docs/benchmarks.md`, and repaired the bottom compare links in `CHANGELOG.md`.
+
 ## [0.1.3] - 2026-12-02
 
 Pre-public repository hygiene, module path alignment (`github.com/gke-labs/hibernaut`), Helm values JSON Schema validation, GitHub Actions CI, and zero-behavior-change domain file organization. This release introduces zero runtime, CRIU, CUDA, CRD, or storage-engine behavior changes relative to `v0.1.2`.
@@ -116,7 +142,9 @@ Initial experimental release (`hibernaut.gke.io/v1alpha1` API) of **GKE Hibernau
   - Agent-rooted `criu restore` (`criu-agent-nsenter` + `criu-pinned-exec`), `fexecve`-based `nsrestore --extract-criu-tmpfs-fd` `/dev/shm` extraction, `openat2`-confined `(st_dev, st_ino)` overlay/`emptyDir` capture and restore with `setuid`/`setgid`/`security.capability` stripping, permanent `MS_RDONLY` `/proc/sys` confinement, pod-slice frozen-cgroup `/proc` alignment, and two-layer `workload.PodRequiresSecurityBypass` admission/runtime refusal.
   - Keyless GKE Workload Identity Federation, namespace-bound `HMAC-SHA256` manifest signing with live zero-restart `Secret` rotation, `TokenReview`-authenticated `/internal/agent-action` proxy, three chart-managed CEL `ValidatingAdmissionPolicy` guards (`hibernaut-agent-node-scope-status`, `hibernaut-pod-annotation-guard`, `hibernaut-spec-guard`), immutable Helm `@sha256` image digest validation, Cloud Build SLSA provenance + SPDX/CycloneDX SBOM generation (`cloudbuild.yaml`), `hack/setup-tester-namespace.sh`, and `hack/collect-debug.sh`.
 
-[Unreleased]: https://github.com/gke-labs/hibernaut/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/gke-labs/hibernaut/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/gke-labs/hibernaut/compare/v0.1.3...v0.1.4
+[0.1.3]: https://github.com/gke-labs/hibernaut/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/gke-labs/hibernaut/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/gke-labs/hibernaut/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/gke-labs/hibernaut/releases/tag/v0.1.0

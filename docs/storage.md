@@ -1,6 +1,6 @@
 # Checkpoint storage
 
-Hibernaut streams each checkpoint to object storage and reads it back on restore. This guide helps you choose a storage backend, set up Cloud Storage buckets including Zonal Rapid Storage, control how long snapshots are kept, and understand how Hibernaut chooses buckets.
+Hibernaut streams each checkpoint to object storage and reads it back on restore. This guide helps you choose a storage backend, set up Cloud Storage buckets including Zonal Rapid Storage, control how long snapshots are kept, understand how Hibernaut chooses buckets, and set up S3-compatible storage.
 
 ## Choose a backend
 
@@ -143,15 +143,103 @@ For the multi-cluster bucket layout, see [Run Hibernaut with MultiKueue](./multi
 
 ## Use S3-compatible storage
 
-Set `storage.provider: "s3"` to store checkpoints in an S3-compatible service. Start from [`examples/s3-minio-values.yaml`](../examples/s3-minio-values.yaml) and follow [quickstart section 9](./quickstart.md#9-alternative-setup-generic-kubernetes--s3--minio).
+Hibernaut can store checkpoints in S3-compatible object storage (`storage.provider: "s3"`) instead of Cloud Storage, with no Google Cloud API or account dependency. S3 mode is verified end to end with in-cluster MinIO on GKE GPU nodes, plus AWS Signature Version 4 unit tests that cover the HTTP 501 fallback for conditional deletes. It is not yet benchmarked on AWS S3 or on non-GKE Kubernetes distributions. On GKE, prefer Cloud Storage, because S3 mode turns off the GCE metadata server preemption check.
 
-- **Credentials**: Hibernaut reads static credentials from the Kubernetes Secret named in `storage.s3.credentialsSecretRef`. Only `hibernaut-controller` and `hibernaut-agent` mount it; workload Pods never receive it.
-- **No Google Cloud calls**: In S3 mode, Hibernaut makes no Google Cloud API, Workload Identity, or GCE metadata server calls. The chart skips the ComputeClasses, and the Spot Capacity Advisor is off.
-- **Shared settings**: These `gcs.*` values also apply in S3 mode: `prefix`, `namespaceIsolation`, `requireSignedManifests`, `manifestHmacSecretRef.*`, `allowedBuckets` (used as the S3 bucket allowlist), `chunkSizeMiB`, `httpTransports`, `tcpBufferMiB`, `uploadConcurrency`, `downloadConcurrency`, `maxCompressedInflightMiB`, and `liveChunkTailing`. Only `gcs.bucket`, `gcs.localBucket`, and `gcs.protocol` are specific to Cloud Storage.
-- **Endpoint safety**: Hibernaut refuses to send storage traffic to link-local, cloud metadata, loopback, unspecified, or multicast addresses. A plain `http://` endpoint requires `storage.s3.allowInsecureHTTP: true`; use it only for services inside the cluster.
-- **Preemption signals**: Without the GCE metadata server, Spot detection relies on kubelet graceful node shutdown. On non-GKE clusters, Hibernaut also recognizes the `karpenter.sh/disrupted` taint.
-- **GPU node layout**: `hibernaut-agent` mounts the host NVIDIA driver from `agent.nvidiaDriverHostPath` (default `/home/kubernetes/bin/nvidia`, expecting `lib64/libcuda.so.1` and `bin/nvidia-smi`) at `/usr/local/nvidia`, and expects workload containers to see the same driver at `/usr/local/nvidia`. Override `agent.nvidiaDriverHostPath` if your nodes install that layout elsewhere; layouts that place `libcuda.so.1` outside `lib64/libcuda.so.1` (such as NVIDIA GPU Operator under `/run/nvidia/driver/usr/lib/...`) are not supported in `v0.1.3`.
-- **Verification scope**: S3 mode is verified end to end with in-cluster MinIO on GKE GPU nodes, plus AWS Signature Version 4 unit tests that cover the HTTP 501 fallback for conditional deletes. It is not yet benchmarked on AWS S3 or on non-GKE Kubernetes distributions.
+### Before you begin (S3 mode)
+
+- **Source:** Run the commands from the root of a clone of the release (`git clone --branch v0.1.4 https://github.com/gke-labs/hibernaut.git`).
+- **GPU driver layout:** `hibernaut-agent` mounts the host NVIDIA driver (R570 or later; R580 or later on GKE) from `agent.nvidiaDriverHostPath` (default `/home/kubernetes/bin/nvidia`), expecting `lib64/libcuda.so.1` and `bin/nvidia-smi`, and workload containers must see the same driver at `/usr/local/nvidia`. Warm restore checks that the container's `libcuda.so.1` is the same file, by device and inode, as the host driver. Override `agent.nvidiaDriverHostPath` if your nodes install that driver layout elsewhere (for example `/opt/nvidia`). Driver layouts that place `libcuda.so.1` outside `lib64/libcuda.so.1` (such as NVIDIA GPU Operator under `/run/nvidia/driver/usr/lib/x86_64-linux-gnu`) are not supported (see [Known limitations](./known-issues.md#33-known-limitations)).
+- **Nodes:** Linux nodes with `containerd` and `cgroup v2`. GPU nodes must carry the `nvidia.com/gpu.present=true` label (NVIDIA GPU Operator or Node Feature Discovery) or the `cloud.google.com/gke-accelerator` label (GKE).
+- **Kubelet shutdown grace:** Set `shutdownGracePeriodSeconds: 120` and `shutdownGracePeriodCriticalPodsSeconds: 5` on GPU nodes. Whenever non-critical grace is below 100 s, Hibernaut sets `hibernaut_kubelet_grace_insufficient=1` and emits `KubeletShutdownGraceTooShort`, limiting the capture budget to `nonCriticalGrace - 8 s` (or `max(2 s, nonCriticalGrace - 2 s)` when non-critical grace is 30 s or less).
+- **Storage and registry:** An S3 bucket, an access key with permission to read, write, list, and delete objects in it, and a container registry that your nodes can pull from.
+
+### What changes in S3 mode
+
+- **No Google Cloud calls:** Hibernaut makes no Google Cloud API, Workload Identity, or GCE metadata server (`169.254.169.254`) calls. Workload Identity enforcement and the Spot Capacity Advisor are off.
+- **ComputeClasses skipped:** The chart skips the GKE ComputeClasses and their `cloud.google.com` RBAC rule unless you set `computeClasses.forceRender: true`, so schedule GPU workloads with your own node selectors.
+- **Credentials:** Hibernaut reads static credentials from the Kubernetes Secret named in `storage.s3.credentialsSecretRef`. Only `hibernaut-controller` and `hibernaut-agent` mount it; workload Pods never receive it.
+- **Endpoint safety:** Hibernaut refuses to send storage traffic to link-local, cloud metadata, loopback, unspecified, or multicast addresses. A plain `http://` endpoint requires `storage.s3.allowInsecureHTTP: true`; use it only for services inside the cluster.
+- **Preemption signals:** Without the GCE metadata server, preemption detection relies on kubelet graceful node shutdown, the `DisruptionTarget` Pod condition, and, on non-GKE clusters, the `karpenter.sh/disrupted` taint. The 500 ms GCE metadata check is off, even on GKE nodes.
+- **Shared settings:** These `gcs.*` values still apply: `prefix`, `namespaceIsolation`, `requireSignedManifests`, `manifestHmacSecretRef.*`, `allowedBuckets` (used as the S3 bucket allowlist), `chunkSizeMiB`, `httpTransports`, `tcpBufferMiB`, `uploadConcurrency`, `downloadConcurrency`, `maxCompressedInflightMiB`, and `liveChunkTailing`. Only `gcs.bucket`, `gcs.localBucket`, and `gcs.protocol` are specific to Cloud Storage.
+
+### Install with Helm (S3 mode)
+
+1. **Build and push the runtime image** locally with Docker BuildKit (`linux/amd64` workstation with Docker 24 or later and GNU `make`), using your own registry path:
+
+   ```bash
+   export IMAGE_REPO="<YOUR_IMAGE_REPO>"
+   make docker-build IMAGE_REPO="${IMAGE_REPO}"
+   docker push "${IMAGE_REPO}:v0.1.4"
+   ```
+
+   `docker push` prints the image digest (`sha256:...`). You need it in step 3.
+
+2. **Create the `hibernaut-system` namespace and the Secret that holds the S3 credentials:**
+
+   ```bash
+   kubectl create namespace hibernaut-system --dry-run=client -o yaml | kubectl apply -f -
+   kubectl -n hibernaut-system create secret generic hibernaut-s3-creds \
+     --from-literal=AWS_ACCESS_KEY_ID="<YOUR_ACCESS_KEY_ID>" \
+     --from-literal=AWS_SECRET_ACCESS_KEY="<YOUR_SECRET_ACCESS_KEY>"
+   ```
+
+3. **Edit [`examples/s3-minio-values.yaml`](../examples/s3-minio-values.yaml):** set `image.repository`, `image.digest`, `storage.s3.bucket`, and `storage.s3.region`. For AWS S3, set `storage.s3.endpoint: ""`, `forcePathStyle: false`, and `allowInsecureHTTP: false`. For in-cluster MinIO, set `endpoint: "http://minio.minio.svc:9000"`, `forcePathStyle: true`, and `allowInsecureHTTP: true`. Then apply the CRD and install:
+
+   ```bash
+   kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml
+   helm upgrade --install gke-hibernaut ./deploy/charts/gke-hibernaut \
+     --namespace hibernaut-system \
+     -f examples/s3-minio-values.yaml
+   ```
+
+### Verify (S3 mode)
+
+1. Wait for the controller and the agent to roll out:
+
+   ```bash
+   kubectl -n hibernaut-system rollout status deploy/hibernaut-controller
+   kubectl -n hibernaut-system rollout status ds/hibernaut-agent
+   ```
+
+2. Create a workload namespace with Pod Security Admission `baseline` pinned to `v1.33`:
+
+   ```bash
+   export WORKLOAD_NS="ml-spot"
+   kubectl create namespace "${WORKLOAD_NS}" --dry-run=client -o yaml | kubectl apply -f -
+   kubectl label namespace "${WORKLOAD_NS}" \
+     pod-security.kubernetes.io/enforce=baseline \
+     pod-security.kubernetes.io/enforce-version=v1.33 \
+     --overwrite
+   ```
+
+3. Run the cloud-neutral 1-GPU example (it requests `nvidia.com/gpu: "1"` with no GKE ComputeClass or cloud-specific selectors):
+
+   ```bash
+   kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/pytorch-generic-gpu-job.yaml
+   kubectl get hibernauts -n "${WORKLOAD_NS}" -w
+   ```
+
+   If your GPU nodes need a custom node selector or tolerations, copy [`examples/workloads/pytorch-generic-gpu-job.yaml`](../examples/workloads/pytorch-generic-gpu-job.yaml) and add them before you apply it.
+
+4. When `kubectl logs -n "${WORKLOAD_NS}" job/pytorch-generic-gpu` shows training steps, trigger a checkpoint:
+
+   ```bash
+   HB_NAME="$(kubectl get hibernauts -n "${WORKLOAD_NS}" -o jsonpath='{.items[0].metadata.name}')"
+   kubectl annotate hibernaut -n "${WORKLOAD_NS}" "${HB_NAME}" \
+     hibernaut.gke.io/trigger-preemption=true --overwrite
+   ```
+
+5. Check the result as described in [quickstart Section 4.3](./quickstart.md#43-expected-pass-signals): the `SnapshotSaved` and `RestoreSucceeded` events, the `Resumed` phase, and training steps that continue after the checkpoint. The snapshot objects are stored under the `hibernaut/` prefix in your bucket.
+
+### Clean up (S3 mode)
+
+Delete the example Job:
+
+```bash
+kubectl delete -n "${WORKLOAD_NS}" -f ./examples/workloads/pytorch-generic-gpu-job.yaml --wait=true
+```
+
+To remove Hibernaut, follow the [ordered uninstall runbook](./troubleshooting-and-uninstall.md#3-ordered-clean-uninstall-runbook), which also covers S3 object cleanup.
 
 ## Data protection and cost
 

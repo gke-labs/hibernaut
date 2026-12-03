@@ -156,6 +156,31 @@ if troubleshoot_path.is_file():
     ):
         errors.append(f"docs/troubleshooting-and-uninstall.md versioned headings out of sync with VERSION ({tag})")
 
+pinned_clone = f"git clone --branch {tag} https://github.com/gke-labs/hibernaut.git"
+for pinned_rel in ("docs/configuration.md", "docs/multikueue.md", "docs/workloads.md", "docs/upgrading.md", "docs/storage.md"):
+    pinned_path = root / pinned_rel
+    if pinned_path.is_file() and pinned_clone not in pinned_path.read_text(encoding="utf-8"):
+        errors.append(f"{pinned_rel} pinned git clone --branch command out of sync with VERSION ({tag})")
+
+upgrading_path = root / "docs/upgrading.md"
+if upgrading_path.is_file():
+    up_text = upgrading_path.read_text(encoding="utf-8")
+    if f'tag: "{tag}"' not in up_text or f"--set image.tag={tag}" not in up_text:
+        errors.append(f"docs/upgrading.md image.tag examples out of sync with VERSION ({tag})")
+
+storage_doc_path = root / "docs/storage.md"
+if storage_doc_path.is_file() and f'"${{IMAGE_REPO}}:{tag}"' not in storage_doc_path.read_text(encoding="utf-8"):
+    errors.append(f"docs/storage.md IMAGE_REPO tag example out of sync with VERSION ({tag})")
+
+known_issues_path = root / "docs/known-issues.md"
+if known_issues_path.is_file() and f"# Support Matrix, Sizing Guide, Known Issues & FAQ (`{tag}`)" not in known_issues_path.read_text(encoding="utf-8"):
+    errors.append(f"docs/known-issues.md versioned heading out of sync with VERSION ({tag})")
+
+for leftover_rel in ("README.md", "docs/quickstart.md"):
+    leftover_path = root / leftover_rel
+    if leftover_path.is_file() and "-poc.tar.gz" in leftover_path.read_text(encoding="utf-8"):
+        errors.append(f"{leftover_rel} must not reference -poc.tar.gz source archives")
+
 examples_readme_path = root / "examples/README.md"
 if examples_readme_path.is_file():
     if f"- Hibernaut {tag} installed in the `hibernaut-system`" not in examples_readme_path.read_text(encoding="utf-8"):

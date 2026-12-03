@@ -23,7 +23,7 @@ Multi-node gang workloads, such as multi-node DDP, multi-Pod PyTorchJobs, multi-
 - Install Hibernaut on a GKE Standard cluster. See the [quickstart](./quickstart.md).
 - Create a workload namespace with Pod Security Admission `baseline` pinned to `v1.33`, and export its name as `WORKLOAD_NS`. See [Preemption scenarios](./preemption.md#before-you-begin).
 - Install the controller for each workload type you plan to use: the [JobSet](https://jobset.sigs.k8s.io/) controller for JobSets, the Kubeflow Training Operator for `kubeflow.org/v1` PyTorchJobs, and [Kueue](https://kueue.sigs.k8s.io/) for Kueue Pods and PodGroups.
-- Run the commands in this guide from the root of a local clone of the repository (`git clone https://github.com/gke-labs/hibernaut.git`).
+- Run the commands in this guide from the root of a local clone of the repository (`git clone --branch v0.1.4 https://github.com/gke-labs/hibernaut.git`).
 
 ## Opt in a workload
 

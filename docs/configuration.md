@@ -1,4 +1,4 @@
-# Configuration & Helm Values Reference (`v0.1.3`)
+# Configuration & Helm Values Reference (`v0.1.4`)
 
 This reference lists every Helm value in [`deploy/charts/gke-hibernaut/values.yaml`](../deploy/charts/gke-hibernaut/values.yaml) (114 leaf keys), the advanced `extraEnv` tuning variables, the environment variables you can set on workload containers, and the Pod labels and annotations that Hibernaut reads. For task-oriented guidance, see [`storage.md`](./storage.md), [`multikueue.md`](./multikueue.md), [`workloads.md`](./workloads.md), and [`upgrading.md`](./upgrading.md).
 
@@ -11,7 +11,7 @@ This reference lists every Helm value in [`deploy/charts/gke-hibernaut/values.ya
 
 ### 1.1 Build the Runtime Image in Your GCP Project
 
-Clone the repository (`git clone https://github.com/gke-labs/hibernaut.git`) and build the image with Cloud Build or local Docker BuildKit into your own Artifact Registry repository, then look up the pushed digest with `gcloud artifacts docker images describe`. For the full procedure, including the least-privilege Cloud Build service account, see [quickstart section 2](./quickstart.md#2-build-the-runtime-image-in-your-gcp-project).
+Clone the repository (`git clone --branch v0.1.4 https://github.com/gke-labs/hibernaut.git`) and build the image with Cloud Build or local Docker BuildKit into your own Artifact Registry repository, then look up the pushed digest with `gcloud artifacts docker images describe`. For the full procedure, including the least-privilege Cloud Build service account, see [quickstart section 2](./quickstart.md#2-build-the-runtime-image-in-your-gcp-project). Outside Google Cloud, run `make docker-build IMAGE_REPO="<YOUR_IMAGE_REPO>"` and push the image to any OCI registry that your nodes can pull from; see [Use S3-compatible storage](./storage.md#use-s3-compatible-storage).
 
 ### 1.2 Container Image & Registry Override Table
 
@@ -20,8 +20,8 @@ The following table lists the image values and how to set them:
 | Helm value | Default in `values.yaml` | Recommended value | `--set` flag | Effect |
 | :--- | :--- | :--- | :--- | :--- |
 | `image.repository` | `""` (required) | `${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/gke-hibernaut` | `--set image.repository=${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/gke-hibernaut` | Image path for `hibernaut-controller`, `hibernaut-agent`, and `HIBERNAUT_INIT_IMAGE`. |
-| `image.tag` | `v0.1.3` | `v0.1.3` | `--set image.tag=v0.1.3` | Renders `<repository>:<tag>@<digest>`, or `<repository>:<tag>` only when `image.allowTagOnly=true` and `image.digest` is empty. |
-| `image.digest` | Release source archives: `""`. Development branches of this repository can pin a release build digest (for example `sha256:<64-hex>`). | `sha256:<YOUR_BUILT_IMAGE_DIGEST>` | `--set image.digest=sha256:<YOUR_BUILT_IMAGE_DIGEST>` | Pulls by immutable digest for the controller, the agent, and injected init containers. When you build into your own registry, always set the digest of your build; a pinned upstream digest does not exist in your registry. |
+| `image.tag` | `v0.1.4` | `v0.1.4` | `--set image.tag=v0.1.4` | Renders `<repository>:<tag>@<digest>`, or `<repository>:<tag>` only when `image.allowTagOnly=true` and `image.digest` is empty. |
+| `image.digest` | Tagged releases: `""`. Development branches of this repository can pin a release build digest (for example `sha256:<64-hex>`). | `sha256:<YOUR_BUILT_IMAGE_DIGEST>` | `--set image.digest=sha256:<YOUR_BUILT_IMAGE_DIGEST>` | Pulls by immutable digest for the controller, the agent, and injected init containers. When you build into your own registry, always set the digest of your build; a pinned upstream digest does not exist in your registry. |
 | `image.allowTagOnly` | `false` | `false` | `--set image.allowTagOnly=false` | Keep `false` on evaluation and shared clusters. Set `true` only for local development with mutable tags. |
 | `image.pullPolicy` | `IfNotPresent` | `IfNotPresent` | `--set image.pullPolicy=IfNotPresent` | Avoids repeated pulls once the image is cached on the node or on a secondary boot disk. |
 
@@ -31,7 +31,7 @@ Keep your values in a file such as `my-values.yaml`, so that every later `helm u
 # my-values.yaml
 image:
   repository: "us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut"
-  tag: "v0.1.3"
+  tag: "v0.1.4"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
   pullPolicy: IfNotPresent
 
@@ -55,18 +55,18 @@ agent:
 | Helm Value | Type | Default | Target Component | Description |
 | :--- | :---: | :--- | :--- | :--- |
 | `image.repository` | `string` | `""` *(required)* | Controller, Agent, InitContainers | Container image repository for all Hibernaut components (for example `us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut`). |
-| `image.tag` | `string` | `"v0.1.3"` | Controller, Agent, InitContainers | Container image tag rendered into `<repository>:<tag>@<digest>` (or `<repository>:<tag>` when `allowTagOnly=true`). |
-| `image.digest` | `string` | `""` in release source archives (development branches can pin the release build digest) *(required unless `allowTagOnly=true`)* | Controller, Agent, InitContainers | Immutable `sha256:<64-hex>` digest of the image you built. Required on all evaluation and shared clusters. |
+| `image.tag` | `string` | `"v0.1.4"` | Controller, Agent, InitContainers | Container image tag rendered into `<repository>:<tag>@<digest>` (or `<repository>:<tag>` when `allowTagOnly=true`). |
+| `image.digest` | `string` | `""` in tagged releases (development branches can pin the release build digest) *(required unless `allowTagOnly=true`)* | Controller, Agent, InitContainers | Immutable `sha256:<64-hex>` digest of the image you built. Required on all evaluation and shared clusters. |
 | `image.allowTagOnly` | `bool` | `false` | Helm template validation | Explicit opt-in permitting an empty `image.digest` (`<repository>:<tag>`) strictly for local unpublished dev builds. |
 | `image.pullPolicy` | `string` | `"IfNotPresent"` | Controller, Agent | Kubernetes `imagePullPolicy` on `hibernaut-controller` and `hibernaut-agent`. |
 
 ### 2.2 Checkpoint Object Store Provider & S3 / GCS Settings (`storage.*` & `gcs.*`)
 
 > **Checkpoint Object Store vs. Workload Mounted Volumes:**
-> - **Checkpoint Object Store (`storage.provider`):** Where Hibernaut stores encrypted, HMAC-signed GPU/CPU checkpoints (`gcs` for Regional, Multi-Regional, and Zonal Rapid Storage buckets; `s3` for AWS S3, MinIO, Ceph RGW, or S3-compatible stores).
+> - **Checkpoint Object Store (`storage.provider`):** Where Hibernaut stores HMAC-signed GPU/CPU checkpoints (`gcs` for Regional, Multi-Regional, and Zonal Rapid Storage buckets; `s3` for AWS S3, MinIO, Ceph RGW, or S3-compatible stores).
 > - **Workload Mounted Volumes:** Filesystems mounted inside user training Pods across CRIU dump/restore (`emptyDir`, Cloud Filestore / NFS `RWX`, GCE Persistent Disk `RWO`, and read-only GCS FUSE CSI).
 
-This section covers 27 keys: 10 `storage.*` keys and 17 `gcs.*` keys. Despite their prefix, most `gcs.*` keys also apply when `storage.provider` is `"s3"`: `prefix`, `namespaceIsolation`, `requireSignedManifests`, `manifestHmacSecretRef.*`, `allowedBuckets` (used as the S3 bucket allowlist), `chunkSizeMiB`, `httpTransports`, `tcpBufferMiB`, `uploadConcurrency`, `downloadConcurrency`, `maxCompressedInflightMiB`, and `liveChunkTailing`. Only `gcs.bucket`, `gcs.localBucket`, and `gcs.protocol` are specific to Cloud Storage. For bucket choices and routing, see [`storage.md`](./storage.md).
+This section covers 27 keys: 10 `storage.*` keys and 17 `gcs.*` keys. Despite their prefix, most `gcs.*` keys also apply when `storage.provider` is `"s3"`: `prefix`, `namespaceIsolation`, `requireSignedManifests`, `manifestHmacSecretRef.*`, `allowedBuckets` (used as the S3 bucket allowlist), `chunkSizeMiB`, `httpTransports`, `tcpBufferMiB`, `uploadConcurrency`, `downloadConcurrency`, `maxCompressedInflightMiB`, and `liveChunkTailing`. Only `gcs.bucket`, `gcs.localBucket`, and `gcs.protocol` are specific to Cloud Storage. For bucket choices and routing, see [`storage.md`](./storage.md). For a complete S3 configuration, start from [`examples/s3-minio-values.yaml`](../examples/s3-minio-values.yaml).
 
 | Helm Value | Type | Default | Env Var & Component | Description |
 | :--- | :---: | :--- | :--- | :--- |
@@ -142,7 +142,7 @@ This section covers 27 keys: 10 `storage.*` keys and 17 `gcs.*` keys. Despite th
 
 | Helm Value | Type | Default | Env Var / Manifest Target | Description |
 | :--- | :---: | :--- | :--- | :--- |
-| `agent.gpuNodesOnly` | `bool` | `true` | `DaemonSet` `nodeAffinity` (`cloud.google.com/gke-accelerator Exists` or `nvidia.com/gpu.present=true`) | Scopes `hibernaut-agent` to GPU nodes. Keep `true` in `v0.1.3` (CPU-only workloads are unsupported). |
+| `agent.gpuNodesOnly` | `bool` | `true` | `DaemonSet` `nodeAffinity` (`cloud.google.com/gke-accelerator Exists` or `nvidia.com/gpu.present=true`) | Scopes `hibernaut-agent` to GPU nodes. Keep `true` (CPU-only workloads are unsupported). |
 | `agent.nodeSelector` | `map[string]string` | `{}` | `DaemonSet.nodeSelector`, `HIBERNAUT_AGENT_NODE_SELECTOR`, `ComputeClass.nodeLabels` | Scopes `hibernaut-agent` and opted-in Pods to dedicated GPU pools (for example `{"hibernaut-enabled": "true"}`). **Required on shared clusters with non-Hibernaut GPU pools**; avoid `gke.io`/`kubernetes.io`/`k8s.io`/`cloud.google.com` keys. |
 | `agent.nvidiaDriverHostPath` | `string` | `"/home/kubernetes/bin/nvidia"` | `DaemonSet` volume `nvidia-install-dir-host` (`hostPath.path`, mounted `ro` at `/usr/local/nvidia`) | Host directory containing the NVIDIA driver installation (`lib64/libcuda.so.1` and `bin/nvidia-smi`). Defaults to GKE's path; override on Kubernetes distributions that install host drivers elsewhere (must be an absolute normalized path). |
 | `agent.autoPatchKubelet` | `bool` | `false` | `HIBERNAUT_AUTO_PATCH_KUBELET` | **Deprecated.** Keep `false`; configure `120 s / 5 s` `GracefulNodeShutdown` via Hibernaut `ComputeClass`es or `deploy/cluster/system-config.yaml`. |
@@ -346,7 +346,7 @@ Hibernaut reads the following keys. Set Pod keys in the workload's Pod template.
 | Key | Where | Meaning |
 | :--- | :--- | :--- |
 | `hibernaut.gke.io/bypassed` | Pod annotation | `"true"` when Hibernaut admitted the Pod unchanged and does not checkpoint it. See [Unsupported workloads and bypass](./workloads.md#unsupported-workloads-and-bypass). |
-| `hibernaut.gke.io/snapshot-bucket` | Pod annotation | Bucket that holds the snapshot to restore. The controller sets it during warm restores; a user-set value is kept only if the bucket is allowed, and it does not select the upload bucket in `v0.1.3`. See [`storage.md`](./storage.md#how-hibernaut-chooses-buckets). |
+| `hibernaut.gke.io/snapshot-bucket` | Pod annotation | Bucket that holds the snapshot to restore. The controller sets it during warm restores; a user-set value is kept only if the bucket is allowed, and it does not select the upload bucket. See [`storage.md`](./storage.md#how-hibernaut-chooses-buckets). |
 | `hibernaut.gke.io/restore-from` | Pod annotation | Snapshot that the replacement Pod restores from. |
 | `hibernaut.gke.io/gcs-cleanup` | Finalizer on the `Hibernaut` resource | Makes sure Hibernaut deletes the resource's snapshots and `WorkloadState` before the resource goes away. |
 | `hibernaut.gke.io/stockout-hold-until` | `LocalQueue` annotation | End of an active MultiKueue stockout hold on that queue. |

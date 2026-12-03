@@ -28,7 +28,7 @@ Every scenario in this guide needs the following:
 - A local clone of the repository. Run all commands from its root directory:
 
   ```bash
-  git clone --branch v0.1.3 https://github.com/gke-labs/hibernaut.git
+  git clone --branch v0.1.4 https://github.com/gke-labs/hibernaut.git
   cd hibernaut
   ```
 
