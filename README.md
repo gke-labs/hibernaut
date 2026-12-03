@@ -240,7 +240,7 @@ Larger states fit API and Kueue evictions, which can use a longer grace period. 
 
 - **48 h organic Spot soak (`v0.1.2`):** 48.22 h across 8 sharded multi-GPU FSDP workloads on 5 GPU SKUs (278,280 training steps, 20 organic GCE Spot preemptions, 19 warm restores including 10/10 on 8x RTX PRO 6000 over Zonal Rapid Storage and 4 cross-continent MultiKueue warm failovers, 0 SnapshotSuperseded events, 0 checksum or NaN errors, and flat daemon memory and FDs across 238 samples). 3 cold restarts occurred on one 4x RTX PRO 6000 MultiKueue workload (1 from multi-rank quiesce cleanup and 2 from a hardware GPU Xid 79 fault on a dying host); a Kueue PodGroup webhook-ordering stall caught at Hour 19 is fixed in `v0.1.2` via the default `z-hibernaut-webhook` name.
 
-For per-phase timings, Zonal Rapid Storage A/B results, release comparisons, and soak results, see [`docs/benchmarks.md`](./docs/benchmarks.md#2-checkpoint-and-restore-results-v012).
+For per-phase timings, Zonal Rapid Storage A/B results, release comparisons, and soak results, see [`docs/benchmarks.md`](./docs/benchmarks.md#2-checkpoint-and-restore-results-v012). Measurements reflect point-in-time test runs (November 2026) on the listed configurations; actual save and restore times vary by workload memory layout, region, bucket bandwidth, and cluster conditions.
 
 ---
 
