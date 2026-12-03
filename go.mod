@@ -6,7 +6,7 @@ require (
 	github.com/ai-dynamo/snapshot/agent v0.0.0
 	github.com/ai-dynamo/snapshot/api v0.0.0
 	github.com/checkpoint-restore/go-criu/v8 v8.4.0
-	github.com/containerd/containerd/v2 v2.3.6
+	github.com/containerd/containerd/v2 v2.3.7
 	github.com/go-logr/logr v1.4.4
 	github.com/klauspost/compress v1.19.0
 	github.com/opencontainers/runtime-spec v1.3.0
