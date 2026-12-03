@@ -5,7 +5,7 @@ This page reports measured checkpoint and restore times for GKE Hibernaut on GKE
 **Test platform:** GKE Standard 1.37 (Ubuntu and Container-Optimized OS containerd node images), GKE-managed NVIDIA R580 or later drivers, and CRIU built from upstream development snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b` (after v4.2.1).
 
 > [!NOTE]
-> `v0.1.4` and `v0.1.3` contain zero runtime, CRIU, CUDA, or storage-engine changes relative to `v0.1.2`, so the `v0.1.2` 9-SKU benchmark and 48 h Spot soak results below apply directly to `v0.1.4`.
+> `v0.1.4` and `v0.1.3` contain zero runtime, CRIU, CUDA, or storage-engine changes relative to `v0.1.2`, so the `v0.1.2` 9-SKU benchmark and 48 h Spot soak results below apply directly to `v0.1.4`. Measurements reflect point-in-time test runs (November 2026) on the listed configurations; actual save and restore times vary by workload memory layout, region, bucket bandwidth, and cluster conditions.
 
 ---
 
@@ -187,7 +187,7 @@ Organic soaks run real training workloads on Spot capacity for at least 48 hours
    - On 4x L4 (g2-standard-48, Gemma 2 2B), a custom CRD workload (`hibernaut.gke.io/workload-key` with `max-fallback-snapshots: "0"`) warm-restored in 10.34 s and kept 0 leftover GCS objects for 44 h; a MultiKueue workload completed a 3-cluster trans-continental round-trip (us-west4 to europe-west2 to us-east1) with 0 cold restarts and 77.1 GiB of cross-region GC.
    - On 4x RTX PRO 6000 (g4-standard-192, Gemma 2 9B MultiKueue), 4 organic preemptions completed 2 cross-continent warm failovers (including recovering a 4.66 h-old 228.7 GiB snapshot across the Atlantic in 71.97 s) and 3 root-caused cold restarts: 1 from multi-rank quiesce cleanup timeout at Hour 4, and 2 when a dying physical GCE GPU raised hardware `Xid 79` twice on us-east5 before GKE cordoned the host (both are listed under [known limitations](./known-issues.md#33-known-limitations)).
    - Direct Job (a3-megagpu-8g, 124,770 steps) and PyTorchJob `mp.spawn` (a2-highgpu-8g, 50,540 steps) ran continuously for 48 h with 0 organic preemptions.
-2. **48.11 h high-churn multi-GPU FSDP soak (`v0.1.1`):** 8 sharded multi-GPU FSDP Gemma 2 workloads (2B, 9B, and 27B) ran on 52 Spot GPUs across 7 machine types and 6 accelerator families (a3-megagpu-8g, a3-highgpu-8g, a3-ultragpu-8g on COS, g4-standard-384, g4-standard-192 with 4x RTX PRO 6000, a2-highgpu-8g, and g2-standard-48 with 4x L4), in Spot zones that were 85% to 98.8% saturated.
+2. **48.11 h high-churn multi-GPU FSDP soak (`v0.1.1`):** 8 sharded multi-GPU FSDP Gemma 2 workloads (2B, 9B, and 27B) ran on 52 Spot GPUs across 7 machine types and 6 accelerator families (a3-megagpu-8g, a3-highgpu-8g, a3-ultragpu-8g on COS, g4-standard-384, g4-standard-192 with 4x RTX PRO 6000, a2-highgpu-8g, and g2-standard-48 with 4x L4), in high-churn Spot zones.
    - GCE triggered 19 organic Spot preemptions. All 19 checkpoints committed. All 16 homogeneous multi-GPU restores were warm; 2 saves happened at the 48 h cutoff, and 1 cross-region move cold-restarted because the source and target nodes ran different GKE node patch versions. There were 0 unexpected cold restarts, 0 NaN or checksum errors after restore, and 0 daemon restarts.
    - On 8x A100 40GB (a2-highgpu-8g, Gemma 2 9B, about 304.7 GiB snapshots), 9 preemptions saved in 72.68 s to 95.49 s, and 8 warm restores completed locally in 21.71 s to 23.21 s, covering 2.44 TiB of cumulative restored state.
    - On 8x RTX PRO 6000 (g4-standard-384, Gemma 2 27B, 651.7 GiB) and 4x RTX PRO 6000 (g4-standard-192, Gemma 2 9B, 228.6 GiB) JobSets, preemptions saved in 56.80 s and 26.13 s and warm-restored in 56.53 s and 16.92 s.
@@ -248,7 +248,7 @@ These results were measured with v0.1.1 in different regions, including asia-sou
 | 17 | a4-highgpu-8g (8x B200 180GB, 1n) | VRAM-Max | 1,232.58 | 80.16 s (39.32 s) / 90.23 s | 85.83 s (26.82 s, 3/3, +21.2 s) / 94.37 s (28.15 s \| 94.37 s) | 1.47x | 14,802 |
 | 18 | a4-highgpu-8g (8x B200 180GB, 1n) | VRAM+RAM-Max | 3,084.61 | 196.57 s (39.80 s) / 295.06 s | 204.23 s (26.86 s, eviction-only) / 299.17 s (139.28 s \| 299.17 s) | 1.48x | 16,286 |
 
-*(Note: Pure local GPU DtoH accelerated by 1.36x - 2.64x across all 18/18 profiles; small differences in end-to-end save duration across regions reflect regional GCS cell bandwidth, such as a2-highgpu-8g running in asia-southeast1 at 5.2 GiB/s GCS vs us-central1 in v0.1.0.)*
+*(Note: Pure local GPU DtoH accelerated by 1.36x - 2.64x across all 18/18 profiles; small differences in end-to-end save duration across regions reflect regional Cloud Storage bandwidth, such as a2-highgpu-8g running in asia-southeast1 at 5.2 GiB/s GCS vs us-central1 in v0.1.0.)*
 
 ### 6.2 Real GCE Spot preemption checks and micro-benchmarks
 
