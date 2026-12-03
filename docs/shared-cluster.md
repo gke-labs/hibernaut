@@ -44,7 +44,7 @@ Store your shared-cluster configuration in `my-values.yaml` so subsequent Helm u
 # my-values.yaml
 image:
   repository: "us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut"
-  tag: "v0.1.3"
+  tag: "v0.1.4"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 gcs:
   bucket: "<YOUR_GCS_SNAPSHOT_BUCKET>"

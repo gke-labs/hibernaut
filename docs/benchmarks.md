@@ -2,10 +2,10 @@
 
 This page reports measured checkpoint and restore times for GKE Hibernaut on GKE Standard Spot GPU machine types, and explains how they were measured. Use it with the [sizing guide](./known-issues.md#2-9-sku-state-sizing-guide-against-the-107-s-gce-spot-preemption-budget) to check whether your workload state fits the GCE Spot preemption budget.
 
-**Test platform:** GKE Standard 1.37 (Ubuntu and Container-Optimized OS containerd node images), GKE-managed NVIDIA R580 or later drivers, CRIU built from upstream development snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b` (after v4.2.1), and the `v0.1.2-rc.1` release candidate build for all `v0.1.2` results.
+**Test platform:** GKE Standard 1.37 (Ubuntu and Container-Optimized OS containerd node images), GKE-managed NVIDIA R580 or later drivers, and CRIU built from upstream development snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b` (after v4.2.1).
 
 > [!NOTE]
-> `v0.1.3` contains zero runtime, CRIU, CUDA, or storage-engine changes relative to `v0.1.2` (verified via AST declaration parity and targeted live GKE regression), so the `v0.1.2` 9-SKU benchmark and 48 h Spot soak results below apply directly to `v0.1.3`.
+> `v0.1.4` and `v0.1.3` contain zero runtime, CRIU, CUDA, or storage-engine changes relative to `v0.1.2`, so the `v0.1.2` 9-SKU benchmark and 48 h Spot soak results below apply directly to `v0.1.4`.
 
 ---
 
@@ -176,8 +176,6 @@ Because `libcuinterpose.so` intercepts only virtual-memory allocation, mapping, 
 
 ---
 
----
-
 ## 4. Multi-Day Organic GCE Spot Soak Validation
 
 Organic soaks run real training workloads on Spot capacity for at least 48 hours and count every preemption that GCE triggers on its own:
@@ -187,7 +185,7 @@ Organic soaks run real training workloads on Spot capacity for at least 48 hours
    - On 8x RTX PRO 6000 (g4-standard-384, Gemma 2 27B JobSet using GCS Zonal Rapid Storage XML with `roles/storage.objectAdmin` only), 10 organic preemptions completed 10 of 10 warm restores (peak 16,865 MiB/s, 53.97 s to 58.62 s restores), including 2 mid-restore organic preemptions with 0 cold restarts and clean N-1 rollback when a 651.8 GiB fallback snapshot plus new upload hit the default 1 TiB `rapid_zonal_bytes` quota.
    - On 8x H100 (a3-highgpu-8g, Gemma 2 27B single-cluster Kueue Job), 2 of 2 organic preemptions warm-restored (612.7 GiB to 620.8 GiB, peak 12,487 MiB/s), including recovery after a 2.2 h regional Spot stockout.
    - On 4x L4 (g2-standard-48, Gemma 2 2B), a custom CRD workload (`hibernaut.gke.io/workload-key` with `max-fallback-snapshots: "0"`) warm-restored in 10.34 s and kept 0 leftover GCS objects for 44 h; a MultiKueue workload completed a 3-cluster trans-continental round-trip (us-west4 to europe-west2 to us-east1) with 0 cold restarts and 77.1 GiB of cross-region GC.
-   - On 4x RTX PRO 6000 (g4-standard-192, Gemma 2 9B MultiKueue), 4 organic preemptions completed 2 cross-continent warm failovers (including recovering a 4.66 h-old 228.7 GiB snapshot across the Atlantic in 71.97 s) and 3 root-caused cold restarts: 1 from multi-rank quiesce cleanup timeout at Hour 4, and 2 when a dying physical GCE GPU raised hardware `Xid 79` twice on us-east5 before GKE cordoned the host (fixes for both are planned for `v0.1.3`).
+   - On 4x RTX PRO 6000 (g4-standard-192, Gemma 2 9B MultiKueue), 4 organic preemptions completed 2 cross-continent warm failovers (including recovering a 4.66 h-old 228.7 GiB snapshot across the Atlantic in 71.97 s) and 3 root-caused cold restarts: 1 from multi-rank quiesce cleanup timeout at Hour 4, and 2 when a dying physical GCE GPU raised hardware `Xid 79` twice on us-east5 before GKE cordoned the host (both are listed under [known limitations](./known-issues.md#33-known-limitations)).
    - Direct Job (a3-megagpu-8g, 124,770 steps) and PyTorchJob `mp.spawn` (a2-highgpu-8g, 50,540 steps) ran continuously for 48 h with 0 organic preemptions.
 2. **48.11 h high-churn multi-GPU FSDP soak (`v0.1.1`):** 8 sharded multi-GPU FSDP Gemma 2 workloads (2B, 9B, and 27B) ran on 52 Spot GPUs across 7 machine types and 6 accelerator families (a3-megagpu-8g, a3-highgpu-8g, a3-ultragpu-8g on COS, g4-standard-384, g4-standard-192 with 4x RTX PRO 6000, a2-highgpu-8g, and g2-standard-48 with 4x L4), in Spot zones that were 85% to 98.8% saturated.
    - GCE triggered 19 organic Spot preemptions. All 19 checkpoints committed. All 16 homogeneous multi-GPU restores were warm; 2 saves happened at the 48 h cutoff, and 1 cross-region move cold-restarted because the source and target nodes ran different GKE node patch versions. There were 0 unexpected cold restarts, 0 NaN or checksum errors after restore, and 0 daemon restarts.

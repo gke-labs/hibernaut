@@ -381,6 +381,11 @@ class HelmChartStrictValuesTest(unittest.TestCase):
                 "docs/security-model.md",
                 "docs/shared-cluster.md",
                 "docs/troubleshooting-and-uninstall.md",
+                "docs/multikueue.md",
+                "docs/workloads.md",
+                "docs/upgrading.md",
+                "docs/storage.md",
+                "docs/known-issues.md",
                 "examples/README.md",
             )
             orig_docs = {rel: (repo_root / rel).read_text(encoding="utf-8") for rel in roundtrip_files}
@@ -405,7 +410,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             self.assertIn('GKE Hibernaut (`v0.9.9`, `hibernaut.gke.io/v1alpha1`)', rm_txt)
             self.assertIn("## Quickstart (`v0.9.9`)", rm_txt)
             self.assertIn("git clone --branch v0.9.9 https://github.com/gke-labs/hibernaut.git", rm_txt)
-            self.assertIn("# tar -xzf gke-hibernaut-v0.9.9-poc.tar.gz && cd gke-hibernaut-v0.9.9", rm_txt)
+            self.assertNotIn("-poc.tar.gz", rm_txt)
             self.assertIn("Canonical Semantic Version (`0.9.9`)", rm_txt)
             self.assertIn('tag: "v0.9.9"', rm_txt)
             self.assertIn('"${IMAGE_REPO}:v0.9.9"', rm_txt)
@@ -414,7 +419,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             qs_txt = (scratch / "docs" / "quickstart.md").read_text(encoding="utf-8")
             self.assertIn("Experimental Open-Source Project (`v0.9.9`, `v1alpha1` API)", qs_txt)
             self.assertEqual(qs_txt.count("git clone --branch v0.9.9 https://github.com/gke-labs/hibernaut.git"), 2)
-            self.assertIn("# tar -xzf gke-hibernaut-v0.9.9-poc.tar.gz && cd gke-hibernaut-v0.9.9", qs_txt)
+            self.assertNotIn("-poc.tar.gz", qs_txt)
             self.assertIn("gke-hibernaut-v0.9.9.spdx.json", qs_txt)
             self.assertIn("gke-hibernaut-v0.9.9.cdx.json", qs_txt)
             self.assertIn('tag: "v0.9.9"', qs_txt)
@@ -446,6 +451,20 @@ class HelmChartStrictValuesTest(unittest.TestCase):
                 (scratch / "examples/README.md").read_text(encoding="utf-8"),
             )
 
+            for pinned_rel in ("docs/configuration.md", "docs/multikueue.md", "docs/workloads.md", "docs/upgrading.md", "docs/storage.md"):
+                self.assertIn(
+                    "git clone --branch v0.9.9 https://github.com/gke-labs/hibernaut.git",
+                    (scratch / pinned_rel).read_text(encoding="utf-8"),
+                )
+            up_txt = (scratch / "docs/upgrading.md").read_text(encoding="utf-8")
+            self.assertIn('tag: "v0.9.9"', up_txt)
+            self.assertIn("--set image.tag=v0.9.9", up_txt)
+            self.assertIn('"${IMAGE_REPO}:v0.9.9"', (scratch / "docs/storage.md").read_text(encoding="utf-8"))
+            self.assertIn(
+                "# Support Matrix, Sizing Guide, Known Issues & FAQ (`v0.9.9`)",
+                (scratch / "docs/known-issues.md").read_text(encoding="utf-8"),
+            )
+
             s3_txt = (scratch / "examples" / "s3-minio-values.yaml").read_text(encoding="utf-8")
             self.assertIn('tag: "v0.9.9"', s3_txt)
 
@@ -463,8 +482,8 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             )
             self.assertEqual(vc.returncode, 0, msg=f"verify-compliance failed after set-version 0.9.9:\n{vc.stdout}\n{vc.stderr}")
 
-            # Full prerelease round-trip (0.9.9-rc.2 -> orig_ver) must preserve -poc.tar.gz,
-            # .spdx.json / .cdx.json, pinned clone commands, and achieve byte-for-byte equality on all versioned docs.
+            # Full prerelease round-trip (0.9.9-rc.2 -> orig_ver) must preserve .spdx.json / .cdx.json,
+            # pinned clone commands, and achieve byte-for-byte equality on all versioned docs.
             rt_env = dict(env)
             rt_env["SKIP_RENDER_MANIFESTS"] = "1"
             sv_rc = subprocess.run(
@@ -477,8 +496,6 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             self.assertEqual(sv_rc.returncode, 0, msg=sv_rc.stderr)
             rm_rc = (scratch / "README.md").read_text(encoding="utf-8")
             qs_rc = (scratch / "docs" / "quickstart.md").read_text(encoding="utf-8")
-            self.assertIn("# tar -xzf gke-hibernaut-v0.9.9-rc.2-poc.tar.gz && cd gke-hibernaut-v0.9.9-rc.2", rm_rc)
-            self.assertIn("# tar -xzf gke-hibernaut-v0.9.9-rc.2-poc.tar.gz && cd gke-hibernaut-v0.9.9-rc.2", qs_rc)
             self.assertIn("git clone --branch v0.9.9-rc.2 https://github.com/gke-labs/hibernaut.git", rm_rc)
             self.assertIn("git clone --branch v0.9.9-rc.2 https://github.com/gke-labs/hibernaut.git", qs_rc)
             self.assertIn("gke-hibernaut-v0.9.9-rc.2.spdx.json", qs_rc)

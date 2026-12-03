@@ -17,42 +17,62 @@ updates:
   - package-ecosystem: "gomod"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 10
+    groups:
+      all:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 1
 
   - package-ecosystem: "gomod"
     directory: "/third_party/ai-dynamo-snapshot/agent"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
+    groups:
+      all:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 1
 
   - package-ecosystem: "gomod"
     directory: "/third_party/ai-dynamo-snapshot/api"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
+    groups:
+      all:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 1
 
   - package-ecosystem: "cargo"
     directory: "/third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
+    groups:
+      all:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 1
 
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
+    groups:
+      all:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 1
 
   - package-ecosystem: "github-actions"
     directory: "/"
@@ -60,4 +80,8 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
-    open-pull-requests-limit: 5
+    groups:
+      all:
+        patterns:
+          - "*"
+    open-pull-requests-limit: 1

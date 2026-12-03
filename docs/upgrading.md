@@ -7,7 +7,7 @@ This runbook upgrades an existing Hibernaut installation in place with Helm, ver
 - Read the upgrade notes for the target version in [`CHANGELOG.md`](../CHANGELOG.md) and in [Version-specific notes](#version-specific-notes).
 - Keep your Helm values in a file, such as `my-values.yaml`, under version control. Every upgrade starts from that file.
 - Build or mirror the image for the new version and note its digest. See [quickstart section 2](./quickstart.md#2-build-the-runtime-image-in-your-gcp-project).
-- Check out the new release in your local clone of the repository (`git clone https://github.com/gke-labs/hibernaut.git`), so that the chart and the CRD match the image.
+- Check out the new release in your local clone of the repository (`git clone --branch v0.1.4 https://github.com/gke-labs/hibernaut.git`), so that the chart and the CRD match the image.
 - Plan the upgrade between restore waves. Running GPU workloads keep training while Hibernaut upgrades. However, when `hibernaut-agent` restarts on a node during the DaemonSet rollout, it cancels any warm restore in progress on that node, and the cancellation counts as one of the `agent.maxRestoreAttemptsPerSnapshot` attempts (2 by default).
 
 ## Upgrade Hibernaut
@@ -25,7 +25,7 @@ This runbook upgrades an existing Hibernaut installation in place with Helm, ver
    ```yaml
    image:
      repository: "<YOUR_IMAGE_REPO>"
-     tag: "v0.1.3"
+     tag: "v0.1.4"
      digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
    ```
 
@@ -49,7 +49,7 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
   --namespace hibernaut-system \
   --reset-then-reuse-values \
   --set image.repository="<YOUR_IMAGE_REPO>" \
-  --set image.tag=v0.1.3 \
+  --set image.tag=v0.1.4 \
   --set image.digest="sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 ```
 
@@ -82,6 +82,10 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
    ```
 
 ## Version-specific notes
+
+### From v0.1.3 to v0.1.4
+
+- **Documentation-only release (zero CRD or runtime changes)**: `v0.1.4` updates documentation, release version synchronization, and compliance tests with zero runtime, CRIU, CUDA, CRD, or storage-engine changes relative to `v0.1.3` and `v0.1.2`. CuInterpose libraries are unchanged (zero `CuInterposeVersionSkew`). Existing `v0.1.3` clusters do not need to rebuild or redeploy images solely for `v0.1.4`.
 
 ### From v0.1.2 to v0.1.3
 

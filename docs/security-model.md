@@ -1,4 +1,4 @@
-# Security & Data-Handling Architecture Guide (`v0.1.3`)
+# Security & Data-Handling Architecture Guide (`v0.1.4`)
 
 This guide describes the trust boundaries, privileges, host changes, confinement controls, and data handling of GKE Hibernaut (`hibernaut.gke.io/v1alpha1`) for security and platform engineering teams.
 
@@ -46,7 +46,7 @@ Never run Hibernaut GPU node pools (or GKE Node Auto-Provisioning defaults) with
 
 `hibernaut-agent` mounts a container-private `/run` (`emptyDir: Memory`), `/var/criu-work` (`emptyDir`), `/tmp` (`emptyDir`), `/dev/shm` (`emptyDir: Memory`), `/ephemeral-staging` (`emptyDir` when `agent.ephemeralStaging.enabled=true`), optional projected KSA token `wi-ksa-token` (`ro`), and the exact **10 `hostPath` volumes** below (never mounting host `/var/run` with `Bidirectional` propagation):
 
-| # | Volume Name | Host Path | Container Mount Path | Mode (`v0.1.3`) | `mountPropagation` | Purpose |
+| # | Volume Name | Host Path | Container Mount Path | Mode (`v0.1.4`) | `mountPropagation` | Purpose |
 | :-: | :--- | :--- | :--- | :---: | :---: | :--- |
 | 1 | `checkpoints` | `/var/lib/hibernaut/checkpoints` (`DirectoryOrCreate`) | `/checkpoints` | **`rw`** | `HostToContainer` | Node-local `0700` `huge=always` `tmpfs` staging for CRIU metadata, `CuInterpose` carriers, and `LiveTail`/restore chunks. |
 | 2 | `nvidia-install-dir-host` | `/home/kubernetes/bin/nvidia` *(default; configurable via `agent.nvidiaDriverHostPath`)* | `/usr/local/nvidia` | **`ro`** | `HostToContainer` | Host NVIDIA driver libraries (`libcuda.so.1`, `R570+` / `R580+` on GKE) and `cuda-checkpoint` utility verified by `(st_dev, st_ino)`. |
@@ -68,7 +68,7 @@ With `agent.autoPatchKubelet: false` (default; `/home/kubernetes/kubelet-config.
 
 ---
 
-## 3. `v0.1.3` Capture & Restore Confinement Architecture
+## 3. `v0.1.4` Capture & Restore Confinement Architecture
 
 ### 3.1 Exact Capture & Restore Confinement Controls
 1. **Post-Dump Cgroup Re-Freeze, FD-Pinned `openat2` Capture & Confined `O_PATH` `syncfs`:**
@@ -85,7 +85,7 @@ With `agent.autoPatchKubelet: false` (default; `/home/kubernetes/kubelet-config.
    - CRIU `tmpfs` mount archives (`/dev/shm` and in-container `tmpfs` mounts) restore by invoking static `nsrestore --extract-criu-tmpfs-fd` via **`fexecve`** on a pre-opened regular-file agent-rootfs descriptor, and CRIU's `cr_system` helper fails closed inside `StagingMntNS` with zero shell or external `tar` binary execution. Warm restore strips **`setuid`, `setgid`, and `security.capability` xattrs** on runtime-created files in **both** container rootfs `upperdir` and `/dev/shm`, and fails closed if `/dev/shm` contains device nodes or hardlinks to symlinks, or if `/tmp` is a symlink.
 4. **Agent-Side `cgyard`, Mode `0700` `O_NOFOLLOW` `mnt_roots`, Zero `/tmp/snapshot-binaries` Mounts & `/tmp/snapshot-cuda` Surface:**
    - CRIU's temporary cgroup yard (`.criu.cgyard.*`) is created and managed on the **agent side** rather than inside container-writable `/var/criu-work` or `/tmp`, and CRIU's temporary mount-tree staging root (`mnt_roots`) uses mode **`0700`** with **`O_NOFOLLOW`** traversal.
-   - `hibernaut-agent` never mounts `/tmp/snapshot-binaries`, `/tmp/checkpoint`, or `/tmp/pagebroker` into workload containers (`0` host bind mounts on non-`CuInterpose` restores). When `manifest.CuInterpose != nil`, `mount_snapshot_cuda` mounts only read-only `/tmp/snapshot-cuda` (`MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV`) with `lock_tmp = 0` (`0` `EXDEV` on cross-`/tmp` `rename()`/`link()`, with conditional `StagingMntNS` `/tmp` self-bind only for legacy checkpoints carrying `ExtMnt["/tmp"]`). Unprivileged `memfd` + `LD_AUDIT` / `SYS_move_mount` removal of `/tmp/snapshot-cuda` is planned for `v0.2.0`.
+   - `hibernaut-agent` never mounts `/tmp/snapshot-binaries`, `/tmp/checkpoint`, or `/tmp/pagebroker` into workload containers (`0` host bind mounts on non-`CuInterpose` restores). When `manifest.CuInterpose != nil`, `mount_snapshot_cuda` mounts only read-only `/tmp/snapshot-cuda` (`MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV`) with `lock_tmp = 0` (`0` `EXDEV` on cross-`/tmp` `rename()`/`link()`, with conditional `StagingMntNS` `/tmp` self-bind only for legacy checkpoints carrying `ExtMnt["/tmp"]`).
 5. **Host-Rootfs `cuda-checkpoint-helper`, Synchronous Release IPC & Fail-Closed Pre-Unquiesce Cgroup Kill:**
    - The CUDA restore steps run entirely inside `hibernaut-agent`'s read-only `/` (`/usr/local/bin/cuda-checkpoint-helper` against the `(st_dev, st_ino)`-verified `/usr/local/nvidia/lib64/libcuda.so.1`) over a structured JSON IPC pipe.
    - On success, `hibernaut-agent` detaches `ptrace` and sends an explicit IPC acknowledgment that `nsrestore` waits for before `SIGCONT` resumes the stopped tasks. On any CUDA restore error, a negative release message, or an unexpected pipe EOF, `hibernaut-agent` kills the leaf container cgroup **before** it releases the quiesced processes.

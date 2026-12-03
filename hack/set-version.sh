@@ -104,16 +104,6 @@ if readme.is_file():
         r"^(##\s*Quickstart\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
         rf"\g<1>{tag}\g<2>",
     )
-    replace_checked(
-        readme,
-        r"(gke-hibernaut-)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+?)??(-poc\.tar\.gz)",
-        rf"\g<1>{tag}\g<2>",
-    )
-    replace_checked(
-        readme,
-        r"(\bcd\s+gke-hibernaut-)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?=\s|$)",
-        rf"\g<1>{tag}",
-    )
     replace_checked(readme, r"(gke-hibernaut:)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", rf"\g<1>{tag}")
     replace_checked(
         readme,
@@ -152,18 +142,8 @@ if quickstart.is_file():
     replace_checked(quickstart, r"(gke-hibernaut:)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", rf"\g<1>{tag}")
     replace_checked(
         quickstart,
-        r"(gke-hibernaut-)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+?)??(-poc\.tar\.gz)",
-        rf"\g<1>{tag}\g<2>",
-    )
-    replace_checked(
-        quickstart,
         r"(gke-hibernaut-)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+?)??(\.(?:spdx|cdx)\.json)",
         rf"\g<1>{tag}\g<2>",
-    )
-    replace_checked(
-        quickstart,
-        r"(\bcd\s+gke-hibernaut-)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?=\s|$)",
-        rf"\g<1>{tag}",
     )
     replace_checked(
         quickstart,
@@ -216,6 +196,11 @@ if configuration.is_file():
         r'^(\|\s*`image\.tag`\s*\|\s*`string`\s*\|\s*`")v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?("`)',
         rf"\g<1>{tag}\g<2>",
     )
+    replace_checked(
+        configuration,
+        r"(git clone --branch\s+)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(\s+https://github\.com/gke-labs/hibernaut\.git)",
+        rf"\g<1>{tag}\g<2>",
+    )
 security_model = root / "docs/security-model.md"
 if security_model.is_file():
     replace_checked(
@@ -250,6 +235,25 @@ if troubleshooting.is_file():
     replace_checked(
         troubleshooting,
         r"^(###\s*2\.1\s*Safe Helm Upgrade Recipe\s*\(Upgrading to\s*`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
+        rf"\g<1>{tag}\g<2>",
+    )
+clone_pattern = r"(git clone --branch\s+)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(\s+https://github\.com/gke-labs/hibernaut\.git)"
+for pinned_rel in ("docs/multikueue.md", "docs/workloads.md", "docs/upgrading.md", "docs/storage.md"):
+    pinned_doc = root / pinned_rel
+    if pinned_doc.is_file():
+        replace_checked(pinned_doc, clone_pattern, rf"\g<1>{tag}\g<2>")
+upgrading = root / "docs/upgrading.md"
+if upgrading.is_file():
+    replace_checked(upgrading, r'^(\s*tag:\s+")v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(")', rf"\g<1>{tag}\g<2>")
+    replace_checked(upgrading, r"(--set\s+image\.tag=)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", rf"\g<1>{tag}")
+storage_doc = root / "docs/storage.md"
+if storage_doc.is_file():
+    replace_checked(storage_doc, r"(\$\{IMAGE_REPO\}:)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", rf"\g<1>{tag}")
+known_issues = root / "docs/known-issues.md"
+if known_issues.is_file():
+    replace_checked(
+        known_issues,
+        r"^(#\s*Support Matrix, Sizing Guide, Known Issues & FAQ\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
         rf"\g<1>{tag}\g<2>",
     )
 examples_readme = root / "examples/README.md"

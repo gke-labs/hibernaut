@@ -1,6 +1,6 @@
 # Architecture
 
-GKE Hibernaut separates cluster-wide lifecycle orchestration, done by `hibernaut-controller`, from privileged node-local process and GPU checkpoint and restore, done by `hibernaut-agent`. Hibernaut is a GPU-training sibling of GKE Labs [`pod-migration`](https://github.com/gke-labs/pod-migration): both evacuate and replace Pods, and Hibernaut uses CuInterpose and CRIU instead of gVisor.
+GKE Hibernaut separates cluster-wide lifecycle orchestration, done by `hibernaut-controller`, from privileged node-local process and GPU checkpoint and restore, done by `hibernaut-agent`. Together they protect single-node GPU workloads on GKE Standard across Spot VM preemption, Kueue priority preemption and workload mixing, and MultiKueue cross-region failover; [Section 2.1](#21-preemption-signals--capture-time-budgets) describes the signal and capture budget for each. Hibernaut is a cousin of [`gke-labs/pod-migration`](https://github.com/gke-labs/pod-migration) under GKE Labs: both projects share Pod migration goals and may merge in the future, and Hibernaut targets GPU workloads with NVIDIA `cuda-checkpoint`, `CuInterpose`, and CRIU instead of gVisor.
 
 ```mermaid
 flowchart TB
@@ -10,7 +10,7 @@ flowchart TB
         WH <--> CRD
     end
 
-    subgraph Node["GKE Spot GPU node"]
+    subgraph Node["GKE GPU node"]
         AG["hibernaut-agent (DaemonSet)<br/>Preemption watcher, CRIU and CUDA checkpoint orchestration"]
         POD["Workload Pod (hibernaut.gke.io/enabled=true)<br/>CuInterpose, snapshot-restore-proxy on restore"]
         TMP["Node tmpfs (/checkpoints) and optional disk spillover"]
@@ -54,7 +54,7 @@ At startup, `hibernaut-controller` reports unready on `/readyz` until its first 
 
 Hibernaut starts a capture on whichever signal arrives first:
 
-- **GCE Spot preemption and maintenance (Cloud Storage mode):** `hibernaut-agent` polls the GCE metadata server every 500 ms (`/computeMetadata/v1/instance/preempted`, `/maintenance-event`, and `/upcoming-maintenance`). It also watches `systemd-logind` `PreparingForShutdown` and the Pod `DisruptionTarget` condition. On ComputeClass nodes, or manual node pools created with [`deploy/cluster/system-config.yaml`](../deploy/cluster/system-config.yaml), the capture budget is `min(110 s, 115 s - 8 s) = 107 s`, minus the detection lag. When non-critical kubelet grace is 30 s or less, the budget drops to `nonCriticalGrace - 2 s` and Hibernaut emits `KubeletShutdownGraceTooShort`.
+- **GCE Spot preemption and maintenance (Cloud Storage mode):** `hibernaut-agent` polls the GCE metadata server every 500 ms (`/computeMetadata/v1/instance/preempted`, `/maintenance-event`, and `/upcoming-maintenance`). It also watches `systemd-logind` `PreparingForShutdown` and the Pod `DisruptionTarget` condition. On ComputeClass nodes, or manual node pools created with [`deploy/cluster/system-config.yaml`](../deploy/cluster/system-config.yaml), the capture budget is `min(110 s, 115 s - 8 s) = 107 s`, minus the detection lag. Whenever non-critical kubelet grace is below 100 s, Hibernaut sets `hibernaut_kubelet_grace_insufficient=1` and emits `KubeletShutdownGraceTooShort`; at 30 s or less, the budget switches from `nonCriticalGrace - 8 s` to `max(2 s, nonCriticalGrace - 2 s)`.
 - **S3 mode and non-GKE clusters:** The agent does not query the GCE metadata server. It relies on kubelet graceful node shutdown (`PreparingForShutdown` and the `preStop` hook), the `DisruptionTarget` condition, and the `karpenter.sh/disrupted` taint.
 - **Simulated preemption:** `hibernaut-agent` watches the `Hibernaut` resource of each opted-in Pod on its node. When `hibernaut.gke.io/trigger-preemption: "true"` is set, the agent checkpoints the Pod in place without cordoning the node and clears the annotation afterward.
 - **API eviction, Kueue preemption, and PriorityClass preemption:** `hibernaut-controller` watches Kueue `Workload` objects (`kueue.x-k8s.io/v1beta2`, falling back to `v1beta1`) for `Evicted=True`. `hibernaut-agent` detects API evictions and kube-scheduler preemptions through the `DisruptionTarget` and `TerminationTarget` conditions and the `preStop` hook. Hibernaut checkpoints these Pods in place without cordoning the healthy node, with a budget of `min(300 s, terminationGracePeriodSeconds - 10 s)`.
