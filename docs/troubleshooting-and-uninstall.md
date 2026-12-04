@@ -1,4 +1,4 @@
-# Troubleshooting & Clean Uninstall Guide (`v0.1.4`)
+# Troubleshooting & Clean Uninstall Guide (`v0.1.5`)
 
 This guide shows how to collect a diagnostic bundle, look up common symptoms by area, and uninstall GKE Hibernaut cleanly.
 
@@ -25,7 +25,7 @@ bash ./hack/collect-debug.sh \
 
 Find your symptom in the section for its area. Event names appear on the `Hibernaut` resource, the Pod, or the Node; check them with `kubectl describe`.
 
-### 2.1 Safe Helm Upgrade Recipe (Upgrading to `v0.1.4`)
+### 2.1 Safe Helm Upgrade Recipe (Upgrading to `v0.1.5`)
 
 Upgrades have their own runbook: [Upgrade GKE Hibernaut](./upgrading.md). In short, apply the new CRD before `helm upgrade`, upgrade with `-f my-values.yaml` instead of `--reuse-values`, and verify the Pod image digests afterward.
 

@@ -2,7 +2,7 @@
 
 GKE Hibernaut checkpoints single-node GPU training and batch workloads on Google Kubernetes Engine (GKE) and warm-restores them on replacement capacity, with no application code changes. It preserves training progress across Spot VM preemption, Kueue priority preemption, and regional GPU capacity stockouts in MultiKueue setups.
 
-> This is not an officially supported Google product. Eligibility for the [Google Open Source Software Vulnerability Rewards Program](https://bughunters.google.com/open-source-security) is determined by the [Google Open Source Software Vulnerability Reward Program Rules](https://bughunters.google.com/about/rules/open-source/google-open-source-software-vulnerability-reward-program-rules). GKE Hibernaut (`v0.1.4`, `hibernaut.gke.io/v1alpha1`) is open-source software licensed under the [Apache License 2.0](./LICENSE).
+> This is not an officially supported Google product. Eligibility for the [Google Open Source Software Vulnerability Rewards Program](https://bughunters.google.com/open-source-security) is determined by the [Google Open Source Software Vulnerability Reward Program Rules](https://bughunters.google.com/about/rules/open-source/google-open-source-software-vulnerability-reward-program-rules). GKE Hibernaut (`v0.1.5`, `hibernaut.gke.io/v1alpha1`) is open-source software licensed under the [Apache License 2.0](./LICENSE).
 
 ---
 
@@ -59,7 +59,7 @@ Hibernaut is a cousin of [`gke-labs/pod-migration`](https://github.com/gke-labs/
 
 ---
 
-## Quickstart (`v0.1.4`)
+## Quickstart (`v0.1.5`)
 
 These steps summarize the fastest walkthrough: installing Hibernaut on GKE Standard with a regional Cloud Storage bucket and testing a 1-GPU Spot Job. The [quickstart guide](./docs/quickstart.md) has every command, including IAM setup, verification, cleanup, and optional Kueue and MultiKueue setup. To use manual node pools without ComputeClasses, see [Preemption scenarios](./docs/preemption.md#spot-vm-preemption-on-manual-node-pools).
 
@@ -73,7 +73,7 @@ kubectl get mutatingwebhookconfigurations,crd | grep hibernaut
 1. **Get the source and set variables:**
 
    ```bash
-   git clone --branch v0.1.4 https://github.com/gke-labs/hibernaut.git
+   git clone --branch v0.1.5 https://github.com/gke-labs/hibernaut.git
    cd hibernaut
 
    export PROJECT_ID="<YOUR_GCP_PROJECT_ID>"
@@ -86,7 +86,7 @@ kubectl get mutatingwebhookconfigurations,crd | grep hibernaut
 
 2. **Create the cluster, bucket, and IAM bindings.** Follow [quickstart Section 1](./docs/quickstart.md#1-enable-google-cloud-apis-bootstrap-gke--bind-workload-identity-iam) to enable the APIs, create a minimal node service account and a GKE Standard cluster with Workload Identity Federation, create the snapshot bucket with its lifecycle rule, grant the bucket and Capacity Advisor roles, and create the Artifact Registry repository.
 
-3. **Build and push `gke-hibernaut:v0.1.4`** with Cloud Build. First create the build service account as described in [quickstart Section 2.1](./docs/quickstart.md#21-create-a-dedicated-least-privilege-cloud-build-service-account-recommended-for-cloud-build), which also sets `BUILDER_SA` and `CB_STAGE_BUCKET`. On a new project with the default 10-vCPU Cloud Build quota, add `--machine-type=e2-highcpu-8`. Because `.gcloudignore` keeps the `.git` directory out of the uploaded source, the command passes the commit SHA in `_GIT_COMMIT`:
+3. **Build and push `gke-hibernaut:v0.1.5`** with Cloud Build. First create the build service account as described in [quickstart Section 2.1](./docs/quickstart.md#21-create-a-dedicated-least-privilege-cloud-build-service-account-recommended-for-cloud-build), which also sets `BUILDER_SA` and `CB_STAGE_BUCKET`. On a new project with the default 10-vCPU Cloud Build quota, add `--machine-type=e2-highcpu-8`. Because `.gcloudignore` keeps the `.git` directory out of the uploaded source, the command passes the commit SHA in `_GIT_COMMIT`:
 
    ```bash
    gcloud builds submit \
@@ -94,23 +94,23 @@ kubectl get mutatingwebhookconfigurations,crd | grep hibernaut
      --config=cloudbuild.yaml \
      --gcs-source-staging-dir="gs://${CB_STAGE_BUCKET}/source" \
      --service-account="projects/${PROJECT_ID}/serviceAccounts/${BUILDER_SA}" \
-     --substitutions="_IMAGE_REPO=${IMAGE_REPO},_GIT_COMMIT=$(git rev-parse --short=12 HEAD),_SBOM_GCS_URI=gs://${CB_STAGE_BUCKET}/sbom/v0.1.4" \
+     --substitutions="_IMAGE_REPO=${IMAGE_REPO},_GIT_COMMIT=$(git rev-parse --short=12 HEAD),_SBOM_GCS_URI=gs://${CB_STAGE_BUCKET}/sbom/v0.1.5" \
      .
    ```
 
-   To build locally instead, run `make docker-build IMAGE_REPO="${IMAGE_REPO}"`, then `docker push "${IMAGE_REPO}:v0.1.4"`.
+   To build locally instead, run `make docker-build IMAGE_REPO="${IMAGE_REPO}"`, then `docker push "${IMAGE_REPO}:v0.1.5"`.
 
 4. **Install Hibernaut, pinned to the image digest:**
 
    ```bash
    export HIBERNAUT_DIGEST="$(gcloud artifacts docker images describe \
-     "${IMAGE_REPO}:v0.1.4" \
+     "${IMAGE_REPO}:v0.1.5" \
      --format='value(image_summary.digest)')"
 
    cat <<EOF > my-values.yaml
    image:
      repository: "${IMAGE_REPO}"
-     tag: "v0.1.4"
+     tag: "v0.1.5"
      digest: "${HIBERNAUT_DIGEST}"
    gcs:
      bucket: "${SNAPSHOT_BUCKET}"
@@ -222,7 +222,7 @@ spec:
 
 ## 9-SKU Benchmark Summary (`v0.1.2`)
 
-`v0.1.4` and `v0.1.3` introduce zero runtime, CRIU, CUDA, or storage-engine changes relative to `v0.1.2`, so the `v0.1.2` measurements below apply directly to `v0.1.4`. All 8 machine types measured in `v0.1.2` committed a VRAM-Max checkpoint (81% to 85% of GPU memory) under a real GCE Spot preemption within the 107 s budget, from 26.86 s on 8x L4 to 94.97 s on 16x A100 40GB. On 8x B200, a 1.2 TiB checkpoint committed in 87.57 s. `a2-ultragpu-8g` (Experimental) retains its `v0.1.1` baseline because `v0.1.2` Spot capacity was unavailable. Across 58 primary benchmark cycles (plus 6 `europe-west4` `1.42 TiB` re-run cycles), Hibernaut recorded 0 checksum errors and 0 NVIDIA Xid errors; 2 cycles at the largest profile (3.01 TiB) rolled back cleanly to the previous snapshot.
+`v0.1.5` introduces zero feature, CRD, CRIU, CUDA, or storage-engine logic changes relative to `v0.1.2`; it updates Go, Rust toolchain, and GitHub Actions dependencies for security advisories and passed live GKE GPU save/restore and CuInterpose overhead regression verification. The full 9-SKU benchmark matrix below was measured on `v0.1.2`. All 8 machine types measured in `v0.1.2` committed a VRAM-Max checkpoint (81% to 85% of GPU memory) under a real GCE Spot preemption within the 107 s budget, from 26.86 s on 8x L4 to 94.97 s on 16x A100 40GB. On 8x B200, a 1.2 TiB checkpoint committed in 87.57 s. `a2-ultragpu-8g` (Experimental) retains its `v0.1.1` baseline because `v0.1.2` Spot capacity was unavailable. Across 58 primary benchmark cycles (plus 6 `europe-west4` `1.42 TiB` re-run cycles), Hibernaut recorded 0 checksum errors and 0 NVIDIA Xid errors; 2 cycles at the largest profile (3.01 TiB) rolled back cleanly to the previous snapshot.
 
 | Machine type (GPUs) | VRAM-Max stored | Real Spot save (margin) | VRAM-Max save / restore | Spot envelope (about 107 s) |
 | :--- | ---: | :--- | :--- | :--- |
@@ -280,7 +280,7 @@ Operational guardrails: keep `/dev/shm` dense and under 512 MiB on Spot workload
 
 | Path | Purpose |
 | :--- | :--- |
-| [`VERSION`](./VERSION) | Canonical Semantic Version (`0.1.4`) synchronized across Helm, Go binaries, and container builds |
+| [`VERSION`](./VERSION) | Canonical Semantic Version (`0.1.5`) synchronized across Helm, Go binaries, and container builds |
 | [`cmd/hibernaut-controller/`](./cmd/hibernaut-controller) | Control plane: mutating webhook, `Hibernaut` reconciler, leader election, Kueue and MultiKueue stockout handling, and Spot Capacity Advisor |
 | [`cmd/hibernaut-agent/`](./cmd/hibernaut-agent) | Node agent: preemption detection, `preStop` checkpoints, warm restores, NVML collector pause, and `tmpfs` staging |
 | [`pkg/`](./pkg) | Shared Go packages, including [`gcsstore`](./pkg/gcsstore) (Cloud Storage JSON and XML, S3 SigV4, LiveTail, CRIU page server), [`workload`](./pkg/workload), [`internalauth`](./pkg/internalauth), [`events`](./pkg/events), [`metrics`](./pkg/metrics), and [`buildinfo`](./pkg/buildinfo) |

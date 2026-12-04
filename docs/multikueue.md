@@ -27,7 +27,7 @@ flowchart LR
 - Install Hibernaut on every worker with the same image digest. Hibernaut runs where the workload Pods run, so the manager only needs Kueue.
 - Keep GKE node patch versions aligned across workers. See [Keep node versions aligned](#keep-node-versions-aligned).
 - On the manager, enable only the Kueue frameworks whose CRDs exist on every worker. If the manager enables `kubeflow.org/pytorchjob` and a worker lacks the PyTorchJob CRD, Kueue marks that worker inactive and stops dispatching to it.
-- Run the commands from the root of a local clone of the repository (`git clone --branch v0.1.4 https://github.com/gke-labs/hibernaut.git`), with kubectl contexts for the manager and for each worker.
+- Run the commands from the root of a local clone of the repository (`git clone --branch v0.1.5 https://github.com/gke-labs/hibernaut.git`), with kubectl contexts for the manager and for each worker.
 
 The commands in this guide use the following variables. Set the worker variables again for each worker:
 

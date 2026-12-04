@@ -1,4 +1,4 @@
-# Support Matrix, Sizing Guide, Known Issues & FAQ (`v0.1.4`)
+# Support Matrix, Sizing Guide, Known Issues & FAQ (`v0.1.5`)
 
 This page lists the hardware, workload, and storage configurations that Hibernaut supports, a sizing guide for the GCE Spot preemption budget, operational guardrails, known limitations, planned areas of work, and answers to frequently asked questions.
 
@@ -66,7 +66,7 @@ The following envelopes are based on the `v0.1.2` benchmarks, and on `v0.1.1` fo
 | :--- | :--- | :--- |
 | `g2-standard-96` (8x L4, 384 GiB RAM) | Full VRAM (155 GiB) plus about 150 GiB of host RAM (27.75 s to 45.81 s). When 1-GPU jobs can land on `g2-standard-8`, keep steady-state host RAM at or below 24 GiB. | Up to 79% of host memory (297 GiB total, 45.81 s). |
 | `g4-standard-384` (8x RTX PRO 6000, 1,536 GiB RAM) | Full VRAM (648 GiB) plus about 475 GiB of host RAM (56.33 s to 96.25 s). | Up to 79% of host memory (1,119 GiB total, 96.25 s). |
-| `a2-highgpu-8g` (8x A100 40GB, 680 GiB RAM) | Full VRAM (278 GiB) plus about 250 GiB of host RAM (46.60 s to 76.33 s in a high-bandwidth region; up to 106.2 s in slower regional Cloud Storage cells in `v0.1.1`). | Up to 79% of host memory (528 GiB total, 76.33 s to 106.2 s). |
+| `a2-highgpu-8g` (8x A100 40GB, 680 GiB RAM) | Full VRAM (278 GiB) plus about 250 GiB of host RAM (46.60 s to 76.33 s in a high-bandwidth region; up to 106.2 s in slower regional Cloud Storage buckets in `v0.1.1`). | Up to 79% of host memory (528 GiB total, 76.33 s to 106.2 s). |
 | `a3-highgpu-8g` and `a3-megagpu-8g` (8x H100, 1,872 GiB RAM) | Full VRAM (about 544 GiB to 565 GiB, 47.51 s to 51.90 s real Spot saves) plus at most 650 GiB of host RAM (about 1.2 TiB total). The 1.42 TiB profile depends on upload bandwidth: in `v0.1.2` (`europe-west4`), 1 of 3 captures on `a3-highgpu-8g` fit 107 s (best 106.43 s, mean 112.47 s) and 0 of 3 on `a3-megagpu-8g` (best 108.88 s, mean 113.60 s), so treat 1.42 TiB as best effort on Spot. | Up to 79% of host memory (1,455 GiB total, 112.47 s to 113.60 s). |
 | `a2-megagpu-16g` (16x A100 40GB, 1,360 GiB RAM) | Full VRAM (555 GiB) plus at most 150 GiB of host RAM (582.4 GiB VRAM-Max: 91.97 s warm, 94.97 s real Spot). | 1,054.4 GiB total in 155.21 s, eviction only. |
 | `a2-ultragpu-8g` (8x A100 80GB, 1,360 GiB RAM, Experimental) | Full VRAM (545 GiB) plus at most 200 GiB of host RAM (558.3 GiB VRAM-Max: 80.79 s warm, 93.47 s real Spot, `v0.1.1`). | 1,056.3 GiB in 142.87 s save and 223.40 s restore, eviction only (`v0.1.1`). |
@@ -139,7 +139,7 @@ No specific release versions or dates are committed for these areas. To track pr
 
 ## 5. Safe Helm Upgrade Notes
 
-Follow [Upgrade GKE Hibernaut](./upgrading.md) for every upgrade. Upgrading from `v0.1.2` or later introduces zero CRD or runtime changes (`v0.1.4` is documentation-only, and `v0.1.3` added `values.schema.json`, which rejects unknown or misspelled Helm keys). When you upgrade from `v0.1.1`:
+Follow [Upgrade GKE Hibernaut](./upgrading.md) for every upgrade. Upgrading from `v0.1.2` or later introduces zero CRD or feature changes (`v0.1.5` updates Go and Rust build-toolchain dependencies for security advisories, which changes the `libcuinterpose_core.so` SHA-256 and triggers a one-time `CuInterposeVersionSkew` cold restart for already-running GPU Pods; `v0.1.4` was documentation-only; and `v0.1.3` added `values.schema.json`, which rejects unknown or misspelled Helm keys). When you upgrade from `v0.1.1`:
 
 1. Apply the CRD first: `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml`. It adds `status.lastSnapshotCreatedAt` and `status.previousSnapshotCreatedAt`. If you skip this step, `hibernaut-controller` emits `StaleHibernautCRDSchema`.
 2. Update `image.repository`, `image.tag`, and `image.digest` in `my-values.yaml`, and upgrade with `-f my-values.yaml`. Do not use `--reuse-values`, which keeps the old image running.

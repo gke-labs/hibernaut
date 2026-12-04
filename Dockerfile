@@ -21,8 +21,8 @@
 # dependencies and zero GPLv3 build tools (patchelf / binutils) in the final
 # runtime stage.
 
-ARG GO_VERSION=1.27.3
-ARG GO_IMAGE_DIGEST=sha256:6928d94d1142af58816fed5a62338d605a266ccd53a0deaab6b1096f19059261
+ARG GO_VERSION=1.27.4
+ARG GO_IMAGE_DIGEST=sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5
 ARG UBUNTU_DIGEST=sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254
 ARG CUDA_HEADERS_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-devel-ubuntu24.04@sha256:843a5e81ed49ad2a2787aa10e48e926dc1f9440522a122ec2a637c27039fc77d
 
@@ -36,7 +36,7 @@ FROM golang:${GO_VERSION}@${GO_IMAGE_DIGEST} AS go-builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.1.4
+ARG VERSION=0.1.5
 ARG GIT_COMMIT=unknown
 
 WORKDIR /workspace
@@ -187,7 +187,7 @@ RUN set -eu; \
 # =============================================================================
 # Stage: CuInterpose Builder & Optional Test/Export Targets
 # =============================================================================
-FROM rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082 AS cuinterpose-builder
+FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS cuinterpose-builder
 
 COPY --from=cuda-headers /usr/local/cuda/include/cuda.h /opt/cuda/include/cuda.h
 COPY --from=gcc-15 /usr/local/bin/ /opt/gcc-15/bin/
@@ -196,7 +196,7 @@ COPY --from=gcc-15 /usr/local/libexec/gcc/ /opt/gcc-15/libexec/gcc/
 COPY --from=gcc-15 /usr/local/lib64/ /opt/gcc-15/lib64/
 
 RUN arch="$(uname -m)" \
-    && test "$(rustc --version | cut -d' ' -f2)" = 1.95.0 \
+    && test "$(rustc --version | cut -d' ' -f2)" = 1.100.0 \
     && apt-get update && apt-get install -y --no-install-recommends \
        musl-tools make gcc binutils \
     && rm -rf /var/lib/apt/lists/* \

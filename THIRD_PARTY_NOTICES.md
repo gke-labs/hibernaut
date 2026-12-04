@@ -1,6 +1,6 @@
-# Third-Party Notices (`v0.1.4`)
+# Third-Party Notices (`v0.1.5`)
 
-GKE Hibernaut (`v0.1.4`) incorporates or interoperates with the following open-source and third-party components:
+GKE Hibernaut (`v0.1.5`) incorporates or interoperates with the following open-source and third-party components:
 
 ---
 
@@ -11,7 +11,7 @@ GKE Hibernaut (`v0.1.4`) incorporates or interoperates with the following open-s
 3. [NVIDIA CUDA Toolkit Headers/Stubs EULA Pass-Through & Non-Redistributable `cuinterpose-gpu-runner` Stage](#3-nvidia-cuda-toolkit-headersstubs-eula-pass-through--non-redistributable-cuinterpose-gpu-runner-stage)
 4. [Ubuntu `24.04` Runtime Shared Libraries, OS Utilities & Ephemeral Build-Stage Tooling](#4-ubuntu-2404-runtime-shared-libraries-os-utilities--ephemeral-build-stage-tooling)
 5. [External Go Module Dependencies (`102` Unique Modules Across 3 `go.mod` Files)](#5-external-go-module-dependencies-102-unique-modules-across-3-gomod-files)
-   - [5.1 `github.com/cyphar/filepath-securejoin` (`v0.6.0`, `BSD-3-Clause AND MPL-2.0`) Source Pointer & Full `MPL-2.0` License Text](#51-githubcomcypharfilepath-securejoin-v060-bsd-3-clause-and-mpl-20-source-pointer--full-mpl-20-license-text)
+   - [5.1 `github.com/cyphar/filepath-securejoin` (`v0.7.0`, `BSD-3-Clause AND MPL-2.0`) Source Pointer & Full `MPL-2.0` License Text](#51-githubcomcypharfilepath-securejoin-v070-bsd-3-clause-and-mpl-20-source-pointer--full-mpl-20-license-text)
    - [5.2 Permissive Go Module License Notices (`Apache-2.0`, `BSD-3-Clause`, `BSD-2-Clause`, `MIT`, `ISC`)](#52-permissive-go-module-license-notices-apache-20-bsd-3-clause-bsd-2-clause-mit-isc)
 6. [External Rust Crate Dependencies (`70` Packages in `Cargo.lock`)](#6-external-rust-crate-dependencies-70-packages-in-cargolock)
 
@@ -82,6 +82,7 @@ The `runtime` container image stage starts from official Canonical `ubuntu:24.04
 
 - **`patchelf` and `binutils` (`readelf`, `ld`, `as` - `GPL-3.0-or-later`)**: Used strictly inside ephemeral Docker build stages (`cuinterpose-builder` and `bundle`) to compile artifacts and rewrite/verify ELF `PT_INTERP` and `DT_RUNPATH` headers under `/snapshot-binaries/`. Excluded from the final `runtime` image.
 - **GNU Compiler Collection (`gcc:15.2.0` - `GPL-3.0-or-later WITH GCC-exception-3.1`)**: Used strictly in ephemeral build stages (`c-helper-builder`, `criu-builder`, and `cuinterpose-builder` for `musttail` support in `frontend.c`); eligible target libraries link under the GCC Runtime Library Exception. Excluded from the final `runtime` image.
+- **Rust Toolchain (`rust:1.100.0-slim-bookworm` - `Apache-2.0 OR MIT`)**: Used strictly in the ephemeral `cuinterpose-builder` stage (`rustc 1.100.0`, `cargo`, `rustfmt`, `clippy`, and standard libraries for `x86_64-unknown-linux-gnu` / `x86_64-unknown-linux-musl`) to compile `libcuinterpose_core.so`, `cuinterpose-coordinator`, and `cuinterpose-launch`. Excluded from the final `runtime` image.
 - **`musl-tools` (`musl libc` - `MIT`)**: Statically linked into `cuinterpose-coordinator` and `cuinterpose-launch` during the `cuinterpose-builder` stage (`x86_64-unknown-linux-musl`) so both binaries contain zero `PT_INTERP` dynamic loader dependency.
 
 ### 4.3 Ubuntu `24.04` (`noble`, `sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254`) Base Image System Packages Statement
@@ -92,117 +93,117 @@ In addition to the packages explicitly installed by [`Dockerfile`](./Dockerfile)
 
 ## 5. External Go Module Dependencies (`102` Unique Modules Across 3 `go.mod` Files)
 
-All Go binaries (`hibernaut-controller`, `hibernaut-agent`, `nsrestore`, `snapshot-restore-proxy`) are compiled from the three Go modules in this workspace ([`go.mod`](./go.mod), [`third_party/ai-dynamo-snapshot/api/go.mod`](./third_party/ai-dynamo-snapshot/api/go.mod), and [`third_party/ai-dynamo-snapshot/agent/go.mod`](./third_party/ai-dynamo-snapshot/agent/go.mod)). Across all three `go.mod` files, there are **`102` unique external Go modules** (`101` under permissive `Apache-2.0` / `BSD-3-Clause` / `BSD-2-Clause` / `MIT` / `ISC` licenses, and `1` indirect dependency `github.com/cyphar/filepath-securejoin` `v0.6.0` under `BSD-3-Clause AND MPL-2.0` whose source pointer and full `MPL-2.0` license text are reproduced in Section 5.1 below):
+All Go binaries (`hibernaut-controller`, `hibernaut-agent`, `nsrestore`, `snapshot-restore-proxy`) are compiled from the three Go modules in this workspace ([`go.mod`](./go.mod), [`third_party/ai-dynamo-snapshot/api/go.mod`](./third_party/ai-dynamo-snapshot/api/go.mod), and [`third_party/ai-dynamo-snapshot/agent/go.mod`](./third_party/ai-dynamo-snapshot/agent/go.mod)). Across all three `go.mod` files, there are **`102` unique external Go modules** (`101` under permissive `Apache-2.0` / `BSD-3-Clause` / `BSD-2-Clause` / `MIT` / `ISC` licenses, and `1` dependency `github.com/cyphar/filepath-securejoin` `v0.7.0` under `BSD-3-Clause AND MPL-2.0` whose source pointer and full `MPL-2.0` license text are reproduced in Section 5.1 below):
 
 | # | Go Module | Version | License (`SPDX`) | Copyright / Attribution | `go.mod` Scope | Upstream Source |
 | :---: | :--- | :--- | :--- | :--- | :---: | :--- |
 | 1 | `github.com/Microsoft/go-winio` | `v0.6.3-0.20251027160822-ad3df93bed29` | `MIT` | Copyright (c) 2015 Microsoft | `root, agent` | https://github.com/Microsoft/go-winio |
-| 2 | `github.com/Microsoft/hcsshim` | `v0.15.0-rc.1` | `MIT` | Copyright (c) 2015 Microsoft | `root, agent` | https://github.com/Microsoft/hcsshim |
-| 3 | `github.com/aperturerobotics/protobuf-go-lite` | `v0.15.0` | `BSD-3-Clause` | Copyright (c) 2024-2025 Aperture Robotics, LLC. All rights reserved. | `root, agent` | https://github.com/aperturerobotics/protobuf-go-lite |
+| 2 | `github.com/Microsoft/hcsshim` | `v0.15.0-rc.4` | `MIT` | Copyright (c) 2015 Microsoft | `root, agent` | https://github.com/Microsoft/hcsshim |
+| 3 | `github.com/aperturerobotics/protobuf-go-lite` | `v0.19.0` | `BSD-3-Clause` | Copyright (c) 2024-2025 Aperture Robotics, LLC. All rights reserved. | `root, agent` | https://github.com/aperturerobotics/protobuf-go-lite |
 | 4 | `github.com/cespare/xxhash/v2` | `v2.3.0` | `MIT` | Copyright (c) 2016 Caleb Spare | `root, agent` | https://github.com/cespare/xxhash |
-| 5 | `github.com/checkpoint-restore/go-criu/v8` | `v8.4.0` | `Apache-2.0` | Copyright checkpoint-restore Contributors | `root, agent` | https://github.com/checkpoint-restore/go-criu |
+| 5 | `github.com/checkpoint-restore/go-criu/v8` | `v8.5.0` | `Apache-2.0` | Copyright checkpoint-restore Contributors | `root, agent` | https://github.com/checkpoint-restore/go-criu |
 | 6 | `github.com/containerd/cgroups/v3` | `v3.1.3` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/cgroups |
-| 7 | `github.com/containerd/containerd/api` | `v1.11.1` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/containerd |
-| 8 | `github.com/containerd/containerd/v2` | `v2.3.6` | `Apache-2.0` | Copyright 2012-2015 Docker, Inc. | `root, agent` | https://github.com/containerd/containerd |
+| 7 | `github.com/containerd/containerd/api` | `v1.12.0` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/containerd |
+| 8 | `github.com/containerd/containerd/v2` | `v2.4.2` | `Apache-2.0` | Copyright 2012-2015 Docker, Inc. | `root, agent` | https://github.com/containerd/containerd |
 | 9 | `github.com/containerd/continuity` | `v0.5.0` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/continuity |
 | 10 | `github.com/containerd/errdefs` | `v1.0.0` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/errdefs |
 | 11 | `github.com/containerd/errdefs/pkg` | `v0.3.0` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/errdefs |
 | 12 | `github.com/containerd/fifo` | `v1.1.0` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/fifo |
-| 13 | `github.com/containerd/log` | `v0.1.0` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/log |
-| 14 | `github.com/containerd/platforms` | `v1.0.0-rc.5` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/platforms |
-| 15 | `github.com/containerd/plugin` | `v1.1.0` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/plugin |
-| 16 | `github.com/containerd/ttrpc` | `v1.2.8` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/ttrpc |
-| 17 | `github.com/containerd/typeurl/v2` | `v2.2.3` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/typeurl |
-| 18 | `github.com/cyphar/filepath-securejoin` | `v0.6.0` | `BSD-3-Clause AND MPL-2.0` | Copyright (C) 2014-2015 Docker Inc & Go Authors. All rights reserved. | `root, agent` | https://github.com/cyphar/filepath-securejoin |
-| 19 | `github.com/davecgh/go-spew` | `v1.1.2-0.20180830191138-d8f796af33cc` | `ISC` | Copyright (c) 2012-2016 Dave Collins <dave@davec.name> | `root, agent` | https://github.com/davecgh/go-spew |
-| 20 | `github.com/distribution/reference` | `v0.6.0` | `Apache-2.0` | Copyright distribution Contributors | `root, agent` | https://github.com/distribution/reference |
-| 21 | `github.com/emicklei/go-restful/v3` | `v3.13.0` | `MIT` | Copyright (c) 2012,2013 Ernest Micklei | `root, agent` | https://github.com/emicklei/go-restful |
-| 22 | `github.com/felixge/httpsnoop` | `v1.0.4` | `MIT` | Copyright (c) 2016 Felix Geisendörfer (felix@debuggable.com) | `root, agent` | https://github.com/felixge/httpsnoop |
-| 23 | `github.com/fxamacker/cbor/v2` | `v2.9.1` | `MIT` | Copyright (c) 2019-present Faye Amacker | `root, api, agent` | https://github.com/fxamacker/cbor |
-| 24 | `github.com/go-logr/logr` | `v1.4.4` | `Apache-2.0` | Copyright go-logr Contributors | `root, api, agent` | https://github.com/go-logr/logr |
-| 25 | `github.com/go-logr/stdr` | `v1.2.2` | `Apache-2.0` | Copyright go-logr Contributors | `root, agent` | https://github.com/go-logr/stdr |
-| 26 | `github.com/go-logr/zapr` | `v1.3.0` | `Apache-2.0` | Copyright go-logr Contributors | `root, agent` | https://github.com/go-logr/zapr |
-| 27 | `github.com/go-openapi/jsonpointer` | `v1.0.0` | `Apache-2.0` | Copyright 2015-2025 go-swagger maintainers | `root, agent` | https://github.com/go-openapi/jsonpointer |
-| 28 | `github.com/go-openapi/jsonreference` | `v1.0.0` | `Apache-2.0` | Copyright 2015-2025 go-swagger maintainers | `root, agent` | https://github.com/go-openapi/jsonreference |
-| 29 | `github.com/go-openapi/swag` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
-| 30 | `github.com/go-openapi/swag/cmdutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
-| 31 | `github.com/go-openapi/swag/conv` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
-| 32 | `github.com/go-openapi/swag/fileutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
-| 33 | `github.com/go-openapi/swag/jsonutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
-| 34 | `github.com/go-openapi/swag/loading` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
-| 35 | `github.com/go-openapi/swag/mangling` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
-| 36 | `github.com/go-openapi/swag/netutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
-| 37 | `github.com/go-openapi/swag/pools` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
-| 38 | `github.com/go-openapi/swag/stringutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
-| 39 | `github.com/go-openapi/swag/typeutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
-| 40 | `github.com/go-openapi/swag/yamlutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
-| 41 | `github.com/gogo/protobuf` | `v1.3.2` | `BSD-3-Clause` | Copyright (c) 2013, The GoGo Authors. All rights reserved. | `root, agent` | https://github.com/gogo/protobuf |
-| 42 | `github.com/golang/groupcache` | `v0.0.0-20241129210726-2c02b8208cf8` | `Apache-2.0` | Copyright golang Contributors | `root, agent` | https://github.com/golang/groupcache |
-| 43 | `github.com/google/gnostic-models` | `v0.7.0` | `Apache-2.0` | Copyright google Contributors | `root, agent` | https://github.com/google/gnostic-models |
-| 44 | `github.com/google/uuid` | `v1.6.0` | `BSD-3-Clause` | Copyright (c) 2009,2014 Google Inc. All rights reserved. | `root, agent` | https://github.com/google/uuid |
-| 45 | `github.com/json-iterator/go` | `v1.1.12` | `MIT` | Copyright (c) 2016 json-iterator | `root, api, agent` | https://github.com/json-iterator/go |
-| 46 | `github.com/klauspost/compress` | `v1.19.0` | `Apache-2.0 / BSD-3-Clause / MIT` | Copyright (c) 2012 The Go Authors. All rights reserved. | `root, agent` | https://github.com/klauspost/compress |
-| 47 | `github.com/moby/locker` | `v1.0.1` | `Apache-2.0` | Copyright 2013-2018 Docker, Inc. | `root, agent` | https://github.com/moby/locker |
-| 48 | `github.com/moby/sys/mountinfo` | `v0.7.2` | `Apache-2.0` | Copyright The Moby Authors | `root, agent` | https://github.com/moby/sys |
-| 49 | `github.com/moby/sys/sequential` | `v0.6.0` | `Apache-2.0` | Copyright The Moby Authors | `root, agent` | https://github.com/moby/sys |
-| 50 | `github.com/moby/sys/signal` | `v0.7.1` | `Apache-2.0` | Copyright The Moby Authors | `root, agent` | https://github.com/moby/sys |
-| 51 | `github.com/moby/sys/user` | `v0.4.0` | `Apache-2.0` | Copyright The Moby Authors | `root, agent` | https://github.com/moby/sys |
-| 52 | `github.com/moby/sys/userns` | `v0.1.0` | `Apache-2.0` | Copyright The Moby Authors | `root, agent` | https://github.com/moby/sys |
-| 53 | `github.com/modern-go/concurrent` | `v0.0.0-20180306012644-bacd9c7ef1dd` | `Apache-2.0` | Copyright modern-go Contributors | `root, api, agent` | https://github.com/modern-go/concurrent |
-| 54 | `github.com/modern-go/reflect2` | `v1.0.3-0.20250322232337-35a7c28c31ee` | `Apache-2.0` | Copyright modern-go Contributors | `root, api, agent` | https://github.com/modern-go/reflect2 |
-| 55 | `github.com/munnerz/goautoneg` | `v0.0.0-20191010083416-a7dc8b61c822` | `BSD-3-Clause` | Copyright (c) 2011, Open Knowledge Foundation Ltd. | `root, agent` | https://github.com/munnerz/goautoneg |
-| 56 | `github.com/opencontainers/go-digest` | `v1.0.0` | `Apache-2.0` | Copyright 2019, 2020 OCI Contributors | `root, api, agent` | https://github.com/opencontainers/go-digest |
-| 57 | `github.com/opencontainers/image-spec` | `v1.1.1` | `Apache-2.0` | Copyright 2016 The Linux Foundation. | `root, agent` | https://github.com/opencontainers/image-spec |
-| 58 | `github.com/opencontainers/runtime-spec` | `v1.3.0` | `Apache-2.0` | Copyright 2015 The Linux Foundation. | `root, agent` | https://github.com/opencontainers/runtime-spec |
-| 59 | `github.com/pkg/errors` | `v0.9.1` | `BSD-2-Clause` | Copyright (c) 2015, Dave Cheney <dave@cheney.net> | `root, agent` | https://github.com/pkg/errors |
-| 60 | `github.com/pmezard/go-difflib` | `v1.0.1-0.20181226105442-5d4384ee4fb2` | `BSD-2-Clause` | Copyright (c) 2013, Patrick Mezard | `root` | https://github.com/pmezard/go-difflib |
-| 61 | `github.com/prometheus/procfs` | `v0.22.0` | `Apache-2.0` | Copyright 2014-2015 The Prometheus Authors | `root, agent` | https://github.com/prometheus/procfs |
-| 62 | `github.com/sirupsen/logrus` | `v1.9.4` | `MIT` | Copyright (c) 2014 Simon Eskildsen | `root, agent` | https://github.com/sirupsen/logrus |
-| 63 | `github.com/stretchr/testify` | `v1.12.1` | `MIT` | Copyright (c) 2012-2020 Mat Ryer, Tyler Bunnell and contributors. | `root, api, agent` | https://github.com/stretchr/testify |
-| 64 | `github.com/x448/float16` | `v0.8.4` | `MIT` | Copyright (c) 2019 Montgomery Edwards⁴⁴⁸ and Faye Amacker | `root, api, agent` | https://github.com/x448/float16 |
-| 65 | `go.opencensus.io` | `v0.24.0` | `Apache-2.0` | Copyright go.opencensus.io Contributors | `root, agent` | https://pkg.go.dev/go.opencensus.io |
-| 66 | `go.opentelemetry.io/auto/sdk` | `v1.2.1` | `Apache-2.0` | Copyright The OpenTelemetry Authors | `root, agent` | https://go.opentelemetry.io/auto/sdk |
-| 67 | `go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc` | `v0.68.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc |
-| 68 | `go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp` | `v0.69.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp |
-| 69 | `go.opentelemetry.io/otel` | `v1.46.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel |
-| 70 | `go.opentelemetry.io/otel/metric` | `v1.46.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel/metric |
-| 71 | `go.opentelemetry.io/otel/trace` | `v1.46.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel/trace |
+| 13 | `github.com/containerd/log` | `v0.2.0` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/log |
+| 14 | `github.com/containerd/log/otel` | `v0.1.0` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/log |
+| 15 | `github.com/containerd/platforms` | `v1.0.0-rc.5` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/platforms |
+| 16 | `github.com/containerd/plugin` | `v1.1.0` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/plugin |
+| 17 | `github.com/containerd/ttrpc` | `v1.2.9` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/ttrpc |
+| 18 | `github.com/containerd/typeurl/v2` | `v2.3.0` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/typeurl |
+| 19 | `github.com/cyphar/filepath-securejoin` | `v0.7.0` | `BSD-3-Clause AND MPL-2.0` | Copyright (C) 2014-2015 Docker Inc & Go Authors. All rights reserved. | `root, agent` | https://github.com/cyphar/filepath-securejoin |
+| 20 | `github.com/davecgh/go-spew` | `v1.1.2-0.20180830191138-d8f796af33cc` | `ISC` | Copyright (c) 2012-2016 Dave Collins <dave@davec.name> | `root, agent` | https://github.com/davecgh/go-spew |
+| 21 | `github.com/distribution/reference` | `v0.6.0` | `Apache-2.0` | Copyright distribution Contributors | `root, agent` | https://github.com/distribution/reference |
+| 22 | `github.com/emicklei/go-restful/v3` | `v3.13.0` | `MIT` | Copyright (c) 2012,2013 Ernest Micklei | `root, agent` | https://github.com/emicklei/go-restful |
+| 23 | `github.com/felixge/httpsnoop` | `v1.1.0` | `MIT` | Copyright (c) 2016 Felix Geisendörfer (felix@debuggable.com) | `root, agent` | https://github.com/felixge/httpsnoop |
+| 24 | `github.com/fxamacker/cbor/v2` | `v2.9.4` | `MIT` | Copyright (c) 2019-present Faye Amacker | `root, api, agent` | https://github.com/fxamacker/cbor |
+| 25 | `github.com/go-logr/logr` | `v1.4.4` | `Apache-2.0` | Copyright go-logr Contributors | `root, api, agent` | https://github.com/go-logr/logr |
+| 26 | `github.com/go-logr/stdr` | `v1.2.2` | `Apache-2.0` | Copyright go-logr Contributors | `root, agent` | https://github.com/go-logr/stdr |
+| 27 | `github.com/go-logr/zapr` | `v1.3.0` | `Apache-2.0` | Copyright go-logr Contributors | `root, agent` | https://github.com/go-logr/zapr |
+| 28 | `github.com/go-openapi/jsonpointer` | `v1.0.0` | `Apache-2.0` | Copyright 2015-2025 go-swagger maintainers | `root, agent` | https://github.com/go-openapi/jsonpointer |
+| 29 | `github.com/go-openapi/jsonreference` | `v1.0.0` | `Apache-2.0` | Copyright 2015-2025 go-swagger maintainers | `root, agent` | https://github.com/go-openapi/jsonreference |
+| 30 | `github.com/go-openapi/swag` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
+| 31 | `github.com/go-openapi/swag/cmdutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
+| 32 | `github.com/go-openapi/swag/conv` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
+| 33 | `github.com/go-openapi/swag/fileutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
+| 34 | `github.com/go-openapi/swag/jsonutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
+| 35 | `github.com/go-openapi/swag/loading` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
+| 36 | `github.com/go-openapi/swag/mangling` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
+| 37 | `github.com/go-openapi/swag/netutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
+| 38 | `github.com/go-openapi/swag/pools` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
+| 39 | `github.com/go-openapi/swag/stringutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
+| 40 | `github.com/go-openapi/swag/typeutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
+| 41 | `github.com/go-openapi/swag/yamlutils` | `v0.27.1` | `Apache-2.0` | Copyright go-openapi Contributors | `root, agent` | https://github.com/go-openapi/swag |
+| 42 | `github.com/google/gnostic-models` | `v0.7.0` | `Apache-2.0` | Copyright google Contributors | `root, agent` | https://github.com/google/gnostic-models |
+| 43 | `github.com/google/uuid` | `v1.6.0` | `BSD-3-Clause` | Copyright (c) 2009,2014 Google Inc. All rights reserved. | `root, agent` | https://github.com/google/uuid |
+| 44 | `github.com/json-iterator/go` | `v1.1.12` | `MIT` | Copyright (c) 2016 json-iterator | `root, api, agent` | https://github.com/json-iterator/go |
+| 45 | `github.com/klauspost/compress` | `v1.20.2` | `Apache-2.0 / BSD-3-Clause / MIT` | Copyright (c) 2012 The Go Authors. All rights reserved. | `root, agent` | https://github.com/klauspost/compress |
+| 46 | `github.com/moby/locker` | `v1.0.1` | `Apache-2.0` | Copyright 2013-2018 Docker, Inc. | `root, agent` | https://github.com/moby/locker |
+| 47 | `github.com/moby/sys/mountinfo` | `v0.7.3` | `Apache-2.0` | Copyright The Moby Authors | `root, agent` | https://github.com/moby/sys |
+| 48 | `github.com/moby/sys/signal` | `v0.7.1` | `Apache-2.0` | Copyright The Moby Authors | `root, agent` | https://github.com/moby/sys |
+| 49 | `github.com/moby/sys/user` | `v0.4.1` | `Apache-2.0` | Copyright The Moby Authors | `root, agent` | https://github.com/moby/sys |
+| 50 | `github.com/moby/sys/userns` | `v0.2.1` | `Apache-2.0` | Copyright The Moby Authors | `root, agent` | https://github.com/moby/sys |
+| 51 | `github.com/modern-go/concurrent` | `v0.0.0-20180306012644-bacd9c7ef1dd` | `Apache-2.0` | Copyright modern-go Contributors | `root, api, agent` | https://github.com/modern-go/concurrent |
+| 52 | `github.com/modern-go/reflect2` | `v1.0.3-0.20250322232337-35a7c28c31ee` | `Apache-2.0` | Copyright modern-go Contributors | `root, api, agent` | https://github.com/modern-go/reflect2 |
+| 53 | `github.com/munnerz/goautoneg` | `v0.0.0-20191010083416-a7dc8b61c822` | `BSD-3-Clause` | Copyright (c) 2011, Open Knowledge Foundation Ltd. | `root, agent` | https://github.com/munnerz/goautoneg |
+| 54 | `github.com/opencontainers/go-digest` | `v1.0.0` | `Apache-2.0` | Copyright 2019, 2020 OCI Contributors | `root, api, agent` | https://github.com/opencontainers/go-digest |
+| 55 | `github.com/opencontainers/image-spec` | `v1.1.1` | `Apache-2.0` | Copyright 2016 The Linux Foundation. | `root, agent` | https://github.com/opencontainers/image-spec |
+| 56 | `github.com/opencontainers/runtime-spec` | `v1.3.0` | `Apache-2.0` | Copyright 2015 The Linux Foundation. | `root, agent` | https://github.com/opencontainers/runtime-spec |
+| 57 | `github.com/pierrec/lz4/v4` | `v4.1.33` | `BSD-3-Clause` | Copyright (c) 2015, Pierre Curto | `root, agent` | https://github.com/pierrec/lz4 |
+| 58 | `github.com/pkg/errors` | `v0.9.1` | `BSD-2-Clause` | Copyright (c) 2015, Dave Cheney <dave@cheney.net> | `root, agent` | https://github.com/pkg/errors |
+| 59 | `github.com/pmezard/go-difflib` | `v1.0.1-0.20181226105442-5d4384ee4fb2` | `BSD-2-Clause` | Copyright (c) 2013, Patrick Mezard | `root` | https://github.com/pmezard/go-difflib |
+| 60 | `github.com/prometheus/procfs` | `v0.23.0` | `Apache-2.0` | Copyright 2014-2015 The Prometheus Authors | `root, agent` | https://github.com/prometheus/procfs |
+| 61 | `github.com/sirupsen/logrus` | `v1.10.2` | `MIT` | Copyright (c) 2014 Simon Eskildsen | `root, agent` | https://github.com/sirupsen/logrus |
+| 62 | `github.com/stretchr/testify` | `v1.12.1` | `MIT` | Copyright (c) 2012-2020 Mat Ryer, Tyler Bunnell and contributors. | `root, api, agent` | https://github.com/stretchr/testify |
+| 63 | `github.com/x448/float16` | `v0.8.4` | `MIT` | Copyright (c) 2019 Montgomery Edwards⁴⁴⁸ and Faye Amacker | `root, api, agent` | https://github.com/x448/float16 |
+| 64 | `go.opentelemetry.io/auto/sdk` | `v1.2.1` | `Apache-2.0` | Copyright The OpenTelemetry Authors | `root, agent` | https://go.opentelemetry.io/auto/sdk |
+| 65 | `go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc` | `v0.71.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc |
+| 66 | `go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp` | `v0.71.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp |
+| 67 | `go.opentelemetry.io/otel` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel |
+| 68 | `go.opentelemetry.io/otel/log` | `v1.47.0` | `Apache-2.0` | Copyright The OpenTelemetry Authors | `root, agent` | https://go.opentelemetry.io/otel/log |
+| 69 | `go.opentelemetry.io/otel/metric` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel/metric |
+| 70 | `go.opentelemetry.io/otel/sdk` | `v1.47.0` | `Apache-2.0` | Copyright The OpenTelemetry Authors | `root, agent` | https://go.opentelemetry.io/otel/sdk |
+| 71 | `go.opentelemetry.io/otel/trace` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel/trace |
 | 72 | `go.uber.org/multierr` | `v1.11.0` | `MIT` | Copyright (c) 2017-2021 Uber Technologies, Inc. | `root, agent` | https://github.com/uber-go/multierr |
 | 73 | `go.uber.org/zap` | `v1.28.0` | `MIT` | Copyright (c) 2016-2024 Uber Technologies, Inc. | `root, agent` | https://github.com/uber-go/zap |
 | 74 | `go.yaml.in/yaml/v2` | `v2.4.4` | `Apache-2.0 / MIT` | Copyright (c) 2006 Kirill Simonov | `root, api, agent` | https://github.com/yaml/go-yaml |
 | 75 | `go.yaml.in/yaml/v3` | `v3.0.5` | `Apache-2.0 / MIT` | Copyright (c) 2006-2010 Kirill Simonov | `root, agent` | https://github.com/yaml/go-yaml |
-| 76 | `golang.org/x/net` | `v0.60.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, api, agent` | https://cs.opensource.google/go/x/net |
+| 76 | `golang.org/x/net` | `v0.62.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, api, agent` | https://cs.opensource.google/go/x/net |
 | 77 | `golang.org/x/oauth2` | `v0.36.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/oauth2 |
-| 78 | `golang.org/x/sync` | `v0.23.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/sync |
-| 79 | `golang.org/x/sys` | `v0.48.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/sys |
-| 80 | `golang.org/x/term` | `v0.46.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/term |
-| 81 | `golang.org/x/text` | `v0.42.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, api, agent` | https://cs.opensource.google/go/x/text |
-| 82 | `golang.org/x/time` | `v0.15.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/time |
-| 83 | `google.golang.org/genproto/googleapis/rpc` | `v0.0.0-20260526163538-3dc84a4a5aaa` | `Apache-2.0` | Copyright Google LLC / The Go Authors | `root, agent` | https://github.com/googleapis/go-genproto |
-| 84 | `google.golang.org/grpc` | `v1.83.2` | `Apache-2.0` | Copyright 2014 gRPC authors. | `root, agent` | https://github.com/grpc/grpc-go |
-| 85 | `google.golang.org/protobuf` | `v1.36.12-0.20260120151049-f2248ac996af` | `BSD-3-Clause` | Copyright (c) 2018 The Go Authors. All rights reserved. | `root, agent` | https://github.com/protocolbuffers/protobuf-go |
+| 78 | `golang.org/x/sync` | `v0.24.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/sync |
+| 79 | `golang.org/x/sys` | `v0.49.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/sys |
+| 80 | `golang.org/x/term` | `v0.47.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/term |
+| 81 | `golang.org/x/text` | `v0.43.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, api, agent` | https://cs.opensource.google/go/x/text |
+| 82 | `golang.org/x/time` | `v0.16.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/time |
+| 83 | `google.golang.org/genproto/googleapis/rpc` | `v0.0.0-20260825221802-da73d73af1c5` | `Apache-2.0` | Copyright Google LLC / The Go Authors | `root, agent` | https://github.com/googleapis/go-genproto |
+| 84 | `google.golang.org/grpc` | `v1.85.0` | `Apache-2.0` | Copyright 2014 gRPC authors. | `root, agent` | https://github.com/grpc/grpc-go |
+| 85 | `google.golang.org/protobuf` | `v1.36.12` | `BSD-3-Clause` | Copyright (c) 2018 The Go Authors. All rights reserved. | `root, agent` | https://github.com/protocolbuffers/protobuf-go |
 | 86 | `gopkg.in/evanphx/json-patch.v4` | `v4.13.0` | `BSD-3-Clause` | Copyright (c) 2014, Evan Phoenix | `root, agent` | https://github.com/evanphx/json-patch |
 | 87 | `gopkg.in/inf.v0` | `v0.9.1` | `BSD-3-Clause` | Copyright (c) 2012 Péter Surányi. Portions Copyright (c) 2009 The Go | `root, api, agent` | https://github.com/go-inf/inf |
 | 88 | `gopkg.in/yaml.v3` | `v3.0.1` | `Apache-2.0 / MIT` | Copyright (c) 2006-2010 Kirill Simonov | `root, agent` | https://github.com/go-yaml/yaml |
-| 89 | `k8s.io/api` | `v0.37.0` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, api, agent` | https://github.com/kubernetes/api |
-| 90 | `k8s.io/apimachinery` | `v0.37.0` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, api, agent` | https://github.com/kubernetes/apimachinery |
-| 91 | `k8s.io/client-go` | `v0.37.0` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, agent` | https://github.com/kubernetes/client-go |
-| 92 | `k8s.io/component-base` | `v0.37.0` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, agent` | https://github.com/kubernetes/component-base |
-| 93 | `k8s.io/cri-api` | `v0.37.0` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, agent` | https://github.com/kubernetes/cri-api |
-| 94 | `k8s.io/cri-client` | `v0.37.0` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, agent` | https://github.com/kubernetes/cri-client |
+| 89 | `k8s.io/api` | `v0.37.3` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, api, agent` | https://github.com/kubernetes/api |
+| 90 | `k8s.io/apimachinery` | `v0.37.3` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, api, agent` | https://github.com/kubernetes/apimachinery |
+| 91 | `k8s.io/client-go` | `v0.37.3` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, agent` | https://github.com/kubernetes/client-go |
+| 92 | `k8s.io/component-base` | `v0.37.3` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, agent` | https://github.com/kubernetes/component-base |
+| 93 | `k8s.io/cri-api` | `v0.37.3` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, agent` | https://github.com/kubernetes/cri-api |
+| 94 | `k8s.io/cri-client` | `v0.37.3` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, agent` | https://github.com/kubernetes/cri-client |
 | 95 | `k8s.io/klog/v2` | `v2.140.0` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, api, agent` | https://github.com/kubernetes/klog |
 | 96 | `k8s.io/kube-openapi` | `v0.0.0-20260721132016-d427ff9ee9ad` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, api, agent` | https://github.com/kubernetes/kube-openapi |
-| 97 | `k8s.io/kubelet` | `v0.37.0` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, agent` | https://github.com/kubernetes/kubelet |
+| 97 | `k8s.io/kubelet` | `v0.37.3` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, agent` | https://github.com/kubernetes/kubelet |
 | 98 | `k8s.io/utils` | `v0.0.0-20260626114624-be93311217bd` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, api, agent` | https://github.com/kubernetes/utils |
 | 99 | `sigs.k8s.io/json` | `v0.0.0-20250730193827-2d320260d730` | `Apache-2.0 / BSD-3-Clause` | Copyright (c) 2009 The Go Authors. All rights reserved. | `root, api, agent` | https://github.com/kubernetes-sigs/json |
 | 100 | `sigs.k8s.io/randfill` | `v1.0.0` | `Apache-2.0` | Copyright 2014 The gofuzz Authors | `root, api, agent` | https://github.com/kubernetes-sigs/randfill |
 | 101 | `sigs.k8s.io/structured-merge-diff/v6` | `v6.4.2` | `Apache-2.0` | Copyright The Kubernetes Authors | `root, api, agent` | https://github.com/kubernetes-sigs/structured-merge-diff |
 | 102 | `sigs.k8s.io/yaml` | `v1.6.0` | `Apache-2.0 / BSD-3-Clause / MIT` | Copyright (c) 2014 Sam Ghods | `root, agent` | https://github.com/kubernetes-sigs/yaml |
 
-### 5.1 `github.com/cyphar/filepath-securejoin` (`v0.6.0`, `BSD-3-Clause AND MPL-2.0`) Source Pointer & Full `MPL-2.0` License Text
+### 5.1 `github.com/cyphar/filepath-securejoin` (`v0.7.0`, `BSD-3-Clause AND MPL-2.0`) Source Pointer & Full `MPL-2.0` License Text
 
-- **Module & Version**: `github.com/cyphar/filepath-securejoin` `v0.6.0` (indirect transitive dependency in `third_party/ai-dynamo-snapshot/agent/go.mod` via `github.com/opencontainers/cgroups`)
-- **Upstream Source Code Repository (MPL-2.0 Section 3.2(b) Notice)**: https://github.com/cyphar/filepath-securejoin (exact `v0.6.0` source tree: https://github.com/cyphar/filepath-securejoin/tree/v0.6.0). No modifications are made to `filepath-securejoin` by Google.
+- **Module & Version**: `github.com/cyphar/filepath-securejoin` `v0.7.0` (direct dependency in `third_party/ai-dynamo-snapshot/agent/go.mod` and indirect in root `go.mod`)
+- **Upstream Source Code Repository (MPL-2.0 Section 3.2(b) Notice)**: https://github.com/cyphar/filepath-securejoin (exact `v0.7.0` source tree: https://github.com/cyphar/filepath-securejoin/tree/v0.7.0). No modifications are made to `filepath-securejoin` by Google.
 - **Copyright**:
   - `BSD-3-Clause` files (`doc.go`, `join*.go`, `vfs.go`, `internal/consts/*.go`, `pathrs-lite/internal/gocompat/*.go`, `pathrs-lite/internal/kernelversion/*.go`): Copyright (C) 2014-2015 Docker Inc & Go Authors. All rights reserved. Copyright (C) 2017-2025 SUSE LLC. All rights reserved.
   - `MPL-2.0` files (`deprecated_linux.go`, `open_linux.go`, `mkdir_linux.go`, `pathrs-lite/**`): Copyright (C) 2024-2025 Aleksa Sarai / SUSE LLC.
@@ -621,8 +622,8 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 ### 5.2 Permissive Go Module License Notices (`Apache-2.0`, `BSD-3-Clause`, `BSD-2-Clause`, `MIT`, `ISC`)
 
 - **`Apache-2.0` Go Modules**: Licensed under the Apache License, Version 2.0 (see [`LICENSE`](./LICENSE) in the repository root for the full Apache License 2.0 text).
-- **`BSD-3-Clause` / `BSD-2-Clause` Go Modules** (including `golang.org/x/*`, `google.golang.org/protobuf`, `github.com/klauspost/compress`, `github.com/gogo/protobuf`, `github.com/spf13/pflag`, `gopkg.in/inf.v0`, `sigs.k8s.io/json`, `github.com/munnerz/goautoneg`, `github.com/pkg/errors`, `github.com/russross/blackfriday/v2`): Redistribution and use in source and binary forms, with or without modification, are permitted provided that the copyright notice, list of conditions, and disclaimer of `THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES ... ARE DISCLAIMED` are retained (see `LICENSE.BSD` above for the canonical BSD 3-Clause terms).
-- **`MIT` Go Modules** (including `github.com/beorn7/perks`, `github.com/cespare/xxhash/v2`, `github.com/emicklei/go-restful/v3`, `github.com/fxamacker/cbor/v2`, `github.com/json-iterator/go`, `github.com/klauspost/cpuid/v2`, `github.com/mitchellh/go-wordwrap`, `github.com/modern-go/concurrent`, `github.com/modern-go/reflect2`, `github.com/sirupsen/logrus`, `gopkg.in/yaml.v3`): Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, subject to inclusion of the above copyright notice and permission notice and the standard `"AS IS"` warranty disclaimer.
+- **`BSD-3-Clause` / `BSD-2-Clause` Go Modules** (including `golang.org/x/*`, `google.golang.org/protobuf`, `github.com/klauspost/compress`, `github.com/pierrec/lz4/v4`, `github.com/aperturerobotics/protobuf-go-lite`, `github.com/google/uuid`, `gopkg.in/inf.v0`, `gopkg.in/evanphx/json-patch.v4`, `sigs.k8s.io/json`, `github.com/munnerz/goautoneg`, `github.com/pkg/errors`, `github.com/pmezard/go-difflib`): Redistribution and use in source and binary forms, with or without modification, are permitted provided that the copyright notice, list of conditions, and disclaimer of `THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES ... ARE DISCLAIMED` are retained (see `LICENSE.BSD` above for the canonical BSD 3-Clause terms).
+- **`MIT` Go Modules** (including `github.com/Microsoft/go-winio`, `github.com/Microsoft/hcsshim`, `github.com/cespare/xxhash/v2`, `github.com/emicklei/go-restful/v3`, `github.com/felixge/httpsnoop`, `github.com/fxamacker/cbor/v2`, `github.com/json-iterator/go`, `github.com/sirupsen/logrus`, `github.com/stretchr/testify`, `github.com/x448/float16`, `go.uber.org/multierr`, `go.uber.org/zap`, `go.yaml.in/yaml/v2`, `go.yaml.in/yaml/v3`, `gopkg.in/yaml.v3`): Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, subject to inclusion of the above copyright notice and permission notice and the standard `"AS IS"` warranty disclaimer.
 - **`ISC` Go Modules** (`github.com/davecgh/go-spew` `v1.1.2-0.20180830191138-d8f796af33cc`, Copyright (c) 2012-2016 Dave Collins): Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies, with the standard `"AS IS"` disclaimer of all warranties.
 
 ---

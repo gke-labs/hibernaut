@@ -5,6 +5,37 @@ All notable changes to **GKE Hibernaut** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-04
+
+Security and dependency maintenance release that resolves all open Dependabot, `govulncheck`, and Artifact Analysis Go/stdlib vulnerability findings (`GHSA-vwhp-8p66-mq4f`, `GHSA-mjcv-p78q-w5fw`, `GHSA-q7gw-24fr-5p69`, `GHSA-fpmh-frq8-7rj8`, `GO-2026-6859`, `GO-2026-6860`, `GO-2026-6866`, and `go 1.27.3` stdlib/toolchain advisories), updates Go to `1.27.4`, Go modules, the `CuInterpose` Rust build toolchain (`rust:1.100.0-slim-bookworm`), and GitHub Actions workflow pins, synchronizes `THIRD_PARTY_NOTICES.md`, and cleans up synthetic secret-scanner test fixtures and documentation wording. This release introduces zero feature, CRD, CRIU, CUDA, or storage-engine logic changes relative to `v0.1.2`.
+
+### Upgrade notes
+
+1. No CRD schema or webhook changes are required when upgrading from `v0.1.2`, `v0.1.3`, or `v0.1.4` (when upgrading from `v0.1.1`, follow the `v0.1.2` upgrade steps below first).
+2. Rebuild the runtime image from `v0.1.5` to pick up Go `1.27.4`, the patched Go module dependencies, and the updated Rust `1.100.0` `CuInterpose` toolchain, set `image.tag: "v0.1.5"` and the matching `image.digest` in `my-values.yaml`, and upgrade with `-f my-values.yaml`. Do not use `--reuse-values`.
+3. Because recompiling `libcuinterpose_core.so` with Rust `1.100.0` changes its SHA-256 relative to `v0.1.2` through `v0.1.4`, already-running GPU Pods continue training uninterrupted across the upgrade, emit `Warning CuInterposeVersionSkew`, and perform a one-time fast cold restart on their next preemption before warm-restoring normally. Upgrade all MultiKueue worker clusters together before cross-cluster failover.
+
+### Security
+
+- Upgraded the Go toolchain from `1.27.3` to `1.27.4` across `Dockerfile` (SHA-pinned `golang:1.27.4`), `go.work`, `go.mod`, `third_party/ai-dynamo-snapshot/{agent,api}/go.mod`, `CONTRIBUTING.md`, and `docs/quickstart.md` to resolve `CVE-2026-97054` (`GO-2026-6859`) and `go 1.27.3` toolchain/stdlib advisories (`CVE-2026-97033` through `CVE-2026-97043`).
+- Upgraded `github.com/containerd/containerd/v2` (`v2.3.6` -> `v2.4.2`) to resolve High advisory `GHSA-vwhp-8p66-mq4f` (`CVE-2026-95839`).
+- Upgraded `github.com/klauspost/compress` (`v1.19.0` -> `v1.20.2`) to resolve reachable advisory `GHSA-fpmh-frq8-7rj8` (`CVE-2026-116591` / `GO-2026-6865`).
+- Upgraded `github.com/moby/sys/user` (`v0.4.0` -> `v0.4.1`) to resolve Medium advisory `GHSA-mjcv-p78q-w5fw` (`CVE-2026-61801`).
+- Upgraded `go.opentelemetry.io/otel`, `go.opentelemetry.io/otel/metric`, and `go.opentelemetry.io/otel/trace` (`v1.46.0` -> `v1.47.0`), and added transitive `go.opentelemetry.io/otel/log` and `go.opentelemetry.io/otel/sdk` at `v1.47.0`, across workspace modules to resolve Medium advisory `GHSA-q7gw-24fr-5p69` (`CVE-2026-128085`).
+- Upgraded `golang.org/x/net` (`v0.60.0` -> `v0.62.0`, along with transitive `golang.org/x/term` `v0.47.0` and `golang.org/x/text` `v0.43.0`) across workspace modules to resolve `CVE-2026-97045` (`GO-2026-6866`) and `CVE-2026-78661` (`GO-2026-6860`).
+
+### Changed
+
+- Updated Go dependencies across `go.mod`, `go.sum`, `go.work.sum`, and `third_party/ai-dynamo-snapshot/{agent,api}/go.{mod,sum}` (including `k8s.io/*` `v0.37.0` -> `v0.37.3`, `google.golang.org/grpc` `v1.83.2` -> `v1.85.0`, `google.golang.org/protobuf` -> `v1.36.12`, `github.com/checkpoint-restore/go-criu/v8` `v8.4.0` -> `v8.5.0`, `github.com/klauspost/compress` `v1.19.0` -> `v1.20.2`, `github.com/cyphar/filepath-securejoin` `v0.6.0` -> `v0.7.0`, `golang.org/x/net` `v0.60.0` -> `v0.62.0`, and `golang.org/x/sys` `v0.48.0` -> `v0.49.0`).
+- Updated the SHA-pinned `CuInterpose` Rust builder image in `Dockerfile` from `rust:1.95.0-slim-bookworm` to `rust:1.100.0-slim-bookworm` (and matching `rustc` version check and `docs/quickstart.md` build prerequisite).
+- Updated SHA-pinned GitHub Actions in `.github/workflows/ci.yml` (`actions/checkout` `v6.1.0` -> `v7.0.1`, `actions/setup-go` `v6.5.0` -> `v7.1.0`).
+- Synchronized `THIRD_PARTY_NOTICES.md` 1:1 with the updated Go dependency graph, `filepath-securejoin` `v0.7.0` `MPL-2.0` notice, and Rust `1.100.0` build-stage toolchain entry.
+- Updated benchmark context notes in `README.md` and `docs/benchmarks.md` to document the `v0.1.5` dependency updates and live GKE GPU regression verification accurately, and standardized regional Cloud Storage bucket terminology in `docs/known-issues.md`.
+
+### Fixed
+
+- Split synthetic dummy JWT test literals in `hack/collect_debug_test.py` via runtime string concatenation to eliminate false-positive secret-scanner triggers while keeping all redaction assertions unchanged.
+
 ## [0.1.4] - 2026-12-03
 
 Documentation-only release that reframes the guides around the three supported GKE scenarios and consolidates the S3-compatible storage setup. This release introduces zero runtime, CRIU, CUDA, CRD, Helm template, or storage-engine behavior changes relative to `v0.1.3` and `v0.1.2`, and adds no new third-party dependencies.
@@ -142,7 +173,8 @@ Initial experimental release (`hibernaut.gke.io/v1alpha1` API) of **GKE Hibernau
   - Agent-rooted `criu restore` (`criu-agent-nsenter` + `criu-pinned-exec`), `fexecve`-based `nsrestore --extract-criu-tmpfs-fd` `/dev/shm` extraction, `openat2`-confined `(st_dev, st_ino)` overlay/`emptyDir` capture and restore with `setuid`/`setgid`/`security.capability` stripping, permanent `MS_RDONLY` `/proc/sys` confinement, pod-slice frozen-cgroup `/proc` alignment, and two-layer `workload.PodRequiresSecurityBypass` admission/runtime refusal.
   - Keyless GKE Workload Identity Federation, namespace-bound `HMAC-SHA256` manifest signing with live zero-restart `Secret` rotation, `TokenReview`-authenticated `/internal/agent-action` proxy, three chart-managed CEL `ValidatingAdmissionPolicy` guards (`hibernaut-agent-node-scope-status`, `hibernaut-pod-annotation-guard`, `hibernaut-spec-guard`), immutable Helm `@sha256` image digest validation, Cloud Build SLSA provenance + SPDX/CycloneDX SBOM generation (`cloudbuild.yaml`), `hack/setup-tester-namespace.sh`, and `hack/collect-debug.sh`.
 
-[Unreleased]: https://github.com/gke-labs/hibernaut/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/gke-labs/hibernaut/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/gke-labs/hibernaut/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/gke-labs/hibernaut/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/gke-labs/hibernaut/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/gke-labs/hibernaut/compare/v0.1.1...v0.1.2

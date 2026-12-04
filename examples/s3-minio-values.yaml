@@ -45,7 +45,7 @@ image:
   # Your registry path for the image you built, for example
   # registry.example.com/team/gke-hibernaut.
   repository: "<YOUR_IMAGE_REPO>"
-  tag: "v0.1.4"
+  tag: "v0.1.5"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 
 storage:

@@ -33,7 +33,7 @@ This project follows
 
 ## Development Environment
 
-- Go 1.27.3, as declared in `go.mod`. With `GOTOOLCHAIN=auto`, the `go` command downloads the matching toolchain.
+- Go 1.27.4, as declared in `go.mod`. With `GOTOOLCHAIN=auto`, the `go` command downloads the matching toolchain.
 - Helm 3.14 or later.
 - Python 3 with PyYAML, for the chart tests and repository checks in `hack/`.
 - GNU `make`.
