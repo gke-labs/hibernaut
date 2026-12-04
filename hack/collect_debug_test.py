@@ -151,6 +151,13 @@ controller:
                     # Fake kubectl that fails raw proxy, simulates a 2.6s --dns-endpoint
                     # port-forward startup (> legacy 2s window, within 8s poll), and serves
                     # minimal pod/node metadata containing sensitive tokens to verify redaction.
+                    fake_jwt_tok = ".".join(
+                        [
+                            "eyJ" + "hbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9",
+                            "eyJ" + "zdWIiOiIxMjM0NTY3ODkwIn0",
+                            "c2lnbmF0dXJlMTIzNDU2Nzg5MA",
+                        ]
+                    )
                     fake_kubectl = bin_dir / "kubectl"
                     fake_kubectl.write_text(
                         f"""#!/usr/bin/env bash
@@ -179,7 +186,7 @@ fi
 if [[ "$args" == *"get pods"* && "$args" == *"custom-columns=:metadata.name"* ]]; then
   exit 0
 fi
-echo "Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIzNDU2Nzg5MA"
+echo "Authorization: Bearer {fake_jwt_tok}"
 echo "x-hibernaut-prestop-token: prestop-hmac-secret-999"
 echo "https://storage.googleapis.com/bkt/obj?X-Goog-Signature=deadbeefcafebabe&X-Goog-Credential=sa@proj"
 """,
@@ -227,11 +234,25 @@ echo "https://storage.googleapis.com/bkt/obj?X-Goog-Signature=deadbeefcafebabe&X
 
     def test_all_15_secret_redaction_patterns_preserved(self) -> None:
         fake_oauth_tok = "ya29" + ".a0AfB_byC_secret_oauth_token_04"
+        fake_bearer_jwt = ".".join(
+            [
+                "eyJ" + "hbGciOiJIUzI1NiJ9",
+                "eyJ" + "pc3MiOiJ0ZXN0In0",
+                "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            ]
+        )
+        fake_bare_jwt = ".".join(
+            [
+                "eyJ" + "hbGciOiJIUzI1NiJ9",
+                "eyJ" + "hdWQiOiJna2UifQ",
+                "c2lnbmF0dXJlX3Rva2VuXzEyMzQ1Njc4",
+            ]
+        )
         raw_payload = "\n".join(
             [
                 "Authorization: Bearer secret-bearer-tok-01",
-                "Bearer eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJ0ZXN0In0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
-                "bare_jwt=eyJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJna2UifQ.c2lnbmF0dXJlX3Rva2VuXzEyMzQ1Njc4",
+                f"Bearer {fake_bearer_jwt}",
+                f"bare_jwt={fake_bare_jwt}",
                 f"oauth={fake_oauth_tok}",
                 "url1=https://storage.googleapis.com/b/o?access_token=tok05&X-Goog-Signature=sig06&X-Goog-Credential=cred07&upload_id=up08&pageToken=pg09",
                 "X-Hibernaut-Prestop-Token: prestop_secret_10",

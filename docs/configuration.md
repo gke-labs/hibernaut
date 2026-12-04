@@ -1,4 +1,4 @@
-# Configuration & Helm Values Reference (`v0.1.4`)
+# Configuration & Helm Values Reference (`v0.1.5`)
 
 This reference lists every Helm value in [`deploy/charts/gke-hibernaut/values.yaml`](../deploy/charts/gke-hibernaut/values.yaml) (114 leaf keys), the advanced `extraEnv` tuning variables, the environment variables you can set on workload containers, and the Pod labels and annotations that Hibernaut reads. For task-oriented guidance, see [`storage.md`](./storage.md), [`multikueue.md`](./multikueue.md), [`workloads.md`](./workloads.md), and [`upgrading.md`](./upgrading.md).
 
@@ -11,7 +11,7 @@ This reference lists every Helm value in [`deploy/charts/gke-hibernaut/values.ya
 
 ### 1.1 Build the Runtime Image in Your GCP Project
 
-Clone the repository (`git clone --branch v0.1.4 https://github.com/gke-labs/hibernaut.git`) and build the image with Cloud Build or local Docker BuildKit into your own Artifact Registry repository, then look up the pushed digest with `gcloud artifacts docker images describe`. For the full procedure, including the least-privilege Cloud Build service account, see [quickstart section 2](./quickstart.md#2-build-the-runtime-image-in-your-gcp-project). Outside Google Cloud, run `make docker-build IMAGE_REPO="<YOUR_IMAGE_REPO>"` and push the image to any OCI registry that your nodes can pull from; see [Use S3-compatible storage](./storage.md#use-s3-compatible-storage).
+Clone the repository (`git clone --branch v0.1.5 https://github.com/gke-labs/hibernaut.git`) and build the image with Cloud Build or local Docker BuildKit into your own Artifact Registry repository, then look up the pushed digest with `gcloud artifacts docker images describe`. For the full procedure, including the least-privilege Cloud Build service account, see [quickstart section 2](./quickstart.md#2-build-the-runtime-image-in-your-gcp-project). Outside Google Cloud, run `make docker-build IMAGE_REPO="<YOUR_IMAGE_REPO>"` and push the image to any OCI registry that your nodes can pull from; see [Use S3-compatible storage](./storage.md#use-s3-compatible-storage).
 
 ### 1.2 Container Image & Registry Override Table
 
@@ -20,7 +20,7 @@ The following table lists the image values and how to set them:
 | Helm value | Default in `values.yaml` | Recommended value | `--set` flag | Effect |
 | :--- | :--- | :--- | :--- | :--- |
 | `image.repository` | `""` (required) | `${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/gke-hibernaut` | `--set image.repository=${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/gke-hibernaut` | Image path for `hibernaut-controller`, `hibernaut-agent`, and `HIBERNAUT_INIT_IMAGE`. |
-| `image.tag` | `v0.1.4` | `v0.1.4` | `--set image.tag=v0.1.4` | Renders `<repository>:<tag>@<digest>`, or `<repository>:<tag>` only when `image.allowTagOnly=true` and `image.digest` is empty. |
+| `image.tag` | `v0.1.5` | `v0.1.5` | `--set image.tag=v0.1.5` | Renders `<repository>:<tag>@<digest>`, or `<repository>:<tag>` only when `image.allowTagOnly=true` and `image.digest` is empty. |
 | `image.digest` | Tagged releases: `""`. Development branches of this repository can pin a release build digest (for example `sha256:<64-hex>`). | `sha256:<YOUR_BUILT_IMAGE_DIGEST>` | `--set image.digest=sha256:<YOUR_BUILT_IMAGE_DIGEST>` | Pulls by immutable digest for the controller, the agent, and injected init containers. When you build into your own registry, always set the digest of your build; a pinned upstream digest does not exist in your registry. |
 | `image.allowTagOnly` | `false` | `false` | `--set image.allowTagOnly=false` | Keep `false` on evaluation and shared clusters. Set `true` only for local development with mutable tags. |
 | `image.pullPolicy` | `IfNotPresent` | `IfNotPresent` | `--set image.pullPolicy=IfNotPresent` | Avoids repeated pulls once the image is cached on the node or on a secondary boot disk. |
@@ -31,7 +31,7 @@ Keep your values in a file such as `my-values.yaml`, so that every later `helm u
 # my-values.yaml
 image:
   repository: "us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut"
-  tag: "v0.1.4"
+  tag: "v0.1.5"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
   pullPolicy: IfNotPresent
 
@@ -55,7 +55,7 @@ agent:
 | Helm Value | Type | Default | Target Component | Description |
 | :--- | :---: | :--- | :--- | :--- |
 | `image.repository` | `string` | `""` *(required)* | Controller, Agent, InitContainers | Container image repository for all Hibernaut components (for example `us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut`). |
-| `image.tag` | `string` | `"v0.1.4"` | Controller, Agent, InitContainers | Container image tag rendered into `<repository>:<tag>@<digest>` (or `<repository>:<tag>` when `allowTagOnly=true`). |
+| `image.tag` | `string` | `"v0.1.5"` | Controller, Agent, InitContainers | Container image tag rendered into `<repository>:<tag>@<digest>` (or `<repository>:<tag>` when `allowTagOnly=true`). |
 | `image.digest` | `string` | `""` in tagged releases (development branches can pin the release build digest) *(required unless `allowTagOnly=true`)* | Controller, Agent, InitContainers | Immutable `sha256:<64-hex>` digest of the image you built. Required on all evaluation and shared clusters. |
 | `image.allowTagOnly` | `bool` | `false` | Helm template validation | Explicit opt-in permitting an empty `image.digest` (`<repository>:<tag>`) strictly for local unpublished dev builds. |
 | `image.pullPolicy` | `string` | `"IfNotPresent"` | Controller, Agent | Kubernetes `imagePullPolicy` on `hibernaut-controller` and `hibernaut-agent`. |
