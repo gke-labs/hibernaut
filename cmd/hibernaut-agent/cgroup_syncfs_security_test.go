@@ -633,7 +633,13 @@ func TestRTXPro6000AndClusterWideKernelDriverSkewFastFail(t *testing.T) {
 				Spec: corev1.PodSpec{
 					NodeName:     "g2-node-1",
 					NodeSelector: map[string]string{"cloud.google.com/gke-accelerator": "nvidia-l4"},
-					Containers:   []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}},
+					Containers: []corev1.Container{{
+						Name:  "trainer",
+						Image: "pytorch:2.5",
+						Resources: corev1.ResourceRequirements{
+							Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+						},
+					}},
 				},
 			}
 		}

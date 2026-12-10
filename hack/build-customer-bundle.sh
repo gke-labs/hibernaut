@@ -194,7 +194,12 @@ EXTRACTED_DIR="${VERIFY_TMP}/${BUNDLE_NAME}"
   test -f .gcloudignore
   test -f .github/workflows/ci.yml
   test -f hack/check-go-test-skips.py
-  bash hack/verify-compliance.sh --customer-bundle
+  if [[ -f "${REPO_ROOT}/docs/internal/internal-compliance-patterns.json" ]]; then
+    INTERNAL_COMPLIANCE_PATTERNS="${REPO_ROOT}/docs/internal/internal-compliance-patterns.json" \
+      bash hack/verify-compliance.sh --customer-bundle
+  else
+    bash hack/verify-compliance.sh --customer-bundle
+  fi
   "${HELM_BIN}" lint --strict \
     --set image.repository=example.pkg.dev/customer-project/gke-hibernaut/gke-hibernaut \
     --set image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000 \

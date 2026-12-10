@@ -23,7 +23,7 @@
 
 ARG GO_VERSION=1.27.4
 ARG GO_IMAGE_DIGEST=sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5
-ARG UBUNTU_DIGEST=sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254
+ARG UBUNTU_DIGEST=sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 ARG CUDA_HEADERS_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-devel-ubuntu24.04@sha256:843a5e81ed49ad2a2787aa10e48e926dc1f9440522a122ec2a637c27039fc77d
 
 FROM ${CUDA_HEADERS_IMAGE} AS cuda-headers
@@ -36,7 +36,7 @@ FROM golang:${GO_VERSION}@${GO_IMAGE_DIGEST} AS go-builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.1.5
+ARG VERSION=0.2.0
 ARG GIT_COMMIT=unknown
 
 WORKDIR /workspace
@@ -363,10 +363,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libprotobuf32t64 \
     libprotobuf-c1 \
     libselinux1 \
-    procps \
     tar \
     util-linux \
-    uuid-runtime \
     && rm -rf /var/lib/apt/lists/*
 
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md Dockerfile /legal/hibernaut/

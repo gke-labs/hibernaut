@@ -21,9 +21,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/gke-labs/hibernaut/pkg/workload"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -438,37 +440,47 @@ func TestMultiDocYAMLAPIVersionAndKindGuards(t *testing.T) {
 		{
 			name:      "default values",
 			extraArgs: nil,
-			wantCount: 31,
+			wantCount: 32,
 		},
 		{
 			name:      "default values with crds",
 			extraArgs: []string{"--include-crds"},
-			wantCount: 32,
+			wantCount: 33,
 		},
 		{
 			name:      "computeClasses=false with crds",
 			extraArgs: []string{"--include-crds", "--set", "computeClasses.enabled=false"},
-			wantCount: 23,
+			wantCount: 24,
+		},
+		{
+			name:      "gpuNodesOnly=false skips cpu daemonset",
+			extraArgs: []string{"--set", "agent.gpuNodesOnly=false"},
+			wantCount: 31,
+		},
+		{
+			name:      "conflicting hibernaut-enabled skips cpu daemonset",
+			extraArgs: []string{"--set-string", "agent.nodeSelector.hibernaut-enabled=yes"},
+			wantCount: 31,
 		},
 		{
 			name:      "pauseNvmlCollectors=true",
 			extraArgs: []string{"--include-crds", "--set", "agent.pauseNvmlCollectors=true"},
-			wantCount: 32,
+			wantCount: 33,
 		},
 		{
 			name:      "pauseNvmlCollectors=false",
 			extraArgs: []string{"--include-crds", "--set", "agent.pauseNvmlCollectors=false"},
-			wantCount: 32,
+			wantCount: 33,
 		},
 		{
 			name:      "pauseNvmlCollectors=auto",
 			extraArgs: []string{"--include-crds", "--set-string", "agent.pauseNvmlCollectors=auto"},
-			wantCount: 32,
+			wantCount: 33,
 		},
 		{
 			name:      "deferSourceKill=workers_async",
 			extraArgs: []string{"--include-crds", "--set-string", "agent.deferSourceKill=workers_async"},
-			wantCount: 32,
+			wantCount: 33,
 		},
 		{
 			name: "pauseNvmlCollectors=true and deferSourceKill=workers_async with computeClasses=false",
@@ -478,7 +490,7 @@ func TestMultiDocYAMLAPIVersionAndKindGuards(t *testing.T) {
 				"--set-string", "agent.deferSourceKill=workers_async",
 				"--set", "computeClasses.enabled=false",
 			},
-			wantCount: 23,
+			wantCount: 24,
 		},
 	}
 
@@ -495,15 +507,25 @@ func TestMultiDocYAMLAPIVersionAndKindGuards(t *testing.T) {
 		})
 	}
 
-	t.Run("deploy/manifests/install.yaml has 24 complete documents including apps/v1 DaemonSet hibernaut-agent", func(t *testing.T) {
+	t.Run("deploy/manifests/install.yaml has 25 complete documents including apps/v1 DaemonSets hibernaut-agent and hibernaut-agent-cpu", func(t *testing.T) {
 		installPath := filepath.Join(manifestsDir, "install.yaml")
 		rawBytes, err := os.ReadFile(installPath)
 		if err != nil {
 			t.Fatalf("read %s: %v", installPath, err)
 		}
 		hdrs := assertCompleteK8sYAMLDocuments(t, "deploy/manifests/install.yaml", string(rawBytes), true)
-		if len(hdrs) != 24 {
-			t.Fatalf("expected 24 complete Kubernetes documents in deploy/manifests/install.yaml, got %d", len(hdrs))
+		if len(hdrs) != 25 {
+			t.Fatalf("expected 25 complete Kubernetes documents in deploy/manifests/install.yaml, got %d", len(hdrs))
+		}
+		foundCPU := false
+		for _, h := range hdrs {
+			if h.APIVersion == "apps/v1" && h.Kind == "DaemonSet" && h.Metadata.Name == "hibernaut-agent-cpu" {
+				foundCPU = true
+				break
+			}
+		}
+		if !foundCPU {
+			t.Fatalf("missing apps/v1 DaemonSet hibernaut-agent-cpu in deploy/manifests/install.yaml")
 		}
 	})
 
@@ -575,13 +597,129 @@ func TestMultiDocYAMLAPIVersionAndKindGuards(t *testing.T) {
 			}
 		}
 
-		// Default controller renders HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED="true" ("45s").
+		// Default controller renders HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED="true" ("45s")
+		// and RollingUpdate maxSurge=0 / maxUnavailable=1 for replicas >= 2.
 		defaultCtrlDoc := docs["Deployment/hibernaut-controller"]
 		if !docHasEnvValue(defaultCtrlDoc, "HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED", "true") {
 			t.Fatalf("expected default HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED=\"true\", got:\n%s", defaultCtrlDoc)
 		}
 		if !docHasEnvValue(defaultCtrlDoc, "HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_DURATION", "45s") {
 			t.Fatalf("expected default HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_DURATION=\"45s\", got:\n%s", defaultCtrlDoc)
+		}
+		var ctrlDep appsv1.Deployment
+		if err := k8syaml.Unmarshal([]byte(defaultCtrlDoc), &ctrlDep); err != nil {
+			t.Fatalf("unmarshal Deployment/hibernaut-controller: %v", err)
+		}
+		if ctrlDep.Spec.Strategy.Type != appsv1.RollingUpdateDeploymentStrategyType ||
+			ctrlDep.Spec.Strategy.RollingUpdate == nil ||
+			ctrlDep.Spec.Strategy.RollingUpdate.MaxSurge == nil ||
+			ctrlDep.Spec.Strategy.RollingUpdate.MaxSurge.IntVal != 0 ||
+			ctrlDep.Spec.Strategy.RollingUpdate.MaxUnavailable == nil ||
+			ctrlDep.Spec.Strategy.RollingUpdate.MaxUnavailable.IntVal != 1 {
+			t.Fatalf("expected Deployment/hibernaut-controller RollingUpdate maxSurge=0 maxUnavailable=1, got %+v", ctrlDep.Spec.Strategy)
+		}
+		// Spot ComputeClasses preserve shutdownGracePeriodSeconds; Flex-Start ComputeClasses omit it.
+		for docKey, rawDoc := range docs {
+			if strings.HasPrefix(docKey, "ComputeClass/hibernaut-spot-") {
+				if !strings.Contains(rawDoc, "shutdownGracePeriodSeconds:") {
+					t.Fatalf("expected Spot %s to preserve shutdownGracePeriodSeconds", docKey)
+				}
+			} else if strings.HasPrefix(docKey, "ComputeClass/hibernaut-flex-start-") {
+				if strings.Contains(rawDoc, "shutdownGracePeriodSeconds") || strings.Contains(rawDoc, "shutdownGracePeriodCriticalPodsSeconds") {
+					t.Fatalf("expected Flex-Start %s to omit shutdownGracePeriodSeconds, got:\n%s", docKey, rawDoc)
+				}
+			}
+		}
+
+		// Mixed Spot+Flex-Start ComputeClasses (flexStartFallback=true): zero priorityDefaults.nodeSystemConfig,
+		// per-priority shutdownGracePeriodSeconds on every spot: true rule, and zero on every flexStart rule.
+		for _, tc := range []struct {
+			name        string
+			extraArgs   []string
+			expectZones bool
+		}{
+			{
+				name:        "mixed_without_zones",
+				extraArgs:   []string{"--set", "computeClasses.flexStartFallback=true"},
+				expectZones: false,
+			},
+			{
+				name: "mixed_with_zones",
+				extraArgs: []string{
+					"--set", "computeClasses.flexStartFallback=true",
+					"--set", "computeClasses.zones={us-central1-a,us-central1-b}",
+				},
+				expectZones: true,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, mixedDocs, _ := renderHelmChartForAgentMountsTest(t, helmBin, chartDir, tc.extraArgs...)
+				checkedMixed := 0
+				for docKey, rawDoc := range mixedDocs {
+					if !strings.HasPrefix(docKey, "ComputeClass/hibernaut-spot-") {
+						continue
+					}
+					checkedMixed++
+					var obj unstructured.Unstructured
+					if err := k8syaml.Unmarshal([]byte(rawDoc), &obj.Object); err != nil {
+						t.Fatalf("unmarshal %s: %v", docKey, err)
+					}
+					pd, hasPD, err := unstructured.NestedMap(obj.Object, "spec", "priorityDefaults")
+					if err != nil {
+						t.Fatalf("%s spec.priorityDefaults: %v", docKey, err)
+					}
+					if tc.expectZones {
+						if !hasPD {
+							t.Fatalf("expected %s to keep spec.priorityDefaults for zones", docKey)
+						}
+						if _, hasNSC := pd["nodeSystemConfig"]; hasNSC {
+							t.Fatalf("expected mixed %s to omit spec.priorityDefaults.nodeSystemConfig, got %+v", docKey, pd)
+						}
+						zones, hasZones, _ := unstructured.NestedStringSlice(pd, "location", "zones")
+						if !hasZones || len(zones) != 2 {
+							t.Fatalf("expected mixed %s priorityDefaults.location.zones to keep 2 zones, got %v", docKey, zones)
+						}
+					} else if hasPD {
+						t.Fatalf("expected mixed %s without zones to omit spec.priorityDefaults, got %+v", docKey, pd)
+					}
+
+					priorities, found, err := unstructured.NestedSlice(obj.Object, "spec", "priorities")
+					if err != nil || !found || len(priorities) == 0 {
+						t.Fatalf("expected non-empty spec.priorities on %s (found=%v err=%v)", docKey, found, err)
+					}
+					spotCount := 0
+					flexCount := 0
+					for idx, rawP := range priorities {
+						pm, ok := rawP.(map[string]any)
+						if !ok {
+							t.Fatalf("%s priority[%d] is not a map: %T", docKey, idx, rawP)
+						}
+						spotVal, _ := pm["spot"].(bool)
+						flexEnabled, _, _ := unstructured.NestedBool(pm, "flexStart", "enabled")
+						if spotVal {
+							spotCount++
+							grace, hasGrace, _ := unstructured.NestedInt64(pm, "nodeSystemConfig", "kubeletConfig", "shutdownGracePeriodSeconds")
+							crit, hasCrit, _ := unstructured.NestedInt64(pm, "nodeSystemConfig", "kubeletConfig", "shutdownGracePeriodCriticalPodsSeconds")
+							if !hasGrace || grace != 120 || !hasCrit || crit != 5 {
+								t.Fatalf("expected spot priority[%d] on %s to set shutdownGracePeriodSeconds=120 and critical=5, got %+v", idx, docKey, pm)
+							}
+						} else if flexEnabled {
+							flexCount++
+							if _, hasNSC := pm["nodeSystemConfig"]; hasNSC {
+								t.Fatalf("expected flexStart priority[%d] on %s to omit nodeSystemConfig, got %+v", idx, docKey, pm)
+							}
+						} else {
+							t.Fatalf("unexpected priority[%d] on %s that is neither spot nor flexStart: %+v", idx, docKey, pm)
+						}
+					}
+					if spotCount == 0 || spotCount != flexCount {
+						t.Fatalf("expected matching non-zero spot (%d) and flexStart (%d) priorities on %s", spotCount, flexCount, docKey)
+					}
+				}
+				if checkedMixed != 9 {
+					t.Fatalf("expected 9 mixed hibernaut-spot-* ComputeClasses, checked %d", checkedMixed)
+				}
+			})
 		}
 
 		// Default: GCS_CHUNK_SIZE_MIB="64" and GCS_UPLOAD_CONCURRENCY omitted when 0.
@@ -687,4 +825,340 @@ func TestTurnkeyExampleWorkloadsSatisfyTightMemoryLimitAdvisory(t *testing.T) {
 	if checkedTemplates < 10 {
 		t.Fatalf("expected at least 10 PodSpec templates across examples/, checked %d", checkedTemplates)
 	}
+}
+
+func TestHelmCPUAgentDaemonSetAndGuards(t *testing.T) {
+	helmBin := resolveHelmBinaryForAgentMountsTest(t)
+	chartDir := filepath.Join("..", "..", "deploy", "charts", "gke-hibernaut")
+
+	getEnv := func(envs []corev1.EnvVar, name string) (string, bool) {
+		for _, e := range envs {
+			if e.Name == name {
+				return e.Value, true
+			}
+		}
+		return "", false
+	}
+
+	t.Run("default render includes hibernaut-agent-cpu with disjoint selector, zero NVIDIA mounts, non-GPU/TPU affinity, and matching controller selector", func(t *testing.T) {
+		_, docs, gpuDS := renderHelmChartForAgentMountsTest(
+			t, helmBin, chartDir,
+			"--set", "metrics.podMonitoring.enabled=true",
+			"--set", "workloadIdentity.workloadIdentityPool=test.svc.id.goog",
+		)
+		cpuRaw := docs["DaemonSet/hibernaut-agent-cpu"]
+		if cpuRaw == "" {
+			t.Fatalf("expected DaemonSet/hibernaut-agent-cpu in default render")
+		}
+		var cpuDS appsv1.DaemonSet
+		if err := k8syaml.Unmarshal([]byte(cpuRaw), &cpuDS); err != nil {
+			t.Fatalf("unmarshal DaemonSet/hibernaut-agent-cpu: %v\n%s", err, cpuRaw)
+		}
+		if cpuDS.Name != "hibernaut-agent-cpu" ||
+			cpuDS.Labels["app"] != "hibernaut-agent-cpu" ||
+			cpuDS.Spec.Selector == nil ||
+			cpuDS.Spec.Selector.MatchLabels["app"] != "hibernaut-agent-cpu" ||
+			cpuDS.Spec.Template.Labels["app"] != "hibernaut-agent-cpu" {
+			t.Fatalf("unexpected hibernaut-agent-cpu identity/selector labels: %+v", cpuDS.ObjectMeta)
+		}
+
+		podSpec := cpuDS.Spec.Template.Spec
+		if podSpec.ServiceAccountName != "hibernaut-agent-sa" || podSpec.PriorityClassName != "system-node-critical" {
+			t.Fatalf("unexpected SA=%q priorityClass=%q", podSpec.ServiceAccountName, podSpec.PriorityClassName)
+		}
+		if !podSpec.HostPID || !podSpec.HostNetwork {
+			t.Fatalf("expected hostPID=true and hostNetwork=true on hibernaut-agent-cpu")
+		}
+		wantDefaultSel := map[string]string{"hibernaut-enabled": "true"}
+		if !reflect.DeepEqual(podSpec.NodeSelector, wantDefaultSel) {
+			t.Fatalf("hibernaut-agent-cpu nodeSelector = %v, want %v", podSpec.NodeSelector, wantDefaultSel)
+		}
+
+		if podSpec.Affinity == nil || podSpec.Affinity.NodeAffinity == nil ||
+			podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+			t.Fatalf("expected required nodeAffinity on hibernaut-agent-cpu")
+		}
+		terms := podSpec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+		if len(terms) != 1 || len(terms[0].MatchExpressions) != 5 {
+			t.Fatalf("expected 1 nodeSelectorTerm with 5 matchExpressions, got %+v", terms)
+		}
+		gotExprs := make(map[string]corev1.NodeSelectorRequirement, 5)
+		for _, expr := range terms[0].MatchExpressions {
+			gotExprs[expr.Key] = expr
+		}
+		if req, ok := gotExprs["cloud.google.com/gke-accelerator"]; !ok || req.Operator != corev1.NodeSelectorOpDoesNotExist {
+			t.Fatalf("expected cloud.google.com/gke-accelerator DoesNotExist, got %+v", req)
+		}
+		if req, ok := gotExprs["nvidia.com/gpu.present"]; !ok || req.Operator != corev1.NodeSelectorOpNotIn || !reflect.DeepEqual(req.Values, []string{"true"}) {
+			t.Fatalf("expected nvidia.com/gpu.present NotIn [true], got %+v", req)
+		}
+		if req, ok := gotExprs["cloud.google.com/gke-tpu-accelerator"]; !ok || req.Operator != corev1.NodeSelectorOpDoesNotExist {
+			t.Fatalf("expected cloud.google.com/gke-tpu-accelerator DoesNotExist, got %+v", req)
+		}
+		if req, ok := gotExprs["kubernetes.io/arch"]; !ok || req.Operator != corev1.NodeSelectorOpIn || !reflect.DeepEqual(req.Values, []string{"amd64"}) {
+			t.Fatalf("expected kubernetes.io/arch In [amd64], got %+v", req)
+		}
+		if req, ok := gotExprs["kubernetes.io/os"]; !ok || req.Operator != corev1.NodeSelectorOpIn || !reflect.DeepEqual(req.Values, []string{"linux"}) {
+			t.Fatalf("expected kubernetes.io/os In [linux], got %+v", req)
+		}
+		for _, tol := range podSpec.Tolerations {
+			if tol.Key == "nvidia.com/gpu" {
+				t.Fatalf("hibernaut-agent-cpu must not include nvidia.com/gpu toleration: %+v", tol)
+			}
+		}
+
+		if len(podSpec.Containers) != 1 {
+			t.Fatalf("expected 1 container on hibernaut-agent-cpu, got %d", len(podSpec.Containers))
+		}
+		ctr := podSpec.Containers[0]
+		gpuCtr := gpuDS.Spec.Template.Spec.Containers[0]
+		if ctr.Image != gpuCtr.Image {
+			t.Fatalf("hibernaut-agent-cpu image %q != hibernaut-agent image %q", ctr.Image, gpuCtr.Image)
+		}
+		if val, ok := getEnv(ctr.Env, "HIBERNAUT_NODE_CLASS"); !ok || val != "cpu" {
+			t.Fatalf("expected HIBERNAUT_NODE_CLASS=\"cpu\" on hibernaut-agent-cpu, got %q (ok=%v)", val, ok)
+		}
+		if _, ok := getEnv(gpuCtr.Env, "HIBERNAUT_NODE_CLASS"); ok {
+			t.Fatalf("did not expect HIBERNAUT_NODE_CLASS on GPU hibernaut-agent")
+		}
+		for _, forbiddenEnv := range []string{"LD_LIBRARY_PATH", "HIBERNAUT_PAUSE_NVML_COLLECTORS", "HIBERNAUT_CUDA_CHECKPOINT_CONCURRENCY"} {
+			if _, ok := getEnv(ctr.Env, forbiddenEnv); ok {
+				t.Fatalf("unexpected GPU-only env %s on hibernaut-agent-cpu", forbiddenEnv)
+			}
+		}
+		if pathVal, ok := getEnv(ctr.Env, "PATH"); ok && strings.Contains(pathVal, "/usr/local/nvidia") {
+			t.Fatalf("hibernaut-agent-cpu PATH must not reference /usr/local/nvidia: %q", pathVal)
+		}
+
+		if ctr.VolumeMounts[0].Name != "agent-run" || ctr.VolumeMounts[0].MountPath != "/run" {
+			t.Fatalf("expected agent-run at /run first on hibernaut-agent-cpu, got %+v", ctr.VolumeMounts[0])
+		}
+		for _, vm := range ctr.VolumeMounts {
+			if vm.Name == "nvidia-install-dir-host" || strings.Contains(vm.MountPath, "/usr/local/nvidia") {
+				t.Fatalf("unexpected NVIDIA volumeMount on hibernaut-agent-cpu: %+v", vm)
+			}
+			if vm.MountPropagation != nil && *vm.MountPropagation == corev1.MountPropagationBidirectional {
+				t.Fatalf("unexpected Bidirectional mountPropagation on hibernaut-agent-cpu: %+v", vm)
+			}
+		}
+		for _, v := range podSpec.Volumes {
+			if v.Name == "nvidia-install-dir-host" || (v.HostPath != nil && strings.Contains(v.HostPath.Path, "nvidia")) {
+				t.Fatalf("unexpected NVIDIA volume on hibernaut-agent-cpu: %+v", v)
+			}
+		}
+
+		// Smaller requests than GPU agent and zero memory limit.
+		if ctr.Resources.Requests.Cpu().Cmp(*gpuCtr.Resources.Requests.Cpu()) >= 0 {
+			t.Fatalf("expected CPU agent CPU request (%s) < GPU agent (%s)", ctr.Resources.Requests.Cpu(), gpuCtr.Resources.Requests.Cpu())
+		}
+		if ctr.Resources.Requests.Memory().Cmp(*gpuCtr.Resources.Requests.Memory()) >= 0 {
+			t.Fatalf("expected CPU agent memory request (%s) < GPU agent (%s)", ctr.Resources.Requests.Memory(), gpuCtr.Resources.Requests.Memory())
+		}
+		if _, hasMemLim := ctr.Resources.Limits[corev1.ResourceMemory]; hasMemLim {
+			t.Fatalf("hibernaut-agent-cpu must not set limits.memory (cgroup v2 tmpfs safety): %+v", ctr.Resources.Limits)
+		}
+
+		// Controller HIBERNAUT_CPU_AGENT_NODE_SELECTOR matches CPU DS nodeSelector via parseNodeSelectorEnv.
+		var ctrlDep appsv1.Deployment
+		if err := k8syaml.Unmarshal([]byte(docs["Deployment/hibernaut-controller"]), &ctrlDep); err != nil {
+			t.Fatalf("unmarshal controller Deployment: %v", err)
+		}
+		rawCPUSel, ok := getEnv(ctrlDep.Spec.Template.Spec.Containers[0].Env, "HIBERNAUT_CPU_AGENT_NODE_SELECTOR")
+		if !ok {
+			t.Fatalf("expected HIBERNAUT_CPU_AGENT_NODE_SELECTOR on hibernaut-controller")
+		}
+		parsedSel, err := parseNodeSelectorEnv("HIBERNAUT_CPU_AGENT_NODE_SELECTOR", rawCPUSel)
+		if err != nil {
+			t.Fatalf("parseNodeSelectorEnv(%q): %v", rawCPUSel, err)
+		}
+		if !reflect.DeepEqual(parsedSel, podSpec.NodeSelector) {
+			t.Fatalf("controller HIBERNAUT_CPU_AGENT_NODE_SELECTOR %v != CPU DS nodeSelector %v", parsedSel, podSpec.NodeSelector)
+		}
+
+		// Third PodMonitoring targeting hibernaut-agent-cpu.
+		cpuPMRaw := docs["PodMonitoring/hibernaut-agent-cpu-metrics"]
+		if cpuPMRaw == "" {
+			t.Fatalf("expected PodMonitoring/hibernaut-agent-cpu-metrics when podMonitoring.enabled=true")
+		}
+		var cpuPM unstructured.Unstructured
+		if err := k8syaml.Unmarshal([]byte(cpuPMRaw), &cpuPM.Object); err != nil {
+			t.Fatalf("unmarshal PodMonitoring/hibernaut-agent-cpu-metrics: %v", err)
+		}
+		matchLabels, _, _ := unstructured.NestedStringMap(cpuPM.Object, "spec", "selector", "matchLabels")
+		if !reflect.DeepEqual(matchLabels, map[string]string{"app": "hibernaut-agent-cpu"}) {
+			t.Fatalf("PodMonitoring/hibernaut-agent-cpu-metrics matchLabels = %v", matchLabels)
+		}
+	})
+
+	t.Run("AND-composed effectiveCPUSelector and YAML bool true handling", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			extraArgs []string
+			wantSel   map[string]string
+		}{
+			{
+				name:      "custom team label",
+				extraArgs: []string{"--set", "agent.nodeSelector.team=ml"},
+				wantSel:   map[string]string{"hibernaut-enabled": "true", "team": "ml"},
+			},
+			{
+				name:      "yaml bool true",
+				extraArgs: []string{"--set", "agent.nodeSelector.hibernaut-enabled=true"},
+				wantSel:   map[string]string{"hibernaut-enabled": "true"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, docs, _ := renderHelmChartForAgentMountsTest(t, helmBin, chartDir, tc.extraArgs...)
+				var cpuDS appsv1.DaemonSet
+				if err := k8syaml.Unmarshal([]byte(docs["DaemonSet/hibernaut-agent-cpu"]), &cpuDS); err != nil {
+					t.Fatalf("unmarshal DaemonSet/hibernaut-agent-cpu: %v", err)
+				}
+				if !reflect.DeepEqual(cpuDS.Spec.Template.Spec.NodeSelector, tc.wantSel) {
+					t.Fatalf("CPU DS nodeSelector = %v, want %v", cpuDS.Spec.Template.Spec.NodeSelector, tc.wantSel)
+				}
+				var ctrlDep appsv1.Deployment
+				if err := k8syaml.Unmarshal([]byte(docs["Deployment/hibernaut-controller"]), &ctrlDep); err != nil {
+					t.Fatalf("unmarshal controller Deployment: %v", err)
+				}
+				rawCPUSel, ok := getEnv(ctrlDep.Spec.Template.Spec.Containers[0].Env, "HIBERNAUT_CPU_AGENT_NODE_SELECTOR")
+				if !ok {
+					t.Fatalf("expected HIBERNAUT_CPU_AGENT_NODE_SELECTOR on controller")
+				}
+				parsedSel, err := parseNodeSelectorEnv("HIBERNAUT_CPU_AGENT_NODE_SELECTOR", rawCPUSel)
+				if err != nil {
+					t.Fatalf("parseNodeSelectorEnv(%q): %v", rawCPUSel, err)
+				}
+				if !reflect.DeepEqual(parsedSel, tc.wantSel) {
+					t.Fatalf("parsed HIBERNAUT_CPU_AGENT_NODE_SELECTOR = %v, want %v", parsedSel, tc.wantSel)
+				}
+			})
+		}
+	})
+
+	t.Run("skip guards omit CPU DS, controller env, and CPU PodMonitoring", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			extraArgs []string
+		}{
+			{
+				name:      "gpuNodesOnly=false",
+				extraArgs: []string{"--set", "agent.gpuNodesOnly=false", "--set", "metrics.podMonitoring.enabled=true"},
+			},
+			{
+				name:      "hibernaut-enabled=yes",
+				extraArgs: []string{"--set-string", "agent.nodeSelector.hibernaut-enabled=yes", "--set", "metrics.podMonitoring.enabled=true"},
+			},
+			{
+				name:      "hibernaut-enabled=false",
+				extraArgs: []string{"--set", "agent.nodeSelector.hibernaut-enabled=false", "--set", "metrics.podMonitoring.enabled=true"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, docs, _ := renderHelmChartForAgentMountsTest(t, helmBin, chartDir, tc.extraArgs...)
+				if docs["DaemonSet/hibernaut-agent-cpu"] != "" {
+					t.Fatalf("expected DaemonSet/hibernaut-agent-cpu omitted for %s", tc.name)
+				}
+				if docs["PodMonitoring/hibernaut-agent-cpu-metrics"] != "" {
+					t.Fatalf("expected PodMonitoring/hibernaut-agent-cpu-metrics omitted for %s", tc.name)
+				}
+				if docs["PodMonitoring/hibernaut-agent-metrics"] == "" {
+					t.Fatalf("expected GPU PodMonitoring/hibernaut-agent-metrics retained for %s", tc.name)
+				}
+				var ctrlDep appsv1.Deployment
+				if err := k8syaml.Unmarshal([]byte(docs["Deployment/hibernaut-controller"]), &ctrlDep); err != nil {
+					t.Fatalf("unmarshal controller Deployment: %v", err)
+				}
+				if val, ok := getEnv(ctrlDep.Spec.Template.Spec.Containers[0].Env, "HIBERNAUT_CPU_AGENT_NODE_SELECTOR"); ok {
+					t.Fatalf("expected HIBERNAUT_CPU_AGENT_NODE_SELECTOR omitted for %s, got %q", tc.name, val)
+				}
+			})
+		}
+	})
+
+	t.Run("NOTES.txt warns when hibernaut-agent-cpu is skipped and notes pre-existing CPU pool upgrades", func(t *testing.T) {
+		tmpChart := filepath.Join(t.TempDir(), "chart")
+		if err := filepath.Walk(chartDir, func(srcPath string, info os.FileInfo, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			rel, err := filepath.Rel(chartDir, srcPath)
+			if err != nil {
+				return err
+			}
+			dstPath := filepath.Join(tmpChart, rel)
+			if info.IsDir() {
+				return os.MkdirAll(dstPath, 0o755)
+			}
+			data, err := os.ReadFile(srcPath)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(dstPath, data, info.Mode())
+		}); err != nil {
+			t.Fatalf("copy chart: %v", err)
+		}
+		notesRaw, err := os.ReadFile(filepath.Join(tmpChart, "templates", "NOTES.txt"))
+		if err != nil {
+			t.Fatalf("read NOTES.txt: %v", err)
+		}
+		tplBody := "{{- define \"notes_cpu_test\" -}}\n" + string(notesRaw) + "\n{{- end -}}\n"
+		if err := os.WriteFile(filepath.Join(tmpChart, "templates", "_notes_cpu_test.tpl"), []byte(tplBody), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		wrapperYAML := "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: notes-cpu-render\ndata:\n  notes: |\n{{ include \"notes_cpu_test\" . | indent 4 }}\n"
+		if err := os.WriteFile(filepath.Join(tmpChart, "templates", "notes-cpu-render.yaml"), []byte(wrapperYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		renderNotes := func(extraArgs ...string) string {
+			t.Helper()
+			args := []string{
+				"template", "gke-hibernaut", tmpChart,
+				"--show-only", "templates/notes-cpu-render.yaml",
+				"--namespace", "hibernaut-system",
+				"--set", "image.repository=example.pkg.dev/test-project/gke-hibernaut/gke-hibernaut",
+				"--set", "image.digest=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+				"--set", "gcs.bucket=test-hibernaut-bucket",
+			}
+			args = append(args, extraArgs...)
+			out, err := exec.Command(helmBin, args...).CombinedOutput()
+			if err != nil {
+				t.Fatalf("render NOTES.txt (%v): %v\n%s", extraArgs, err, string(out))
+			}
+			return string(out)
+		}
+
+		defaultNotes := renderNotes()
+		if !strings.Contains(defaultNotes, "CPU-ONLY UPGRADE NOTE") || !strings.Contains(defaultNotes, "pre-existing CPU node pool") {
+			t.Fatalf("expected CPU upgrade note in default NOTES.txt:\n%s", defaultNotes)
+		}
+		if strings.Contains(defaultNotes, "hibernaut-agent-cpu DaemonSet was skipped") {
+			t.Fatalf("unexpected CPU skip warning in default NOTES.txt:\n%s", defaultNotes)
+		}
+
+		skipGPUNotes := renderNotes("--set", "agent.gpuNodesOnly=false")
+		if !strings.Contains(skipGPUNotes, "WARNING: hibernaut-agent-cpu DaemonSet was skipped because agent.gpuNodesOnly=false") {
+			t.Fatalf("expected gpuNodesOnly=false skip warning in NOTES.txt:\n%s", skipGPUNotes)
+		}
+
+		skipConflictNotes := renderNotes("--set-string", "agent.nodeSelector.hibernaut-enabled=yes")
+		if !strings.Contains(skipConflictNotes, "WARNING: hibernaut-agent-cpu DaemonSet was skipped because agent.nodeSelector sets") {
+			t.Fatalf("expected nodeSelector conflict skip warning in NOTES.txt:\n%s", skipConflictNotes)
+		}
+	})
+
+	t.Run("spot-cpu-computeclass example passes ValidateCPUOnlyComputeClass", func(t *testing.T) {
+		exPath := filepath.Join("..", "..", "examples", "spot-cpu-computeclass.yaml")
+		raw, err := os.ReadFile(exPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", exPath, err)
+		}
+		var ccObj unstructured.Unstructured
+		if err := k8syaml.Unmarshal(raw, &ccObj.Object); err != nil {
+			t.Fatalf("unmarshal %s: %v", exPath, err)
+		}
+		if ok, reason := workload.ValidateCPUOnlyComputeClass(&ccObj, map[string]string{"hibernaut-enabled": "true"}); !ok {
+			t.Fatalf("examples/spot-cpu-computeclass.yaml failed ValidateCPUOnlyComputeClass: %s", reason)
+		}
+	})
 }

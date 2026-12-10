@@ -17,6 +17,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -34,6 +35,9 @@ import (
 )
 
 func (c *Controller) reconcileWorkloads(ctx context.Context) {
+	defer func(start time.Time) {
+		observeReconcilePassDuration(time.Since(start))
+	}(time.Now())
 	c.uncordonRecoveredNodes(ctx)
 	desired, complete, err := c.collectDesiredMigrations(ctx)
 	if err != nil || !complete {
@@ -91,7 +95,23 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 			c.forgetKindPodCompletion(dm.Namespace, dm.Name, ownerUID)
 		}
 		sm, err := c.ensureOrCreateHibernautWithPassBudget(ctx, dm, hydrationBudget, &passHydrationSpent)
-		if err != nil || sm == nil {
+		if err != nil {
+			var cpuBypassErr *cpuOnlyAdmissionBypassError
+			if errors.As(err, &cpuBypassErr) {
+				c.emitUnsupportedPodSpecWorkloadWarningOnce(ctx, workload.EventReasonCPUOnlyUnsupported,
+					fmt.Sprintf("%s/%s/%s", dm.Namespace, dm.WorkloadKind, dm.WorkloadName),
+					cpuBypassErr.reason,
+					events.ObjectRef{
+						APIVersion: dm.OwnerAPIVer,
+						Kind:       dm.WorkloadKind,
+						Namespace:  dm.Namespace,
+						Name:       dm.WorkloadName,
+						UID:        dm.OwnerUID,
+					})
+			}
+			continue
+		}
+		if sm == nil {
 			continue
 		}
 		if sm.GetDeletionTimestamp() != nil {
@@ -400,6 +420,9 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 						"gcReclaimedBytes":          int64(0),
 						"failedRestoreNodes":        []interface{}{},
 						"incompatibleRestoreNodes":  []interface{}{},
+						"hostFaultRestoreNodes":     []interface{}{},
+						"collision":                 false,
+						"collisionPods":             []interface{}{},
 						"incompatibleAccelerators":  []interface{}{},
 						"targetAccelerator":         nil,
 						"message":                   fmt.Sprintf("Hibernaut reset for new Pod %s after prior completion", dm.WorkloadName),
@@ -649,6 +672,13 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 		// so node-scoped admission policies and agent actions authorize the destination node.
 		sm = c.syncScheduledTargetNode(ctx, sm, dm)
 
+		// Layer 2 WorkloadKeyCollision detection: surface multi-Pod collisions on status.collision
+		// and emit a Warning Event when >1 active non-terminal Pods bind to the same migration
+		// without distinct replica-index discriminators.
+		if !dm.Completed {
+			sm = c.reconcileWorkloadKeyCollision(ctx, sm, dm)
+		}
+
 		// Delete orphaned stuck Pending replacement Pods that an earlier,
 		// interrupted recovery disowned (defense in depth when status.pendingRecreatePodUID was
 		// lost); their workload controllers already replaced them.
@@ -805,4 +835,129 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 	c.reconcileRestoreSlots(ctx)
 	c.releaseExpiredLocalQueueStockoutHolds(ctx)
 	c.reconcileHibernautsAndGC(ctx, activeMigrations)
+}
+
+func (c *Controller) reconcileWorkloadKeyCollision(ctx context.Context, sm *unstructured.Unstructured, dm desiredMigration) *unstructured.Unstructured {
+	if c == nil || c.dynClient == nil || sm == nil || dm.Completed || ctx.Err() != nil {
+		return sm
+	}
+	var pods []*corev1.Pod
+	if c.listersReady() {
+		listed, err := c.listPodsForMigrationReadOnly(ctx, dm.Namespace, dm.Name)
+		if err != nil {
+			return sm
+		}
+		pods = listed
+	} else if len(c.lastManagedPods) > 0 {
+		for i := range c.lastManagedPods {
+			p := &c.lastManagedPods[i]
+			if p.Namespace == dm.Namespace && podMatchesMigration(p, dm.Name) {
+				pods = append(pods, p)
+			}
+		}
+	} else if c.clientset != nil {
+		listed, err := c.listPodsForMigrationReadOnly(ctx, dm.Namespace, dm.Name)
+		if err != nil {
+			return sm
+		}
+		pods = listed
+	}
+
+	var activePods []*corev1.Pod
+	seenPods := make(map[string]bool)
+	for _, p := range pods {
+		if !isActiveNonTerminalBoundPodForCollision(p, dm.Name) {
+			continue
+		}
+		dedupKey := string(p.UID)
+		if dedupKey == "" {
+			dedupKey = p.Namespace + "/" + p.Name
+		}
+		if seenPods[dedupKey] {
+			continue
+		}
+		seenPods[dedupKey] = true
+		activePods = append(activePods, p)
+	}
+
+	collidingIdx := make(map[int]bool)
+	for i := 0; i < len(activePods); i++ {
+		repI := workload.ExtractReplicaIndex(activePods[i].Labels, activePods[i].Annotations)
+		for j := i + 1; j < len(activePods); j++ {
+			repJ := workload.ExtractReplicaIndex(activePods[j].Labels, activePods[j].Annotations)
+			if repI != "" && repJ != "" && repI != repJ {
+				continue
+			}
+			collidingIdx[i] = true
+			collidingIdx[j] = true
+		}
+	}
+	var collidingPods []*corev1.Pod
+	var collidingNames []string
+	for i, p := range activePods {
+		if !collidingIdx[i] {
+			continue
+		}
+		collidingPods = append(collidingPods, p)
+		if p.Name != "" && !slices.Contains(collidingNames, p.Name) {
+			collidingNames = append(collidingNames, p.Name)
+		}
+	}
+	slices.Sort(collidingNames)
+
+	curCollision, _, _ := unstructured.NestedBool(sm.Object, "status", "collision")
+	curCollisionPods, _, _ := unstructured.NestedStringSlice(sm.Object, "status", "collisionPods")
+	if len(collidingNames) > 1 {
+		colMsg := fmt.Sprintf(
+			"Multiple active non-terminal pods (%s) are bound to Hibernaut migration %s/%s without distinct replica-index; assign distinct %s or %s per Pod",
+			strings.Join(collidingNames, ", "), dm.Namespace, dm.Name, workload.AnnotationWorkloadKey, workload.AnnotationReplicaIndex,
+		)
+		if !curCollision || !slices.Equal(curCollisionPods, collidingNames) {
+			rawNames := make([]interface{}, len(collidingNames))
+			for i, n := range collidingNames {
+				rawNames[i] = n
+			}
+			smCopy := sm.DeepCopy()
+			status, _, _ := unstructured.NestedMap(smCopy.Object, "status")
+			if status == nil {
+				status = map[string]interface{}{}
+			}
+			status["collision"] = true
+			status["collisionPods"] = rawNames
+			status["message"] = colMsg
+			status["lastTransitionTime"] = c.now().UTC().Format(time.RFC3339)
+			_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
+			if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil && updated != nil {
+				c.detectAndWarnStaleCRDSchema(ctx, dm.Namespace, dm.Name, status, updated)
+				sm = updated
+			}
+		}
+		if c.canEmitEvents() && c.allowRateLimitedWarning("workload-key-collision:"+dm.Namespace+"/"+dm.Name, 5*time.Minute) {
+			refs := []events.ObjectRef{
+				events.RefFromUnstructured(sm, "hibernaut.gke.io/v1alpha1", "Hibernaut"),
+			}
+			for _, p := range collidingPods {
+				if p != nil && p.Name != "" {
+					refs = append(refs, events.RefFromPod(p))
+				}
+			}
+			c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonWorkloadKeyCollision, colMsg, refs...)
+		}
+		return sm
+	}
+
+	if curCollision || len(curCollisionPods) > 0 {
+		smCopy := sm.DeepCopy()
+		status, _, _ := unstructured.NestedMap(smCopy.Object, "status")
+		if status == nil {
+			status = map[string]interface{}{}
+		}
+		status["collision"] = false
+		status["collisionPods"] = []interface{}{}
+		_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
+		if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil && updated != nil {
+			sm = updated
+		}
+	}
+	return sm
 }

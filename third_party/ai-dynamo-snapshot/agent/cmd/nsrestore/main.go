@@ -116,13 +116,13 @@ func main() {
 	defer stopSignals()
 
 	if *fixupRestoredProc {
-		if err := snapshotruntime.FixupRestoredProcWithOptions(sigCtx, snapshotruntime.FixupRestoredProcOptions{
+		if code := runFixupRestoredProc(sigCtx, snapshotruntime.FixupRestoredProcOptions{
 			CgroupRoot:    *cgroupRoot,
 			HostCgroup:    hostCgroupFile,
 			HostCgroupDir: snapshotruntime.HostCgroupPath,
 			FreezeTimeout: snapshotruntime.DefaultCgroupFreezeTimeout,
-		}, log); err != nil {
-			fatal(log, err, "failed to align restored /proc mount")
+		}, log); code != 0 {
+			os.Exit(code)
 		}
 		return
 	}
@@ -297,6 +297,21 @@ func parseCustomStorageOptions(flags *flag.FlagSet, input customStorageFlags) (*
 		TransactionID:   input.pageBrokerTransactionID,
 	}
 	return execution, os.NewFile(uintptr(input.hostProcFD), "host-proc"), nil
+}
+
+var fixupRestoredProcFunc = snapshotruntime.FixupRestoredProcWithOptions
+
+func runFixupRestoredProc(ctx context.Context, opts snapshotruntime.FixupRestoredProcOptions, log logr.Logger) int {
+	err := fixupRestoredProcFunc(ctx, opts, log)
+	if err == nil {
+		return 0
+	}
+	if errors.Is(err, snapshotruntime.ErrRestoredProcGone) {
+		log.Info("Restored workload process exited during /proc alignment", "error", err.Error())
+		return snapshotruntime.ExitCodeRestoredProcGone
+	}
+	log.Error(err, "failed to align restored /proc mount")
+	return 1
 }
 
 func fatal(log logr.Logger, err error, msg string) {

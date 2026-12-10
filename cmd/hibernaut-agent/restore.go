@@ -20,8 +20,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -31,6 +33,7 @@ import (
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	"github.com/ai-dynamo/snapshot/agent/pkg/executor"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/pkg/runtime"
 	"github.com/ai-dynamo/snapshot/agent/pkg/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	"github.com/gke-labs/hibernaut/pkg/events"
@@ -375,7 +378,11 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 
 	nodeName := a.effectiveNodeName()
 	startMsg := fmt.Sprintf("Restoring snapshot %s into pod %s on node %s", contentUID, pod.Name, nodeName)
-	a.log.Info("Starting CRIU + CUDA restore", "pod", pod.Name, "contentUID", contentUID, "bucket", snapBucket, "node", nodeName, "restoreBudget", restoreBudget.String())
+	restoreLogMsg := "Starting CRIU + CUDA restore"
+	if a.isCPUNodeClass() || !workload.PodRequestsGPUs(pod) {
+		restoreLogMsg = "Starting CRIU CPU restore"
+	}
+	a.log.Info(restoreLogMsg, "pod", pod.Name, "contentUID", contentUID, "bucket", snapBucket, "node", nodeName, "restoreBudget", restoreBudget.String())
 	statusCtx, cancelStatus := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	smStart, startErr := a.updateHibernautWithStatus(statusCtx, pod, map[string]interface{}{
 		"phase":                   "Restoring",
@@ -541,6 +548,9 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		AutoDedup:                autoDedup,
 		Clientset:                a.clientset,
 		BeforeCUDARestore: func(hookCtx context.Context) func() {
+			if a.isCPUNodeClass() {
+				return nil
+			}
 			return a.ensureNVMLPauseManager().PauseForPhase(hookCtx, "restore", pod)
 		},
 	}
@@ -682,10 +692,15 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 
 	contents := podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: res.RestoredPID})
 	if err := writeControlSentinelFn(res.PlaceholderHostPID, podcontract.RestoreCompleteFile, contents); err != nil {
-		a.log.Error(err, "Failed to write restore-complete sentinel", "pod", pod.Name)
-		preemptActive := a.isPreemptionOrShutdownActive(ctx)
-		a.handleRestoreAttemptFailure(ctx, pod, containerID, contentUID, containerName, duration, fmt.Errorf("write restore-complete sentinel: %w", err), false, preemptActive, !preemptActive)
-		return
+		if a.confirmRestoredContainerCleanExitZeroOnSentinelGone(ctx, containerID, err) {
+			a.log.Info("Restored workload exited cleanly (exitCode=0) before restore-complete sentinel write; treating restore as succeeded",
+				"pod", pod.Name, "containerID", containerID, "restoredPID", res.RestoredPID, "duration", duration, "sentinelErr", err.Error())
+		} else {
+			a.log.Error(err, "Failed to write restore-complete sentinel", "pod", pod.Name)
+			preemptActive := a.isPreemptionOrShutdownActive(ctx)
+			a.handleRestoreAttemptFailure(ctx, pod, containerID, contentUID, containerName, duration, fmt.Errorf("write restore-complete sentinel: %w", err), false, preemptActive, !preemptActive)
+			return
+		}
 	}
 
 	a.log.Info("Restore succeeded", "pod", pod.Name, "restoredPID", res.RestoredPID, "duration", duration)
@@ -698,11 +713,23 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 	defer cancelDone()
 	a.markPodRestoreDone(doneCtx, pod, contentUID)
 
-	curLastID, _, curPrevID, curPrevBkt, _ := a.getCommittedAndPreviousSnapshotInfo(doneCtx, pod)
+	var curSM *unstructured.Unstructured
+	if target, ok := resolvePodMigrationTarget(pod); ok && target.HibernautName != "" && a.dynClient != nil {
+		if fetched, gErr := a.dynClient.Resource(hibernautGVR).Namespace(pod.Namespace).Get(doneCtx, target.HibernautName, metav1.GetOptions{}); gErr == nil && fetched != nil {
+			curSM = fetched
+		}
+	}
+	curLastID, _, curPrevID, curPrevBkt, _ := extractCommittedAndPreviousSnapshotInfo(curSM)
+	var existingHostFaultRaw []interface{}
+	if curSM != nil {
+		existingHostFaultRaw, _, _ = unstructured.NestedSlice(curSM.Object, "status", "hostFaultRestoreNodes")
+	}
+	prunedHostFaultNodes := pruneHostFaultRestoreNodesOnSuccess(existingHostFaultRaw, nodeName, time.Now().UTC())
 	resumedMsg := fmt.Sprintf("Resumed from snapshot %s on node %s in %s (PID %d)%s", contentUID, nodeName, duration, res.RestoredPID, downloadSummary)
 	metrics.Default().ObserveRestore(time.Since(start).Seconds())
 	statusUpdate := map[string]interface{}{
 		"phase":                   "Resumed",
+		"failureReason":           "",
 		"containerName":           containerName,
 		"activePod":               pod.Name,
 		"activePodUID":            string(pod.UID),
@@ -716,14 +743,9 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		"exhaustedSnapshotID":     "",
 		"activeRestoreSnapshotID": "",
 		"activeRestoreStartedAt":  "",
+		"hostFaultRestoreNodes":   prunedHostFaultNodes,
 		"lastRestoreDuration":     duration,
 		"message":                 resumedMsg,
-	}
-	var curSM *unstructured.Unstructured
-	if target, ok := resolvePodMigrationTarget(pod); ok && target.HibernautName != "" && a.dynClient != nil {
-		if fetched, gErr := a.dynClient.Resource(hibernautGVR).Namespace(pod.Namespace).Get(doneCtx, target.HibernautName, metav1.GetOptions{}); gErr == nil && fetched != nil {
-			curSM = fetched
-		}
 	}
 	var smForState *unstructured.Unstructured
 	if curSM != nil {
@@ -775,6 +797,23 @@ type restoredContainerIdentity struct {
 }
 
 var clearRestoreDoneRetryDelay = 150 * time.Millisecond
+
+func (a *HibernautAgent) confirmRestoredContainerCleanExitZeroOnSentinelGone(ctx context.Context, containerID string, sentinelErr error) bool {
+	if a == nil || a.rt == nil || sentinelErr == nil || strings.TrimSpace(containerID) == "" {
+		return false
+	}
+	if !errors.Is(sentinelErr, os.ErrNotExist) && !errors.Is(sentinelErr, syscall.ENOENT) && !errors.Is(sentinelErr, syscall.ESRCH) {
+		return false
+	}
+	exitRT, ok := a.rt.(snapshotruntime.ContainerExitStatusRuntime)
+	if !ok {
+		return false
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	exited, exitCode, err := exitRT.ResolveContainerExitStatus(checkCtx, containerID)
+	return err == nil && exited && exitCode == 0
+}
 
 func (a *HibernautAgent) recordRestoredContainerIdentity(pod *corev1.Pod, explicitCID string) {
 	if a == nil || pod == nil {

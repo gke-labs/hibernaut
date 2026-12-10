@@ -18,7 +18,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .common import ClusterClient, DriverConfig, execute_smoke_gate, wait_until
+from .common import (
+    ClusterClient,
+    DriverConfig,
+    GPU_SPOT_TOLERATIONS,
+    build_gpu_spot_node_selector,
+    execute_smoke_gate,
+    wait_until,
+)
 
 GATE_KEY = "tier-a-regressions"
 GATE_NAME = "tier-a-targeted-regressions"
@@ -65,9 +72,13 @@ TIER_A_SPECS: list[dict[str, Any]] = [
 ]
 
 
-def _run_t1_sparse_shm(client: ClusterClient, cfg: DriverConfig) -> dict[str, Any]:
-    ns = client.create_isolated_namespace("tier-a-t1")
-    jname = "tier-a-t1-sparse-shm"
+def build_t1_sparse_shm_job_manifest(
+    name: str,
+    namespace: str,
+    image: str,
+    accelerator: str = "nvidia-l4",
+    compute_class: str = "",
+) -> dict[str, Any]:
     script = (
         "import hashlib, os, time\n"
         "p = '/dev/shm/sparse_64m.bin'\n"
@@ -90,29 +101,27 @@ def _run_t1_sparse_shm(client: ClusterClient, cfg: DriverConfig) -> dict[str, An
         "    time.sleep(1)\n"
         "raise SystemExit(1)\n"
     )
-    manifest = {
+    return {
         "apiVersion": "batch/v1",
         "kind": "Job",
-        "metadata": {"name": jname, "namespace": ns},
+        "metadata": {"name": name, "namespace": namespace},
         "spec": {
             "backoffLimit": 4,
             "template": {
                 "metadata": {"labels": {"hibernaut.gke.io/enabled": "true"}},
                 "spec": {
                     "restartPolicy": "Never",
-                    "nodeSelector": {
-                        "cloud.google.com/gke-accelerator": "nvidia-l4",
-                        "cloud.google.com/gke-spot": "true",
-                    },
-                    "tolerations": [
-                        {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
-                        {"key": "cloud.google.com/gke-spot", "operator": "Exists", "effect": "NoSchedule"},
-                    ],
+                    "nodeSelector": build_gpu_spot_node_selector(
+                        accelerator=accelerator,
+                        compute_class=compute_class,
+                        gpu_count=1,
+                    ),
+                    "tolerations": GPU_SPOT_TOLERATIONS,
                     "volumes": [{"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "64Mi"}}],
                     "containers": [
                         {
                             "name": "probe",
-                            "image": cfg.bench_image,
+                            "image": image,
                             "command": ["python3", "-u", "-c", script],
                             "volumeMounts": [{"name": "dshm", "mountPath": "/dev/shm"}],
                             "resources": {
@@ -125,6 +134,17 @@ def _run_t1_sparse_shm(client: ClusterClient, cfg: DriverConfig) -> dict[str, An
             },
         },
     }
+
+
+def _run_t1_sparse_shm(client: ClusterClient, cfg: DriverConfig) -> dict[str, Any]:
+    ns = client.create_isolated_namespace("tier-a-t1")
+    jname = "tier-a-t1-sparse-shm"
+    manifest = build_t1_sparse_shm_job_manifest(
+        name=jname,
+        namespace=ns,
+        image=cfg.bench_image,
+        compute_class=cfg.resolve_compute_class("nvidia-l4", gpu_count=1),
+    )
     client.kubectl(["apply", "-f", "-"], input_str=json.dumps(manifest))
 
     def _ready() -> dict[str, Any] | None:

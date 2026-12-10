@@ -113,10 +113,13 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 					continue
 				}
 				mergedLabels := mergeStringMaps(js.GetLabels(), podLabels)
+				mergedAnns := mergeStringMaps(js.GetAnnotations(), podAnns)
 				jsPodSynth := syntheticPodFromUnstructuredSpec(mergedLabels, map[string]string{
 					workload.LabelJobSetName:        jsName,
 					workload.LabelReplicatedJobName: repName,
 				}, rj, "template", "spec", "template", "spec")
+				jsPodSynth.Annotations = mergedAnns
+				jsPodSynth.OwnerReferences = js.GetOwnerReferences()
 				if evReason, warnMsg := c.detectSlurmOrPrivilegedBypass(&jsPodSynth); evReason != "" {
 					c.emitUnsupportedPodSpecWorkloadWarningOnce(ctx, evReason, ns+"/JobSet/"+jsName+"/"+repName, warnMsg, events.RefFromUnstructured(js, "jobset.x-k8s.io/v1alpha2", workload.KindJobSet))
 					for r := 0; r < int(replicas64); r++ {
@@ -129,7 +132,6 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 				if rwoWarn := c.detectPodSpecRWOPVCWarning(ctx, workload.KindJobSet, ns, jsName, &jsPodSynth.Spec); rwoWarn != "" {
 					c.emitRWOPVCAttachDelayWarningOnce(ctx, ns+"/JobSet/"+jsName+"/"+repName, rwoWarn, events.RefFromUnstructured(js, "jobset.x-k8s.io/v1alpha2", workload.KindJobSet))
 				}
-				mergedAnns := mergeStringMaps(js.GetAnnotations(), podAnns)
 				fb := workload.NormalizeFallbackPolicy(mergedAnns[workload.AnnotationFallbackPolicy])
 				explicitKey := workload.ExplicitWorkloadKey(mergedLabels, mergedAnns)
 				hasExplicitKey := explicitKey != ""
@@ -138,6 +140,10 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 				evInfo := lookupEviction(ns, workload.KindJobSet, jsName, mergedLabels, mergedAnns)
 				tLabels, tAnns := extractTrackingMetadata(mergedLabels, mergedAnns)
 				tAnns = c.sanitizeTrackingAnnotations(tAnns)
+				var jsTemplatePod *corev1.Pod
+				if !workload.PodRequestsGPUs(&jsPodSynth) {
+					jsTemplatePod = &jsPodSynth
+				}
 
 				for r := 0; r < int(replicas64); r++ {
 					for comp := 0; comp < int(completions64); comp++ {
@@ -166,6 +172,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 							Suspended:            suspended,
 							KueueEvicted:         evInfo.evicted || (suspended && (tLabels[workload.LabelKueueQueueName] != "" || tLabels[workload.LabelKueuePrebuiltWorkload] != "")),
 							EvictionReason:       evInfo.reason,
+							TemplatePod:          jsTemplatePod,
 						}
 					}
 				}
@@ -219,7 +226,10 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 					continue
 				}
 				mergedLabels := mergeStringMaps(ptj.GetLabels(), podLabels)
+				mergedAnns := mergeStringMaps(ptj.GetAnnotations(), podAnns)
 				ptjPodSynth := syntheticPodFromUnstructuredSpec(mergedLabels, nil, specMap, "template", "spec")
+				ptjPodSynth.Annotations = mergedAnns
+				ptjPodSynth.OwnerReferences = ptj.GetOwnerReferences()
 				if evReason, warnMsg := c.detectSlurmOrPrivilegedBypass(&ptjPodSynth); evReason != "" {
 					c.emitUnsupportedPodSpecWorkloadWarningOnce(ctx, evReason, ns+"/PyTorchJob/"+ptjName+"/"+rtLower, warnMsg, events.RefFromUnstructured(ptj, "kubeflow.org/v1", workload.KindPyTorchJob))
 					for r := 0; r < int(replicas64); r++ {
@@ -230,7 +240,6 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 				if rwoWarn := c.detectPodSpecRWOPVCWarning(ctx, workload.KindPyTorchJob, ns, ptjName, &ptjPodSynth.Spec); rwoWarn != "" {
 					c.emitRWOPVCAttachDelayWarningOnce(ctx, ns+"/PyTorchJob/"+ptjName+"/"+rtLower, rwoWarn, events.RefFromUnstructured(ptj, "kubeflow.org/v1", workload.KindPyTorchJob))
 				}
-				mergedAnns := mergeStringMaps(ptj.GetAnnotations(), podAnns)
 				fb := workload.NormalizeFallbackPolicy(mergedAnns[workload.AnnotationFallbackPolicy])
 				explicitKey := workload.ExplicitWorkloadKey(mergedLabels, mergedAnns)
 				hasExplicitKey := explicitKey != ""
@@ -239,6 +248,10 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 				evInfo := lookupEviction(ns, workload.KindPyTorchJob, ptjName, mergedLabels, mergedAnns)
 				tLabels, tAnns := extractTrackingMetadata(mergedLabels, mergedAnns)
 				tAnns = c.sanitizeTrackingAnnotations(tAnns)
+				var ptjTemplatePod *corev1.Pod
+				if !workload.PodRequestsGPUs(&ptjPodSynth) {
+					ptjTemplatePod = &ptjPodSynth
+				}
 
 				for r := 0; r < int(replicas64); r++ {
 					smName := workload.ReplicaMigrationName(workload.KindPyTorchJob, ptjName, rtLower, r, 0)
@@ -263,6 +276,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 						Suspended:            suspended,
 						KueueEvicted:         evInfo.evicted || (suspended && (tLabels[workload.LabelKueueQueueName] != "" || tLabels[workload.LabelKueuePrebuiltWorkload] != "")),
 						EvictionReason:       evInfo.reason,
+						TemplatePod:          ptjTemplatePod,
 					}
 				}
 			}
@@ -283,6 +297,17 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 			continue
 		}
 		if job.Labels[labelEnabled] != "true" && job.Spec.Template.Labels[labelEnabled] != "true" {
+			continue
+		}
+		if isRayJob, rayDetail := workload.HasRayOwnerOrLabel(job.OwnerReferences, job.Labels); isRayJob {
+			rayMsg := fmt.Sprintf("batch/v1 Job %s/%s is a KubeRay submitter (%s); KubeRay RayCluster/RayJob workloads are not supported (run single-node Ray inside a standalone batch/v1 Job instead)", ns, job.Name, rayDetail)
+			c.emitUnsupportedPodSpecWorkloadWarningOnce(ctx, workload.EventReasonRayUnsupported, ns+"/Job/"+job.Name, rayMsg, events.ObjectRef{
+				APIVersion: "batch/v1",
+				Kind:       workload.KindJob,
+				Namespace:  job.Namespace,
+				Name:       job.Name,
+				UID:        job.UID,
+			})
 			continue
 		}
 		if multi, msg := isMultiPodJob(job); multi {
@@ -317,8 +342,9 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 			continue
 		}
 		mergedLabels := mergeStringMaps(job.Labels, job.Spec.Template.Labels)
+		mergedAnns := mergeStringMaps(job.Annotations, job.Spec.Template.Annotations)
 		jobPodSynth := corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Labels: mergedLabels},
+			ObjectMeta: metav1.ObjectMeta{Labels: mergedLabels, Annotations: mergedAnns, OwnerReferences: job.OwnerReferences},
 			Spec:       job.Spec.Template.Spec,
 		}
 		if evReason, warnMsg := c.detectSlurmOrPrivilegedBypass(&jobPodSynth); evReason != "" {
@@ -349,7 +375,6 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 				UID:        job.UID,
 			})
 		}
-		mergedAnns := mergeStringMaps(job.Annotations, job.Spec.Template.Annotations)
 		fb := workload.NormalizeFallbackPolicy(mergedAnns[workload.AnnotationFallbackPolicy])
 		explicitKey := workload.ExplicitWorkloadKey(mergedLabels, mergedAnns)
 		hasExplicitKey := explicitKey != ""
@@ -370,6 +395,10 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 		}
 		suspended := ptr.Deref(job.Spec.Suspend, false)
 		completed := job.Status.Succeeded >= int32(completions)
+		var jobTemplatePod *corev1.Pod
+		if !workload.PodRequestsGPUs(&jobPodSynth) {
+			jobTemplatePod = &jobPodSynth
+		}
 
 		for comp := 0; comp < count; comp++ {
 			smName := workload.ReplicaMigrationName(workload.KindJob, job.Name, "", 0, comp)
@@ -397,6 +426,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 				Suspended:            suspended,
 				KueueEvicted:         evInfo.evicted || (suspended && (tLabels[workload.LabelKueueQueueName] != "" || tLabels[workload.LabelKueuePrebuiltWorkload] != "")),
 				EvictionReason:       evInfo.reason,
+				TemplatePod:          jobTemplatePod,
 			}
 		}
 	}
@@ -441,7 +471,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 				continue
 			}
 			stsPodSynth := corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Labels: mergedLabels},
+				ObjectMeta: metav1.ObjectMeta{Labels: mergedLabels, Annotations: mergedAnns, OwnerReferences: sts.OwnerReferences},
 				Spec:       sts.Spec.Template.Spec,
 			}
 			if evReason, warnMsg := c.detectSlurmOrPrivilegedBypass(&stsPodSynth); evReason != "" {
@@ -476,6 +506,10 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 			evInfo := lookupEviction(ns, workload.KindStatefulSet, sts.Name, mergedLabels, mergedAnns)
 			tLabels, tAnns := extractTrackingMetadata(mergedLabels, mergedAnns)
 			tAnns = c.sanitizeTrackingAnnotations(tAnns)
+			var stsTemplatePod *corev1.Pod
+			if !workload.PodRequestsGPUs(&stsPodSynth) {
+				stsTemplatePod = &stsPodSynth
+			}
 
 			for ord := 0; ord < replicas; ord++ {
 				podName := fmt.Sprintf("%s-%d", sts.Name, ord)
@@ -497,6 +531,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 					Annotations:          tAnns,
 					KueueEvicted:         evInfo.evicted,
 					EvictionReason:       evInfo.reason,
+					TemplatePod:          stsTemplatePod,
 				}
 			}
 		}
@@ -540,6 +575,10 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 			ownerUID = effRef.UID
 		}
 		evInfo := lookupKindPodKueueEviction(kueueEvictions, p, ownerUID)
+		var podTemplate *corev1.Pod
+		if !workload.PodRequestsGPUs(p) {
+			podTemplate = p
+		}
 		desired[key] = desiredMigration{
 			Namespace:            target.Namespace,
 			Name:                 target.HibernautName,
@@ -560,6 +599,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 			Suspended:            evInfo.evicted,
 			KueueEvicted:         evInfo.evicted,
 			EvictionReason:       evInfo.reason,
+			TemplatePod:          podTemplate,
 		}
 	}
 	for i := range managedPods {
@@ -610,6 +650,10 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 			ownerAPIVer = cmp.Or(strings.TrimSpace(effRef.APIVersion), "v1")
 			ownerUID = effRef.UID
 		}
+		var completedPodTemplate *corev1.Pod
+		if !workload.PodRequestsGPUs(p) {
+			completedPodTemplate = p
+		}
 		desired[key] = desiredMigration{
 			Namespace:            target.Namespace,
 			Name:                 target.HibernautName,
@@ -630,6 +674,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 			PodCreatedAt:         podCreatedAt,
 			Completed:            true,
 			CompletionMsg:        fmt.Sprintf("Pod %s completed successfully", p.Name),
+			TemplatePod:          completedPodTemplate,
 		}
 	}
 
@@ -723,7 +768,7 @@ func syntheticPodFromUnstructuredSpec(labels, extraLabels map[string]string, obj
 
 func (c *Controller) detectSlurmOrPrivilegedBypass(pod *corev1.Pod) (string, string) {
 	if isSlurm, detail := workload.IsSlurmPod(pod); isSlurm {
-		return events.ReasonSlurmUnsupported, fmt.Sprintf("Slurm / Slinky / K8s Bridge pods (%s) are not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", detail)
+		return events.ReasonSlurmUnsupported, fmt.Sprintf("Slurm / Slinky / K8s Bridge pods (%s) are not supported in GKE Hibernaut; pod admitted unmutated", detail)
 	}
 	if isBypass, reason := workload.PodRequiresSecurityBypass(pod); isBypass {
 		return events.ReasonPrivilegedUnsupported, reason
@@ -731,6 +776,26 @@ func (c *Controller) detectSlurmOrPrivilegedBypass(pod *corev1.Pod) (string, str
 	if !c.hasVerifiedPass1Injection(pod) {
 		if isReserved, reason := workload.PodHasReservedHibernautMountOrVolume(pod); isReserved {
 			return events.ReasonPrivilegedUnsupported, reason
+		}
+	}
+	if workload.PodRequestsTPUs(pod) {
+		return workload.EventReasonTPUUnsupported, "Pod requests google.com/tpu accelerator resources, which are not supported by Hibernaut; pod admitted unmutated"
+	}
+	if usesRDMA, detail := workload.PodUsesRDMA(pod); usesRDMA {
+		return workload.EventReasonRDMAUnsupported, fmt.Sprintf("Pod uses RDMA / InfiniBand resources or network configuration (%s), which CRIU cannot checkpoint safely; pod admitted unmutated", detail)
+	}
+	if isRay, detail := workload.IsRayPod(pod); isRay {
+		return workload.EventReasonRayUnsupported, fmt.Sprintf("Pod belongs to KubeRay (%s); KubeRay RayCluster/RayJob workloads are not supported (run single-node Ray inside a standalone batch/v1 Job instead)", detail)
+	}
+	if isMultiLWS, reason := workload.IsMultiWorkerLWSPod(pod); isMultiLWS {
+		return events.ReasonMultiNodeUnsupported, reason
+	}
+	if isMultiArgs, reason := workload.PodHasMultiNodeArgs(pod); isMultiArgs {
+		return events.ReasonMultiNodeUnsupported, reason
+	}
+	if !workload.PodRequestsGPUs(pod) {
+		if cpuBypass, cpuReason := workload.EvaluateZeroGPUStaticBypass(pod, c.effectiveCPUAgentNodeSelector()); cpuBypass {
+			return workload.EventReasonCPUOnlyUnsupported, cpuReason
 		}
 	}
 	return "", ""
@@ -815,6 +880,7 @@ func controllerMetricsHandler() http.Handler {
 			escaped := strings.NewReplacer(`\`, `\\`, "\n", `\n`, `"`, `\"`).Replace(reason)
 			fmt.Fprintf(&extra, "hibernaut_webhook_bypassed_total{reason=%q} %d\n", escaped, snapshot[reason])
 		}
+		renderControllerLatencyHistograms(&extra)
 		_, _ = io.WriteString(w, extra.String())
 	})
 }
@@ -1007,7 +1073,11 @@ func (c *Controller) emitRWOPVCAttachDelayWarningOnce(ctx context.Context, key, 
 	c.emitEvent(ctx, corev1.EventTypeWarning, events.ReasonRWOPVCAttachDelayWarning, msg, refs...)
 }
 
-func listOptionalDynamicResource(ctx context.Context, dynClient dynamic.Interface, gvr schema.GroupVersionResource) (list *unstructured.UnstructuredList, err error) {
+func listOptionalDynamicResource(ctx context.Context, dynClient dynamic.Interface, gvr schema.GroupVersionResource) (*unstructured.UnstructuredList, error) {
+	return listOptionalDynamicResourceWithOptions(ctx, dynClient, gvr, metav1.ListOptions{ResourceVersion: "0"})
+}
+
+func listOptionalDynamicResourceWithOptions(ctx context.Context, dynClient dynamic.Interface, gvr schema.GroupVersionResource, opts metav1.ListOptions) (list *unstructured.UnstructuredList, err error) {
 	if dynClient == nil {
 		return nil, nil
 	}
@@ -1022,7 +1092,7 @@ func listOptionalDynamicResource(ctx context.Context, dynClient dynamic.Interfac
 			panic(r)
 		}
 	}()
-	return dynClient.Resource(gvr).Namespace("").List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+	return dynClient.Resource(gvr).Namespace("").List(ctx, opts)
 }
 
 func defaultOwnerAPIVersionForKind(kind string) string {

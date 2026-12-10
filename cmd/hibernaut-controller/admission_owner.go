@@ -33,10 +33,14 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/gke-labs/hibernaut/pkg/events"
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
 func (c *Controller) handleMutatePods(w http.ResponseWriter, r *http.Request) {
+	defer func(start time.Time) {
+		observeWebhookMutateDuration(time.Since(start))
+	}(time.Now())
 	r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -73,6 +77,150 @@ func podIsTerminatingOrActiveForMigration(p *corev1.Pod, smName string) bool {
 		return true
 	}
 	return false
+}
+
+func isActiveNonTerminalBoundPodForCollision(p *corev1.Pod, smName string) bool {
+	if p == nil || !podMatchesMigration(p, smName) {
+		return false
+	}
+	if p.DeletionTimestamp != nil {
+		return false
+	}
+	if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		return false
+	}
+	if p.Annotations != nil && p.Annotations[workload.AnnotationBypassed] == "true" {
+		return false
+	}
+	if isPodDisowned(p) {
+		return false
+	}
+	return true
+}
+
+// detectWorkloadKeyCollisionAtAdmission implements Layer 1 of WorkloadKeyCollision protection:
+// it queries the synced leader or standby podByMigrationIndex (never issuing a live namespace-wide
+// Pods.List from admission) for any active non-terminal Pod bound to the same migrationName
+// without a distinct replica-index, and confirms any candidate with a single live Pods.Get to
+// eliminate informer watch-lag false positives on legitimate replacement Pods.
+func (c *Controller) detectWorkloadKeyCollisionAtAdmission(ctx context.Context, ns, smName string, incoming *corev1.Pod) (bool, string, string) {
+	smName = strings.TrimSpace(smName)
+	if c == nil || incoming == nil || ns == "" || smName == "" {
+		return false, "", ""
+	}
+	pods, synced := c.listPodsForMigrationFromCacheOnly(ns, smName)
+	if !synced || len(pods) == 0 {
+		return false, "", ""
+	}
+	incomingReplica := workload.ExtractReplicaIndex(incoming.Labels, incoming.Annotations)
+	kubeClient := c.webhookKubeClient()
+	for _, existing := range pods {
+		if existing == nil || existing.Namespace != ns {
+			continue
+		}
+		if incoming.UID != "" && existing.UID == incoming.UID {
+			continue
+		}
+		if incoming.Name != "" && existing.Name == incoming.Name && (incoming.UID == "" || existing.UID == "" || existing.UID == incoming.UID) {
+			continue
+		}
+		if !isActiveNonTerminalBoundPodForCollision(existing, smName) {
+			continue
+		}
+		existingReplica := workload.ExtractReplicaIndex(existing.Labels, existing.Annotations)
+		if existingReplica != "" && incomingReplica != "" && existingReplica != incomingReplica {
+			continue
+		}
+		confirmed := existing
+		if kubeClient != nil && existing.Name != "" {
+			livePod, gErr := kubeClient.CoreV1().Pods(ns).Get(ctx, existing.Name, metav1.GetOptions{})
+			if gErr != nil {
+				if apierrors.IsNotFound(gErr) {
+					continue
+				}
+				c.log.V(1).Info("Skipping admission WorkloadKeyCollision live confirmation on transient Pod Get error",
+					"namespace", ns, "hibernaut", smName, "candidatePod", existing.Name, "error", gErr.Error())
+				continue
+			}
+			if livePod == nil {
+				continue
+			}
+			if existing.UID != "" && livePod.UID != "" && livePod.UID != existing.UID {
+				continue
+			}
+			if !isActiveNonTerminalBoundPodForCollision(livePod, smName) {
+				continue
+			}
+			liveReplica := workload.ExtractReplicaIndex(livePod.Labels, livePod.Annotations)
+			if liveReplica != "" && incomingReplica != "" && liveReplica != incomingReplica {
+				continue
+			}
+			confirmed = livePod
+		}
+		msg := fmt.Sprintf(
+			"Pod %s/%s collides with active non-terminal Pod %s/%s already bound to Hibernaut migration %s without a distinct replica-index; bypassing newcomer to prevent cross-Pod snapshot corruption (set distinct %s or %s per Pod)",
+			ns, cmp.Or(incoming.Name, incoming.GenerateName, "<unnamed>"), ns, confirmed.Name, smName, workload.AnnotationWorkloadKey, workload.AnnotationReplicaIndex,
+		)
+		return true, confirmed.Name, msg
+	}
+	return false, "", ""
+}
+
+// detectRayPod detects KubeRay Pods directly (ray.io/node-type label or RayCluster/RayJob owner)
+// as well as K8sJobMode submitter batch/v1 Jobs whose OwnerReference points to a RayJob.
+func (c *Controller) detectRayPod(ctx context.Context, pod *corev1.Pod, ns string) (bool, string, events.ObjectRef) {
+	if pod == nil {
+		return false, "", events.ObjectRef{}
+	}
+	const rayGuidance = "KubeRay RayCluster/RayJob workloads are not supported; run single-node Ray inside a standalone batch/v1 Job instead (bypassing Hibernaut mutation)"
+	if isRay, detail := workload.IsRayPod(pod); isRay {
+		ownerRef := resolvePodPrimaryOwnerObjectRef(pod, ns)
+		return true, fmt.Sprintf("Pod belongs to KubeRay (%s); %s", detail, rayGuidance), ownerRef
+	}
+	jobName := workload.ParentBatchJobName(pod)
+	if jobName == "" || c == nil {
+		return false, "", events.ObjectRef{}
+	}
+	var wantJobUID types.UID
+	if ref, ok := workload.FindControllerOwnerRef(pod, workload.KindJob); ok && ref.Name == jobName {
+		wantJobUID = ref.UID
+	}
+	var jobObj *batchv1.Job
+	if cached := c.getCachedJobReadOnly(ns, jobName); cached != nil && (wantJobUID == "" || cached.UID == wantJobUID) {
+		jobObj = cached
+	}
+	if jobObj == nil {
+		if kubeClient := c.webhookKubeClient(); kubeClient != nil {
+			if fetched, err := kubeClient.BatchV1().Jobs(ns).Get(ctx, jobName, metav1.GetOptions{}); err == nil && fetched != nil {
+				if wantJobUID == "" || fetched.UID == wantJobUID {
+					jobObj = fetched
+				}
+			}
+		}
+	}
+	if jobObj == nil {
+		return false, "", events.ObjectRef{}
+	}
+	if isRayJob, detail := workload.HasRayOwnerOrLabel(jobObj.OwnerReferences, jobObj.Labels); isRayJob {
+		jobRef := events.ObjectRef{
+			APIVersion: "batch/v1",
+			Kind:       workload.KindJob,
+			Namespace:  ns,
+			Name:       jobObj.Name,
+			UID:        jobObj.UID,
+		}
+		return true, fmt.Sprintf("batch/v1 Job %s/%s is a KubeRay submitter (%s); %s", ns, jobObj.Name, detail, rayGuidance), jobRef
+	}
+	return false, "", events.ObjectRef{}
+}
+
+// resolveActiveHostFaultAvoidNodes returns deduplicated node names from status.hostFaultRestoreNodes
+// whose bounded TTL has not yet expired and must be hard-avoided in RequiredDuringSchedulingIgnoredDuringExecution.
+func (c *Controller) resolveActiveHostFaultAvoidNodes(
+	rawHostFaultNodes []interface{},
+	now time.Time,
+) []string {
+	return dedupTrimmedStrings(workload.ActiveHostFaultRestoreNodeNames(rawHostFaultNodes, now)...)
 }
 
 func (c *Controller) hasTerminatingPodForMigration(ctx context.Context, ns, smName string) bool {
@@ -285,7 +433,7 @@ func (c *Controller) lookupLiveDirectOwnerWithSpec(ctx context.Context, target w
 					jsOwner = jsRef.Name
 				}
 				spec := cachedJob.Spec.Template.Spec
-				if jsOwner == "" && verifyPodMatchesTemplateAndCR(target, pod, &spec, nil, false) == "" {
+				if jsOwner == "" && len(spec.Containers) > 0 && verifyPodMatchesTemplateAndCR(target, pod, &spec, nil, false) == "" {
 					return cachedJob.UID, &spec, true, true, "", nil
 				}
 			}
@@ -309,7 +457,7 @@ func (c *Controller) lookupLiveDirectOwnerWithSpec(ctx context.Context, target w
 		if pod != nil {
 			if cachedSTS := c.getCachedStatefulSetReadOnly(target.Namespace, target.WorkloadName); cachedSTS != nil && (wantUID == "" || cachedSTS.UID == wantUID) {
 				spec := cachedSTS.Spec.Template.Spec
-				if verifyPodMatchesTemplateAndCR(target, pod, &spec, nil, false) == "" {
+				if len(spec.Containers) > 0 && verifyPodMatchesTemplateAndCR(target, pod, &spec, nil, false) == "" {
 					return cachedSTS.UID, &spec, true, true, "", nil
 				}
 			}
@@ -922,6 +1070,7 @@ func (c *Controller) buildDesiredMigrationFromPod(ctx context.Context, target wo
 		CrossCluster:         hasCrossClusterMetadata(tLabels, tAnns),
 		Labels:               tLabels,
 		Annotations:          tAnns,
+		TemplatePod:          pod,
 	}, nil
 }
 
@@ -935,6 +1084,9 @@ func (c *Controller) synthesizeHibernautFromPod(ctx context.Context, target work
 	newSM, status, _, err := c.buildHydratedHibernautInMemory(hydCtx, dm, skipStateHydration)
 	if err != nil {
 		return nil, err
+	}
+	if bypassErr := c.checkZeroGPUNewCRGate(ctx, dm, pod, status); bypassErr != nil {
+		return nil, bypassErr
 	}
 	_ = unstructured.SetNestedMap(newSM.Object, status, "status")
 	return newSM, nil

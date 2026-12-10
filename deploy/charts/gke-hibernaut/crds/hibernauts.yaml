@@ -178,6 +178,23 @@ spec:
                 type: array
                 items:
                   type: string
+              hostFaultRestoreNodes:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    node:
+                      type: string
+                    reason:
+                      type: string
+                    expiresAt:
+                      type: string
+              collision:
+                type: boolean
+              collisionPods:
+                type: array
+                items:
+                  type: string
               incompatibleAccelerators:
                 type: array
                 items:

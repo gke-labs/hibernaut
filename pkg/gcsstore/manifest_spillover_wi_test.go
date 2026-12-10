@@ -218,6 +218,8 @@ func TestSharedCompressionSemaphoreAndLiveTailRawPool(t *testing.T) {
 		t.Fatalf("expected process-wide shared compression semaphore of capacity 2, got cap=%d same=%v", cap(semA), semA == semB)
 	}
 
+	resetSharedDefaultCompLimiterForTest()
+	t.Cleanup(resetSharedDefaultCompLimiterForTest)
 	limA := sharedDefaultCompLimiter(128 * 1024 * 1024)
 	limB := sharedDefaultCompLimiter(128 * 1024 * 1024)
 	if limA != limB {

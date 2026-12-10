@@ -39,9 +39,33 @@ func newCompressedByteLimiter(limit int64) *compressedByteLimiter {
 	if limit <= 0 {
 		return nil
 	}
-	l := &compressedByteLimiter{limit: limit}
+	l := &compressedByteLimiter{}
+	l.limit.Store(limit)
 	l.cond = sync.NewCond(&l.mu)
 	return l
+}
+
+// NarrowLimit tightens the limiter ceiling when limit is positive and strictly
+// smaller than the current limit. It never widens an already tighter node pool.
+func (l *compressedByteLimiter) NarrowLimit(limit int64) int64 {
+	if l == nil {
+		return 0
+	}
+	if limit <= 0 {
+		return l.limit.Load()
+	}
+	l.mu.Lock()
+	cur := l.limit.Load()
+	if limit < cur {
+		l.limit.Store(limit)
+		if l.inFlight == 0 && l.peak > limit {
+			l.peak = 0
+		}
+		cur = limit
+		l.cond.Broadcast()
+	}
+	l.mu.Unlock()
+	return cur
 }
 
 func (l *compressedByteLimiter) Acquire(ctx context.Context, abortCh <-chan struct{}, n int64) error {
@@ -60,7 +84,7 @@ func (l *compressedByteLimiter) Acquire(ctx context.Context, abortCh <-chan stru
 	}
 
 	l.mu.Lock()
-	if l.inFlight+n <= l.limit || l.inFlight == 0 {
+	if l.inFlight+n <= l.limit.Load() || l.inFlight == 0 {
 		l.inFlight += n
 		if l.inFlight > l.peak {
 			l.peak = l.inFlight
@@ -89,7 +113,7 @@ func (l *compressedByteLimiter) Acquire(ctx context.Context, abortCh <-chan stru
 		}()
 	}
 
-	for l.inFlight+n > l.limit && l.inFlight > 0 {
+	for l.inFlight+n > l.limit.Load() && l.inFlight > 0 {
 		if ctx != nil && ctx.Err() != nil {
 			l.mu.Unlock()
 			return ctx.Err()
@@ -133,7 +157,7 @@ func (l *compressedByteLimiter) TryAcquire(n int64) bool {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.inFlight+n <= l.limit || l.inFlight == 0 {
+	if l.inFlight+n <= l.limit.Load() || l.inFlight == 0 {
 		l.inFlight += n
 		if l.inFlight > l.peak {
 			l.peak = l.inFlight
@@ -178,17 +202,15 @@ func (l *compressedByteLimiter) LimitBytes() int64 {
 	if l == nil {
 		return 0
 	}
-	return l.limit
+	return l.limit.Load()
 }
 
 func (c *Client) effectiveMaxCompressedInflightBytes() int64 {
 	if c != nil && c.MaxCompressedInflightBytes > 0 {
 		return c.MaxCompressedInflightBytes
 	}
-	if raw := strings.TrimSpace(os.Getenv("GCS_MAX_COMPRESSED_INFLIGHT_MIB")); raw != "" {
-		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 && n <= 262144 {
-			return n * 1024 * 1024
-		}
+	if envBytes, ok := parseEnvMaxCompressedInflightBytes(); ok {
+		return envBytes
 	}
 	return defaultMaxCompressedInflightBytesForHost()
 }
@@ -199,13 +221,22 @@ func (c *Client) MaxInflightUploadBytes() int64 {
 	if c == nil {
 		return 0
 	}
-	if c.MaxCompressedInflightBytes > 0 {
-		return c.effectiveMaxCompressedInflightBytes()
-	}
-	if strings.TrimSpace(os.Getenv("GCS_MAX_COMPRESSED_INFLIGHT_MIB")) == "" {
-		if pool := activeNodeCompPool(); pool != nil {
-			return pool.LimitBytes()
+	pool := activeNodeCompPool()
+	envBytes, envOK := parseEnvMaxCompressedInflightBytes()
+	if c.MaxCompressedInflightBytes > 0 || envOK {
+		eff := c.MaxCompressedInflightBytes
+		if eff <= 0 {
+			eff = envBytes
 		}
+		if pool != nil {
+			if poolLim := pool.LimitBytes(); poolLim > 0 && poolLim < eff {
+				return poolLim
+			}
+		}
+		return eff
+	}
+	if pool != nil {
+		return pool.LimitBytes()
 	}
 	return c.effectiveMaxCompressedInflightBytes()
 }
@@ -250,6 +281,7 @@ type PipelinedUploadSession struct {
 	aborted                atomic.Bool
 	stopProgCh             chan struct{}
 	stopProgOnce           sync.Once
+	transferEndOnce        sync.Once
 	workerWG               sync.WaitGroup
 	inProgWG               sync.WaitGroup
 	firstErr               atomicFirstErr
@@ -262,6 +294,7 @@ type PipelinedUploadSession struct {
 	bufPool                sync.Pool
 	compSem                chan struct{}
 	sessionCompSem         chan struct{}
+	uploadWorkerSem        chan struct{}
 	compRawPool            sync.Pool
 	compDstPool            sync.Pool
 	compByteLimiter        *compressedByteLimiter
@@ -329,6 +362,45 @@ func (s *PipelinedUploadSession) setFirstErr(err error) {
 		return
 	}
 	s.firstErr.StoreIfNil(err)
+	if IsQuotaExhausted(err) {
+		// Record firstErr before setting aborted / closing abortCh so callers
+		// always observe the quota exhaustion error rather than a secondary abort.
+		s.aborted.Store(true)
+		s.abortOnce.Do(func() {
+			if s.abortCh != nil {
+				close(s.abortCh)
+			}
+			if s.sessionCancel != nil {
+				s.sessionCancel()
+			}
+			if s.pageSrv != nil {
+				go s.pageSrv.closeListenerAndAllConns()
+			} else if s.pageServerLn != nil {
+				ln := s.pageServerLn
+				go func() {
+					_ = ln.Close()
+				}()
+			}
+		})
+	}
+}
+
+// FirstErr returns the first upload or streaming error recorded by the session, if any.
+func (s *PipelinedUploadSession) FirstErr() error {
+	if s == nil {
+		return nil
+	}
+	return s.firstErr.Load()
+}
+
+func (s *PipelinedUploadSession) finishLargeTransfer(totalBytes int64) {
+	if s == nil {
+		return
+	}
+	s.transferEndOnce.Do(func() {
+		bytes := max(totalBytes, max(s.uploadedBytes.Load(), s.storedBytes.Load()))
+		endLargeTransfer(bytes)
+	})
 }
 
 func (s *PipelinedUploadSession) PageServerPort() int {

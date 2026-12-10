@@ -775,7 +775,11 @@ func TestStaleAndUnsyncedInformerGCSafety(t *testing.T) {
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelEnabled: "true"}},
 				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}},
+					Containers: []corev1.Container{{
+						Name:      "trainer",
+						Image:     "pytorch:2.5",
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+					}},
 				},
 			},
 		},
@@ -949,7 +953,7 @@ func TestTesterNamespaceKueueAndCollectDebugDryRun(t *testing.T) {
 	for _, want := range []string{
 		targetTar,
 		"app=hibernaut-controller",
-		"app=hibernaut-agent",
+		"app in (hibernaut-agent,hibernaut-agent-cpu)",
 		"tester-alice",
 		"demo-job",
 	} {

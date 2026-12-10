@@ -32,7 +32,9 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	"github.com/ai-dynamo/snapshot/agent/pkg/criu"
+	"github.com/ai-dynamo/snapshot/agent/pkg/cuda"
 	"github.com/ai-dynamo/snapshot/agent/pkg/nsmount"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/pkg/runtime"
 	"github.com/ai-dynamo/snapshot/agent/pkg/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -1080,7 +1082,7 @@ func TestRestoreSuccessfulCPURestoreUnmountsBeforeCommitAndSkipsAbort(t *testing
 	}
 	originalValidate := validateRestoredProcessFunc
 	t.Cleanup(func() { validateRestoredProcessFunc = originalValidate })
-	validateRestoredProcessFunc = func(string, int, logr.Logger) error { return nil }
+	validateRestoredProcessFunc = func(context.Context, string, int, logr.Logger) error { return nil }
 
 	listener := listenPageBroker(t)
 	server := make(chan error, 1)
@@ -1943,8 +1945,16 @@ func TestExecNSRestoreGracefulCancellationAndStuckEscalation(t *testing.T) {
 	}
 
 	t.Run("GPU restore cooperative cancel-fd exit does not escalate", func(t *testing.T) {
+		prevWaitDelay := nsRestoreTerminationWaitDelay
+		nsRestoreTerminationWaitDelay = 5 * time.Second
+		defer func() { nsRestoreTerminationWaitDelay = prevWaitDelay }()
+
 		binDir := t.TempDir()
 		readyFile := filepath.Join(t.TempDir(), "ready-gpu-coop")
+		sawCancelFile := filepath.Join(t.TempDir(), "saw-cancel-eof")
+		// Use /proc/self/fd/$cancel_fd instead of <&"$cancel_fd" because POSIX
+		// /bin/sh implementations such as Debian dash reject multi-digit FD
+		// numbers (>= 10) in shell redirection syntax.
 		script := "#!/bin/sh\n" +
 			"cancel_fd=\"\"\n" +
 			"while [ $# -gt 0 ]; do\n" +
@@ -1952,7 +1962,7 @@ func TestExecNSRestoreGracefulCancellationAndStuckEscalation(t *testing.T) {
 			"  shift\n" +
 			"done\n" +
 			"echo ready > " + readyFile + "\n" +
-			"dd bs=1 count=1 <&\"$cancel_fd\" >/dev/null 2>&1\n" +
+			"dd if=\"/proc/self/fd/$cancel_fd\" bs=1 count=1 >/dev/null 2>&1 && echo eof > " + sawCancelFile + "\n" +
 			"exit 1\n"
 		mockHelper := filepath.Join(binDir, "criu-agent-nsenter")
 		if err := os.WriteFile(mockHelper, []byte(script), 0o755); err != nil {
@@ -1987,6 +1997,9 @@ func TestExecNSRestoreGracefulCancellationAndStuckEscalation(t *testing.T) {
 		}
 		if IsStuckRestoreError(err) {
 			t.Fatalf("IsStuckRestoreError(%v) = true, want false on cooperative cancel-fd exit", err)
+		}
+		if _, statErr := os.Stat(sawCancelFile); statErr != nil {
+			t.Fatalf("expected GPU helper to observe cancel-fd EOF before exiting: %v", statErr)
 		}
 	})
 
@@ -2106,7 +2119,7 @@ func TestPreflightManifestCompatibilityReusesInspectionInRestore(t *testing.T) {
 		gotSnap = cloneRestoreContainerSnapshot(snap)
 		return &RestoreInNamespaceResult{RestoredPID: 777}, nil
 	}
-	validateRestoredProcessFunc = func(string, int, logr.Logger) error { return nil }
+	validateRestoredProcessFunc = func(context.Context, string, int, logr.Logger) error { return nil }
 	restorePodSliceCgroupsFunc = func(int, string, []string, []types.ProcessCgroupManifest, logr.Logger) error { return nil }
 	alignRestoredProcFunc = func(context.Context, int, string, int, logr.Logger) error { return nil }
 
@@ -2415,5 +2428,894 @@ exit 1
 		if paused != 0 {
 			t.Fatalf("expected 0 pauses on CRIU-phase failure, got %d", paused)
 		}
+	})
+}
+
+func TestExecNSRestorePreservesHostCUDAErrorAcrossCgroupKill(t *testing.T) {
+	setupFakeExecNSRestoreEnv := func(t *testing.T) (expectedDevIno string, targetRoot string, manifest *types.CheckpointManifest, openDirFD func() *os.File) {
+		t.Helper()
+		origDelay := nsRestoreTerminationWaitDelay
+		origBinary := nsRestoreBinaryPath
+		origNsenter := criuAgentNsenterBinaryPath
+		origHostProc := nsRestoreHostProcPath
+		origHostCgroup := nsRestoreHostCgroupPath
+		origLibPath := agentDriverLibCUDAPath
+		origResolve := resolveHostPIDsForCUDAFunc
+		origQuiesce := quiesceHostCUDAProcessTreeFunc
+		origRestore := restoreAndUnlockHostCUDAFunc
+		origKillCg := killHostContainerCgroupFunc
+		origKillPID := killRestoreHostPIDFunc
+		t.Cleanup(func() {
+			nsRestoreTerminationWaitDelay = origDelay
+			nsRestoreBinaryPath = origBinary
+			criuAgentNsenterBinaryPath = origNsenter
+			nsRestoreHostProcPath = origHostProc
+			nsRestoreHostCgroupPath = origHostCgroup
+			agentDriverLibCUDAPath = origLibPath
+			resolveHostPIDsForCUDAFunc = origResolve
+			quiesceHostCUDAProcessTreeFunc = origQuiesce
+			restoreAndUnlockHostCUDAFunc = origRestore
+			killHostContainerCgroupFunc = origKillCg
+			killRestoreHostPIDFunc = origKillPID
+		})
+
+		nsRestoreTerminationWaitDelay = 5 * time.Second
+		nsRestoreHostProcPath = t.TempDir()
+		nsRestoreHostCgroupPath = t.TempDir()
+		fakeNsDir := filepath.Join(nsRestoreHostProcPath, strconv.Itoa(os.Getpid()), "ns")
+		if err := os.MkdirAll(fakeNsDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, nsName := range []string{"pid", "uts", "ipc", "net", "mnt"} {
+			if err := os.WriteFile(filepath.Join(fakeNsDir, nsName), []byte(nsName), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dummyBin := filepath.Join(t.TempDir(), "nsrestore-dummy")
+		if err := os.WriteFile(dummyBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nsRestoreBinaryPath = dummyBin
+
+		fakeLib := filepath.Join(t.TempDir(), "libcuda.so.1")
+		if err := os.WriteFile(fakeLib, []byte("fake-libcuda"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pair, err := statRegularDevIno(fakeLib)
+		if err != nil {
+			t.Fatal(err)
+		}
+		agentDriverLibCUDAPath = fakeLib
+
+		targetRoot = t.TempDir()
+		if err := os.MkdirAll(filepath.Join(targetRoot, "proc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		manifest = types.NewCheckpointManifest(
+			"dead-gpu-restore",
+			"trainer",
+			types.CRIUDumpManifest{ExtMnt: map[string]string{"/": "/"}},
+			types.SourcePodManifest{},
+			types.OverlayManifest{},
+			types.HostManifest{},
+		)
+		manifest.CUDA = types.CUDAManifest{
+			PIDs:           []int{42},
+			SourceGPUUUIDs: []string{"GPU-src"},
+		}
+
+		openDirFD = func() *os.File {
+			f, err := os.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = f.Close() })
+			return f
+		}
+		return formatDevIno(pair), targetRoot, manifest, openDirFD
+	}
+
+	writeMockNSRestoreExit137Script := func(t *testing.T, pidFile string) string {
+		t.Helper()
+		script := fmt.Sprintf(`#!/bin/sh
+notify_fd=""
+ack_fd=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--cuda-phase-notify-fd" ]; then notify_fd="$2"; shift 2; continue; fi
+  if [ "$1" = "--cuda-phase-ack-fd" ]; then ack_fd="$2"; shift 2; continue; fi
+  shift
+done
+sh -c '
+  echo $$ > "$1"
+  printf "{\"op\":\"cuda_restore\",\"restored_pid\":42,\"restore_pids\":[42],\"uses_coordinator\":false}\n" > "/proc/self/fd/$2"
+  exec cat "/proc/self/fd/$3" >/dev/null 2>&1
+' child_nsrestore %q "$notify_fd" "$ack_fd" &
+child_pid=$!
+wait "$child_pid"
+exit $?
+`, pidFile)
+		mockHelper := filepath.Join(t.TempDir(), "criu-agent-nsenter")
+		if err := os.WriteFile(mockHelper, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return mockHelper
+	}
+
+	killPIDFromFile := func(t *testing.T, pidFile string) {
+		t.Helper()
+		raw, err := os.ReadFile(pidFile)
+		if err != nil {
+			t.Errorf("read mock nsrestore pid file %s: %v", pidFile, err)
+			return
+		}
+		childPID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if err != nil || childPID <= 1 {
+			t.Errorf("invalid mock nsrestore pid %q: %v", string(raw), err)
+			return
+		}
+		if err := syscall.Kill(childPID, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			t.Errorf("SIGKILL mock nsrestore pid %d: %v", childPID, err)
+		}
+	}
+
+	t.Run("restore_and_unlock_cuda_not_supported_preserved_when_cgroup_kill_exits_137", func(t *testing.T) {
+		expectedDevIno, targetRoot, manifest, openDirFD := setupFakeExecNSRestoreEnv(t)
+		pidFile := filepath.Join(t.TempDir(), "nsrestore.pid")
+		criuAgentNsenterBinaryPath = writeMockNSRestoreExit137Script(t, pidFile)
+
+		var mu sync.Mutex
+		var events []string
+		rec := func(ev string) {
+			mu.Lock()
+			defer mu.Unlock()
+			events = append(events, ev)
+		}
+
+		sentinelCUDAErr := errors.New("cuda-checkpoint-helper [--action restore --pid 14607 --device-map GPU-src=GPU-dst] failed for pid 14607 after 2ms: exit status 1 (output: CUDA_ERROR_NOT_SUPPORTED: operation not supported)")
+		resolveHostPIDsForCUDAFunc = func(_, _ string, _ []int) ([]int, error) {
+			return []int{14607}, nil
+		}
+		quiesceHostCUDAProcessTreeFunc = func(context.Context, []int, []int, string, logr.Logger) (func(), error) {
+			rec("quiesce")
+			return func() { rec("release_quiesced") }, nil
+		}
+		restoreAndUnlockHostCUDAFunc = func(context.Context, []int, string, string, logr.Logger) (cuda.RestorePhaseTimings, error) {
+			rec("restore_unlock")
+			return cuda.RestorePhaseTimings{}, sentinelCUDAErr
+		}
+		killHostContainerCgroupFunc = func(_ string, _ string) error {
+			rec("kill_cgroup")
+			killPIDFromFile(t, pidFile)
+			return nil
+		}
+		killRestoreHostPIDFunc = func(pid int) {
+			rec(fmt.Sprintf("kill_pid:%d", pid))
+		}
+
+		snap := &types.RestoreContainerSnapshot{
+			PlaceholderPID:        os.Getpid(),
+			TargetRoot:            targetRoot,
+			CgroupRoot:            "/kubepods.slice/pod-dead-gpu/trainer.scope",
+			CUDADeviceMap:         "GPU-src=GPU-dst",
+			ExpectedLibCUDADevIno: expectedDevIno,
+		}
+		_, err := execNSRestore(
+			withRestoreManifest(context.Background(), manifest),
+			testr.New(t),
+			RestoreRequest{},
+			snap,
+			nsFDTestMount{fd: openDirFD()},
+			t.TempDir(),
+			nil,
+		)
+		if err == nil {
+			t.Fatal("expected execNSRestore to fail when host CUDA restore returns CUDA_ERROR_NOT_SUPPORTED")
+		}
+		if !errors.Is(err, sentinelCUDAErr) {
+			t.Fatalf("expected errors.Is(err, sentinelCUDAErr) = true, got err=%v", err)
+		}
+		if !strings.Contains(err.Error(), "CUDA_ERROR_NOT_SUPPORTED: operation not supported") {
+			t.Fatalf("expected preserved CUDA_ERROR_NOT_SUPPORTED message, got %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "status 137") {
+			t.Fatalf("expected exit 137 context alongside host CUDA cause, got %q", err.Error())
+		}
+		if IsStuckRestoreError(err) {
+			t.Fatalf("did not expect IsStuckRestoreError=true for cgroup.kill after CUDA failure, got %v", err)
+		}
+
+		mu.Lock()
+		gotEvents := slices.Clone(events)
+		mu.Unlock()
+		wantOrder := []string{"quiesce", "restore_unlock", "kill_cgroup", "kill_pid:14607", "kill_pid:14607", "release_quiesced"}
+		if !reflect.DeepEqual(gotEvents, wantOrder) {
+			t.Fatalf("fail-closed event order = %v, want %v (cgroup.kill must precede release_quiesced)", gotEvents, wantOrder)
+		}
+	})
+
+	t.Run("quiesce_error_preserved_when_cgroup_kill_exits_137", func(t *testing.T) {
+		expectedDevIno, targetRoot, manifest, openDirFD := setupFakeExecNSRestoreEnv(t)
+		pidFile := filepath.Join(t.TempDir(), "nsrestore-quiesce.pid")
+		criuAgentNsenterBinaryPath = writeMockNSRestoreExit137Script(t, pidFile)
+
+		sentinelQuiesceErr := errors.New("cuda-checkpoint-helper --get-restore-tid failed: CUDA_ERROR_NO_DEVICE: no CUDA-capable device is detected")
+		resolveHostPIDsForCUDAFunc = func(_, _ string, _ []int) ([]int, error) {
+			return []int{14608}, nil
+		}
+		quiesceHostCUDAProcessTreeFunc = func(context.Context, []int, []int, string, logr.Logger) (func(), error) {
+			return nil, sentinelQuiesceErr
+		}
+		killHostContainerCgroupFunc = func(_ string, _ string) error {
+			killPIDFromFile(t, pidFile)
+			return nil
+		}
+		killRestoreHostPIDFunc = func(int) {}
+
+		snap := &types.RestoreContainerSnapshot{
+			PlaceholderPID:        os.Getpid(),
+			TargetRoot:            targetRoot,
+			CgroupRoot:            "/kubepods.slice/pod-dead-gpu-quiesce/trainer.scope",
+			CUDADeviceMap:         "GPU-src=GPU-dst",
+			ExpectedLibCUDADevIno: expectedDevIno,
+		}
+		_, err := execNSRestore(
+			withRestoreManifest(context.Background(), manifest),
+			testr.New(t),
+			RestoreRequest{},
+			snap,
+			nsFDTestMount{fd: openDirFD()},
+			t.TempDir(),
+			nil,
+		)
+		if err == nil {
+			t.Fatal("expected execNSRestore to fail when host CUDA quiesce fails")
+		}
+		if !errors.Is(err, sentinelQuiesceErr) {
+			t.Fatalf("expected errors.Is(err, sentinelQuiesceErr) = true, got err=%v", err)
+		}
+		if !strings.Contains(err.Error(), "CUDA_ERROR_NO_DEVICE") {
+			t.Fatalf("expected preserved quiesce CUDA_ERROR_NO_DEVICE message, got %q", err.Error())
+		}
+	})
+
+	t.Run("surviving_nsrestore_reported_cause_not_duplicated_and_preserves_unwrap", func(t *testing.T) {
+		expectedDevIno, targetRoot, manifest, openDirFD := setupFakeExecNSRestoreEnv(t)
+		script := `#!/bin/sh
+notify_fd=""
+ack_fd=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--cuda-phase-notify-fd" ]; then notify_fd="$2"; shift 2; continue; fi
+  if [ "$1" = "--cuda-phase-ack-fd" ]; then ack_fd="$2"; shift 2; continue; fi
+  shift
+done
+printf '{"op":"cuda_restore","restored_pid":42,"restore_pids":[42],"uses_coordinator":false}\n' > "/proc/self/fd/$notify_fd"
+ack=$(head -n 1 "/proc/self/fd/$ack_fd")
+printf '{"restoredPID":0,"error":"CUDA restore failed: cuda-checkpoint-helper [--action restore --pid 14609] failed: exit status 1 (output: CUDA_ERROR_NOT_SUPPORTED: operation not supported)"}\n'
+exit 1
+`
+		mockHelper := filepath.Join(t.TempDir(), "criu-agent-nsenter")
+		if err := os.WriteFile(mockHelper, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		criuAgentNsenterBinaryPath = mockHelper
+
+		sentinelCUDAErr := errors.New("cuda-checkpoint-helper [--action restore --pid 14609] failed: exit status 1 (output: CUDA_ERROR_NOT_SUPPORTED: operation not supported)")
+		resolveHostPIDsForCUDAFunc = func(_, _ string, _ []int) ([]int, error) {
+			return []int{14609}, nil
+		}
+		quiesceHostCUDAProcessTreeFunc = func(context.Context, []int, []int, string, logr.Logger) (func(), error) {
+			return func() {}, nil
+		}
+		restoreAndUnlockHostCUDAFunc = func(context.Context, []int, string, string, logr.Logger) (cuda.RestorePhaseTimings, error) {
+			return cuda.RestorePhaseTimings{}, sentinelCUDAErr
+		}
+		killHostContainerCgroupFunc = func(string, string) error { return nil }
+		killRestoreHostPIDFunc = func(int) {}
+
+		snap := &types.RestoreContainerSnapshot{
+			PlaceholderPID:        os.Getpid(),
+			TargetRoot:            targetRoot,
+			CgroupRoot:            "/kubepods.slice/pod-survive/trainer.scope",
+			CUDADeviceMap:         "GPU-src=GPU-dst",
+			ExpectedLibCUDADevIno: expectedDevIno,
+		}
+		_, err := execNSRestore(
+			withRestoreManifest(context.Background(), manifest),
+			testr.New(t),
+			RestoreRequest{},
+			snap,
+			nsFDTestMount{fd: openDirFD()},
+			t.TempDir(),
+			nil,
+		)
+		if err == nil {
+			t.Fatal("expected execNSRestore to fail")
+		}
+		if !errors.Is(err, sentinelCUDAErr) {
+			t.Fatalf("expected errors.Is(err, sentinelCUDAErr) = true even when nsrestore reported stdout error, got %v", err)
+		}
+		if count := strings.Count(err.Error(), "CUDA_ERROR_NOT_SUPPORTED"); count != 1 {
+			t.Fatalf("expected CUDA_ERROR_NOT_SUPPORTED once without duplication, got count=%d in %q", count, err.Error())
+		}
+	})
+}
+
+type fakeExitStatusRuntime struct {
+	checkpointPathRuntime
+	exited   bool
+	exitCode int32
+	err      error
+}
+
+func (f fakeExitStatusRuntime) ResolveContainerExitStatus(_ context.Context, _ string) (bool, int32, error) {
+	return f.exited, f.exitCode, f.err
+}
+
+func makeExecutorTestStatLine(pid int, comm, state string, ppid, exitCodeWaitStatus int) string {
+	return makeExecutorTestStatLineThreads(pid, comm, state, ppid, 1, exitCodeWaitStatus)
+}
+
+func makeExecutorTestStatLineThreads(pid int, comm, state string, ppid, numThreads, exitCodeWaitStatus int) string {
+	fields := make([]string, 50)
+	fields[0] = state
+	fields[1] = strconv.Itoa(ppid)
+	for i := 2; i < 49; i++ {
+		fields[i] = "0"
+	}
+	fields[17] = strconv.Itoa(numThreads)
+	fields[49] = strconv.Itoa(exitCodeWaitStatus)
+	return fmt.Sprintf("%d (%s) %s\n", pid, comm, strings.Join(fields, " "))
+}
+
+type capturingLogSink struct {
+	mu       sync.Mutex
+	messages []string
+}
+
+func (s *capturingLogSink) Init(logr.RuntimeInfo) {}
+func (s *capturingLogSink) Enabled(int) bool      { return true }
+func (s *capturingLogSink) Info(_ int, msg string, _ ...any) {
+	s.mu.Lock()
+	s.messages = append(s.messages, msg)
+	s.mu.Unlock()
+}
+func (s *capturingLogSink) Error(_ error, msg string, _ ...any) {
+	s.mu.Lock()
+	s.messages = append(s.messages, msg)
+	s.mu.Unlock()
+}
+func (s *capturingLogSink) WithValues(...any) logr.LogSink { return s }
+func (s *capturingLogSink) WithName(string) logr.LogSink   { return s }
+
+func (s *capturingLogSink) contains(substr string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, m := range s.messages {
+		if strings.Contains(m, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestAlignRestoredWorkloadProcAndValidateCleanExitZero(t *testing.T) {
+	t.Run("makeContainerExitZeroVerifier", func(t *testing.T) {
+		if got := makeContainerExitZeroVerifier(checkpointPathRuntime{}, "cid"); got != nil {
+			t.Fatal("expected nil verifier for runtime without ContainerExitStatusRuntime")
+		}
+		if got := makeContainerExitZeroVerifier(fakeExitStatusRuntime{exited: true, exitCode: 0}, ""); got != nil {
+			t.Fatal("expected nil verifier when container ID is empty")
+		}
+		ok, err := makeContainerExitZeroVerifier(fakeExitStatusRuntime{exited: true, exitCode: 0}, "cid")(context.Background())
+		if err != nil || !ok {
+			t.Fatalf("exited 0: got (%t, %v), want (true, nil)", ok, err)
+		}
+		ok, err = makeContainerExitZeroVerifier(fakeExitStatusRuntime{exited: true, exitCode: 1}, "cid")(context.Background())
+		if err != nil || ok {
+			t.Fatalf("exited 1: got (%t, %v), want (false, nil)", ok, err)
+		}
+		ok, err = makeContainerExitZeroVerifier(fakeExitStatusRuntime{exited: false, exitCode: 0}, "cid")(context.Background())
+		if err != nil || ok {
+			t.Fatalf("running: got (%t, %v), want (false, nil)", ok, err)
+		}
+		if _, err := makeContainerExitZeroVerifier(fakeExitStatusRuntime{err: errors.New("cri err")}, "cid")(context.Background()); err == nil {
+			t.Fatal("expected CRI error propagation")
+		}
+	})
+
+	t.Run("validateRestoredProcess handles clean exit 0 with PPID=1 and fails closed otherwise", func(t *testing.T) {
+		origTimeout := snapshotruntime.ProcExitThreadDrainTimeout
+		origInterval := snapshotruntime.ProcExitThreadDrainPollInterval
+		t.Cleanup(func() {
+			snapshotruntime.ProcExitThreadDrainTimeout = origTimeout
+			snapshotruntime.ProcExitThreadDrainPollInterval = origInterval
+		})
+		snapshotruntime.ProcExitThreadDrainTimeout = 40 * time.Millisecond
+		snapshotruntime.ProcExitThreadDrainPollInterval = 5 * time.Millisecond
+
+		targetRoot := t.TempDir()
+		procRoot := filepath.Join(targetRoot, "proc")
+		writeStat := func(pid int, line string) {
+			t.Helper()
+			dir := filepath.Join(procRoot, strconv.Itoa(pid))
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(line), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Zombie exit 0 with PPID=1 (child of snapshot-restore-proxy) -> clean completion.
+		writeStat(10, makeExecutorTestStatLine(10, "worker", "Z", 1, 0))
+		if err := validateRestoredProcess(context.Background(), targetRoot, 10, logr.Discard()); err != nil {
+			t.Fatalf("expected clean exit-0 zombie with PPID=1 to pass validateRestoredProcess, got %v", err)
+		}
+
+		// Zombie exit 0 with non-1 PPID -> fail closed (PID reuse guard).
+		writeStat(13, makeExecutorTestStatLine(13, "reused", "Z", 42, 0))
+		if err := validateRestoredProcess(context.Background(), targetRoot, 13, logr.Discard()); err == nil {
+			t.Fatal("expected exit-0 zombie with PPID!=1 to fail closed")
+		}
+
+		// Zombie exit 0 with num_threads > 1 (pthread_exit leader) -> fail closed.
+		writeStat(14, makeExecutorTestStatLineThreads(14, "leader", "Z", 1, 2, 0))
+		if err := validateRestoredProcess(context.Background(), targetRoot, 14, logr.Discard()); err == nil {
+			t.Fatal("expected exit-0 zombie with num_threads > 1 to fail closed")
+		}
+
+		// Zombie exit 1 -> fail closed (not ErrRestoredProcGone).
+		writeStat(11, makeExecutorTestStatLine(11, "worker", "Z", 1, 1<<8))
+		if err := validateRestoredProcess(context.Background(), targetRoot, 11, logr.Discard()); err == nil || errors.Is(err, snapshotruntime.ErrRestoredProcGone) {
+			t.Fatalf("expected non-zero zombie error without ErrRestoredProcGone, got %v", err)
+		}
+
+		// Zombie SIGKILL -> fail closed.
+		writeStat(12, makeExecutorTestStatLine(12, "worker", "Z", 1, int(syscall.SIGKILL)))
+		if err := validateRestoredProcess(context.Background(), targetRoot, 12, logr.Discard()); err == nil {
+			t.Fatal("expected SIGKILL zombie to fail closed")
+		}
+
+		// Reaped /proc/<pid> -> error wrapping ErrRestoredProcGone so Restore() can check CRI.
+		if err := validateRestoredProcess(context.Background(), targetRoot, 99, logr.Discard()); !errors.Is(err, snapshotruntime.ErrRestoredProcGone) {
+			t.Fatalf("expected ErrRestoredProcGone for reaped process, got %v", err)
+		}
+	})
+
+	t.Run("Restore logs CRIU diagnostics on ErrRestoredProcGone when CRI exit verifier is nil", func(t *testing.T) {
+		origInspect := inspectRestoreFunc
+		origExec := execNSRestoreFunc
+		origValidate := validateRestoredProcessFunc
+		t.Cleanup(func() {
+			inspectRestoreFunc = origInspect
+			execNSRestoreFunc = origExec
+			validateRestoredProcessFunc = origValidate
+		})
+
+		base := t.TempDir()
+		directory, err := nsmount.ResolveArtifactPath(base, "content-diag", "main")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(directory, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		manifest := types.NewCheckpointManifest("content-diag", "main", types.CRIUDumpManifest{},
+			types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+		if err := types.WriteManifest(directory, manifest); err != nil {
+			t.Fatal(err)
+		}
+
+		targetRoot := t.TempDir()
+		criuWorkDir := filepath.Join(targetRoot, "var", "criu-work")
+		if err := os.MkdirAll(criuWorkDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(criuWorkDir, criu.RestoreLogFilename), []byte("Error (criu): simulated failure\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		inspectRestoreFunc = func(context.Context, snapshotruntime.Runtime, logr.Logger, RestoreRequest, *types.CheckpointManifest) (*types.RestoreContainerSnapshot, time.Duration, error) {
+			return &types.RestoreContainerSnapshot{
+				PlaceholderPID: 500,
+				TargetRoot:     targetRoot,
+			}, 0, nil
+		}
+		execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+			return &RestoreInNamespaceResult{RestoredPID: 99}, nil
+		}
+		validateRestoredProcessFunc = validateRestoredProcess
+
+		sink := &capturingLogSink{}
+		log := logr.New(sink)
+		// checkpointPathRuntime does not implement ContainerExitStatusRuntime, so
+		// verifyContainerCleanExitZero is nil.
+		_, err = Restore(context.Background(), checkpointPathRuntime{}, log, RestoreRequest{
+			BasePath:              base,
+			ContentUID:            "content-diag",
+			ArtifactContainerName: "main",
+			ContainerID:           "placeholder",
+		}, nsmount.New(log))
+		if !errors.Is(err, snapshotruntime.ErrRestoredProcGone) {
+			t.Fatalf("expected ErrRestoredProcGone, got %v", err)
+		}
+		if !sink.contains("CRIU restore tail") {
+			t.Fatalf("expected CRIU diagnostics to be logged when CRI verifier is nil; messages=%v", sink.messages)
+		}
+	})
+
+	t.Run("alignRestoredWorkloadProc 4-case matrix", func(t *testing.T) {
+		origHostProc := restoreHostProcPath
+		t.Cleanup(func() { restoreHostProcPath = origHostProc })
+
+		hostProc := t.TempDir()
+		restoreHostProcPath = hostProc
+		targetRoot := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(targetRoot, "proc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: ENOENT/ESRCH (reaped before host PID resolution) + CRI exit 0 -> PASS.
+		ctxExit0 := withContainerExitZeroVerifier(context.Background(), makeContainerExitZeroVerifier(
+			fakeExitStatusRuntime{exited: true, exitCode: 0}, "cid",
+		))
+		if err := alignRestoredWorkloadProc(ctxExit0, 999999, targetRoot, 42, logr.Discard()); err != nil {
+			t.Fatalf("case 1 (reaped ENOENT + CRI exit 0): got %v, want nil", err)
+		}
+
+		// Case 2: ENOENT/ESRCH + CRI non-zero exit -> FAIL CLOSED.
+		ctxNonZero := withContainerExitZeroVerifier(context.Background(), makeContainerExitZeroVerifier(
+			fakeExitStatusRuntime{exited: true, exitCode: 137}, "cid",
+		))
+		if err := alignRestoredWorkloadProc(ctxNonZero, 999999, targetRoot, 42, logr.Discard()); err == nil {
+			t.Fatal("case 2 (reaped ENOENT + CRI non-zero exit): expected fail-closed error")
+		}
+
+		// Case 3: ENOENT/ESRCH + unknown exit status (CRI error and nil verifier) -> FAIL CLOSED.
+		ctxCRIError := withContainerExitZeroVerifier(context.Background(), makeContainerExitZeroVerifier(
+			fakeExitStatusRuntime{err: errors.New("cri down")}, "cid",
+		))
+		if err := alignRestoredWorkloadProc(ctxCRIError, 999999, targetRoot, 42, logr.Discard()); err == nil {
+			t.Fatal("case 3a (reaped ENOENT + CRI error): expected fail-closed error")
+		}
+		if err := alignRestoredWorkloadProc(context.Background(), 999999, targetRoot, 42, logr.Discard()); err == nil {
+			t.Fatal("case 3b (reaped ENOENT + nil verifier): expected fail-closed error")
+		}
+
+		// Case 4: Non-ENOENT/ESRCH error (invalid cgroup parse error) -> FAIL CLOSED even if CRI says exit 0.
+		const (
+			workloadHostPID = 7777
+			restoredPID     = 42
+		)
+		// Create matching host and container proc entries so ResolveHostPIDs finds workloadHostPID,
+		// with misaligned /proc and invalid cgroup content to force a non-ENOENT/ESRCH failure.
+		hostPIDDir := filepath.Join(hostProc, strconv.Itoa(workloadHostPID))
+		contPIDDir := filepath.Join(targetRoot, "proc", strconv.Itoa(restoredPID))
+		for _, dir := range []string{
+			filepath.Join(hostPIDDir, "ns"),
+			filepath.Join(hostPIDDir, "root", "proc", "1", "ns"),
+			filepath.Join(contPIDDir, "ns"),
+		} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		nsFile := filepath.Join(hostPIDDir, "ns", "pid")
+		if err := os.WriteFile(nsFile, []byte("nested-pidns"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(nsFile, filepath.Join(contPIDDir, "ns", "pid")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hostPIDDir, "root", "proc", "1", "ns", "pid"), []byte("outer-pidns"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		statusContent := "Name:\tworker\nPPid:\t999999\nNSpid:\t7777\t42\n"
+		if err := os.WriteFile(filepath.Join(hostPIDDir, "status"), []byte(statusContent), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(contPIDDir, "status"), []byte("Name:\tworker\nPPid:\t1\nNSpid:\t42\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hostPIDDir, "cgroup"), []byte("not-a-valid-cgroup-v2-entry\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(hostPIDDir, "stat"), []byte(makeExecutorTestStatLine(workloadHostPID, "worker", "Z", 999999, 0)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := alignRestoredWorkloadProc(ctxExit0, 999999, targetRoot, restoredPID, logr.Discard()); err == nil || !strings.Contains(err.Error(), "parse workload cgroup") {
+			t.Fatalf("case 4 (non-ENOENT/ESRCH error with exit 0): got %v, want parse workload cgroup error", err)
+		}
+	})
+
+	t.Run("multi-thread zombie drain in validateRestoredProcess, Restore, and alignRestoredWorkloadProc", func(t *testing.T) {
+		withFastDrain := func(t *testing.T, timeout, interval time.Duration) {
+			t.Helper()
+			origTimeout := snapshotruntime.ProcExitThreadDrainTimeout
+			origInterval := snapshotruntime.ProcExitThreadDrainPollInterval
+			t.Cleanup(func() {
+				snapshotruntime.ProcExitThreadDrainTimeout = origTimeout
+				snapshotruntime.ProcExitThreadDrainPollInterval = origInterval
+			})
+			snapshotruntime.ProcExitThreadDrainTimeout = timeout
+			snapshotruntime.ProcExitThreadDrainPollInterval = interval
+		}
+
+		writeStatAtomic := func(dir, line string) {
+			tmp := filepath.Join(dir, ".stat.tmp")
+			if err := os.WriteFile(tmp, []byte(line), 0o644); err == nil {
+				_ = os.Rename(tmp, filepath.Join(dir, "stat"))
+			}
+		}
+
+		t.Run("validateRestoredProcess passes when multi-thread exit_group(0) drains to num_threads=1", func(t *testing.T) {
+			withFastDrain(t, 500*time.Millisecond, 5*time.Millisecond)
+
+			targetRoot := t.TempDir()
+			pidDir := filepath.Join(targetRoot, "proc", "37")
+			if err := os.MkdirAll(pidDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeStatAtomic(pidDir, makeExecutorTestStatLineThreads(37, "python3", "Z", 1, 2, 0))
+
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				time.Sleep(12 * time.Millisecond)
+				writeStatAtomic(pidDir, makeExecutorTestStatLineThreads(37, "python3", "Z", 1, 1, 0))
+			}()
+			defer wg.Wait()
+
+			if err := validateRestoredProcess(context.Background(), targetRoot, 37, logr.Discard()); err != nil {
+				t.Fatalf("expected draining multi-thread exit-0 zombie to pass validateRestoredProcess, got %v", err)
+			}
+		})
+
+		t.Run("validateRestoredProcess fails closed on pthread_exit(0) leader staying num_threads=2", func(t *testing.T) {
+			withFastDrain(t, 45*time.Millisecond, 5*time.Millisecond)
+
+			targetRoot := t.TempDir()
+			pidDir := filepath.Join(targetRoot, "proc", "37")
+			if err := os.MkdirAll(pidDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeStatAtomic(pidDir, makeExecutorTestStatLineThreads(37, "python3", "Z", 1, 2, 0))
+
+			start := time.Now()
+			err := validateRestoredProcess(context.Background(), targetRoot, 37, logr.Discard())
+			if err == nil {
+				t.Fatal("expected fail-closed error for persistent num_threads=2 zombie")
+			}
+			if errors.Is(err, snapshotruntime.ErrRestoredProcGone) {
+				t.Fatalf("persistent multi-thread zombie must not return ErrRestoredProcGone, got %v", err)
+			}
+			if elapsed := time.Since(start); elapsed < 35*time.Millisecond {
+				t.Fatalf("returned too early (%v) before bounded timeout", elapsed)
+			}
+		})
+
+		t.Run("validateRestoredProcess aborts immediately and fails closed on sibling crash during drain", func(t *testing.T) {
+			for _, tc := range []struct {
+				name        string
+				nextThreads int
+				nextExit    int
+			}{
+				{name: "exit_137_threads_2", nextThreads: 2, nextExit: 137 << 8},
+				{name: "exit_137_threads_1", nextThreads: 1, nextExit: 137 << 8},
+				{name: "SIGSEGV_threads_2", nextThreads: 2, nextExit: int(syscall.SIGSEGV) | 0x80},
+				{name: "SIGSEGV_threads_1", nextThreads: 1, nextExit: int(syscall.SIGSEGV)},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					withFastDrain(t, 5*time.Second, 5*time.Millisecond)
+
+					targetRoot := t.TempDir()
+					pidDir := filepath.Join(targetRoot, "proc", "37")
+					if err := os.MkdirAll(pidDir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					writeStatAtomic(pidDir, makeExecutorTestStatLineThreads(37, "python3", "Z", 1, 2, 0))
+
+					var wg sync.WaitGroup
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						time.Sleep(12 * time.Millisecond)
+						writeStatAtomic(pidDir, makeExecutorTestStatLineThreads(37, "python3", "Z", 1, tc.nextThreads, tc.nextExit))
+					}()
+					defer wg.Wait()
+
+					start := time.Now()
+					err := validateRestoredProcess(context.Background(), targetRoot, 37, logr.Discard())
+					elapsed := time.Since(start)
+					if err == nil {
+						t.Fatalf("%s: expected fail-closed error on sibling crash", tc.name)
+					}
+					if errors.Is(err, snapshotruntime.ErrRestoredProcGone) {
+						t.Fatalf("%s: sibling crash must not return ErrRestoredProcGone, got %v", tc.name, err)
+					}
+					if elapsed >= time.Second {
+						t.Fatalf("%s: waited %v instead of aborting polling immediately", tc.name, elapsed)
+					}
+				})
+			}
+		})
+
+		t.Run("reaped during validateRestoredProcess drain falls through to CRI verifier in Restore", func(t *testing.T) {
+			cases := []struct {
+				name    string
+				rt      snapshotruntime.Runtime
+				wantErr bool
+			}{
+				{
+					name:    "cri_confirms_exit_0",
+					rt:      fakeExitStatusRuntime{exited: true, exitCode: 0},
+					wantErr: false,
+				},
+				{
+					name:    "cri_reports_nonzero",
+					rt:      fakeExitStatusRuntime{exited: true, exitCode: 137},
+					wantErr: true,
+				},
+				{
+					name:    "cri_reports_still_running",
+					rt:      fakeExitStatusRuntime{exited: false, exitCode: 0},
+					wantErr: true,
+				},
+				{
+					name:    "cri_verifier_nil",
+					rt:      checkpointPathRuntime{},
+					wantErr: true,
+				},
+			}
+
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					withFastDrain(t, 500*time.Millisecond, 5*time.Millisecond)
+
+					origInspect := inspectRestoreFunc
+					origExec := execNSRestoreFunc
+					origValidate := validateRestoredProcessFunc
+					origCgroups := restorePodSliceCgroupsFunc
+					origAlign := alignRestoredProcFunc
+					t.Cleanup(func() {
+						inspectRestoreFunc = origInspect
+						execNSRestoreFunc = origExec
+						validateRestoredProcessFunc = origValidate
+						restorePodSliceCgroupsFunc = origCgroups
+						alignRestoredProcFunc = origAlign
+					})
+
+					base := t.TempDir()
+					dir, err := nsmount.ResolveArtifactPath(base, "content-reap-"+tc.name, "main")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.MkdirAll(dir, 0o700); err != nil {
+						t.Fatal(err)
+					}
+					manifest := types.NewCheckpointManifest("content-reap-"+tc.name, "main", types.CRIUDumpManifest{},
+						types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+					if err := types.WriteManifest(dir, manifest); err != nil {
+						t.Fatal(err)
+					}
+
+					targetRoot := t.TempDir()
+					pidDir := filepath.Join(targetRoot, "proc", "37")
+					if err := os.MkdirAll(pidDir, 0o755); err != nil {
+						t.Fatal(err)
+					}
+					writeStatAtomic(pidDir, makeExecutorTestStatLineThreads(37, "python3", "Z", 1, 2, 0))
+
+					inspectRestoreFunc = func(context.Context, snapshotruntime.Runtime, logr.Logger, RestoreRequest, *types.CheckpointManifest) (*types.RestoreContainerSnapshot, time.Duration, error) {
+						return &types.RestoreContainerSnapshot{
+							PlaceholderPID: 500,
+							TargetRoot:     targetRoot,
+						}, 0, nil
+					}
+					execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+						return &RestoreInNamespaceResult{RestoredPID: 37}, nil
+					}
+					validateRestoredProcessFunc = validateRestoredProcess
+					restorePodSliceCgroupsFunc = func(int, string, []string, []types.ProcessCgroupManifest, logr.Logger) error { return nil }
+					alignRestoredProcFunc = func(context.Context, int, string, int, logr.Logger) error { return nil }
+
+					var wg sync.WaitGroup
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						time.Sleep(12 * time.Millisecond)
+						_ = os.RemoveAll(pidDir)
+					}()
+					defer wg.Wait()
+
+					log := logr.Discard()
+					_, err = Restore(context.Background(), tc.rt, log, RestoreRequest{
+						BasePath:              base,
+						ContentUID:            "content-reap-" + tc.name,
+						ArtifactContainerName: "main",
+						ContainerID:           "placeholder-cid",
+					}, nsmount.New(log))
+					if tc.wantErr {
+						if err == nil || !errors.Is(err, snapshotruntime.ErrRestoredProcGone) {
+							t.Fatalf("%s: expected ErrRestoredProcGone fail-closed error, got %v", tc.name, err)
+						}
+					} else if err != nil {
+						t.Fatalf("%s: expected Restore to succeed via CRI exit-0 fallback, got %v", tc.name, err)
+					}
+				})
+			}
+		})
+
+		t.Run("alignRestoredWorkloadProc Attempt 1 root ENOENT passes on multi-thread drain and fails closed on pthread_exit", func(t *testing.T) {
+			origHostProc := restoreHostProcPath
+			t.Cleanup(func() { restoreHostProcPath = origHostProc })
+
+			const (
+				placeholderHostPID = 14900
+				workloadHostPID    = 14954
+				restoredPID        = 37
+			)
+
+			setupHostZombie := func(t *testing.T) (targetRoot, hostPIDDir string) {
+				t.Helper()
+				hostProc := t.TempDir()
+				restoreHostProcPath = hostProc
+				targetRoot = t.TempDir()
+
+				hostPIDDir = filepath.Join(hostProc, strconv.Itoa(workloadHostPID))
+				contPIDDir := filepath.Join(targetRoot, "proc", strconv.Itoa(restoredPID))
+				for _, d := range []string{filepath.Join(hostPIDDir, "ns"), filepath.Join(contPIDDir, "ns")} {
+					if err := os.MkdirAll(d, 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				nsFile := filepath.Join(hostPIDDir, "ns", "pid")
+				if err := os.WriteFile(nsFile, []byte("nested-pidns"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Link(nsFile, filepath.Join(contPIDDir, "ns", "pid")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(hostPIDDir, "status"), []byte("Name:\tpython3\nPPid:\t14900\nNSpid:\t14954\t37\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(contPIDDir, "status"), []byte("Name:\tpython3\nPPid:\t1\nNSpid:\t37\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				// Intentionally omit hostPIDDir/root to reproduce live zombie root ENOENT.
+				writeStatAtomic(hostPIDDir, makeExecutorTestStatLineThreads(workloadHostPID, "python3", "Z", placeholderHostPID, 2, 0))
+				return targetRoot, hostPIDDir
+			}
+
+			t.Run("drains_to_1_passes", func(t *testing.T) {
+				withFastDrain(t, 500*time.Millisecond, 5*time.Millisecond)
+				targetRoot, hostPIDDir := setupHostZombie(t)
+
+				var wg sync.WaitGroup
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					time.Sleep(12 * time.Millisecond)
+					writeStatAtomic(hostPIDDir, makeExecutorTestStatLineThreads(workloadHostPID, "python3", "Z", placeholderHostPID, 1, 0))
+				}()
+				defer wg.Wait()
+
+				if err := alignRestoredWorkloadProc(context.Background(), placeholderHostPID, targetRoot, restoredPID, logr.Discard()); err != nil {
+					t.Fatalf("expected alignRestoredWorkloadProc to pass after thread drain, got %v", err)
+				}
+			})
+
+			t.Run("stays_2_fails_closed", func(t *testing.T) {
+				withFastDrain(t, 45*time.Millisecond, 5*time.Millisecond)
+				targetRoot, _ := setupHostZombie(t)
+
+				if err := alignRestoredWorkloadProc(context.Background(), placeholderHostPID, targetRoot, restoredPID, logr.Discard()); err == nil {
+					t.Fatal("expected alignRestoredWorkloadProc to fail closed when num_threads stays 2")
+				}
+			})
+		})
 	})
 }

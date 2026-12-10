@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 
@@ -120,6 +121,7 @@ func (c *Controller) informersReadyForGC() bool {
 	var syncFuncs []cache.InformerSynced
 	for _, fn := range []cache.InformerSynced{
 		c.podInformerSynced,
+		c.disownedPodInformerSynced,
 		c.nodeInformerSynced,
 		c.jobInformerSynced,
 		c.stsInformerSynced,
@@ -169,6 +171,7 @@ func (c *Controller) invalidateCommittedSnapshotCache(snapID string) {
 		return
 	}
 	c.snapshotIndexCache.InvalidateSnapshot(snapID)
+	c.zeroGPUSnapBytesCache.InvalidateSnapshot(snapID)
 }
 
 func stripLastAppliedAnnotationMap(anns map[string]string) (map[string]string, bool) {
@@ -239,84 +242,27 @@ func (c *Controller) informerTransformFunc() cache.TransformFunc {
 			if v == nil {
 				return obj, nil
 			}
-			cp := *v
-			cp.ManagedFields = nil
-			if cleaned, changed := stripLastAppliedAnnotationMap(cp.Annotations); changed {
-				cp.Annotations = cleaned
-			}
-			ctrlNS := "hibernaut-system"
-			if c != nil && strings.TrimSpace(c.podNamespace) != "" {
-				ctrlNS = strings.TrimSpace(c.podNamespace)
-			}
-			if !isHibernautManagedPod(&cp) && cp.Namespace != ctrlNS && cp.Namespace != "hibernaut-system" {
-				cp.Spec.Volumes = nil
-				cp.Spec.InitContainers = nil
-				cp.Spec.Tolerations = nil
-				cp.Status.ContainerStatuses = nil
-				cp.Status.InitContainerStatuses = nil
-			}
-			return &cp, nil
+			return c.slimPodForCache(v), nil
 		case *corev1.Node:
 			if v == nil {
 				return obj, nil
 			}
-			cp := *v
-			cp.ManagedFields = nil
-			if cleaned, changed := stripLastAppliedAnnotationMap(cp.Annotations); changed {
-				cp.Annotations = cleaned
-			}
-			cp.Status.Images = nil
-			return &cp, nil
+			return slimNodeForCache(v), nil
 		case *batchv1.Job:
 			if v == nil {
 				return obj, nil
 			}
-			cp := *v
-			cp.ManagedFields = nil
-			if cleaned, changed := stripLastAppliedAnnotationMap(cp.Annotations); changed {
-				cp.Annotations = cleaned
-			}
-			return &cp, nil
+			return slimJobForCache(v), nil
 		case *appsv1.StatefulSet:
 			if v == nil {
 				return obj, nil
 			}
-			cp := *v
-			cp.ManagedFields = nil
-			if cleaned, changed := stripLastAppliedAnnotationMap(cp.Annotations); changed {
-				cp.Annotations = cleaned
-			}
-			return &cp, nil
+			return slimStatefulSetForCache(v), nil
 		case *unstructured.Unstructured:
 			if v == nil || v.Object == nil {
 				return obj, nil
 			}
-			rawMeta, ok := v.Object["metadata"].(map[string]interface{})
-			if !ok {
-				return obj, nil
-			}
-			_, hasMF := rawMeta["managedFields"]
-			anns := v.GetAnnotations()
-			_, hasLA := anns[lastAppliedConfigAnnotation]
-			if !hasMF && !hasLA {
-				return obj, nil
-			}
-			objCopy := make(map[string]interface{}, len(v.Object))
-			for k, val := range v.Object {
-				objCopy[k] = val
-			}
-			metaCopy := make(map[string]interface{}, len(rawMeta))
-			for k, val := range rawMeta {
-				if k != "managedFields" {
-					metaCopy[k] = val
-				}
-			}
-			objCopy["metadata"] = metaCopy
-			cp := &unstructured.Unstructured{Object: objCopy}
-			if cleaned, changed := stripLastAppliedAnnotationMap(anns); changed {
-				cp.SetAnnotations(cleaned)
-			}
-			return cp, nil
+			return slimUnstructuredForCache(v), nil
 		default:
 			if acc, err := meta.Accessor(obj); err == nil && acc != nil {
 				if len(acc.GetManagedFields()) > 0 {
@@ -338,15 +284,20 @@ func (c *Controller) getCachedPodReadOnly(ns, name string) *corev1.Pod {
 	c.informersMu.RLock()
 	lister := c.podLister
 	synced := c.podInformerSynced
+	disownedLister := c.disownedPodLister
+	disownedSynced := c.disownedPodInformerSynced
 	c.informersMu.RUnlock()
-	if lister == nil || synced == nil || !synced() {
-		return nil
+	if lister != nil && synced != nil && synced() {
+		if p, err := lister.Pods(ns).Get(name); err == nil && p != nil {
+			return p
+		}
 	}
-	p, err := lister.Pods(ns).Get(name)
-	if err != nil || p == nil {
-		return nil
+	if disownedLister != nil && disownedSynced != nil && disownedSynced() {
+		if p, err := disownedLister.Pods(ns).Get(name); err == nil && p != nil {
+			return p
+		}
 	}
-	return p
+	return nil
 }
 
 func (c *Controller) getCachedPod(ns, name string) *corev1.Pod {
@@ -358,21 +309,28 @@ func (c *Controller) getCachedPod(ns, name string) *corev1.Pod {
 }
 
 func (c *Controller) getCachedNodeReadOnly(name string) *corev1.Node {
-	if !c.listersReady() || name == "" {
+	if c == nil || name == "" {
 		return nil
 	}
 	c.informersMu.RLock()
+	leaderReady := c.listersReady()
 	lister := c.nodeLister
 	synced := c.nodeInformerSynced
+	standbyLister := c.standbyNodeLister
+	standbySynced := c.standbyNodeInformerSynced
 	c.informersMu.RUnlock()
-	if lister == nil || synced == nil || !synced() {
+	if leaderReady && lister != nil && synced != nil && synced() {
+		if n, err := lister.Get(name); err == nil && n != nil {
+			return n
+		}
 		return nil
 	}
-	n, err := lister.Get(name)
-	if err != nil || n == nil {
-		return nil
+	if standbyLister != nil && standbySynced != nil && standbySynced() {
+		if n, err := standbyLister.Get(name); err == nil && n != nil {
+			return n
+		}
 	}
-	return n
+	return nil
 }
 
 func (c *Controller) getCachedNode(name string) *corev1.Node {
@@ -383,22 +341,292 @@ func (c *Controller) getCachedNode(name string) *corev1.Node {
 	return n.DeepCopy()
 }
 
+const maxCachedMachineFamilyEntries = 16384
+
+func (c *Controller) recordNodeMachineFamily(node *corev1.Node) {
+	if c == nil || node == nil {
+		return
+	}
+	name := strings.TrimSpace(node.Name)
+	fam := workload.ExtractNodeMachineFamily(node)
+	if name == "" || fam == "" {
+		return
+	}
+	c.sourceMachineFamilyMu.Lock()
+	defer c.sourceMachineFamilyMu.Unlock()
+	if c.nodeMachineFamilies == nil {
+		c.nodeMachineFamilies = make(map[string]string)
+	}
+	if len(c.nodeMachineFamilies) >= maxCachedMachineFamilyEntries {
+		if _, exists := c.nodeMachineFamilies[name]; !exists {
+			// Drop one arbitrary entry to keep the map strictly bounded.
+			for k := range c.nodeMachineFamilies {
+				delete(c.nodeMachineFamilies, k)
+				break
+			}
+		}
+	}
+	c.nodeMachineFamilies[name] = fam
+}
+
+func (c *Controller) recordNodeMachineFamilyFromObj(obj interface{}) {
+	if d, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = d.Obj
+	}
+	if n, ok := obj.(*corev1.Node); ok && n != nil {
+		c.recordNodeMachineFamily(n)
+	}
+}
+
+func (c *Controller) lookupNodeMachineFamily(ctx context.Context, nodeName string) string {
+	nodeName = strings.TrimSpace(nodeName)
+	if c == nil || nodeName == "" {
+		return ""
+	}
+	if cached := c.getCachedNodeReadOnly(nodeName); cached != nil {
+		if fam := workload.ExtractNodeMachineFamily(cached); fam != "" {
+			c.recordNodeMachineFamily(cached)
+			return fam
+		}
+	}
+	c.sourceMachineFamilyMu.RLock()
+	if c.nodeMachineFamilies != nil {
+		if fam := c.nodeMachineFamilies[nodeName]; fam != "" {
+			c.sourceMachineFamilyMu.RUnlock()
+			return fam
+		}
+	}
+	c.sourceMachineFamilyMu.RUnlock()
+
+	// Never issue a live apiserver Node GET on the production webhook hot path once
+	// leader or standby node informers are synced. Fall back only when informers are
+	// not configured (such as unit tests or pre-sync startup).
+	c.informersMu.RLock()
+	hasSyncedNodeInformer := (c.listersReady() && c.nodeLister != nil && c.nodeInformerSynced != nil && c.nodeInformerSynced()) ||
+		(c.standbyNodeLister != nil && c.standbyNodeInformerSynced != nil && c.standbyNodeInformerSynced())
+	c.informersMu.RUnlock()
+	if hasSyncedNodeInformer {
+		return ""
+	}
+	if kubeClient := c.webhookKubeClient(); kubeClient != nil {
+		if n, err := kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{}); err == nil && n != nil {
+			if fam := workload.ExtractNodeMachineFamily(n); fam != "" {
+				c.recordNodeMachineFamily(n)
+				return fam
+			}
+		}
+	}
+	return ""
+}
+
+func (c *Controller) recordMigrationSourceMachineFamily(ns, smName, family string) {
+	if c == nil {
+		return
+	}
+	ns = strings.TrimSpace(ns)
+	smName = strings.TrimSpace(smName)
+	fam := strings.ToLower(strings.TrimSpace(family))
+	if ns == "" || smName == "" || fam == "" || workload.IsAcceleratorMachineFamilyOrType(fam, "") {
+		return
+	}
+	key := ns + "/" + smName
+	c.sourceMachineFamilyMu.Lock()
+	defer c.sourceMachineFamilyMu.Unlock()
+	if c.migrationSourceFamily == nil {
+		c.migrationSourceFamily = make(map[string]string)
+	}
+	if len(c.migrationSourceFamily) >= maxCachedMachineFamilyEntries {
+		if _, exists := c.migrationSourceFamily[key]; !exists {
+			for k := range c.migrationSourceFamily {
+				delete(c.migrationSourceFamily, k)
+				break
+			}
+		}
+	}
+	c.migrationSourceFamily[key] = fam
+}
+
+func (c *Controller) clearMigrationSourceMachineFamily(ns, smName string) {
+	if c == nil {
+		return
+	}
+	key := strings.TrimSpace(ns) + "/" + strings.TrimSpace(smName)
+	c.sourceMachineFamilyMu.Lock()
+	if c.migrationSourceFamily != nil {
+		delete(c.migrationSourceFamily, key)
+	}
+	c.sourceMachineFamilyMu.Unlock()
+}
+
+// persistSourceMachineFamilyOnHibernautWithClient persists or clears
+// hibernaut.gke.io/source-machine-family on the Hibernaut CR using RBAC-allowed Update
+// (never Patch), issuing a write ONLY when the annotation value actually changes.
+func (c *Controller) persistSourceMachineFamilyOnHibernautWithClient(
+	ctx context.Context,
+	dynClient dynamic.Interface,
+	ns, smName, family string,
+) *unstructured.Unstructured {
+	ns = strings.TrimSpace(ns)
+	smName = strings.TrimSpace(smName)
+	fam := strings.ToLower(strings.TrimSpace(family))
+	if fam != "" && (workload.IsAcceleratorMachineFamilyOrType(fam, "") || workload.IsARM64MachineFamilyOrType(fam, "")) {
+		fam = ""
+	}
+	if c == nil || isNilDynamicClient(dynClient) || ns == "" || smName == "" {
+		return nil
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		sm, err := dynClient.Resource(hibernautGVR).Namespace(ns).Get(ctx, smName, metav1.GetOptions{})
+		if err != nil || sm == nil {
+			return nil
+		}
+		curAnns := sm.GetAnnotations()
+		curVal := ""
+		if curAnns != nil {
+			curVal = strings.TrimSpace(curAnns[workload.AnnotationSourceMachineFamily])
+		}
+		if curVal == fam {
+			return sm
+		}
+		smCopy := sm.DeepCopy()
+		anns := smCopy.GetAnnotations()
+		if fam == "" {
+			if anns == nil {
+				return sm
+			}
+			delete(anns, workload.AnnotationSourceMachineFamily)
+		} else {
+			if anns == nil {
+				anns = make(map[string]string, 1)
+			}
+			anns[workload.AnnotationSourceMachineFamily] = fam
+		}
+		smCopy.SetAnnotations(anns)
+		updated, uErr := dynClient.Resource(hibernautGVR).Namespace(ns).Update(ctx, smCopy, metav1.UpdateOptions{})
+		if uErr == nil {
+			return updated
+		}
+		if !apierrors.IsConflict(uErr) {
+			return nil
+		}
+	}
+	return nil
+}
+
+// resolveCPURestoreSourceMachineFamily returns the source GCE machine family for a 0-GPU
+// restore Pod in strict resolver order:
+// (1) Hibernaut CR annotation hibernaut.gke.io/source-machine-family (HA-safe),
+// (2) controller in-memory migrationSourceFamily cache,
+// (3) candidateNodes lookup (guarded against overwriting in-memory state when
+// restoreInterruptions > 0).
+func (c *Controller) resolveCPURestoreSourceMachineFamily(
+	ctx context.Context,
+	ns, smName string,
+	smObj *unstructured.Unstructured,
+	restoreInterruptions int64,
+	candidateNodes ...string,
+) string {
+	if c == nil {
+		return ""
+	}
+	validCPUFamily := func(raw string) string {
+		fam := strings.ToLower(strings.TrimSpace(raw))
+		if fam == "" || workload.IsAcceleratorMachineFamilyOrType(fam, "") || workload.IsARM64MachineFamilyOrType(fam, "") {
+			return ""
+		}
+		return fam
+	}
+	if smObj != nil {
+		if anns := smObj.GetAnnotations(); anns != nil {
+			if fam := validCPUFamily(anns[workload.AnnotationSourceMachineFamily]); fam != "" {
+				c.recordMigrationSourceMachineFamily(ns, smName, fam)
+				return fam
+			}
+		}
+	}
+	key := strings.TrimSpace(ns) + "/" + strings.TrimSpace(smName)
+	c.sourceMachineFamilyMu.RLock()
+	cachedFam := ""
+	if c.migrationSourceFamily != nil {
+		cachedFam = validCPUFamily(c.migrationSourceFamily[key])
+	}
+	c.sourceMachineFamilyMu.RUnlock()
+	if cachedFam != "" {
+		return cachedFam
+	}
+	for _, nodeName := range candidateNodes {
+		if fam := validCPUFamily(c.lookupNodeMachineFamily(ctx, nodeName)); fam != "" {
+			if restoreInterruptions <= 0 {
+				c.recordMigrationSourceMachineFamily(ns, smName, fam)
+			}
+			return fam
+		}
+	}
+	return ""
+}
+
+// hasMatchingReadyCPUAgentNodeInCache checks the local node informer cache (leader or standby,
+// NEVER issuing a live apiserver List) for at least one Ready, schedulable amd64/linux
+// non-GPU/non-TPU node matching BOTH effectiveCPUSelector AND pod's own scheduling constraints.
+func (c *Controller) hasMatchingReadyCPUAgentNodeInCache(effectiveCPUSelector map[string]string, pod *corev1.Pod) bool {
+	if c == nil || len(effectiveCPUSelector) == 0 {
+		return false
+	}
+	c.informersMu.RLock()
+	leaderReady := c.listersReady()
+	lister := c.nodeLister
+	synced := c.nodeInformerSynced
+	standbyLister := c.standbyNodeLister
+	standbySynced := c.standbyNodeInformerSynced
+	c.informersMu.RUnlock()
+	var activeLister corelisters.NodeLister
+	if leaderReady && lister != nil && synced != nil && synced() {
+		activeLister = lister
+	} else if standbyLister != nil && standbySynced != nil && standbySynced() {
+		activeLister = standbyLister
+	}
+	if activeLister == nil {
+		return false
+	}
+	sel := labels.SelectorFromSet(labels.Set(effectiveCPUSelector))
+	nodes, err := activeLister.List(sel)
+	if err != nil {
+		return false
+	}
+	for _, n := range nodes {
+		if workload.IsNodeReadySchedulableNonAcceleratorNode(n) && workload.NodeMatchesPodAndComputeClass(n, pod, nil) {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Controller) getCachedJobReadOnly(ns, name string) *batchv1.Job {
-	if !c.listersReady() || ns == "" || name == "" {
+	if c == nil || ns == "" || name == "" {
 		return nil
 	}
 	c.informersMu.RLock()
+	leaderReady := c.listersReady()
 	lister := c.jobLister
 	synced := c.jobInformerSynced
+	standbyLister := c.standbyJobLister
+	standbySynced := c.standbyJobInformerSynced
 	c.informersMu.RUnlock()
-	if lister == nil || synced == nil || !synced() {
-		return nil
+	if leaderReady && lister != nil && synced != nil && synced() {
+		j, err := lister.Jobs(ns).Get(name)
+		if err != nil || j == nil {
+			return nil
+		}
+		return j
 	}
-	j, err := lister.Jobs(ns).Get(name)
-	if err != nil || j == nil {
-		return nil
+	if standbyLister != nil && standbySynced != nil && standbySynced() {
+		j, err := standbyLister.Jobs(ns).Get(name)
+		if err != nil || j == nil {
+			return nil
+		}
+		return j
 	}
-	return j
+	return nil
 }
 
 func (c *Controller) getCachedStatefulSetReadOnly(ns, name string) *appsv1.StatefulSet {
@@ -531,29 +759,90 @@ func (c *Controller) getCachedComputeClass(name string) *unstructured.Unstructur
 	return u.DeepCopy()
 }
 
+// listPodsForMigrationFromCacheOnly queries the synced leader or standby podByMigrationIndex
+// without ever issuing a live apiserver List. Returns (pods, true) when an index was consulted,
+// or (nil, false) when neither leader nor standby pod index is synced.
+func (c *Controller) listPodsForMigrationFromCacheOnly(ns, smName string) ([]*corev1.Pod, bool) {
+	ns = strings.TrimSpace(ns)
+	smName = strings.TrimSpace(smName)
+	if c == nil || ns == "" || smName == "" {
+		return nil, false
+	}
+	c.informersMu.RLock()
+	leaderReady := c.listersReady()
+	indexer := c.podIndexer
+	synced := c.podInformerSynced
+	disownedIndexer := c.disownedPodIndexer
+	disownedSynced := c.disownedPodInformerSynced
+	standbyIndexer := c.standbyPodIndexer
+	standbySynced := c.standbyPodInformerSynced
+	c.informersMu.RUnlock()
+	var activeIndexer cache.Indexer
+	var extraIndexer cache.Indexer
+	if leaderReady && indexer != nil && synced != nil && synced() {
+		if disownedIndexer != nil && (disownedSynced == nil || !disownedSynced()) {
+			return nil, false
+		}
+		activeIndexer = indexer
+		extraIndexer = disownedIndexer
+	} else if standbyIndexer != nil && standbySynced != nil && standbySynced() {
+		activeIndexer = standbyIndexer
+	}
+	if activeIndexer == nil {
+		return nil, false
+	}
+	indexKey := ns + "/" + smName
+	objs, err := activeIndexer.ByIndex(podByMigrationIndex, indexKey)
+	if err != nil {
+		return nil, false
+	}
+	var extraObjs []interface{}
+	if extraIndexer != nil {
+		eo, eErr := extraIndexer.ByIndex(podByMigrationIndex, indexKey)
+		if eErr != nil {
+			return nil, false
+		}
+		extraObjs = eo
+	}
+	out := make([]*corev1.Pod, 0, len(objs)+len(extraObjs))
+	var seen map[string]bool
+	if len(extraObjs) > 0 {
+		seen = make(map[string]bool, len(objs)+len(extraObjs))
+	}
+	appendPod := func(obj interface{}) {
+		p, ok := obj.(*corev1.Pod)
+		if !ok || p == nil || p.Namespace != ns || !podMatchesMigration(p, smName) {
+			return
+		}
+		if seen != nil {
+			dk := string(p.UID)
+			if dk == "" {
+				dk = p.Namespace + "/" + p.Name
+			}
+			if seen[dk] {
+				return
+			}
+			seen[dk] = true
+		}
+		out = append(out, p)
+	}
+	for _, obj := range objs {
+		appendPod(obj)
+	}
+	for _, obj := range extraObjs {
+		appendPod(obj)
+	}
+	return out, true
+}
+
 func (c *Controller) listPodsForMigrationReadOnly(ctx context.Context, ns, smName string) ([]*corev1.Pod, error) {
 	ns = strings.TrimSpace(ns)
 	smName = strings.TrimSpace(smName)
 	if c == nil || ns == "" || smName == "" {
 		return nil, nil
 	}
-	if c.listersReady() {
-		c.informersMu.RLock()
-		indexer := c.podIndexer
-		synced := c.podInformerSynced
-		c.informersMu.RUnlock()
-		if indexer != nil && synced != nil && synced() {
-			objs, err := indexer.ByIndex(podByMigrationIndex, ns+"/"+smName)
-			if err == nil {
-				out := make([]*corev1.Pod, 0, len(objs))
-				for _, obj := range objs {
-					if p, ok := obj.(*corev1.Pod); ok && p != nil && p.Namespace == ns && podMatchesMigration(p, smName) {
-						out = append(out, p)
-					}
-				}
-				return out, nil
-			}
-		}
+	if pods, ok := c.listPodsForMigrationFromCacheOnly(ns, smName); ok {
+		return pods, nil
 	}
 	kubeClient := c.clientset
 	if kubeClient == nil {

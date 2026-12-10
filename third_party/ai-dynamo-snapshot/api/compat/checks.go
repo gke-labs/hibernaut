@@ -26,8 +26,10 @@ var cpuArchCheck = check{
 }
 
 // CheckCPUFeatureSet refuses a restore onto a CPU missing user-space instruction
-// set extensions present on the capture host (such as AVX-512, AMX, or SVE),
-// preventing runtime SIGILL faults in restored processes.
+// set extensions present on the capture host (such as AVX-512 or SVE),
+// preventing runtime SIGILL faults in restored processes. Intel AMX (amx_*) is
+// intentionally excluded because Hibernaut's injected seccomp profile blocks AMX
+// activation on every mutated Pod.
 const CheckCPUFeatureSet Check = "cpu-features"
 
 var cpuFeaturesCheck = check{
@@ -171,11 +173,14 @@ var userSpaceISAExactFlags = map[string]bool{
 	"wfxt":    true,
 }
 
+// userSpaceISAPrefixes lists user-space ISA prefixes required on the restore host.
+// Intel AMX ("amx_") is intentionally excluded because Hibernaut's injected seccomp
+// profile blocks AMX on every mutated Pod, so cross-generation restores from AMX-capable
+// hosts (such as c3/c4/g2/a3) to non-AMX hosts never SIGILL on AMX instructions.
 var userSpaceISAPrefixes = []string{
 	"sse",
 	"ssse",
 	"avx",
-	"amx_",
 	"asimd",
 	"sve",
 	"sme_",

@@ -60,11 +60,34 @@ func parseMultiKueueStockoutBackoffFactor(raw string) float64 {
 	return v
 }
 
+const minStockoutHoldStreakDecayWindow = 45 * time.Minute
+
+// computeStockoutHoldDecayWindow computes the MultiKueue stockout hold backoff streak decay
+// window as max(45m, 3*stockoutEvictAfter, 2*prevHold), preventing streaks from resetting
+// between MultiKueue stockout probes when stockoutEvictAfter is 10m or longer.
+func computeStockoutHoldDecayWindow(stockoutEvictAfter, prevHold time.Duration) time.Duration {
+	window := minStockoutHoldStreakDecayWindow
+	if scaledEvict := 3 * stockoutEvictAfter; scaledEvict > window {
+		window = scaledEvict
+	}
+	if doubledHold := 2 * prevHold; doubledHold > window {
+		window = doubledHold
+	}
+	return window
+}
+
 // computeStockoutHoldBackoff calculates the next MultiKueue LocalQueue hold duration
-// and resulting streak counter given the queue's prior stockout hold annotations.
-// Hold #1 uses base (exponent 0), and subsequent stockouts within max(15m, 2*prevHold)
-// scale geometrically by factor^streak up to maxHold.
+// and resulting streak counter given the queue's prior stockout hold annotations, using
+// the default cross-cluster stockout eviction timeout.
 func computeStockoutHoldBackoff(base, maxHold time.Duration, factor float64, lqAnns map[string]string, now time.Time) (time.Duration, int) {
+	return computeStockoutHoldBackoffWithEvictAfter(base, maxHold, factor, defaultCrossClusterStockoutEvictAfter, lqAnns, now)
+}
+
+// computeStockoutHoldBackoffWithEvictAfter calculates the next MultiKueue LocalQueue hold
+// duration and resulting streak counter given stockoutEvictAfter and prior hold annotations.
+// Hold #1 uses base (exponent 0), and subsequent stockouts within
+// max(45m, 3*stockoutEvictAfter, 2*prevHold) scale geometrically by factor^streak up to maxHold.
+func computeStockoutHoldBackoffWithEvictAfter(base, maxHold time.Duration, factor float64, stockoutEvictAfter time.Duration, lqAnns map[string]string, now time.Time) (time.Duration, int) {
 	base, _ = clampMultiKueueStockoutHoldDuration(base)
 	maxHold, _ = clampMultiKueueStockoutMaxHoldDuration(base, maxHold)
 	if math.IsNaN(factor) || math.IsInf(factor, 0) || factor < 1.0 {
@@ -88,10 +111,7 @@ func computeStockoutHoldBackoff(base, maxHold time.Duration, factor float64, lqA
 		}
 	}
 
-	window := 15 * time.Minute
-	if doubled := 2 * prevHold; doubled > window {
-		window = doubled
-	}
+	window := computeStockoutHoldDecayWindow(stockoutEvictAfter, prevHold)
 
 	var refTime time.Time
 	if lqAnns != nil {

@@ -16,7 +16,7 @@ On GKE, use Cloud Storage. Hibernaut authenticates with Workload Identity Federa
 
 ## Use a regional bucket
 
-A regional bucket in the same region as your GPU nodes gives the highest streaming bandwidth without cross-region network charges. The [quickstart](./quickstart.md) creates one and grants `roles/storage.objectAdmin` to the `hibernaut-controller-sa` and `hibernaut-agent-sa` service accounts.
+A regional bucket in the same region as your GPU nodes gives the highest streaming bandwidth without cross-region network charges. The [quickstart](./quickstart.md) creates one and grants `roles/storage.objectAdmin` to the `hibernaut-controller-sa` and `hibernaut-agent-sa` service accounts. To restrict object access strictly to `gs://<bucket>/<prefix>/*` via IAM Conditions or replace `roles/storage.objectAdmin` with a minimal custom role, see [Narrowing Cloud Storage IAM](./security-model.md#12-narrowing-cloud-storage-iam-with-iam-conditions--optional-custom-role).
 
 Attach the lifecycle rule in [`deploy/gcs-lifecycle.json`](../deploy/gcs-lifecycle.json) as a safety net. It deletes objects under the `hibernaut/` prefix that are older than 30 days, which covers snapshots that were left behind, for example after a cluster was deleted without an uninstall:
 
@@ -136,7 +136,7 @@ Hibernaut uses the following rules for each bucket operation:
 
 - **Uploads**: Hibernaut writes new snapshots to `gcs.localBucket` when it is set, unless the Pod sets `hibernaut.gke.io/use-local-bucket: "false"`. Otherwise, it writes to `gcs.bucket`.
 - **Restores**: Hibernaut reads from the bucket recorded with the committed snapshot. That bucket must be `gcs.bucket`, `gcs.localBucket`, or listed in `gcs.allowedBuckets`.
-- **The `hibernaut.gke.io/snapshot-bucket` annotation**: The controller manages this annotation to route restores. In this release, it does not select the upload bucket. If you set it, Hibernaut accepts only an allowed bucket and replaces the value on restore. Per-workload upload bucket selection is planned for a later release.
+- **The `hibernaut.gke.io/snapshot-bucket` annotation**: The controller manages this annotation to route restores. In this release, it does not select the upload bucket. If you set it, Hibernaut strips it when the Pod is created and emits a `SnapshotBucketIgnored` warning for first-launch Pods. Per-workload upload bucket selection is planned for a later release.
 - **Garbage collection**: Hibernaut deletes objects only in `gcs.bucket` and `gcs.localBucket`. It never deletes from buckets that appear only in `gcs.allowedBuckets`.
 
 For the multi-cluster bucket layout, see [Run Hibernaut with MultiKueue](./multikueue.md#plan-buckets-and-access).
@@ -147,7 +147,7 @@ Hibernaut can store checkpoints in S3-compatible object storage (`storage.provid
 
 ### Before you begin (S3 mode)
 
-- **Source:** Run the commands from the root of a clone of the release (`git clone --branch v0.1.5 https://github.com/gke-labs/hibernaut.git`).
+- **Source:** Run the commands from the root of a clone of the release (`git clone --branch v0.2.0 https://github.com/gke-labs/hibernaut.git`).
 - **GPU driver layout:** `hibernaut-agent` mounts the host NVIDIA driver (R570 or later; R580 or later on GKE) from `agent.nvidiaDriverHostPath` (default `/home/kubernetes/bin/nvidia`), expecting `lib64/libcuda.so.1` and `bin/nvidia-smi`, and workload containers must see the same driver at `/usr/local/nvidia`. Warm restore checks that the container's `libcuda.so.1` is the same file, by device and inode, as the host driver. Override `agent.nvidiaDriverHostPath` if your nodes install that driver layout elsewhere (for example `/opt/nvidia`). Driver layouts that place `libcuda.so.1` outside `lib64/libcuda.so.1` (such as NVIDIA GPU Operator under `/run/nvidia/driver/usr/lib/x86_64-linux-gnu`) are not supported (see [Known limitations](./known-issues.md#33-known-limitations)).
 - **Nodes:** Linux nodes with `containerd` and `cgroup v2`. GPU nodes must carry the `nvidia.com/gpu.present=true` label (NVIDIA GPU Operator or Node Feature Discovery) or the `cloud.google.com/gke-accelerator` label (GKE).
 - **Kubelet shutdown grace:** Set `shutdownGracePeriodSeconds: 120` and `shutdownGracePeriodCriticalPodsSeconds: 5` on GPU nodes. Whenever non-critical grace is below 100 s, Hibernaut sets `hibernaut_kubelet_grace_insufficient=1` and emits `KubeletShutdownGraceTooShort`, limiting the capture budget to `nonCriticalGrace - 8 s` (or `max(2 s, nonCriticalGrace - 2 s)` when non-critical grace is 30 s or less).
@@ -169,7 +169,7 @@ Hibernaut can store checkpoints in S3-compatible object storage (`storage.provid
    ```bash
    export IMAGE_REPO="<YOUR_IMAGE_REPO>"
    make docker-build IMAGE_REPO="${IMAGE_REPO}"
-   docker push "${IMAGE_REPO}:v0.1.5"
+   docker push "${IMAGE_REPO}:v0.2.0"
    ```
 
    `docker push` prints the image digest (`sha256:...`). You need it in step 3.

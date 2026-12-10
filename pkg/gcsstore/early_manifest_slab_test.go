@@ -374,7 +374,11 @@ func TestSignedEarlyManifestLiveTailAndFinishIsolation(t *testing.T) {
 func TestWorkerFloorOptInChunkAutotuneAndMaxInflight(t *testing.T) {
 	t.Setenv("GCE_ACCESS_TOKEN", "stream-perf-token")
 	origProbe := hostAutotuneProbeFn
-	t.Cleanup(func() { hostAutotuneProbeFn = origProbe })
+	resetSharedNodeUploadWorkerSemForTest()
+	t.Cleanup(func() {
+		hostAutotuneProbeFn = origProbe
+		resetSharedNodeUploadWorkerSemForTest()
+	})
 
 	const (
 		gib = int64(1024 * 1024 * 1024)
@@ -499,6 +503,8 @@ func TestWorkerFloorOptInChunkAutotuneAndMaxInflight(t *testing.T) {
 
 func TestCompByteLimiterAccountsSlabCapacityAndSlabFenceRaceStress(t *testing.T) {
 	t.Setenv("GCE_ACCESS_TOKEN", "slab-reuse-token")
+	resetSharedDefaultCompLimiterForTest()
+	t.Cleanup(resetSharedDefaultCompLimiterForTest)
 	ctx := context.Background()
 	f := newFaultInjectingGCSServer(t)
 

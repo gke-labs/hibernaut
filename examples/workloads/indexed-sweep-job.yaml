@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Indexed hyperparameter sweep (Experimental): two independent 1-GPU tasks that run
+# Indexed hyperparameter sweep: two independent 1-GPU tasks that run
 # in parallel on Spot L4 nodes. Requires Spot quota for 2 L4 GPUs.
 #
 # - completionMode: Indexed plus hibernaut.gke.io/independent-tasks: "true" gives

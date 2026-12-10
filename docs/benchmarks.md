@@ -5,7 +5,53 @@ This page reports measured checkpoint and restore times for GKE Hibernaut on GKE
 **Test platform:** GKE Standard 1.37 (Ubuntu and Container-Optimized OS containerd node images), GKE-managed NVIDIA R580 or later drivers, and CRIU built from upstream development snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b` (after v4.2.1).
 
 > [!NOTE]
-> `v0.1.5` introduces zero feature, CRD, CRIU, CUDA, or storage-engine logic changes relative to `v0.1.2`; it updates Go, Rust toolchain, and GitHub Actions dependencies for security advisories and passed live GKE GPU save/restore and CuInterpose overhead regression verification. The full 9-SKU benchmark and 48 h Spot soak results below were measured on `v0.1.2`. Measurements reflect point-in-time test runs (November 2026) on the listed configurations; actual save and restore times vary by workload memory layout, region, bucket bandwidth, and cluster conditions.
+> Sections 1 to 6 report the `v0.1.2` 9-SKU benchmark and 48 h Spot soak, measured in November 2026. The [`v0.2.0` verification results](#v020-verification-results) and the `v0.2.0` soak in [section 4](#4-multi-day-organic-gce-spot-soak-validation) were measured in December 2026 on the final `v0.2.0` runtime code. Measurements reflect point-in-time test runs on the listed configurations; actual save and restore times vary by workload memory layout, region, bucket bandwidth, and cluster conditions.
+
+## v0.2.0 verification results
+
+### 8-GPU regression check
+
+Each cycle checkpointed a VRAM-Max profile and warm-restored it, as described in [section 1.2](#12-methodology-and-definitions). All 19 cycles, including the Zonal Rapid Storage and VRAM+RAM-Max legs in notes 3 and 4, restored warm with bit-exact GPU and host checksums. Sizes are logical checkpoint sizes, the same measure as the `v0.1.2` tables.
+
+| Machine type (GPUs) | Zone (cycles) | VRAM-Max size | `v0.2.0` save (DtoH) / restore | `v0.1.2` save (DtoH) / restore |
+| :--- | :--- | ---: | :--- | :--- |
+| a4-highgpu-8g (8x B200) | us-west2-c (2) | 1,234.3 GiB | 90.26 s (26.66 s) / 98.02 s | 89.01 s (26.91 s) / 105.58 s |
+| a3-ultragpu-8g (8x H200) | us-east7-c (2) | 968.5 GiB | 68.31 s (20.73 s) / 89.03 s | 66.59 s (20.99 s) / 69.85 s |
+| a3-megagpu-8g (8x H100 Mega) | us-east5-a (2) | 561.5 GiB | 51.01 s (14.70 s) / 58.53 s | 50.68 s (15.59 s) / 57.16 s |
+| a3-highgpu-8g (8x H100) | asia-southeast1-b (2) | 563.5 GiB | 47.53 s (14.99 s) / 38.26 s | 48.05 s (15.09 s) / 58.22 s |
+| g4-standard-384 (8x RTX PRO 6000) | us-east5-a (2) | 664.7 GiB | 60.55 s (5.87 s) / 55.05 s | 56.33 s (5.98 s) / 49.48 s |
+| g4-standard-384 (8x RTX PRO 6000) | europe-north1-c (2) | 664.7 GiB | 62.56 s (6.34 s) / 54.43 s | 56.33 s (5.98 s) / 49.48 s |
+| g2-standard-96 (8x L4) | us-east7-b (2) | 169.1 GiB | 27.06 s (9.78 s) / 37.07 s | 27.75 s (10.47 s) / 33.68 s |
+
+Notes:
+
+1. Save times ranged from 2.5% faster to 11.1% slower than `v0.1.2`, and local GPU copy (DtoH) times from 6.6% faster to 5.9% slower. These runs used different regions than `v0.1.2`; the save differences came from the Cloud Storage upload phase after the local dump. Treat restore differences as indicative only (see [section 2.2](#22-release-comparison)).
+2. On a3-highgpu-8g, one cycle restored on a peer node that had already downloaded the snapshot (18.94 s), and the other restored on the source node (57.58 s).
+3. Zonal Rapid Storage legs in us-east5-a: a3-megagpu-8g saved in 49.10 s and restored in 57.55 s; g4-standard-384 saved in 60.05 s and restored in 57.10 s.
+4. a3-ultragpu-8g VRAM+RAM-Max (2,292.5 GiB, eviction only, 1 cycle) saved in 157.18 s (21.14 s DtoH) and restored in 268.37 s (`v0.1.2`: 150.68 s / 215.61 s).
+5. CuInterpose steady-state overhead on g2-standard-12 (1x L4): +0.0003% (37.6572 versus 37.6573 steps/s), with an identical final loss.
+
+### Sub-node co-packing (8x 1-GPU Pods on one node)
+
+With default settings, 8 opted-in 1-GPU Pods (about 27.5 GiB of state each, 219.9 GiB in total) were checkpointed simultaneously on one g4-standard-384 node in europe-north1-c. All 8 checkpoints committed in 21.0 s to 21.6 s (mean 21.41 s), well under the 107 s Spot capture budget, with 0 agent OOM kills or memory cgroup rejections, and all 8 Pods warm-restored on another node with bit-exact checksums in 13.9 s to 18.3 s. In the 36 h soak, co-packed 1-GPU Pods completed 78 of 78 warm restores (see [section 4](#4-multi-day-organic-gce-spot-soak-validation)).
+
+### Controller scale
+
+An in-process benchmark of the `v0.2.0` controller, using fake Kubernetes API and Cloud Storage endpoints, held 50,000 Kueue Workloads, 50,000 Jobs (10,000 opted in), 100,000 Pods, 10,000 `Hibernaut` resources, and 500 nodes. It measured a reconcile p99 of 441.7 ms, an opted-in webhook p99 of 0.34 ms, 859 MiB of controller RSS, and 0 live API list calls. For live controller memory over 36 h, see [section 4](#4-multi-day-organic-gce-spot-soak-validation).
+
+### Experimental CPU-only workloads (x86_64)
+
+The following single-cycle results ran in us-west4 on Spot pools with the 120 s preemption notice (about 107 s capture budget). Every restore was bit-exact.
+
+| Family | Machine type | Workload RAM | Save | Restore |
+| :--- | :--- | ---: | ---: | ---: |
+| n4 | n4-standard-32 | 64 GiB | 23.43 s | 41.21 s |
+| n2d | n2d-standard-8 | 4 GiB | 3.93 s | 2.87 s |
+| n2 | n2-standard-8 | 4 GiB | 6.15 s | 6.89 s |
+| c4d | c4d-standard-8 | 4 GiB | 2.74 s | 1.76 s |
+| e2 | e2-standard-8 | 4 GiB | 4.85 s | 4.38 s |
+
+On a default 30 s Spot pool (13 s capture budget), a real Spot preemption of a 4 GiB workload on n2-highmem-8 saved in 5.65 s and restored in 4.0 s. A 32 GiB workload exceeded the budget, aborted cleanly after 13.07 s without committing a partial snapshot, and cold-restarted.
 
 ---
 
@@ -178,22 +224,27 @@ Because `libcuinterpose.so` intercepts only virtual-memory allocation, mapping, 
 
 ## 4. Multi-Day Organic GCE Spot Soak Validation
 
-Organic soaks run real training workloads on Spot capacity for at least 48 hours and count every preemption that GCE triggers on its own:
+Organic soaks run real training workloads on Spot capacity for 36 to 48 hours and count every preemption that GCE triggers on its own separately from controlled and simulated preemptions:
 
-1. **48.22 h high-churn organic Spot soak (`v0.1.2`):** 8 sharded multi-GPU FSDP Gemma 2 workloads (2B, 9B, and 27B) ran across 5 GPU SKUs (a3-megagpu-8g, a3-highgpu-8g, g4-standard-384, g4-standard-192, g2-standard-48, and a2-highgpu-8g) on GKE 1.37 Spot clusters. 7 workloads ran through T=48 h (278,280 training steps); 1 Kueue PodGroup workload (4x RTX PRO 6000) was parked at Hour 19 after isolating a webhook-ordering `kueue.x-k8s.io/role-hash` mismatch that is fixed in `v0.1.2` via the default `z-hibernaut-webhook` name (live-verified on Kueue `v0.19.10`).
+1. **36.13 h multi-workload Spot soak (`v0.2.0`):** 7 concurrent workload scenarios ran on 9 GKE 1.37 clusters in 9 regions plus a MultiKueue manager: 8-GPU FSDP training as a JobSet (g4-standard-384, Zonal Rapid Storage) and as a PyTorchJob with `mp.spawn` (a3-megagpu-8g); eight 1-GPU Indexed Job and JobSet Pods co-packed on g2-standard-96 and g2-standard-48 nodes; Kueue Topology Aware Scheduling with `restartPolicy: Never` and `OnFailure`, a Kueue PodGroup, and a CUDA workload that exits right after each restore (g4-standard-384 and a2-highgpu-2g); MultiKueue cross-region failover (g2-standard-96 and g4-standard-192); and Experimental CPU-only workloads (n4, n2d, and e2).
+   - The soak recorded 118 real preemptions: 43 organic GCE Spot preemptions across 15 Spot VMs, 8 Kueue evictions of sibling Pods that followed organic Spot preemptions, 62 controlled Kueue priority, manual-trigger, and MultiKueue preemptions, 4 GCE `simulate-maintenance-event` preemptions, and 1 GKE node-upgrade eviction.
+   - 114 preemptions warm-restored with 0 checksum or NaN errors and 0 `SnapshotSuperseded` events, including 78 of 78 on the co-packed 1-GPU Pods, 29 of 29 on the Topology Aware Scheduling, PodGroup, and exit-after-restore workloads, and 2 of 2 cross-region MultiKueue warm failovers (158.5 GiB across the US in 53.33 s and 135.0 GiB within Europe in 30.48 s, with 0 overlapping running Pods). A 616.4 GiB cross-zone restore from Zonal Rapid Storage took 39.98 s.
+   - The other 4 preemptions cold-restarted as designed: in 3, the replacement node ran a different kernel or NVIDIA driver version after a GKE auto-upgrade, so the compatibility check refused the warm restore; in 1, the Zonal Rapid bucket reached its `rapid_zonal_bytes` quota, so Hibernaut stopped the upload and removed the partial snapshot in 576 ms. One more cold restart followed a `SIGBUS` in one rank of an 8-GPU workload, 6.8 h after its last warm restore, while GKE reinstalled the NVIDIA driver on that node during a control-plane upgrade. The timing points to the driver reinstall, but the cause was not conclusively proven; because that test cluster ran with `maxFallbackSnapshots: 0`, no previous snapshot was left to restore.
+   - A forced controller leader failover completed in 18.13 s without disrupting a running 8x H100 workload. From hour 12 to hour 36, the highest controller RSS at each check stayed between 99.6 MiB and 120.7 MiB, with at most 28 open FDs, 0 controller or agent restarts, and 0 Kubernetes API authorization failures for Hibernaut service accounts.
+2. **48.22 h high-churn organic Spot soak (`v0.1.2`):** 8 sharded multi-GPU FSDP Gemma 2 workloads (2B, 9B, and 27B) ran across 5 GPU SKUs (a3-megagpu-8g, a3-highgpu-8g, g4-standard-384, g4-standard-192, g2-standard-48, and a2-highgpu-8g) on GKE 1.37 Spot clusters. 7 workloads ran through T=48 h (278,280 training steps); 1 Kueue PodGroup workload (4x RTX PRO 6000) was parked at Hour 19 after isolating a webhook-ordering `kueue.x-k8s.io/role-hash` mismatch that is fixed in `v0.1.2` via the default `z-hibernaut-webhook` name (live-verified on Kueue `v0.19.10`).
    - GCE triggered 20 organic Spot preemptions, with 19 warm restores, 0 `SnapshotSuperseded` events, 0 NaN or checksum errors after restore, and flat daemon RSS and FDs across 238 15-minute samples.
    - On 8x RTX PRO 6000 (g4-standard-384, Gemma 2 27B JobSet using GCS Zonal Rapid Storage XML with `roles/storage.objectAdmin` only), 10 organic preemptions completed 10 of 10 warm restores (peak 16,865 MiB/s, 53.97 s to 58.62 s restores), including 2 mid-restore organic preemptions with 0 cold restarts and clean N-1 rollback when a 651.8 GiB fallback snapshot plus new upload hit the default 1 TiB `rapid_zonal_bytes` quota.
    - On 8x H100 (a3-highgpu-8g, Gemma 2 27B single-cluster Kueue Job), 2 of 2 organic preemptions warm-restored (612.7 GiB to 620.8 GiB, peak 12,487 MiB/s), including recovery after a 2.2 h regional Spot stockout.
    - On 4x L4 (g2-standard-48, Gemma 2 2B), a custom CRD workload (`hibernaut.gke.io/workload-key` with `max-fallback-snapshots: "0"`) warm-restored in 10.34 s and kept 0 leftover GCS objects for 44 h; a MultiKueue workload completed a 3-cluster trans-continental round-trip (us-west4 to europe-west2 to us-east1) with 0 cold restarts and 77.1 GiB of cross-region GC.
-   - On 4x RTX PRO 6000 (g4-standard-192, Gemma 2 9B MultiKueue), 4 organic preemptions completed 2 cross-continent warm failovers (including recovering a 4.66 h-old 228.7 GiB snapshot across the Atlantic in 71.97 s) and 3 root-caused cold restarts: 1 from multi-rank quiesce cleanup timeout at Hour 4, and 2 when a dying physical GCE GPU raised hardware `Xid 79` twice on us-east5 before GKE cordoned the host (both are listed under [known limitations](./known-issues.md#33-known-limitations)).
+   - On 4x RTX PRO 6000 (g4-standard-192, Gemma 2 9B MultiKueue), 4 organic preemptions completed 2 cross-continent warm failovers (including recovering a 4.66 h-old 228.7 GiB snapshot across the Atlantic in 71.97 s) and 3 root-caused cold restarts: 1 from multi-rank quiesce cleanup timeout at Hour 4, and 2 when a dying physical GCE GPU raised hardware `Xid 79` twice on us-east5 before GKE cordoned the host (`v0.2.0` addresses both with parallel multi-rank quiesce cleanup and hard node avoidance after host GPU faults).
    - Direct Job (a3-megagpu-8g, 124,770 steps) and PyTorchJob `mp.spawn` (a2-highgpu-8g, 50,540 steps) ran continuously for 48 h with 0 organic preemptions.
-2. **48.11 h high-churn multi-GPU FSDP soak (`v0.1.1`):** 8 sharded multi-GPU FSDP Gemma 2 workloads (2B, 9B, and 27B) ran on 52 Spot GPUs across 7 machine types and 6 accelerator families (a3-megagpu-8g, a3-highgpu-8g, a3-ultragpu-8g on COS, g4-standard-384, g4-standard-192 with 4x RTX PRO 6000, a2-highgpu-8g, and g2-standard-48 with 4x L4), in high-churn Spot zones.
+3. **48.11 h high-churn multi-GPU FSDP soak (`v0.1.1`):** 8 sharded multi-GPU FSDP Gemma 2 workloads (2B, 9B, and 27B) ran on 52 Spot GPUs across 7 machine types and 6 accelerator families (a3-megagpu-8g, a3-highgpu-8g, a3-ultragpu-8g on COS, g4-standard-384, g4-standard-192 with 4x RTX PRO 6000, a2-highgpu-8g, and g2-standard-48 with 4x L4), in high-churn Spot zones.
    - GCE triggered 19 organic Spot preemptions. All 19 checkpoints committed. All 16 homogeneous multi-GPU restores were warm; 2 saves happened at the 48 h cutoff, and 1 cross-region move cold-restarted because the source and target nodes ran different GKE node patch versions. There were 0 unexpected cold restarts, 0 NaN or checksum errors after restore, and 0 daemon restarts.
    - On 8x A100 40GB (a2-highgpu-8g, Gemma 2 9B, about 304.7 GiB snapshots), 9 preemptions saved in 72.68 s to 95.49 s, and 8 warm restores completed locally in 21.71 s to 23.21 s, covering 2.44 TiB of cumulative restored state.
    - On 8x RTX PRO 6000 (g4-standard-384, Gemma 2 27B, 651.7 GiB) and 4x RTX PRO 6000 (g4-standard-192, Gemma 2 9B, 228.6 GiB) JobSets, preemptions saved in 56.80 s and 26.13 s and warm-restored in 56.53 s and 16.92 s.
    - On 4x L4 (g2-standard-48, Gemma 2 2B, 71.1 GiB to 94.1 GiB), a PyTorchJob using `mp.spawn` without `LOCAL_WORLD_SIZE` saved 8 preemptions in 27.11 s to 45.16 s. It completed 4 in-region warm restores in 9.33 s to 10.45 s, including one after a 15 h zonal Spot stockout, and 2 MultiKueue warm restores, including a cross-Pacific move from asia-southeast1-c to us-east7-b that restored locally in 14.68 s.
    - Earlier on the same MultiKueue workload, a move from us-west4-c to asia-southeast1-b reached nodes on a different GKE node patch version (kernel 6.8.0-1062-gke with driver 580.65.06, versus kernel 6.8.0-1066-gke with driver 580.178.04). The compatibility preflight refused the warm restore in 5.635 s without downloading any snapshot data, and the workload cold-restarted as configured. Later moves between aligned node versions restored warm.
-3. **48.02 h Gemma 2 soak (`v0.1.0`):** 6 8-GPU workloads ran across direct Job (a3-megagpu-8g), JobSet (g4-standard-384), PyTorchJob (a2-ultragpu-8g), single-cluster Kueue (a3-megagpu-8g), and MultiKueue (g2-standard-96 and a3-ultragpu-8g). Five ran on Spot hosts; a2-ultragpu-8g Spot capacity was unavailable, and the MultiKueue workloads failed over across initial regional stockouts and ran for more than 46 h. The soak recorded 0 false triggers and 1 organic 8-GPU preemption on g4-standard-384, which saved 774.9 GiB of compressed state in 49.408 s and restored across zones, from us-east1-d to us-east1-b, in 64.780 s, with 0 NaN or Inf errors.
+4. **48.02 h Gemma 2 soak (`v0.1.0`):** 6 8-GPU workloads ran across direct Job (a3-megagpu-8g), JobSet (g4-standard-384), PyTorchJob (a2-ultragpu-8g), single-cluster Kueue (a3-megagpu-8g), and MultiKueue (g2-standard-96 and a3-ultragpu-8g). Five ran on Spot hosts; a2-ultragpu-8g Spot capacity was unavailable, and the MultiKueue workloads failed over across initial regional stockouts and ran for more than 46 h. The soak recorded 0 false triggers and 1 organic 8-GPU preemption on g4-standard-384, which saved 774.9 GiB of compressed state in 49.408 s and restored across zones, from us-east1-d to us-east1-b, in 64.780 s, with 0 NaN or Inf errors.
 
 For daemon memory measured during these soaks, see [section 2.6](#26-daemon-memory-and-file-descriptors).
 

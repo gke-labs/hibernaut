@@ -244,8 +244,10 @@ func (a *HibernautAgent) promoteCommittedCaptureWithEarlyStatus(
 		"targetAccelerator":        nil,
 		"message":                  msg,
 	}
-	if srcAccel := a.currentNodeGKEAccelerator(ctx); srcAccel != "" {
-		migrationFields["targetAccelerator"] = srcAccel
+	if !a.isCPUNodeClass() && workload.PodRequestsGPUs(pod) {
+		if srcAccel := a.currentNodeGKEAccelerator(ctx); srcAccel != "" {
+			migrationFields["targetAccelerator"] = srcAccel
+		}
 	}
 	a.clearSnapshotExitCountsForPod(pod)
 	if intent.isKueueSuspend {
@@ -290,11 +292,17 @@ func (a *HibernautAgent) promoteCommittedCaptureWithEarlyStatus(
 		return
 	}
 	if outcome == promoteSuperseded {
+		supReason := "SnapshotSuperseded"
 		supMsg := fmt.Sprintf("Retaining committed snapshot %s in %s without overwriting Hibernaut status or state.json because another pod superseded %s",
 			contentUID, storageLabelForClient(a.gcsClient), pod.Name)
+		if collided, colDetail := checkActiveMigrationBindingCollision(sm, pod); collided {
+			supReason = workload.EventReasonWorkloadKeyCollision
+			supMsg = fmt.Sprintf("Refused to commit snapshot %s in %s onto Hibernaut status or state.json due to workload key collision (%s)",
+				contentUID, storageLabelForClient(a.gcsClient), colDetail)
+		}
 		a.log.Info("WARNING: "+supMsg, "pod", pod.Name, "contentUID", contentUID, "bucket", uploadBucket)
 		refs := a.eventRefsForPod(ctx, pod, sm)
-		events.Emit(ctx, a.clientset, "hibernaut-agent", nodeName, corev1.EventTypeWarning, "SnapshotSuperseded", supMsg, refs...)
+		events.Emit(ctx, a.clientset, "hibernaut-agent", nodeName, corev1.EventTypeWarning, supReason, supMsg, refs...)
 		if intent.disownPod {
 			a.disownAndDeletePod(ctx, pod)
 		}
@@ -908,6 +916,18 @@ func (a *HibernautAgent) disownAndDeletePod(ctx context.Context, pod *corev1.Pod
 	_ = a.clientset.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, delOpts)
 }
 
+func extractCommittedAndPreviousSnapshotInfo(sm *unstructured.Unstructured) (string, string, string, string, string) {
+	if sm == nil {
+		return "", "", "", "", ""
+	}
+	lastID, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
+	lastBucket, _, _ := unstructured.NestedString(sm.Object, "status", "snapshotBucket")
+	prevID, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotID")
+	prevBucket, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotBucket")
+	exhaustedID, _, _ := unstructured.NestedString(sm.Object, "status", "exhaustedSnapshotID")
+	return strings.TrimSpace(lastID), strings.TrimSpace(lastBucket), strings.TrimSpace(prevID), strings.TrimSpace(prevBucket), strings.TrimSpace(exhaustedID)
+}
+
 func (a *HibernautAgent) getCommittedAndPreviousSnapshotInfo(ctx context.Context, pod *corev1.Pod) (string, string, string, string, string) {
 	target, ok := resolvePodMigrationTarget(pod)
 	if !ok || target.HibernautName == "" || a.dynClient == nil {
@@ -917,12 +937,7 @@ func (a *HibernautAgent) getCommittedAndPreviousSnapshotInfo(ctx context.Context
 	if err != nil {
 		return "", "", "", "", ""
 	}
-	lastID, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
-	lastBucket, _, _ := unstructured.NestedString(sm.Object, "status", "snapshotBucket")
-	prevID, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotID")
-	prevBucket, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotBucket")
-	exhaustedID, _, _ := unstructured.NestedString(sm.Object, "status", "exhaustedSnapshotID")
-	return strings.TrimSpace(lastID), strings.TrimSpace(lastBucket), strings.TrimSpace(prevID), strings.TrimSpace(prevBucket), strings.TrimSpace(exhaustedID)
+	return extractCommittedAndPreviousSnapshotInfo(sm)
 }
 
 func (a *HibernautAgent) resolveCommittedSnapshotBucket(ctx context.Context, pod *corev1.Pod, snapID string) string {
@@ -986,9 +1001,11 @@ func (a *HibernautAgent) handleFailedCheckpointOrUploadWithEarlyStatus(
 	earlyStatusPersisted *atomic.Bool,
 	earlyStatusDone <-chan struct{},
 ) {
+	quotaExhausted := gcsstore.IsQuotaExhausted(failErr)
 	// (#642): Before treating the capture as failed or deleting any objects, check
 	// whether gcs-index.json actually committed in GCS right before the timeout/RPC error.
-	if a.gcsClient != nil && strings.TrimSpace(failedContentUID) != "" {
+	// Skip the remote verification retry loop when storage quota exhaustion already fast-failed.
+	if !quotaExhausted && a.gcsClient != nil && strings.TrimSpace(failedContentUID) != "" {
 		verifyCtx, cancelVerify := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		failedClient := a.clientForPodAndBucket(pod, failedBucket)
 		idx, vErr := a.verifySnapshotCommittedWithRetry(verifyCtx, failedClient, failedContentUID, containerName)
@@ -1067,6 +1084,19 @@ func (a *HibernautAgent) handleFailedCheckpointOrUploadWithEarlyStatus(
 		if fetched, gErr := a.dynClient.Resource(hibernautGVR).Namespace(pod.Namespace).Get(ctx, target.HibernautName, metav1.GetOptions{}); gErr == nil {
 			currentSM = fetched
 		}
+	}
+	if quotaExhausted {
+		bktName := strings.TrimSpace(failedBucket)
+		if bktName == "" && a.gcsClient != nil {
+			bktName = strings.TrimSpace(a.gcsClient.Bucket)
+		}
+		quotaMsg := fmt.Sprintf("Snapshot %s capture aborted because %s bucket %q exhausted storage quota (%v)",
+			failedContentUID, storageLabelForClient(a.gcsClient), cmp.Or(bktName, "unknown"), failErr)
+		a.log.Error(failErr, "Snapshot capture aborted due to storage quota exhaustion",
+			"pod", pod.Name, "contentUID", failedContentUID, "bucket", bktName)
+		events.Emit(ctx, a.clientset, "hibernaut-agent", a.effectiveNodeName(),
+			corev1.EventTypeWarning, workload.EventReasonSnapshotQuotaExhausted, quotaMsg,
+			a.eventRefsForPod(ctx, pod, currentSM)...)
 	}
 	maxAge := a.effectiveAgentMaxSnapshotAge(pod, currentSM)
 	now := time.Now().UTC()

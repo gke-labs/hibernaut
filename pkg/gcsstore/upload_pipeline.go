@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -57,10 +58,20 @@ func (c *Client) StartPipelinedUpload(ctx context.Context, localBasePath, conten
 	if workers <= 0 {
 		workers = DefaultConcurrency
 	}
+	uploadWorkerSem := sharedNodeUploadWorkerSem(c.Concurrency)
+	if uploadWorkerSem != nil && cap(uploadWorkerSem) > 0 && cap(uploadWorkerSem) < workers {
+		workers = cap(uploadWorkerSem)
+	}
 	compLimiter := activeNodeCompPool()
-	if c.MaxCompressedInflightBytes > 0 {
-		compLimiter = newCompressedByteLimiter(c.effectiveMaxCompressedInflightBytes())
-	} else if strings.TrimSpace(os.Getenv("GCS_MAX_COMPRESSED_INFLIGHT_MIB")) != "" || compLimiter == nil {
+	if compLimiter != nil {
+		if envBytes, envOK := parseEnvMaxCompressedInflightBytes(); c.MaxCompressedInflightBytes > 0 || envOK {
+			explicitCap := c.MaxCompressedInflightBytes
+			if explicitCap <= 0 {
+				explicitCap = envBytes
+			}
+			compLimiter.NarrowLimit(explicitCap)
+		}
+	} else {
 		compLimiter = sharedDefaultCompLimiter(c.effectiveMaxCompressedInflightBytes())
 	}
 	nodeSem := sharedNodeCompSem()
@@ -107,6 +118,7 @@ func (c *Client) StartPipelinedUpload(ctx context.Context, localBasePath, conten
 		bufSem:              make(chan struct{}, maxInFlightBuffersForHost(c.ChunkSize)),
 		compSem:             nodeSem,
 		sessionCompSem:      sessionCompSem,
+		uploadWorkerSem:     uploadWorkerSem,
 		compByteLimiter:     compLimiter,
 		hedgeSem:            make(chan struct{}, hedgeCap),
 		streamedRelPaths:    make(map[string]FileEntry),
@@ -120,6 +132,7 @@ func (c *Client) StartPipelinedUpload(ctx context.Context, localBasePath, conten
 		objectEncodings:     make(map[string]string, 1024),
 		objectStoredSizes:   make(map[string]int64, 1024),
 	}
+	beginLargeTransfer()
 	log.Info("Initialized pipelined GCS upload session",
 		"bucket", c.Bucket,
 		"contentUID", contentUID,
@@ -300,6 +313,57 @@ func (s *PipelinedUploadSession) releaseCompSlot() {
 	}
 }
 
+func (s *PipelinedUploadSession) acquireUploadWorkerSlot(ctx context.Context) error {
+	if s == nil || s.uploadWorkerSem == nil {
+		return nil
+	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	select {
+	case <-ctxDone:
+		return ctx.Err()
+	case <-s.abortCh:
+		return context.Canceled
+	default:
+	}
+	select {
+	case s.uploadWorkerSem <- struct{}{}:
+		return nil
+	case <-ctxDone:
+		return ctx.Err()
+	case <-s.abortCh:
+		return context.Canceled
+	}
+}
+
+func (s *PipelinedUploadSession) releaseUploadWorkerSlot() {
+	if s == nil || s.uploadWorkerSem == nil {
+		return
+	}
+	<-s.uploadWorkerSem
+}
+
+// runWithUploadWorkerSlot executes fn while holding one slot of the shared
+// node-wide upload worker semaphore (enabled by default unless explicitly
+// disabled via HIBERNAUT_GCS_SHARED_UPLOAD_WORKERS). It is called strictly around
+// outer GCS upload I/O (after raw buffer release and zero-chunk elision, and never
+// inside tail-hedge goroutines) and always releases via defer even on panic.
+func (s *PipelinedUploadSession) runWithUploadWorkerSlot(ctx context.Context, fn func() error) error {
+	if s == nil || s.uploadWorkerSem == nil {
+		return fn()
+	}
+	if err := s.acquireUploadWorkerSlot(ctx); err != nil {
+		return err
+	}
+	defer s.releaseUploadWorkerSlot()
+	if s.aborted.Load() || s.firstErr.Load() != nil {
+		return context.Canceled
+	}
+	return fn()
+}
+
 const (
 	compressedSlab8MiB  = 8 * 1024 * 1024
 	compressedSlab16MiB = 16 * 1024 * 1024
@@ -478,8 +542,24 @@ func (s *PipelinedUploadSession) uploadTaskWithAdaptiveEncoding(ctx context.Cont
 
 	wantSHA := s != nil && s.computeSHA256
 	c := s.client
+	uploadSlice := func(task uploadTask) (uint32, string, error) {
+		var crc uint32
+		var shaHex string
+		err := s.runWithUploadWorkerSlot(ctx, func() error {
+			var uErr error
+			crc, shaHex, uErr = c.uploadSliceWithSession(ctx, s, task, wantSHA)
+			return uErr
+		})
+		return crc, shaHex, err
+	}
+	uploadZstd := func(objName string, data []byte) error {
+		return s.runWithUploadWorkerSlot(ctx, func() error {
+			_, uErr := c.uploadBytesWithMode(ctx, s, objName, data, "application/zstd", uploadModeImmutable, true)
+			return uErr
+		})
+	}
 	if !t.chunked || !c.ChunkCompressionEnabled || t.length <= 0 {
-		crc, shaHex, err := c.uploadSliceWithSession(ctx, s, t, wantSHA)
+		crc, shaHex, err := uploadSlice(t)
 		if err != nil {
 			return 0, "", "", 0, err
 		}
@@ -531,7 +611,7 @@ func (s *PipelinedUploadSession) uploadTaskWithAdaptiveEncoding(ctx context.Cont
 					}
 					s.releaseCompSlot()
 					defer s.releaseCompressedInflightBytes(heldBytes)
-					if _, err := c.uploadBytesWithMode(ctx, s, zstObj, compressed, "application/zstd", uploadModeImmutable, true); err != nil {
+					if err := uploadZstd(zstObj, compressed); err != nil {
 						return 0, "", "", 0, err
 					}
 					s.releaseCompDstBuf(compressed)
@@ -553,7 +633,7 @@ func (s *PipelinedUploadSession) uploadTaskWithAdaptiveEncoding(ctx context.Cont
 				s.releaseCompSlot()
 				defer s.releaseCompressedInflightBytes(int64(cap(payload)))
 
-				if _, err := c.uploadBytesWithMode(ctx, s, zstObj, payload, "application/zstd", uploadModeImmutable, true); err != nil {
+				if err := uploadZstd(zstObj, payload); err != nil {
 					return 0, "", "", 0, err
 				}
 				payloadFence.Release()
@@ -563,7 +643,7 @@ func (s *PipelinedUploadSession) uploadTaskWithAdaptiveEncoding(ctx context.Cont
 			s.releaseCompSlot()
 		}
 
-		crc, shaHex, err := c.uploadSliceWithSession(ctx, s, t, wantSHA)
+		crc, shaHex, err := uploadSlice(t)
 		releaseMem()
 		if err != nil {
 			return 0, "", "", 0, err
@@ -584,7 +664,7 @@ func (s *PipelinedUploadSession) uploadTaskWithAdaptiveEncoding(ctx context.Cont
 	compressible, probeErr := probeFileSectionCompressible(f, t.offset, t.length)
 	if probeErr != nil || !compressible {
 		_ = f.Close()
-		crc, shaHex, err := c.uploadSliceWithSession(ctx, s, t, wantSHA)
+		crc, shaHex, err := uploadSlice(t)
 		if err != nil {
 			return 0, "", "", 0, err
 		}
@@ -607,7 +687,7 @@ func (s *PipelinedUploadSession) uploadTaskWithAdaptiveEncoding(ctx context.Cont
 			_ = f.Close()
 			s.carrierRawFallbacks.Add(1)
 			metrics.Default().RecordCarrierRawFallback(1)
-			crc, shaHex, err := c.uploadSliceWithSession(ctx, s, t, wantSHA)
+			crc, shaHex, err := uploadSlice(t)
 			if err != nil {
 				return 0, "", "", 0, err
 			}
@@ -668,7 +748,7 @@ func (s *PipelinedUploadSession) uploadTaskWithAdaptiveEncoding(ctx context.Cont
 			}
 			s.releaseCompSlot()
 			defer s.releaseCompressedInflightBytes(heldBytes)
-			if _, err := c.uploadBytesWithMode(ctx, s, zstObj, compressed, "application/zstd", uploadModeImmutable, true); err != nil {
+			if err := uploadZstd(zstObj, compressed); err != nil {
 				return 0, "", "", 0, err
 			}
 			s.releaseCompDstBuf(compressed)
@@ -691,7 +771,7 @@ func (s *PipelinedUploadSession) uploadTaskWithAdaptiveEncoding(ctx context.Cont
 		s.releaseCompSlot()
 		defer s.releaseCompressedInflightBytes(int64(cap(payload)))
 
-		if _, err := c.uploadBytesWithMode(ctx, s, zstObj, payload, "application/zstd", uploadModeImmutable, true); err != nil {
+		if err := uploadZstd(zstObj, payload); err != nil {
 			return 0, "", "", 0, err
 		}
 		payloadFence.Release()
@@ -702,7 +782,7 @@ func (s *PipelinedUploadSession) uploadTaskWithAdaptiveEncoding(ctx context.Cont
 	releaseRaw()
 	s.releaseCompSlot()
 
-	crc, shaHex, err := c.uploadSliceWithSession(ctx, s, t, wantSHA)
+	crc, shaHex, err := uploadSlice(t)
 	if err != nil {
 		return 0, "", "", 0, err
 	}
@@ -765,6 +845,10 @@ func (s *PipelinedUploadSession) Finish(ctx context.Context) (TransferStats, err
 			s.sessionCancel()
 		}
 	}()
+	var finishTransferredBytes int64
+	defer func() {
+		s.finishLargeTransfer(finishTransferredBytes)
+	}()
 	tailStart := time.Now()
 	s.stopSidecar()
 	if s.sidecarStarted.Load() {
@@ -779,15 +863,33 @@ func (s *PipelinedUploadSession) Finish(ctx context.Context) (TransferStats, err
 		_ = s.pageServerLn.Close()
 	}
 	<-s.scanDoneCh
-	if cancelAborted.Load() || ctx.Err() != nil {
+	sessionCtxErr := func() error {
+		if s.sessionCtx != nil {
+			return s.sessionCtx.Err()
+		}
+		return nil
+	}
+	canceledErr := func() error {
+		if errVal := s.firstErr.Load(); IsQuotaExhausted(errVal) {
+			return errVal
+		}
+		if cErr := ctx.Err(); cErr != nil {
+			return cErr
+		}
+		if errVal := s.firstErr.Load(); errVal != nil && !errors.Is(errVal, context.Canceled) && !errors.Is(errVal, context.DeadlineExceeded) {
+			return errVal
+		}
+		if sErr := sessionCtxErr(); sErr != nil {
+			return sErr
+		}
+		return context.Canceled
+	}
+	if cancelAborted.Load() || ctx.Err() != nil || sessionCtxErr() != nil {
 		s.markTailDrain()
 		s.closeUploadTaskChannels()
 		s.workerWG.Wait()
 		s.inProgWG.Wait()
-		if cErr := ctx.Err(); cErr != nil {
-			return TransferStats{}, cErr
-		}
-		return TransferStats{}, context.Canceled
+		return TransferStats{}, canceledErr()
 	}
 	if errVal := s.firstErr.Load(); errVal != nil {
 		s.markTailDrain()
@@ -1038,8 +1140,11 @@ func (s *PipelinedUploadSession) Finish(ctx context.Context) (TransferStats, err
 		s.closeUploadTaskChannels()
 		s.workerWG.Wait()
 		s.inProgWG.Wait()
-		if cancelAborted.Load() && ctx.Err() != nil {
-			return TransferStats{}, ctx.Err()
+		if cancelAborted.Load() || ctx.Err() != nil || sessionCtxErr() != nil {
+			return TransferStats{}, canceledErr()
+		}
+		if errVal := s.firstErr.Load(); errVal != nil {
+			return TransferStats{}, errVal
 		}
 		return TransferStats{}, fmt.Errorf("walk finalized snapshot dir %s: %w", s.finalDir, err)
 	}
@@ -1047,12 +1152,9 @@ func (s *PipelinedUploadSession) Finish(ctx context.Context) (TransferStats, err
 	s.markTailDrain()
 	s.closeUploadTaskChannels()
 	s.workerWG.Wait()
-	if cancelAborted.Load() || ctx.Err() != nil {
+	if cancelAborted.Load() || ctx.Err() != nil || sessionCtxErr() != nil {
 		s.inProgWG.Wait()
-		if cErr := ctx.Err(); cErr != nil {
-			return TransferStats{}, cErr
-		}
-		return TransferStats{}, context.Canceled
+		return TransferStats{}, canceledErr()
 	}
 	if errVal := s.firstErr.Load(); errVal != nil {
 		s.inProgWG.Wait()
@@ -1247,6 +1349,7 @@ func (s *PipelinedUploadSession) Finish(ctx context.Context) (TransferStats, err
 		"effective_mb_s", fmt.Sprintf("%.1f", stats.ThroughputMBps),
 	)
 	s.client.logHostTransferTelemetry(s.log, "upload_finish", s.contentUID)
+	finishTransferredBytes = max(totalBytes, stats.StoredBytes)
 	// Atomically rename the local artifact directory before background deletion so
 	// tmpfs RAM is freed asynchronously without racing with same-node restores.
 	trashDir := fmt.Sprintf("%s.cleanup-%d", s.finalDir, time.Now().UnixNano())

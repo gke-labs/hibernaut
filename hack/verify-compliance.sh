@@ -294,6 +294,10 @@ audit_id_re = re.compile(
     r"|RA[1-3](?![A-Za-z0-9])"
     r"|H-[1-3](?![A-Za-z0-9.])"
     r"|C-7(?![A-Za-z0-9])"
+    r"|ISS-[0-9]+"
+    r"|F-T3E-[0-9]+"
+    r"|F-W3-[A-Z0-9_-]+"
+    r"|soak-v[0-9]+"
     r")(?![A-Za-z0-9])"
     r"|(?i:rel05b|rel13c|rc14_10|rc11_rt|rc7-rt)"
 )
@@ -307,9 +311,11 @@ universal_forbidden = [
 ]
 
 # Load optional internal repository patterns when present (excluded from customer bundle).
-internal_cfg_path = root / "docs/internal/internal-compliance-patterns.json"
+internal_cfg_env = os.environ.get("INTERNAL_COMPLIANCE_PATTERNS", "").strip()
+internal_cfg_path = pathlib.Path(internal_cfg_env) if internal_cfg_env else (root / "docs/internal/internal-compliance-patterns.json")
 internal_global_patterns = []
 internal_customer_patterns = []
+internal_shipped_only_patterns = []
 internal_project_numbers = set()
 allowed_prototype_contact = ""
 allowed_prototype_contact_files = {"SECURITY.md", "README.md", "CONTRIBUTING.md"}
@@ -360,6 +366,19 @@ if internal_cfg_path.is_file():
     if icfg.get("corp_email_domain"):
         ced = re.escape(icfg["corp_email_domain"])
         internal_customer_patterns.append((re.compile(rf"[A-Za-z0-9._%+-]+@{ced}\b", flags=re.IGNORECASE), "internal corporate email address"))
+
+    for ext_name in icfg.get("forbidden_external_names", []):
+        if ext_name:
+            en = re.escape(str(ext_name))
+            internal_shipped_only_patterns.append(
+                (re.compile(rf"(?i)(?<![A-Za-z0-9]){en}(?![A-Za-z0-9])"), "external customer/partner name")
+            )
+    for team_ldap in icfg.get("internal_team_ldaps", []):
+        if team_ldap:
+            tl = re.escape(str(team_ldap))
+            internal_shipped_only_patterns.append(
+                (re.compile(rf"(?i)(?<![A-Za-z0-9]){tl}(?![A-Za-z0-9])"), "internal team username")
+            )
 
     internal_project_numbers = {str(x) for x in icfg.get("internal_project_numbers", []) if x}
     allowed_prototype_contact = str(icfg.get("allowed_prototype_contact", ""))
@@ -464,6 +483,10 @@ for rel in files:
 
         if is_shipped_bundle_file(rel_str) or customer_bundle_mode:
             for pat, desc in internal_customer_patterns:
+                m = pat.search(check_text)
+                if m:
+                    errors.append(f"{rel_str}: shipped file contains {desc}: '{m.group(0)}'")
+            for pat, desc in internal_shipped_only_patterns:
                 m = pat.search(check_text)
                 if m:
                     errors.append(f"{rel_str}: shipped file contains {desc}: '{m.group(0)}'")
@@ -640,6 +663,7 @@ for mp in manifest_paths:
         errors.append(f"{rel_mp}: contains zero non-empty YAML documents")
         continue
     found_agent_ds = False
+    found_cpu_agent_ds = False
     for idx, doc in enumerate(non_empty_docs):
         if not isinstance(doc, dict):
             errors.append(f"{rel_mp} (doc #{idx + 1}): expected YAML mapping, got {type(doc).__name__}")
@@ -658,11 +682,15 @@ for mp in manifest_paths:
             )
         if api_ver == "apps/v1" and kind == "DaemonSet" and name == "hibernaut-agent":
             found_agent_ds = True
+        if api_ver == "apps/v1" and kind == "DaemonSet" and name == "hibernaut-agent-cpu":
+            found_cpu_agent_ds = True
     if mp.name == "install.yaml":
-        if len(non_empty_docs) != 24:
-            errors.append(f"{rel_mp}: expected 24 non-empty Kubernetes YAML documents, got {len(non_empty_docs)}")
+        if len(non_empty_docs) != 25:
+            errors.append(f"{rel_mp}: expected 25 non-empty Kubernetes YAML documents, got {len(non_empty_docs)}")
         if not found_agent_ds:
             errors.append(f"{rel_mp}: missing apps/v1 DaemonSet hibernaut-agent")
+        if not found_cpu_agent_ds:
+            errors.append(f"{rel_mp}: missing apps/v1 DaemonSet hibernaut-agent-cpu")
 
 # 8. Sanitization checks on test/live/results/**/*.json and test/live/**/*.py
 live_artifact_patterns = [

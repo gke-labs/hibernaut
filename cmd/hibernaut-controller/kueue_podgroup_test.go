@@ -1149,8 +1149,11 @@ func TestKindPodSucceededImmediateGCAndTombstonesAndStaleActivePod(t *testing.T)
 			}},
 		},
 		Spec: corev1.PodSpec{
-			NodeName:   "gpu-node-2",
-			Containers: []corev1.Container{{Name: "trainer"}},
+			NodeName: "gpu-node-2",
+			Containers: []corev1.Container{{
+				Name:      "trainer",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}},
 		},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodSucceeded,
@@ -1565,7 +1568,13 @@ func TestKindPodCompletionSafetyKueueOwnerRefAndSecondBoundary(t *testing.T) {
 				Annotations:     map[string]string{"hibernaut.gke.io/injected": "true"},
 				OwnerReferences: []metav1.OwnerReference{kueueWLRef},
 			},
-			Spec:   corev1.PodSpec{NodeName: "dead-gpu-node", Containers: []corev1.Container{{Name: "trainer"}}},
+			Spec: corev1.PodSpec{
+				NodeName: "dead-gpu-node",
+				Containers: []corev1.Container{{
+					Name:      "trainer",
+					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+				}},
+			},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}
 		if gotUID := kindPodEffectiveOwnerUID(pgLive); gotUID != "" {
@@ -1787,7 +1796,11 @@ func TestKindPodCompletionSafetyKueueOwnerRefAndSecondBoundary(t *testing.T) {
 					"hibernaut.gke.io/injected":    "true",
 				},
 			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:v1"}}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "pytorch:v1",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}}},
 			Status: corev1.PodStatus{
 				Phase: corev1.PodSucceeded,
 				ContainerStatuses: []corev1.ContainerStatus{{
@@ -1848,9 +1861,10 @@ func TestKindPodCompletionSafetyKueueOwnerRefAndSecondBoundary(t *testing.T) {
 			},
 			Spec: corev1.PodSpec{
 				Containers: []corev1.Container{{
-					Name:    "trainer",
-					Image:   "pytorch:v2",
-					Command: []string{"python", "train.py"},
+					Name:      "trainer",
+					Image:     "pytorch:v2",
+					Command:   []string{"python", "train.py"},
+					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
 				}},
 			},
 		}
@@ -2096,7 +2110,11 @@ func TestKindPodActivePodUIDPostCompletedReuseAndExternalFinalizers(t *testing.T
 					"hibernaut.gke.io/injected":    "true",
 				},
 			},
-			Spec:   corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:v1"}}},
+			Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "pytorch:v1",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}}},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}
 		target, _ := workload.ResolvePodTarget(pod1)
@@ -2174,7 +2192,11 @@ func TestKindPodActivePodUIDPostCompletedReuseAndExternalFinalizers(t *testing.T
 					"hibernaut.gke.io/injected":    "true",
 				},
 			},
-			Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:v1"}}},
+			Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "pytorch:v1",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}}},
 			Status: corev1.PodStatus{
 				Phase: corev1.PodSucceeded,
 				ContainerStatuses: []corev1.ContainerStatus{{
@@ -2227,7 +2249,12 @@ func TestKindPodActivePodUIDPostCompletedReuseAndExternalFinalizers(t *testing.T
 				Labels:      map[string]string{workload.LabelEnabled: "true"},
 				Annotations: map[string]string{workload.AnnotationWorkloadKey: "race-key"},
 			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:v1", Command: []string{"python", "train.py"}}}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "pytorch:v1",
+				Command:   []string{"python", "train.py"},
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}}},
 		}
 		rawPod2, _ := json.Marshal(pod2Incoming)
 		admResp := ctrlRace.mutatePod(ctx, &admissionv1.AdmissionRequest{
@@ -2276,7 +2303,11 @@ func TestKindPodActivePodUIDPostCompletedReuseAndExternalFinalizers(t *testing.T
 					"hibernaut.gke.io/injected":    "true",
 				},
 			},
-			Spec:   corev1.PodSpec{NodeName: "node-2", Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:v2"}}},
+			Spec: corev1.PodSpec{NodeName: "node-2", Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "pytorch:v2",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}}},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}
 		resetTarget, _ := workload.ResolvePodTarget(run2Pod)

@@ -102,6 +102,47 @@ true
 {{- $p -}}
 {{- end -}}
 
+{{- define "gke-hibernaut.cpuAgentSkipReason" -}}
+{{- if not (include "gke-hibernaut.bool" .Values.agent.gpuNodesOnly) -}}
+gpuNodesOnly
+{{- else if and (hasKey .Values "agent") (kindIs "map" .Values.agent) (hasKey .Values.agent "nodeSelector") (kindIs "map" .Values.agent.nodeSelector) (hasKey .Values.agent.nodeSelector "hibernaut-enabled") -}}
+{{- $val := index .Values.agent.nodeSelector "hibernaut-enabled" -}}
+{{- if and (not (kindIs "invalid" $val)) (ne (toString $val) "true") -}}
+nodeSelectorConflict
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.cpuAgentEnabled" -}}
+{{- if eq (include "gke-hibernaut.cpuAgentSkipReason" .) "" -}}true{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.effectiveCPUSelectorJSON" -}}
+{{- if (include "gke-hibernaut.cpuAgentEnabled" .) -}}
+{{- $sel := dict "hibernaut-enabled" "true" -}}
+{{- if and (hasKey .Values "agent") (kindIs "map" .Values.agent) (hasKey .Values.agent "nodeSelector") (kindIs "map" .Values.agent.nodeSelector) -}}
+{{- range $k, $v := .Values.agent.nodeSelector -}}
+{{- if not (kindIs "invalid" $v) -}}
+{{- $_ := set $sel $k ($v | toString) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $sel "hibernaut-enabled" "true" -}}
+{{- toJson $sel -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.effectiveCPUSelectorYAML" -}}
+{{- $raw := include "gke-hibernaut.effectiveCPUSelectorJSON" . -}}
+{{- if $raw -}}
+{{- $sel := fromJson $raw -}}
+{{- range $idx, $k := (keys $sel | sortAlpha) -}}
+{{- if gt $idx 0 }}{{"\n"}}{{- end -}}
+{{ $k }}: {{ index $sel $k | toString | quote }}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "gke-hibernaut.validateMaxFallbackSnapshots" -}}
 {{- if not (kindIs "invalid" .) -}}
 {{- $raw := trim (toString .) -}}
@@ -352,16 +393,22 @@ spec:
     imageStreaming:
       enabled: true
     {{- end }}
+  {{- $allSpot := and (has "spot" .modes) (not (has "flex" .modes)) -}}
+  {{- $mixedSpotFlex := and (has "spot" .modes) (has "flex" .modes) -}}
+  {{- if or $allSpot .zones }}
   priorityDefaults:
+    {{- if $allSpot }}
     nodeSystemConfig:
       kubeletConfig:
         shutdownGracePeriodSeconds: {{ .graceTotal }}
         shutdownGracePeriodCriticalPodsSeconds: {{ .graceCrit }}
+    {{- end }}
     {{- if .zones }}
     location:
       zones:
         {{- toYaml .zones | nindent 8 }}
     {{- end }}
+  {{- end }}
   priorities:
   {{- range $mode := .modes }}
   {{- range $shape := $.cc.shapes }}
@@ -376,6 +423,12 @@ spec:
   - machineType: {{ $shape.machineType }}
     {{- if eq $mode "spot" }}
     spot: true
+    {{- if $mixedSpotFlex }}
+    nodeSystemConfig:
+      kubeletConfig:
+        shutdownGracePeriodSeconds: {{ $.graceTotal }}
+        shutdownGracePeriodCriticalPodsSeconds: {{ $.graceCrit }}
+    {{- end }}
     {{- else }}
     spot: false
     flexStart:
@@ -417,6 +470,8 @@ spec:
   "HIBERNAUT_INIT_IMAGE"
   "HIBERNAUT_AGENT_SA"
   "HIBERNAUT_AGENT_NODE_SELECTOR"
+  "HIBERNAUT_CPU_AGENT_NODE_SELECTOR"
+  "HIBERNAUT_NODE_CLASS"
   "HIBERNAUT_ORPHAN_SWEEP_GRACE"
   "HIBERNAUT_FAILED_SNAPSHOT_TTL_HOURS"
   "HIBERNAUT_REGIONAL_EGRESS_BUDGET_GBPS"

@@ -366,10 +366,11 @@ func TestExecuteRestoreStagingGPUMountsDetachAndPlaceholderSync(t *testing.T) {
 			ExpectedLibCUDADevIno: expectedDevIno,
 		}
 		ipcCmd := &exec.Cmd{}
-		closeChildFDs, finishIPC, err := attachHostCUDARestoreIPC(context.Background(), testr.New(t), ipcCmd, RestoreRequest{}, snap, ckptDir)
+		hostIPC, err := attachHostCUDARestoreIPC(context.Background(), testr.New(t), ipcCmd, RestoreRequest{}, snap, ckptDir)
 		if err != nil {
 			t.Fatalf("attachHostCUDARestoreIPC: %v", err)
 		}
+		finishIPC := hostIPC.Finish
 		notifyDup, err := unix.Dup(int(ipcCmd.ExtraFiles[0].Fd()))
 		if err != nil {
 			finishIPC()
@@ -381,7 +382,7 @@ func TestExecuteRestoreStagingGPUMountsDetachAndPlaceholderSync(t *testing.T) {
 			finishIPC()
 			t.Fatal(err)
 		}
-		closeChildFDs()
+		hostIPC.CloseChildFDs()
 		notifyFile := os.NewFile(uintptr(notifyDup), "notify")
 		ackFile := os.NewFile(uintptr(ackDup), "ack")
 		ipcClient := NewHostCUDARestoreClient(notifyFile, ackFile)
@@ -514,7 +515,7 @@ func TestExecuteRestoreStagingGPUMountsDetachAndPlaceholderSync(t *testing.T) {
 }
 
 func TestLegacyExtMntTmpSelfBindsOnlyInStagingMntNS(t *testing.T) {
-	if os.Geteuid() != 0 && os.Getenv("HIBERNAUT_TEST_LEGACY_TMP_CHILD") != "1" {
+	if os.Getenv("HIBERNAUT_TEST_LEGACY_TMP_CHILD") != "1" {
 		child := exec.Command(os.Args[0], "-test.run=^TestLegacyExtMntTmpSelfBindsOnlyInStagingMntNS$", "-test.v")
 		child.Env = append(os.Environ(), "HIBERNAUT_TEST_LEGACY_TMP_CHILD=1")
 		child.SysProcAttr = &syscall.SysProcAttr{

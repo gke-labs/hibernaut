@@ -48,10 +48,284 @@ import (
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/pkg/runtime"
 	"github.com/ai-dynamo/snapshot/agent/pkg/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
+	"github.com/gke-labs/hibernaut/pkg/events"
 	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/metrics"
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
+
+const defaultRDMAFDScanTimeout = 250 * time.Millisecond
+
+var rdmaFDScanTimeout = defaultRDMAFDScanTimeout
+
+func isRDMAInfinibandDeviceTarget(target string) bool {
+	t := strings.TrimSpace(target)
+	t = strings.TrimSuffix(t, " (deleted)")
+	t = strings.TrimSpace(t)
+	if t == "" {
+		return false
+	}
+	return strings.HasPrefix(t, "/dev/infiniband/uverbs") ||
+		t == "/dev/infiniband/rdma_cm" ||
+		strings.HasPrefix(t, "/dev/infiniband/rdma_cm/")
+}
+
+func collectProcessTreePIDsAt(procRoot string, rootPID int) []int {
+	return collectProcessTreePIDsAtWithDeadline(procRoot, rootPID, time.Time{})
+}
+
+func collectProcessTreePIDsAtWithDeadline(procRoot string, rootPID int, deadline time.Time) []int {
+	if rootPID <= 0 {
+		return nil
+	}
+	root := cmp.Or(strings.TrimRight(strings.TrimSpace(procRoot), "/"), snapshotruntime.HostProcPath)
+	queue := []int{rootPID}
+	seen := make(map[int]struct{}, 16)
+	all := make([]int, 0, 16)
+	for len(queue) > 0 {
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			return nil
+		}
+		pid := queue[0]
+		queue = queue[1:]
+		if pid <= 0 {
+			continue
+		}
+		if _, dup := seen[pid]; dup {
+			continue
+		}
+		seen[pid] = struct{}{}
+		pidDir := filepath.Join(root, strconv.Itoa(pid))
+		if _, err := os.Stat(pidDir); err != nil {
+			continue
+		}
+		all = append(all, pid)
+		taskDir := filepath.Join(pidDir, "task")
+		tids, err := os.ReadDir(taskDir)
+		if err != nil {
+			continue
+		}
+		for _, tid := range tids {
+			if !deadline.IsZero() && time.Now().After(deadline) {
+				return nil
+			}
+			childrenRaw, cErr := os.ReadFile(filepath.Join(taskDir, tid.Name(), "children"))
+			if cErr != nil {
+				continue
+			}
+			for _, field := range strings.Fields(string(childrenRaw)) {
+				if childPID, pErr := strconv.Atoi(field); pErr == nil && childPID > 0 {
+					queue = append(queue, childPID)
+				}
+			}
+		}
+	}
+	return all
+}
+
+func scanProcessTreeRDMAFDsAt(procRoot string, rootPID int) (bool, int, string, string) {
+	timeout := rdmaFDScanTimeout
+	if timeout <= 0 {
+		timeout = defaultRDMAFDScanTimeout
+	}
+	return scanProcessTreeRDMAFDsAtWithDeadline(procRoot, rootPID, time.Now().Add(timeout))
+}
+
+func scanProcessTreeRDMAFDsAtWithDeadline(procRoot string, rootPID int, deadline time.Time) (bool, int, string, string) {
+	if rootPID <= 0 {
+		return false, 0, "", ""
+	}
+	if !deadline.IsZero() && time.Now().After(deadline) {
+		return false, 0, "", ""
+	}
+	root := cmp.Or(strings.TrimRight(strings.TrimSpace(procRoot), "/"), snapshotruntime.HostProcPath)
+	pids := collectProcessTreePIDsAtWithDeadline(root, rootPID, deadline)
+	for _, pid := range pids {
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			return false, 0, "", ""
+		}
+		fdDir := filepath.Join(root, strconv.Itoa(pid), "fd")
+		entries, err := os.ReadDir(fdDir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if !deadline.IsZero() && time.Now().After(deadline) {
+				return false, 0, "", ""
+			}
+			linkTarget, lErr := os.Readlink(filepath.Join(fdDir, ent.Name()))
+			if lErr != nil {
+				continue
+			}
+			if isRDMAInfinibandDeviceTarget(linkTarget) {
+				return true, pid, ent.Name(), linkTarget
+			}
+		}
+	}
+	return false, 0, "", ""
+}
+
+var scanProcessTreeRDMAFDsFn = func(rootPID int) (bool, int, string, string) {
+	procRoot := cmp.Or(strings.TrimRight(strings.TrimSpace(agentProcRootPath), "/"), snapshotruntime.HostProcPath)
+	return scanProcessTreeRDMAFDsAt(procRoot, rootPID)
+}
+
+func isActiveNonTerminalBoundPodForAgentCollision(boundPod *corev1.Pod, expectedUID string) bool {
+	if boundPod == nil {
+		return false
+	}
+	if expectedUID != "" && string(boundPod.UID) != expectedUID {
+		return false
+	}
+	if boundPod.DeletionTimestamp != nil {
+		return false
+	}
+	if boundPod.Status.Phase == corev1.PodSucceeded || boundPod.Status.Phase == corev1.PodFailed {
+		return false
+	}
+	if boundPod.Annotations != nil {
+		if boundPod.Annotations[workload.AnnotationBypassed] == "true" {
+			return false
+		}
+		if boundPod.Annotations[workload.AnnotationDisownedOnPreemption] == "true" ||
+			strings.TrimSpace(boundPod.Annotations[workload.AnnotationDisownedReason]) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func checkActiveMigrationBindingCollision(sm *unstructured.Unstructured, pod *corev1.Pod) (bool, string) {
+	if sm == nil || pod == nil {
+		return false, ""
+	}
+	curActivePodUID, _, _ := unstructured.NestedString(sm.Object, "status", "activePodUID")
+	curActivePod, _, _ := unstructured.NestedString(sm.Object, "status", "activePod")
+	curCollision, _, _ := unstructured.NestedBool(sm.Object, "status", "collision")
+	curCollisionPods, _, _ := unstructured.NestedStringSlice(sm.Object, "status", "collisionPods")
+	curActivePodUID = strings.TrimSpace(curActivePodUID)
+	curActivePod = strings.TrimSpace(curActivePod)
+
+	if curActivePodUID != "" && pod.UID != "" && curActivePodUID != string(pod.UID) {
+		return true, fmt.Sprintf("active Hibernaut binding belongs to pod %q (UID %s), not pod %s (UID %s)",
+			curActivePod, curActivePodUID, pod.Name, string(pod.UID))
+	}
+	if curActivePod != "" && curActivePod != pod.Name {
+		return true, fmt.Sprintf("active Hibernaut binding belongs to pod %q, not pod %s (UID %s)",
+			curActivePod, pod.Name, string(pod.UID))
+	}
+	if curCollision && curActivePodUID == "" && curActivePod == "" {
+		return true, fmt.Sprintf("Hibernaut status.collision is true with no active pod binding (collisionPods=%v); refusing snapshot commit for pod %s (UID %s)",
+			curCollisionPods, pod.Name, string(pod.UID))
+	}
+	return false, ""
+}
+
+func (a *HibernautAgent) fetchCaptureHibernaut(ctx context.Context, pod *corev1.Pod) *unstructured.Unstructured {
+	if a == nil || a.dynClient == nil || pod == nil {
+		return nil
+	}
+	target, ok := resolvePodMigrationTarget(pod)
+	if !ok || target.HibernautName == "" {
+		return nil
+	}
+	sm, err := a.dynClient.Resource(hibernautGVR).Namespace(pod.Namespace).Get(ctx, target.HibernautName, metav1.GetOptions{})
+	if err != nil || sm == nil {
+		return nil
+	}
+	return sm
+}
+
+func (a *HibernautAgent) checkCaptureMigrationCollisionWithSM(ctx context.Context, pod *corev1.Pod, sm *unstructured.Unstructured) (bool, *unstructured.Unstructured, string) {
+	if a == nil || pod == nil || sm == nil {
+		return false, sm, ""
+	}
+	collided, detail := checkActiveMigrationBindingCollision(sm, pod)
+	if !collided {
+		return false, sm, ""
+	}
+	curActivePodUID, _, _ := unstructured.NestedString(sm.Object, "status", "activePodUID")
+	curActivePod, _, _ := unstructured.NestedString(sm.Object, "status", "activePod")
+	curCollision, _, _ := unstructured.NestedBool(sm.Object, "status", "collision")
+	curActivePodUID = strings.TrimSpace(curActivePodUID)
+	curActivePod = strings.TrimSpace(curActivePod)
+
+	if curCollision && curActivePodUID == "" && curActivePod == "" {
+		return true, sm, detail
+	}
+	if curActivePod == "" {
+		return true, sm, detail
+	}
+	if a.clientset == nil {
+		return false, sm, ""
+	}
+	boundPod, err := a.clientset.CoreV1().Pods(pod.Namespace).Get(ctx, curActivePod, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			a.log.V(1).Info("Allowing capture to rebind stale Hibernaut activePod binding (bound pod not found)",
+				"pod", pod.Name, "podUID", string(pod.UID), "staleActivePod", curActivePod, "staleActivePodUID", curActivePodUID)
+		} else {
+			a.log.V(1).Info("Bound pod live lookup failed during capture collision check; failing open to CAS commit guard",
+				"pod", pod.Name, "boundPod", curActivePod, "error", err)
+		}
+		return false, sm, ""
+	}
+	if !isActiveNonTerminalBoundPodForAgentCollision(boundPod, curActivePodUID) {
+		a.log.V(1).Info("Allowing capture to rebind inactive or stale Hibernaut activePod binding",
+			"pod", pod.Name, "podUID", string(pod.UID), "staleActivePod", curActivePod, "staleActivePodUID", curActivePodUID,
+			"boundPodPhase", boundPod.Status.Phase, "boundPodUID", string(boundPod.UID))
+		return false, sm, ""
+	}
+	return true, sm, detail
+}
+
+func (a *HibernautAgent) checkCaptureMigrationCollision(ctx context.Context, pod *corev1.Pod) (bool, *unstructured.Unstructured, string) {
+	sm := a.fetchCaptureHibernaut(ctx, pod)
+	return a.checkCaptureMigrationCollisionWithSM(ctx, pod, sm)
+}
+
+func (a *HibernautAgent) casClearCollisionInProgressSnapshotID(ctx context.Context, pod *corev1.Pod, contentUID string) {
+	if a == nil || a.dynClient == nil || pod == nil || strings.TrimSpace(contentUID) == "" {
+		return
+	}
+	target, ok := resolvePodMigrationTarget(pod)
+	if !ok || target.HibernautName == "" {
+		return
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		sm, err := a.dynClient.Resource(hibernautGVR).Namespace(pod.Namespace).Get(ctx, target.HibernautName, metav1.GetOptions{})
+		if err != nil || sm == nil {
+			return
+		}
+		curInProg, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotID")
+		if strings.TrimSpace(curInProg) != contentUID {
+			return
+		}
+		curActivePod, _, _ := unstructured.NestedString(sm.Object, "status", "activePod")
+		curActivePodUID, _, _ := unstructured.NestedString(sm.Object, "status", "activePodUID")
+		curActivePod = strings.TrimSpace(curActivePod)
+		curActivePodUID = strings.TrimSpace(curActivePodUID)
+		if (curActivePod != "" && curActivePod != pod.Name) ||
+			(curActivePodUID != "" && pod.UID != "" && curActivePodUID != string(pod.UID)) {
+			return
+		}
+		status, _, _ := unstructured.NestedMap(sm.Object, "status")
+		if status == nil {
+			return
+		}
+		status["inProgressSnapshotID"] = ""
+		status["inProgressSnapshotBucket"] = ""
+		status["captureDeadline"] = ""
+		if err := unstructured.SetNestedMap(sm.Object, status, "status"); err != nil {
+			return
+		}
+		if _, err := a.dynClient.Resource(hibernautGVR).Namespace(pod.Namespace).UpdateStatus(ctx, sm, metav1.UpdateOptions{}); err == nil {
+			return
+		} else if !apierrors.IsConflict(err) {
+			return
+		}
+	}
+}
 
 // classifyCaptureIntent distinguishes GCE Spot VM Preemption, Kueue Priority Preemption /
 // Suspension / MultiKueue Cross-Cluster Eviction, and normal user deletion.
@@ -728,13 +1002,52 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		return
 	}
 
+	preCaptureInitPID := 0
+	var preCaptureInitEntries []capturedHostPID
+	if a.rt != nil && containerID != "" {
+		if pid, _, rErr := a.rt.ResolveContainer(captureCtx, containerID); rErr == nil && pid > 1 {
+			preCaptureInitPID = pid
+			preCaptureInitEntries, _ = captureHostPIDIdentitiesWithInit([]int{pid}, pid)
+		}
+	}
+
+	// Defense-in-depth pre-checkpoint RDMA guard: inspect open file descriptors of the
+	// container process tree before touching GPU/CRIU/Hibernaut state and refuse capture
+	// cleanly if any process holds open InfiniBand uverbs or rdma_cm descriptors.
+	if preCaptureInitPID > 1 && scanProcessTreeRDMAFDsFn != nil {
+		if hasRDMA, rdmaPID, rdmaFD, rdmaTarget := scanProcessTreeRDMAFDsFn(preCaptureInitPID); hasRDMA {
+			rdmaMsg := fmt.Sprintf("Refused Hibernaut checkpoint for pod %s/%s because process PID %d holds open RDMA InfiniBand descriptor fd=%s (%s); CRIU cannot safely checkpoint active RDMA resources",
+				pod.Namespace, pod.Name, rdmaPID, rdmaFD, rdmaTarget)
+			a.log.Info("Refusing pre-checkpoint capture due to open InfiniBand RDMA file descriptor",
+				"pod", pod.Name, "namespace", pod.Namespace, "pid", rdmaPID, "fd", rdmaFD, "target", rdmaTarget)
+			events.Emit(statusCtx, a.clientset, "hibernaut-agent", a.effectiveNodeName(),
+				corev1.EventTypeWarning, workload.EventReasonRDMAUnsupported, rdmaMsg,
+				a.eventRefsForPod(statusCtx, pod, nil)...)
+			return
+		}
+	}
+
+	// WorkloadKeyCollision defense-in-depth: fetch the Hibernaut CR once pre-capture
+	// and reuse it for both the active-binding collision check and committed/previous
+	// snapshot info without issuing redundant API GETs on the capture critical path.
+	preCaptureSM := a.fetchCaptureHibernaut(statusCtx, pod)
+	if collided, colSM, colDetail := a.checkCaptureMigrationCollisionWithSM(statusCtx, pod, preCaptureSM); collided {
+		colMsg := fmt.Sprintf("Refused checkpoint capture for pod %s/%s due to workload key collision (%s); leaving Hibernaut status and snapshots untouched",
+			pod.Namespace, pod.Name, colDetail)
+		a.log.Info("WARNING: "+colMsg, "pod", pod.Name, "podUID", string(pod.UID), "detail", colDetail)
+		events.Emit(statusCtx, a.clientset, "hibernaut-agent", a.effectiveNodeName(),
+			corev1.EventTypeWarning, workload.EventReasonWorkloadKeyCollision, colMsg,
+			a.eventRefsForPod(statusCtx, pod, colSM)...)
+		return
+	}
+
 	contentUID := workload.FormatShardedSnapshotID(pod.Name, start)
 	a.trackActiveCaptureSnapshot(contentUID, 1)
 	defer a.trackActiveCaptureSnapshot(contentUID, -1)
 	releaseCaptureYield := gcsstore.AcquireLiveTailYield()
 	defer releaseCaptureYield()
 
-	prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID := a.getCommittedAndPreviousSnapshotInfo(statusCtx, pod)
+	prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID := extractCommittedAndPreviousSnapshotInfo(preCaptureSM)
 	uploadBucket := a.selectUploadBucket(pod)
 	uploadClient := a.clientForPodAndBucket(pod, uploadBucket)
 	a.log.Info("Starting checkpoint on preemption/eviction signal",
@@ -766,7 +1079,11 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 	// Launch the Kubernetes "Snapshotting" status update, PreemptionDetected
 	// event emission, and Pod OwnerReference/label disownment concurrently in a background
 	// goroutine so GPU quiesce and CUDA host evacuation start ~100-350ms sooner.
-	detectMsg := fmt.Sprintf("Eviction/preemption detected (%s); snapshotting GPU + CPU state to %s", intent.reasonLabel, contentUID)
+	stateLabel := "GPU + CPU state"
+	if a.isCPUNodeClass() || !workload.PodRequestsGPUs(pod) {
+		stateLabel = "CPU process state"
+	}
+	detectMsg := fmt.Sprintf("Eviction/preemption detected (%s); snapshotting %s to %s", intent.reasonLabel, stateLabel, contentUID)
 	snapFields := map[string]interface{}{
 		"phase":                    "Snapshotting",
 		"inProgressSnapshotID":     contentUID,
@@ -801,15 +1118,6 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 	var sourceTerminated bool
 	var workersAsyncWG sync.WaitGroup
 
-	preCaptureInitPID := 0
-	var preCaptureInitEntries []capturedHostPID
-	if a.rt != nil && containerID != "" {
-		if pid, _, rErr := a.rt.ResolveContainer(captureCtx, containerID); rErr == nil && pid > 1 {
-			preCaptureInitPID = pid
-			preCaptureInitEntries, _ = captureHostPIDIdentitiesWithInit([]int{pid}, pid)
-		}
-	}
-
 	req := executor.CheckpointRequest{
 		ContainerID:   containerID,
 		ContainerName: containerName,
@@ -827,6 +1135,9 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		LeaveRunning:             false,
 		DeferSourceKill:          true,
 		BeforeCUDACheckpoint: func(hookCtx context.Context) func() {
+			if a.isCPUNodeClass() {
+				return nil
+			}
 			return a.ensureNVMLPauseManager().PauseForPhase(hookCtx, "checkpoint", pod)
 		},
 		OnSourceStopped: func(pids []int) {
@@ -971,8 +1282,17 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 	closePageServerClientFile()
 	localDuration := time.Since(start).Round(time.Millisecond)
 	if err != nil {
+		var pipeQuotaErr error
 		if pipeSession != nil {
+			if pe := pipeSession.FirstErr(); gcsstore.IsQuotaExhausted(pe) {
+				pipeQuotaErr = pe
+			}
 			pipeSession.Abort()
+			if pipeQuotaErr == nil {
+				if pe := pipeSession.FirstErr(); gcsstore.IsQuotaExhausted(pe) {
+					pipeQuotaErr = pe
+				}
+			}
 		}
 		postFailCtx, cancelPostFail := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancelPostFail()
@@ -1022,7 +1342,11 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 			a.restoreMemcgLimits(pod, elevatedMemcg)
 		}
 		a.log.Error(err, "Checkpoint failed", "pod", pod.Name, "duration", localDuration.String())
-		a.handleFailedCheckpointOrUploadWithEarlyStatus(postFailCtx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID, containerName, start, intent, fmt.Errorf("checkpoint failed after %s: %w", localDuration.String(), err), &earlyStatusPersisted, earlyStatusDone)
+		failErr := fmt.Errorf("checkpoint failed after %s: %w", localDuration.String(), err)
+		if pipeQuotaErr != nil {
+			failErr = fmt.Errorf("checkpoint failed after %s (%w; checkpoint error: %v)", localDuration.String(), pipeQuotaErr, err)
+		}
+		a.handleFailedCheckpointOrUploadWithEarlyStatus(postFailCtx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID, containerName, start, intent, failErr, &earlyStatusPersisted, earlyStatusDone)
 		return
 	}
 	joinPreDumpMetadata(captureCtx)
@@ -1122,6 +1446,71 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 				}(workerTargets, initPIDSnap, selectedPIDSnap)
 			}
 		}
+	}
+
+	// Re-verify active Pod UID binding immediately before committing gcs-index.json
+	// and updating Hibernaut status so a colliding Pod never commits over another Pod's migration.
+	// Bound the check to min(1s, remaining captureCtx) and fail open on timeout or transient error
+	// since CAS status promotion still guards the final CR commit.
+	preCommitBudget := time.Second
+	if dl, hasDeadline := captureCtx.Deadline(); hasDeadline {
+		if rem := time.Until(dl); rem < preCommitBudget {
+			preCommitBudget = rem
+		}
+	}
+	collidedBeforeCommit := false
+	var colSM *unstructured.Unstructured
+	var colDetail string
+	if preCommitBudget > 0 && captureCtx.Err() == nil {
+		preCommitCheckCtx, cancelPreCommitCheck := context.WithTimeout(captureCtx, preCommitBudget)
+		collidedBeforeCommit, colSM, colDetail = a.checkCaptureMigrationCollision(preCommitCheckCtx, pod)
+		cancelPreCommitCheck()
+	}
+	if collidedBeforeCommit {
+		if pipeSession != nil {
+			pipeSession.Abort()
+		}
+		ensureDeferredSourceTerminated("workload_key_collision")
+		if len(elevatedMemcg) > 0 {
+			a.restoreMemcgLimits(pod, elevatedMemcg)
+		}
+		stagedTmpDirMu.Lock()
+		tmpDirToClean := strings.TrimSpace(stagedTmpDir)
+		stagedTmpDirMu.Unlock()
+		if tmpDirToClean != "" {
+			_ = os.RemoveAll(tmpDirToClean)
+		}
+		ephemBase := ""
+		if a.gcsClient != nil {
+			ephemBase = a.gcsClient.EphemeralStagingBasePath
+		}
+		if strings.TrimSpace(captureBasePath) != "" {
+			gcsstore.CleanupSnapshotArtifactRoot(captureBasePath, ephemBase, contentUID)
+		}
+		if a.cfg != nil && strings.TrimSpace(a.cfg.Storage.BasePath) != "" && a.cfg.Storage.BasePath != captureBasePath {
+			gcsstore.CleanupSnapshotArtifactRoot(a.cfg.Storage.BasePath, ephemBase, contentUID)
+		}
+		if a.gcsClient != nil && contentUID != "" && contentUID != prevCommittedID {
+			cleanupClient := a.clientForPodAndBucket(pod, uploadBucket)
+			go func(cl *gcsstore.Client, snapID string) {
+				delCtx, cancelDel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancelDel()
+				_, _ = cl.DeleteSnapshot(delCtx, snapID, a.log)
+			}(cleanupClient, contentUID)
+		}
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancelCleanup()
+		a.casClearCollisionInProgressSnapshotID(cleanupCtx, pod, contentUID)
+		colMsg := fmt.Sprintf("Refused to commit snapshot %s for pod %s/%s due to workload key collision (%s); cleaned up uncommitted artifacts and left Hibernaut status untouched",
+			contentUID, pod.Namespace, pod.Name, colDetail)
+		a.log.Info("WARNING: "+colMsg, "pod", pod.Name, "podUID", string(pod.UID), "contentUID", contentUID, "detail", colDetail)
+		events.Emit(cleanupCtx, a.clientset, "hibernaut-agent", a.effectiveNodeName(),
+			corev1.EventTypeWarning, workload.EventReasonWorkloadKeyCollision, colMsg,
+			a.eventRefsForPod(cleanupCtx, pod, colSM)...)
+		if intent.disownPod {
+			a.disownAndDeletePod(cleanupCtx, pod)
+		}
+		return
 	}
 
 	uploadSummary := ""

@@ -36,6 +36,7 @@ import (
 	"k8s.io/client-go/dynamic"
 
 	"github.com/gke-labs/hibernaut/pkg/metrics"
+	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
 const (
@@ -119,25 +120,32 @@ type CapacityAdvisor struct {
 	dynClient      dynamic.Interface
 	log            logr.Logger
 
-	sf       singleflightGroup
-	ccSF     singleflightGroup
-	mu       sync.Mutex
-	cache    map[string]capacityCacheEntry
-	ccCache  map[string]computeClassCacheEntry
-	errLogAt map[string]time.Time
+	sf                singleflightGroup
+	ccSF              singleflightGroup
+	mu                sync.Mutex
+	cache             map[string]capacityCacheEntry
+	ccCache           map[string]computeClassCacheEntry
+	errLogAt          map[string]time.Time
+	inFlightRefresh   map[string]bool
+	inFlightCCRefresh map[string]bool
+	refreshSem        chan struct{}
+	bgWG              sync.WaitGroup
 }
 
 func NewCapacityAdvisor(enabled bool, tokenProvider func(context.Context) (string, error), log logr.Logger) *CapacityAdvisor {
 	return &CapacityAdvisor{
-		enabled:        enabled,
-		computeBaseURL: defaultComputeAPIBaseURL,
-		metadataURL:    defaultMetadataURL,
-		httpClient:     &http.Client{Timeout: 3 * time.Second},
-		tokenProvider:  tokenProvider,
-		log:            log,
-		cache:          make(map[string]capacityCacheEntry),
-		ccCache:        make(map[string]computeClassCacheEntry),
-		errLogAt:       make(map[string]time.Time),
+		enabled:           enabled,
+		computeBaseURL:    defaultComputeAPIBaseURL,
+		metadataURL:       defaultMetadataURL,
+		httpClient:        &http.Client{Timeout: 3 * time.Second},
+		tokenProvider:     tokenProvider,
+		log:               log,
+		cache:             make(map[string]capacityCacheEntry),
+		ccCache:           make(map[string]computeClassCacheEntry),
+		errLogAt:          make(map[string]time.Time),
+		inFlightRefresh:   make(map[string]bool),
+		inFlightCCRefresh: make(map[string]bool),
+		refreshSem:        make(chan struct{}, 4),
 	}
 }
 
@@ -216,7 +224,7 @@ func requestedGPUCount(pod *corev1.Pod) int64 {
 }
 
 func inferMachineTypesForPod(pod *corev1.Pod) []string {
-	if pod == nil {
+	if !workload.PodRequestsGPUs(pod) {
 		return nil
 	}
 	if mt := strings.TrimSpace(pod.Spec.NodeSelector["node.kubernetes.io/instance-type"]); mt != "" {
@@ -227,11 +235,8 @@ func inferMachineTypesForPod(pod *corev1.Pod) []string {
 	}
 
 	gpus := requestedGPUCount(pod)
-	if gpus <= 0 && len(pod.Spec.ResourceClaims) == 0 {
-		return nil
-	}
 	if gpus <= 0 {
-		gpus = 1
+		return nil
 	}
 
 	switch strings.TrimSpace(pod.Spec.NodeSelector["cloud.google.com/compute-class"]) {
@@ -923,7 +928,7 @@ func (ca *CapacityAdvisor) RecommendZonesForProvisioningModel(ctx context.Contex
 }
 
 func (ca *CapacityAdvisor) resolveMachineTypesAndModelForPod(ctx context.Context, pod *corev1.Pod) ([]string, string) {
-	if pod == nil {
+	if !workload.PodRequestsGPUs(pod) {
 		return nil, "spot"
 	}
 	isFlex := podExplicitlyRequestsFlexStart(pod)
@@ -951,21 +956,11 @@ func (ca *CapacityAdvisor) resolveMachineTypesForPod(ctx context.Context, pod *c
 	return mts
 }
 
-// PreferredZoneTermsForPod builds Kubernetes PreferredSchedulingTerms weighted 1..100 from
-// real-time GCE Capacity Advisor obtainability scores.
-func (ca *CapacityAdvisor) PreferredZoneTermsForPod(ctx context.Context, pod *corev1.Pod) []corev1.PreferredSchedulingTerm {
-	if ca == nil || !ca.enabled || podPinsExplicitZone(pod) {
-		return nil
-	}
-	mts, model := ca.resolveMachineTypesAndModelForPod(ctx, pod)
-	if len(mts) == 0 {
-		return nil
-	}
-	scores := ca.RecommendZonesForProvisioningModel(ctx, mts, model)
+func buildPreferredZoneTerms(scores []ZoneScore) []corev1.PreferredSchedulingTerm {
 	if len(scores) == 0 {
 		return nil
 	}
-	var terms []corev1.PreferredSchedulingTerm
+	terms := make([]corev1.PreferredSchedulingTerm, 0, len(scores))
 	for _, zs := range scores {
 		weight := int32(math.Round(zs.Obtainability * 100))
 		if weight < 1 {
@@ -988,4 +983,191 @@ func (ca *CapacityAdvisor) PreferredZoneTermsForPod(ctx context.Context, pod *co
 		})
 	}
 	return terms
+}
+
+func (ca *CapacityAdvisor) triggerAsyncZoneRefresh(sortedMT []string, apiModel string) {
+	if ca == nil || !ca.enabled || len(sortedMT) == 0 || ca.tokenProvider == nil {
+		return
+	}
+	dedupKey := apiModel + ":" + strings.Join(sortedMT, ",")
+	ca.mu.Lock()
+	if ca.inFlightRefresh == nil {
+		ca.inFlightRefresh = make(map[string]bool)
+	}
+	if ca.inFlightRefresh[dedupKey] {
+		ca.mu.Unlock()
+		return
+	}
+	if ca.refreshSem == nil {
+		ca.refreshSem = make(chan struct{}, 4)
+	}
+	sem := ca.refreshSem
+	select {
+	case sem <- struct{}{}:
+	default:
+		ca.mu.Unlock()
+		return
+	}
+	ca.inFlightRefresh[dedupKey] = true
+	ca.bgWG.Add(1)
+	ca.mu.Unlock()
+
+	mtsCopy := append([]string(nil), sortedMT...)
+	go func() {
+		defer ca.bgWG.Done()
+		defer func() {
+			ca.mu.Lock()
+			delete(ca.inFlightRefresh, dedupKey)
+			ca.mu.Unlock()
+			<-sem
+		}()
+		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = ca.RecommendZonesForProvisioningModel(bgCtx, mtsCopy, apiModel)
+	}()
+}
+
+func (ca *CapacityAdvisor) triggerAsyncComputeClassAndZoneRefresh(ccName string, requestedGPUs int64, forceFlexStart bool) {
+	if ca == nil || !ca.enabled || strings.TrimSpace(ccName) == "" {
+		return
+	}
+	dedupKey := fmt.Sprintf("%s:%d:%t", ccName, requestedGPUs, forceFlexStart)
+	ca.mu.Lock()
+	if ca.dynClient == nil {
+		ca.mu.Unlock()
+		return
+	}
+	if ca.inFlightCCRefresh == nil {
+		ca.inFlightCCRefresh = make(map[string]bool)
+	}
+	if ca.inFlightCCRefresh[dedupKey] {
+		ca.mu.Unlock()
+		return
+	}
+	if ca.refreshSem == nil {
+		ca.refreshSem = make(chan struct{}, 4)
+	}
+	sem := ca.refreshSem
+	select {
+	case sem <- struct{}{}:
+	default:
+		ca.mu.Unlock()
+		return
+	}
+	ca.inFlightCCRefresh[dedupKey] = true
+	ca.bgWG.Add(1)
+	ca.mu.Unlock()
+
+	go func() {
+		defer ca.bgWG.Done()
+		defer func() {
+			ca.mu.Lock()
+			delete(ca.inFlightCCRefresh, dedupKey)
+			ca.mu.Unlock()
+			<-sem
+		}()
+		bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		mts, isFlex := ca.lookupComputeClassMachineTypes(bgCtx, ccName, requestedGPUs, forceFlexStart)
+		if len(mts) > 0 && ca.tokenProvider != nil {
+			model := "spot"
+			if isFlex {
+				model = "flex-start"
+			}
+			_ = ca.RecommendZonesForProvisioningModel(bgCtx, mts, model)
+		}
+	}()
+}
+
+// RecommendZonesForProvisioningModelNonBlocking returns fresh or stale cached GCE Capacity Advisor
+// zone scores immediately without blocking the caller on GCE metadata or REST network I/O. On a
+// cold miss or expired cache entry, it schedules a bounded deduplicated background refresh.
+func (ca *CapacityAdvisor) RecommendZonesForProvisioningModelNonBlocking(machineTypes []string, provisioningModel string) []ZoneScore {
+	if ca == nil || !ca.enabled || len(machineTypes) == 0 || ca.tokenProvider == nil {
+		return nil
+	}
+	apiModel := normalizeAdvisorProvisioningModel(provisioningModel)
+	sortedMT := append([]string(nil), machineTypes...)
+	sort.Strings(sortedMT)
+
+	ca.mu.Lock()
+	proj, region := ca.projectID, ca.region
+	if proj != "" && region != "" {
+		cacheKey := region + ":" + apiModel + ":" + strings.Join(sortedMT, ",")
+		if entry, ok := ca.cache[cacheKey]; ok {
+			if time.Now().Before(entry.expiresAt) {
+				scores := entry.scores
+				ca.mu.Unlock()
+				return scores
+			}
+			if len(entry.scores) > 0 {
+				stale := entry.scores
+				ca.mu.Unlock()
+				ca.triggerAsyncZoneRefresh(sortedMT, apiModel)
+				return stale
+			}
+		}
+	}
+	ca.mu.Unlock()
+
+	ca.triggerAsyncZoneRefresh(sortedMT, apiModel)
+	return nil
+}
+
+// PreferredZoneTermsForPod builds Kubernetes PreferredSchedulingTerms weighted 1..100 from
+// real-time GCE Capacity Advisor obtainability scores (synchronous on cold cache miss).
+// 0-GPU Pods are a strict no-op (no ComputeClass lookups, token calls, or GCE advice RPCs).
+func (ca *CapacityAdvisor) PreferredZoneTermsForPod(ctx context.Context, pod *corev1.Pod) []corev1.PreferredSchedulingTerm {
+	if ca == nil || !ca.enabled || !workload.PodRequestsGPUs(pod) || podPinsExplicitZone(pod) {
+		return nil
+	}
+	mts, model := ca.resolveMachineTypesAndModelForPod(ctx, pod)
+	if len(mts) == 0 {
+		return nil
+	}
+	return buildPreferredZoneTerms(ca.RecommendZonesForProvisioningModel(ctx, mts, model))
+}
+
+// PreferredZoneTermsForPodNonBlocking builds Kubernetes PreferredSchedulingTerms from cached GCE
+// Capacity Advisor zone scores for the Pod admission webhook hot path. On a cold or stale cache
+// entry it schedules a bounded deduplicated background refresh and returns immediately (stale
+// cached terms or nil on cold miss) so Pod admission never blocks on GCE REST calls.
+// 0-GPU Pods are a strict no-op (no ComputeClass lookups, token calls, or GCE advice RPCs).
+func (ca *CapacityAdvisor) PreferredZoneTermsForPodNonBlocking(pod *corev1.Pod) []corev1.PreferredSchedulingTerm {
+	if ca == nil || !ca.enabled || !workload.PodRequestsGPUs(pod) || podPinsExplicitZone(pod) {
+		return nil
+	}
+	explicitFlex := podExplicitlyRequestsFlexStart(pod)
+	isFlex := explicitFlex
+	var mts []string
+	if ccName := strings.TrimSpace(pod.Spec.NodeSelector["cloud.google.com/compute-class"]); ccName != "" {
+		reqGPUs := requestedGPUCount(pod)
+		cacheKey := fmt.Sprintf("%s:%d:%t", ccName, reqGPUs, explicitFlex)
+		ca.mu.Lock()
+		entry, ok := ca.ccCache[cacheKey]
+		hasDyn := ca.dynClient != nil
+		ca.mu.Unlock()
+		if ok {
+			mts = entry.machineTypes
+			if entry.flexStart {
+				isFlex = true
+			}
+			if !time.Now().Before(entry.expiresAt) && hasDyn {
+				ca.triggerAsyncComputeClassAndZoneRefresh(ccName, reqGPUs, explicitFlex)
+			}
+		} else if hasDyn {
+			ca.triggerAsyncComputeClassAndZoneRefresh(ccName, reqGPUs, explicitFlex)
+		}
+	}
+	if len(mts) == 0 {
+		mts = inferMachineTypesForPod(pod)
+	}
+	if len(mts) == 0 {
+		return nil
+	}
+	model := "spot"
+	if isFlex {
+		model = "flex-start"
+	}
+	return buildPreferredZoneTerms(ca.RecommendZonesForProvisioningModelNonBlocking(mts, model))
 }

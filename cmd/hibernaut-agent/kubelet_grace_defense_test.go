@@ -18,8 +18,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -44,6 +46,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/pkg/executor"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/pkg/runtime"
 	"github.com/ai-dynamo/snapshot/agent/pkg/types"
+	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	"github.com/gke-labs/hibernaut/pkg/events"
 	"github.com/gke-labs/hibernaut/pkg/metrics"
@@ -647,5 +650,245 @@ func TestCgroupFreezeSelfAndAncestorProtection(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(filepath.Join(cgRoot, siblingCgRel, "cgroup.kill")); string(raw) != "1" {
 		t.Fatalf("expected sibling cgroup.kill set to 1, got %q", string(raw))
+	}
+}
+
+func TestCPUNodeClassKubeletGraceWarningPolicy(t *testing.T) {
+	ctx := context.Background()
+	origCfgPath := hostKubeletConfigPath
+	t.Cleanup(func() { hostKubeletConfigPath = origCfgPath })
+
+	tmpDir := t.TempDir()
+	cfgFile := filepath.Join(tmpDir, "kubelet-config.yaml")
+	hostKubeletConfigPath = cfgFile
+
+	defaultKubeletYAML := "apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nshutdownGracePeriod: 30s\nshutdownGracePeriodCriticalPods: 15s\n"
+	if err := os.WriteFile(cfgFile, []byte(defaultKubeletYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HIBERNAUT_NODE_CLASS", "cpu")
+	t.Setenv("HIBERNAUT_AUTO_PATCH_KUBELET", "false")
+
+	reg := metrics.NewRegistry(false)
+	k8sClient := k8sfake.NewSimpleClientset()
+	agent := &HibernautAgent{
+		cfg:       &types.AgentConfig{NodeName: "cpu-spot-node-1"},
+		nodeName:  "cpu-spot-node-1",
+		nodeClass: "cpu",
+		clientset: k8sClient,
+		metrics:   reg,
+		log:       logr.Discard(),
+	}
+
+	// 1. Audit emits at most ONE CPU-worded Node Event recommending GKE 1.35+ preemptionNoticeDuration: 120s,
+	//    while retaining hibernaut_kubelet_grace_insufficient=1.
+	agent.ensureNodeKubeletGracefulShutdown(ctx)
+	agent.auditHostKubeletGracefulShutdown(ctx)
+
+	rendered := reg.RenderText()
+	if !strings.Contains(rendered, "hibernaut_kubelet_noncritical_grace_seconds 15.00") ||
+		!strings.Contains(rendered, "hibernaut_kubelet_grace_insufficient 1") {
+		t.Fatalf("expected CPU node kubelet grace gauges (15.00, insufficient=1), got:\n%s", rendered)
+	}
+
+	// 2. Multiple per-Pod computeCaptureTimeout calls must emit ZERO Pod Events and ZERO additional Node Events,
+	//    while dynamically clamping 30s/15s to 13s.
+	for _, podName := range []string{"cpu-job-0", "cpu-job-1", "cpu-job-2"} {
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: "default"}}
+		got := agent.computeCaptureTimeout(pod, captureIntent{preemptedNode: "cpu-spot-node-1"}, "GCESpotPreemption")
+		if got != 13*time.Second {
+			t.Fatalf("pod %s: expected 13s capture budget on 30s/15s CPU pool, got %s", podName, got)
+		}
+	}
+
+	evList, err := k8sClient.CoreV1().Events("").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var graceEvs []corev1.Event
+	for _, ev := range evList.Items {
+		if ev.Reason == events.ReasonKubeletShutdownGraceTooShort {
+			graceEvs = append(graceEvs, ev)
+		}
+	}
+	if len(graceEvs) != 1 {
+		t.Fatalf("expected exactly 1 Node Event under HIBERNAUT_NODE_CLASS=cpu across startup + 3 pods, got %d: %+v", len(graceEvs), graceEvs)
+	}
+	ev := graceEvs[0]
+	if ev.InvolvedObject.Kind != "Node" || ev.InvolvedObject.Name != "cpu-spot-node-1" {
+		t.Fatalf("expected Node Event for cpu-spot-node-1 (never per-Pod), got %s/%s", ev.InvolvedObject.Kind, ev.InvolvedObject.Name)
+	}
+	if !strings.Contains(ev.Message, "preemptionNoticeDuration: 120s") || !strings.Contains(ev.Message, "1.35+") {
+		t.Fatalf("expected CPU Node Event to recommend GKE 1.35+ preemptionNoticeDuration: 120s, got %q", ev.Message)
+	}
+	if strings.Contains(ev.Message, "GPU") || strings.Contains(ev.Message, "deploy/cluster/system-config.yaml") {
+		t.Fatalf("expected CPU-worded Node Event without GPU wording, got %q", ev.Message)
+	}
+
+	// 3. 120s/5s CPU pool clamps dynamically to 107s and clears hibernaut_kubelet_grace_insufficient to 0.
+	grace120YAML := "apiVersion: kubelet.config.k8s.io/v1beta1\nkind: KubeletConfiguration\nshutdownGracePeriod: 120s\nshutdownGracePeriodCriticalPods: 5s\n"
+	if err := os.WriteFile(cfgFile, []byte(grace120YAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cpu-job-120", Namespace: "default"}}
+	if got120 := agent.computeCaptureTimeout(pod, captureIntent{preemptedNode: "cpu-spot-node-1"}, "GCESpotPreemption"); got120 != 107*time.Second {
+		t.Fatalf("expected 107s capture budget on 120s/5s CPU pool, got %s", got120)
+	}
+	rendered120 := reg.RenderText()
+	if !strings.Contains(rendered120, "hibernaut_kubelet_noncritical_grace_seconds 115.00") ||
+		!strings.Contains(rendered120, "hibernaut_kubelet_grace_insufficient 0") {
+		t.Fatalf("expected gauges updated to 115.00 / insufficient=0 on 120s CPU pool, got:\n%s", rendered120)
+	}
+}
+
+func TestCPUNodeClassZeroGPUStartupPreflightNVMLAndMetrics(t *testing.T) {
+	ctx := context.Background()
+	origDrvPath := hostNVIDIADriverVersionPath
+	origProcRoot := agentProcRootPath
+	origArch := hostCPUArchFn
+	origFeats := readHostCPUFeaturesFn
+	origMeminfo := hostProcMeminfoPath
+	t.Cleanup(func() {
+		hostNVIDIADriverVersionPath = origDrvPath
+		agentProcRootPath = origProcRoot
+		hostCPUArchFn = origArch
+		readHostCPUFeaturesFn = origFeats
+		hostProcMeminfoPath = origMeminfo
+	})
+
+	tmpDir := t.TempDir()
+	// Point hostNVIDIADriverVersionPath to a deliberately old R535 file and set PAUSE_NVML=always;
+	// under HIBERNAUT_NODE_CLASS=cpu neither path may be read or trigger GPU/NVML warnings.
+	fakeOldDrv := filepath.Join(tmpDir, "fake-nvidia-version")
+	if err := os.WriteFile(fakeOldDrv, []byte("NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  535.104.05  Release Build\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hostNVIDIADriverVersionPath = fakeOldDrv
+	agentProcRootPath = filepath.Join(tmpDir, "missing-proc")
+	hostCPUArchFn = func() string { return "amd64" }
+	readHostCPUFeaturesFn = func() []string { return []string{"sse4_2", "avx", "avx2", "fma"} }
+	fakeMeminfo := filepath.Join(tmpDir, "meminfo")
+	if err := os.WriteFile(fakeMeminfo, []byte("MemTotal:       67108864 kB\nMemAvailable:   60000000 kB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hostProcMeminfoPath = fakeMeminfo
+
+	t.Setenv("HIBERNAUT_NODE_CLASS", "cpu")
+	t.Setenv("HIBERNAUT_PAUSE_NVML_COLLECTORS", "always")
+
+	var logBuf strings.Builder
+	var logMu sync.Mutex
+	testLog := funcr.New(func(prefix, args string) {
+		logMu.Lock()
+		logBuf.WriteString(prefix + " " + args + "\n")
+		logMu.Unlock()
+	}, funcr.Options{Verbosity: 2})
+
+	baseGCS, _ := newFakeAgentGCS(t, "cpu-preflight-bkt", "hibernaut")
+	baseGCS = baseGCS.WithNamespace("default")
+
+	agent := &HibernautAgent{
+		cfg:       &types.AgentConfig{NodeName: "cpu-node-0", HostKernelVersion: "6.8.0-1020-gke"},
+		nodeName:  "cpu-node-0",
+		nodeClass: "cpu",
+		clientset: k8sfake.NewSimpleClientset(),
+		gcsClient: baseGCS,
+		log:       testLog,
+	}
+
+	// 1. configureStartupRuntimeModes forces NVML pause OFF even when HIBERNAUT_PAUSE_NVML_COLLECTORS=always.
+	_, nvmlMode := agent.configureStartupRuntimeModes()
+	if nvmlMode != nvmlPauseModeOff {
+		t.Fatalf("expected nvmlPauseModeOff under HIBERNAUT_NODE_CLASS=cpu, got %q", nvmlMode)
+	}
+	if drv := agent.effectiveObservedNodeDriver(); drv != "" {
+		t.Fatalf("expected empty observed driver under HIBERNAUT_NODE_CLASS=cpu, got %q", drv)
+	}
+	if inv := agent.probeHostNVIDIAInventory(ctx); inv.hasGPUInventory || len(inv.devices) > 0 || inv.driverVersion != "" {
+		t.Fatalf("expected empty NVIDIA inventory under HIBERNAUT_NODE_CLASS=cpu, got %+v", inv)
+	}
+	if accel := agent.currentNodeGKEAccelerator(ctx); accel != "" {
+		t.Fatalf("expected empty GKE accelerator under HIBERNAUT_NODE_CLASS=cpu, got %q", accel)
+	}
+	if samples, ok := defaultQueryHostGPUMemorySamples(ctx); ok || len(samples) > 0 {
+		t.Fatalf("expected defaultQueryHostGPUMemorySamples no-op under HIBERNAUT_NODE_CLASS=cpu, got ok=%v samples=%+v", ok, samples)
+	}
+	cpuPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-train-0", Namespace: "default"},
+		Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "python:3.12"}}},
+	}
+	if used, ok := defaultQueryPodVRAMUsedBytes(ctx, cpuPod, 1); ok || used != 0 {
+		t.Fatalf("expected defaultQueryPodVRAMUsedBytes=(0,false) on CPU node, got (%d, %v)", used, ok)
+	}
+	if total := defaultQueryPerGPUMemoryTotalBytes(ctx, cpuPod); total != 0 {
+		t.Fatalf("expected defaultQueryPerGPUMemoryTotalBytes=0 on CPU node, got %d", total)
+	}
+
+	// 2. Preflight PASSES a 0-GPU CPU manifest cleanly without NVML errors or GPU warnings.
+	cpuSnapID := "01aa-snap-cpu-clean"
+	cpuManifestYAML := strings.Join([]string{
+		"artifact:",
+		"  contentUID: " + cpuSnapID,
+		"  containerName: trainer",
+		"host:",
+		"  kernelVersion: 6.8.0-1020-gke",
+		"  cpuArch: amd64",
+		"  cpuFeatures:",
+		"    - sse4_2",
+		"    - avx2",
+		"k8s:",
+		"  podName: cpu-train-0",
+		"  podNamespace: default",
+		"  memoryLimit: 16Gi",
+		"",
+	}, "\n")
+	seedCustomManifestSnapshot(t, baseGCS, cpuSnapID, "trainer", cpuManifestYAML, 4096)
+	if err := agent.preflightRemoteManifestCompatibilityForPod(ctx, cpuPod, baseGCS, cpuSnapID, "trainer"); err != nil {
+		t.Fatalf("expected 0-GPU CPU manifest to pass preflight on CPU node, got: %v", err)
+	}
+
+	// 3. Preflight REJECTS a GPU manifest on a CPU node immediately with gpu-count Target=0.
+	gpuSnapID := "01aa-snap-gpu-mismatch"
+	gpuManifestYAML := strings.Join([]string{
+		"artifact:",
+		"  contentUID: " + gpuSnapID,
+		"  containerName: trainer",
+		"host:",
+		"  kernelVersion: 6.8.0-1020-gke",
+		"  cpuArch: amd64",
+		"cudaRestore:",
+		"  pids: [101]",
+		"  sourceDriverVersion: \"580.82.07\"",
+		"  sourceGpuUuids: [GPU-0]",
+		"  sourceGpus:",
+		"    - uuid: GPU-0",
+		"      productName: NVIDIA L4",
+		"",
+	}, "\n")
+	seedCustomManifestSnapshot(t, baseGCS, gpuSnapID, "trainer", gpuManifestYAML, 4096)
+	gpuErr := agent.preflightRemoteManifestCompatibilityForPod(ctx, cpuPod, baseGCS, gpuSnapID, "trainer")
+	if gpuErr == nil {
+		t.Fatal("expected GPU manifest to be rejected during preflight on CPU node")
+	}
+	var incompatErr *compat.IncompatibleError
+	if !errors.As(gpuErr, &incompatErr) || !strings.Contains(gpuErr.Error(), "gpu-count") {
+		t.Fatalf("expected *compat.IncompatibleError with gpu-count mismatch, got %T: %v", gpuErr, gpuErr)
+	}
+
+	// 4. /metrics serves HTTP 200 cleanly on CPU node.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	buildAgentMetricsMux().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "hibernaut_") {
+		t.Fatalf("expected HTTP 200 Prometheus metrics on CPU node, got status=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	// 5. Verify zero false NVIDIA/R580/NVML warnings were logged.
+	logMu.Lock()
+	logged := logBuf.String()
+	logMu.Unlock()
+	if strings.Contains(logged, "R580") || strings.Contains(logged, "NVML") {
+		t.Fatalf("unexpected NVIDIA/NVML warning logged under HIBERNAUT_NODE_CLASS=cpu:\n%s", logged)
 	}
 }

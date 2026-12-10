@@ -279,6 +279,8 @@ func TestCompressedInflightByteBudgetBoundsConcurrentZstdUploads(t *testing.T) {
 		defer srv.Close()
 
 		t.Setenv("GCE_ACCESS_TOKEN", "test-token")
+		resetSharedDefaultCompLimiterForTest()
+		t.Cleanup(resetSharedDefaultCompLimiterForTest)
 		const chunkSize = 512 * 1024 // 512 KiB chunks; compressed size ~8-16 KiB
 		sampleRaw := makeCompressibleNonZeroBlock(chunkSize, 1)
 		sampleComp, ok := compressChunkIfBeneficial(sampleRaw, nil)
@@ -401,6 +403,8 @@ func TestCompressedInflightByteBudgetBoundsConcurrentZstdUploads(t *testing.T) {
 	})
 
 	t.Run("OversizedSingleChunkSerializesWithoutDeadlock", func(t *testing.T) {
+		resetSharedDefaultCompLimiterForTest()
+		t.Cleanup(resetSharedDefaultCompLimiterForTest)
 		fake := newFaultInjectingGCSServer(t)
 		t.Setenv("GCE_ACCESS_TOKEN", "test-token")
 		const chunkSize = 256 * 1024

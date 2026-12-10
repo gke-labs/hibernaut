@@ -192,6 +192,12 @@ var (
 	agentSelfCgroupFilePath           = "/proc/self/cgroup"
 	restoreSlotRenewInterval          = 60 * time.Second
 	queryPodVRAMUsedBytesFn           = defaultQueryPodVRAMUsedBytes
+	queryHostGPUMemorySamplesFn       = defaultQueryHostGPUMemorySamples
+	listAllPodGPUUUIDsFn              = defaultListAllPodGPUUUIDs
+	getPodGPUUUIDsFn                  func(ctx context.Context, pod *corev1.Pod) ([]string, error)
+	queryPerGPUMemoryTotalBytesFn     = defaultQueryPerGPUMemoryTotalBytes
+	podVRAMCacheTTL                   = defaultPodVRAMCacheTTL
+	podVRAMCacheNowFn                 = time.Now
 	prestopQuorumGetTimeout           = 2 * time.Second
 	prestopQuorumRetryBackoffs        = []time.Duration{0, 250 * time.Millisecond, 750 * time.Millisecond}
 	workloadStateSyncEventMinInterval = 10 * time.Minute
@@ -246,6 +252,8 @@ type agentRestoreMounter interface {
 type HibernautAgent struct {
 	cfg                  *types.AgentConfig
 	nodeName             string
+	nodeClass            string
+	cpuAgentNodeSelector map[string]string
 	rt                   snapshotruntime.Runtime
 	clientset            kubernetes.Interface
 	dynClient            dynamic.Interface
@@ -344,10 +352,11 @@ type HibernautAgent struct {
 	nvmlPause       *nvmlCollectorPauseManager
 	deferSourceKill string
 
-	workloadStateEventMu  sync.Mutex
-	lastWorkloadStateEvAt map[string]time.Time
-	kubeletGraceEventMu   sync.Mutex
-	lastKubeletGraceEvAt  map[string]time.Time
+	workloadStateEventMu    sync.Mutex
+	lastWorkloadStateEvAt   map[string]time.Time
+	kubeletGraceEventMu     sync.Mutex
+	lastKubeletGraceEvAt    map[string]time.Time
+	cpuGraceNodeWarnEmitted bool
 }
 
 type captureIntent struct {
@@ -427,6 +436,9 @@ func (a *HibernautAgent) effectiveDeferSourceKillMode() string {
 
 func (a *HibernautAgent) configureStartupRuntimeModes() (string, nvmlPauseMode) {
 	if a == nil {
+		if isCPUNodeClassEnv() {
+			return parseDeferSourceKillMode(os.Getenv("HIBERNAUT_DEFER_SOURCE_KILL"), logr.Discard()), nvmlPauseModeOff
+		}
 		return parseDeferSourceKillMode(os.Getenv("HIBERNAUT_DEFER_SOURCE_KILL"), logr.Discard()),
 			parseNVMLCollectorPauseMode(os.Getenv("HIBERNAUT_PAUSE_NVML_COLLECTORS"), logr.Discard())
 	}
@@ -438,13 +450,19 @@ func (a *HibernautAgent) configureStartupRuntimeModes() (string, nvmlPauseMode) 
 	a.deferSourceKill = deferMode
 
 	nvmlMode := nvmlPauseModeAuto
-	if mgr := a.ensureNVMLPauseManager(); mgr != nil {
+	if a.isCPUNodeClass() {
+		nvmlMode = nvmlPauseModeOff
+		if mgr := a.ensureNVMLPauseManager(); mgr != nil {
+			mgr.mode = nvmlPauseModeOff
+		}
+	} else if mgr := a.ensureNVMLPauseManager(); mgr != nil {
 		if mgr.mode == "" {
 			mgr.mode = parseNVMLCollectorPauseMode(os.Getenv("HIBERNAUT_PAUSE_NVML_COLLECTORS"), a.log)
 		}
 		nvmlMode = mgr.mode
 	}
 	a.log.Info("Configured agent runtime execution modes",
+		"nodeClass", cmp.Or(strings.ToLower(strings.TrimSpace(a.nodeClass)), strings.ToLower(strings.TrimSpace(os.Getenv("HIBERNAUT_NODE_CLASS"))), "gpu"),
 		"deferSourceKill", deferMode,
 		"pauseNvmlCollectors", string(nvmlMode),
 	)
@@ -583,6 +601,9 @@ func main() {
 		}
 	}
 	log := logging.ConfigureLogger("stdout").WithName("hibernaut-agent")
+	gcsstore.SetXMLTransitionLogger(func(bucket, endpoint string) {
+		log.Info("Bucket transitioned to GCS XML API mode", "bucket", bucket, "endpoint", endpoint)
+	})
 	log.Info("Starting GKE Hibernaut node agent",
 		"version", buildinfo.EffectiveVersion(),
 		"gitCommit", buildinfo.EffectiveGitCommit(),
@@ -695,6 +716,8 @@ func main() {
 	agent := &HibernautAgent{
 		cfg:                    cfg,
 		nodeName:               nodeName,
+		nodeClass:              strings.ToLower(strings.TrimSpace(os.Getenv("HIBERNAUT_NODE_CLASS"))),
+		cpuAgentNodeSelector:   parseAgentNodeSelectorEnv(os.Getenv("HIBERNAUT_CPU_AGENT_NODE_SELECTOR")),
 		rt:                     rt,
 		clientset:              clientset,
 		dynClient:              dynClient,
@@ -740,7 +763,9 @@ func main() {
 	}
 
 	agent.configureStartupRuntimeModes()
-	agent.ensureNVMLPauseManager().RecoverStrandedCollectors(ctx)
+	if !agent.isCPUNodeClass() {
+		agent.ensureNVMLPauseManager().RecoverStrandedCollectors(ctx)
+	}
 	recoverStrandedFrozenPodCgroupsOnStartup(log)
 	recoverStrandedElevatedMemcgOnStartup(log)
 	agent.ensureNodeKubeletGracefulShutdown(ctx)

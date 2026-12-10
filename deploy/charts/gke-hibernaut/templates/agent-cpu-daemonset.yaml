@@ -1,0 +1,444 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+{{- if (include "gke-hibernaut.cpuAgentEnabled" .) }}
+{{- $storageProvider := include "gke-hibernaut.storageProvider" . -}}
+{{- $explicitBucket := (.Values.gcs.bucket | default "" | trim) -}}
+{{- $localBucket := (.Values.gcs.localBucket | default "" | trim) -}}
+{{- $effectiveBucket := "" -}}
+{{- $gcsProtocol := "auto" -}}
+{{- $s3Bucket := "" -}}
+{{- $s3CredSecret := "" -}}
+{{- $s3Map := dict -}}
+{{- if and (hasKey .Values "storage") (kindIs "map" .Values.storage) (hasKey .Values.storage "s3") (kindIs "map" .Values.storage.s3) -}}
+{{- $s3Map = .Values.storage.s3 -}}
+{{- end -}}
+{{- $s3ForcePathStyle := include "gke-hibernaut.boolStrOrDefault" (dict "map" $s3Map "key" "forcePathStyle" "default" false) -}}
+{{- $s3AllowInsecureHTTP := include "gke-hibernaut.boolStrOrDefault" (dict "map" $s3Map "key" "allowInsecureHTTP" "default" false) -}}
+{{- if eq $storageProvider "s3" -}}
+{{- $s3Bucket = required "storage.s3.bucket is required when storage.provider=s3 (for example: --set storage.s3.bucket=my-hibernaut-checkpoints)" (.Values.storage.s3.bucket | default "" | trim) -}}
+{{- $s3CredSecret = required "storage.s3.credentialsSecretRef.name is required when storage.provider=s3" (.Values.storage.s3.credentialsSecretRef.name | default "" | trim) -}}
+{{- $effectiveBucket = $s3Bucket -}}
+{{- else -}}
+{{- $effectiveBucket = required "Either gcs.bucket or gcs.localBucket is required (for example: --set gcs.bucket=my-hibernaut-checkpoints)" (coalesce $explicitBucket $localBucket) -}}
+{{- $gcsProtocol = include "gke-hibernaut.gcsProtocol" . -}}
+{{- end }}
+{{- $deferKill := "commit" -}}
+{{- if not (kindIs "invalid" .Values.agent.deferSourceKill) -}}
+{{- $deferKillRaw := (.Values.agent.deferSourceKill | toString | trim) -}}
+{{- if ne $deferKillRaw "" -}}
+{{- $deferKill = $deferKillRaw -}}
+{{- end -}}
+{{- end -}}
+{{- include "gke-hibernaut.validateExtraEnv" (dict "scope" "agent" "extraEnv" .Values.agent.extraEnv) }}
+{{- include "gke-hibernaut.validateMaxSnapshotAge" .Values.controller.maxSnapshotAge }}
+{{- include "gke-hibernaut.validateFailedSnapshotTTLHours" .Values.controller.failedSnapshotTTLHours }}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: hibernaut-agent-cpu
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: hibernaut-agent-cpu
+    {{- include "gke-hibernaut.labels" . | nindent 4 }}
+spec:
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: "50%"
+  selector:
+    matchLabels:
+      app: hibernaut-agent-cpu
+  template:
+    metadata:
+      labels:
+        app: hibernaut-agent-cpu
+        {{- include "gke-hibernaut.labels" . | nindent 8 }}
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+    spec:
+      serviceAccountName: hibernaut-agent-sa
+      priorityClassName: system-node-critical
+      hostPID: true
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      nodeSelector:
+        {{- include "gke-hibernaut.effectiveCPUSelectorYAML" . | nindent 8 }}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: cloud.google.com/gke-accelerator
+                operator: DoesNotExist
+              - key: nvidia.com/gpu.present
+                operator: NotIn
+                values: ["true"]
+              - key: cloud.google.com/gke-tpu-accelerator
+                operator: DoesNotExist
+              - key: kubernetes.io/arch
+                operator: In
+                values: ["amd64"]
+              - key: kubernetes.io/os
+                operator: In
+                values: ["linux"]
+      tolerations:
+      - operator: Exists
+      containers:
+      - name: hibernaut-agent
+        image: {{ include "gke-hibernaut.image" . }}
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        command: ["/usr/local/bin/hibernaut-agent-entrypoint.sh"]
+        securityContext:
+          privileged: true
+          readOnlyRootFilesystem: true
+        env:
+        {{- with .Values.agent.extraEnv }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        - name: HIBERNAUT_NODE_CLASS
+          value: "cpu"
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
+        - name: CONTROLLER_SERVICE_URL
+          value: {{ printf "https://hibernaut-controller.%s.svc:443" .Release.Namespace | quote }}
+        - name: RUNTIME_TYPE
+          value: containerd
+        - name: RUNTIME_SOCKET
+          value: /run/containerd/containerd.sock
+        - name: HIBERNAUT_STORAGE_PROVIDER
+          value: {{ $storageProvider | quote }}
+        {{- if eq $storageProvider "s3" }}
+        - name: S3_BUCKET
+          value: {{ $s3Bucket | quote }}
+        - name: S3_REGION
+          value: {{ .Values.storage.s3.region | default "us-east-1" | quote }}
+        {{- if .Values.storage.s3.endpoint }}
+        - name: S3_ENDPOINT
+          value: {{ .Values.storage.s3.endpoint | quote }}
+        {{- end }}
+        - name: S3_FORCE_PATH_STYLE
+          value: {{ $s3ForcePathStyle }}
+        - name: S3_ALLOW_INSECURE_HTTP
+          value: {{ $s3AllowInsecureHTTP }}
+        - name: AWS_ACCESS_KEY_ID
+          valueFrom:
+            secretKeyRef:
+              name: {{ $s3CredSecret | quote }}
+              key: {{ .Values.storage.s3.credentialsSecretRef.accessKeyIdKey | default "AWS_ACCESS_KEY_ID" | quote }}
+        - name: AWS_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ $s3CredSecret | quote }}
+              key: {{ .Values.storage.s3.credentialsSecretRef.secretAccessKeyKey | default "AWS_SECRET_ACCESS_KEY" | quote }}
+        {{- if .Values.storage.s3.credentialsSecretRef.sessionTokenKey }}
+        - name: AWS_SESSION_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: {{ $s3CredSecret | quote }}
+              key: {{ .Values.storage.s3.credentialsSecretRef.sessionTokenKey | quote }}
+              optional: true
+        {{- end }}
+        {{- if .Values.gcs.allowedBuckets }}
+        - name: S3_ALLOWED_BUCKETS
+          value: {{ join "," .Values.gcs.allowedBuckets | quote }}
+        {{- end }}
+        {{- else }}
+        - name: GCS_BUCKET
+          value: {{ $effectiveBucket | quote }}
+        - name: GCS_PROTOCOL
+          value: {{ $gcsProtocol | quote }}
+        {{- if $localBucket }}
+        - name: GCS_LOCAL_BUCKET
+          value: {{ $localBucket | quote }}
+        {{- end }}
+        {{- if .Values.gcs.allowedBuckets }}
+        - name: GCS_ALLOWED_BUCKETS
+          value: {{ join "," .Values.gcs.allowedBuckets | quote }}
+        {{- end }}
+        {{- end }}
+        - name: GCS_PREFIX
+          value: {{ .Values.gcs.prefix | quote }}
+        - name: GCS_NAMESPACE_ISOLATION
+          value: {{ include "gke-hibernaut.boolStr" .Values.gcs.namespaceIsolation }}
+        - name: GCS_REQUIRE_SIGNED_MANIFESTS
+          value: {{ include "gke-hibernaut.boolStr" .Values.gcs.requireSignedManifests }}
+        {{- $failedSnapTTL := "24" -}}
+        {{- if and (hasKey .Values.controller "failedSnapshotTTLHours") (not (kindIs "invalid" .Values.controller.failedSnapshotTTLHours)) -}}
+        {{- $rawTTL := trim (toString .Values.controller.failedSnapshotTTLHours) -}}
+        {{- if ne $rawTTL "" -}}
+        {{- $failedSnapTTL = $rawTTL -}}
+        {{- end -}}
+        {{- end }}
+        - name: HIBERNAUT_FAILED_SNAPSHOT_TTL_HOURS
+          value: {{ $failedSnapTTL | quote }}
+        {{- $maxSnapAge := "" -}}
+        {{- if and (hasKey .Values.controller "maxSnapshotAge") (not (kindIs "invalid" .Values.controller.maxSnapshotAge)) -}}
+        {{- $maxSnapAge = trim (toString .Values.controller.maxSnapshotAge) -}}
+        {{- end }}
+        {{- if ne $maxSnapAge "" }}
+        - name: HIBERNAUT_DEFAULT_MAX_SNAPSHOT_AGE
+          value: {{ $maxSnapAge | quote }}
+        {{- end }}
+        {{- if .Values.gcs.manifestHmacSecretRef.name }}
+        - name: HIBERNAUT_MANIFEST_HMAC_SECRET_NAME
+          value: {{ .Values.gcs.manifestHmacSecretRef.name | quote }}
+        - name: HIBERNAUT_MANIFEST_HMAC_SECRET_KEY
+          value: {{ .Values.gcs.manifestHmacSecretRef.key | default "manifest-hmac-key" | quote }}
+        - name: HIBERNAUT_MANIFEST_HMAC_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.gcs.manifestHmacSecretRef.name | quote }}
+              key: {{ .Values.gcs.manifestHmacSecretRef.key | default "manifest-hmac-key" | quote }}
+        {{- if .Values.gcs.manifestHmacSecretRef.previousKey }}
+        - name: HIBERNAUT_MANIFEST_HMAC_PREVIOUS_KEY
+          value: {{ .Values.gcs.manifestHmacSecretRef.previousKey | quote }}
+        - name: HIBERNAUT_PREVIOUS_MANIFEST_HMAC_KEY
+          valueFrom:
+            secretKeyRef:
+              name: {{ .Values.gcs.manifestHmacSecretRef.name | quote }}
+              key: {{ .Values.gcs.manifestHmacSecretRef.previousKey | quote }}
+              optional: true
+        {{- end }}
+        {{- end }}
+        {{- $chunkSizeMiB := 64 -}}
+        {{- if and (hasKey .Values.gcs "chunkSizeMiB") (not (kindIs "invalid" .Values.gcs.chunkSizeMiB)) -}}
+        {{- $chunkSizeMiB = int .Values.gcs.chunkSizeMiB -}}
+        {{- end }}
+        - name: GCS_CHUNK_SIZE_MIB
+          value: {{ $chunkSizeMiB | quote }}
+        {{- if gt (int (.Values.gcs.httpTransports | default 0)) 0 }}
+        - name: GCS_HTTP_TRANSPORTS
+          value: {{ int .Values.gcs.httpTransports | quote }}
+        {{- end }}
+        - name: GCS_TCP_BUFFER_MIB
+          value: {{ .Values.gcs.tcpBufferMiB | quote }}
+        {{- if gt (int (.Values.gcs.uploadConcurrency | default 0)) 0 }}
+        - name: GCS_UPLOAD_CONCURRENCY
+          value: {{ int .Values.gcs.uploadConcurrency | quote }}
+        {{- end }}
+        {{- if gt (int (.Values.gcs.downloadConcurrency | default 0)) 0 }}
+        - name: GCS_DOWNLOAD_CONCURRENCY
+          value: {{ int .Values.gcs.downloadConcurrency | quote }}
+        {{- end }}
+        {{- if gt (int (.Values.gcs.maxCompressedInflightMiB | default 0)) 0 }}
+        - name: GCS_MAX_COMPRESSED_INFLIGHT_MIB
+          value: {{ int .Values.gcs.maxCompressedInflightMiB | quote }}
+        {{- end }}
+        - name: HIBERNAUT_LIVE_CHUNK_TAILING
+          value: {{ include "gke-hibernaut.boolStr" .Values.gcs.liveChunkTailing }}
+        - name: HIBERNAUT_PRESTAGE_ON_SCHEDULE
+          value: {{ include "gke-hibernaut.boolStr" .Values.agent.prestageOnSchedule }}
+        - name: HIBERNAUT_CRIU_AUTO_DEDUP
+          value: {{ include "gke-hibernaut.boolStr" .Values.agent.criuAutoDedup }}
+        - name: HIBERNAUT_RELAX_MEMCG_ON_EVACUATE
+          value: {{ if hasKey .Values.agent "relaxMemcgOnEvacuate" }}{{ include "gke-hibernaut.boolStr" .Values.agent.relaxMemcgOnEvacuate }}{{ else }}"true"{{ end }}
+        {{- $minHostAvailMiB := 4096 -}}
+        {{- if and (hasKey .Values.agent "minHostAvailableMiB") (not (kindIs "invalid" .Values.agent.minHostAvailableMiB)) (ne (trim (toString .Values.agent.minHostAvailableMiB)) "") -}}
+        {{- $minHostAvailMiB = int .Values.agent.minHostAvailableMiB -}}
+        {{- end }}
+        - name: HIBERNAUT_MIN_HOST_AVAILABLE_MIB
+          value: {{ $minHostAvailMiB | quote }}
+        - name: HIBERNAUT_MAX_RESTORE_ATTEMPTS_PER_SNAPSHOT
+          value: {{ .Values.agent.maxRestoreAttemptsPerSnapshot | default 2 | quote }}
+        - name: HIBERNAUT_SPOT_CAPTURE_TIMEOUT_SECONDS
+          value: {{ .Values.agent.spotCaptureTimeoutSeconds | default 110 | quote }}
+        - name: HIBERNAUT_RESTORE_TIMEOUT_SECONDS
+          value: {{ .Values.agent.restoreTimeoutSeconds | default 300 | quote }}
+        - name: HIBERNAUT_RESTORE_TIMEOUT_STRICT
+          value: {{ include "gke-hibernaut.boolStrOrDefault" (dict "map" .Values.agent "key" "restoreTimeoutStrict" "default" false) }}
+        - name: HIBERNAUT_DEFER_SOURCE_KILL
+          value: {{ $deferKill | quote }}
+        {{- if gt (int (.Values.agent.goMemLimitMiB | default 0)) 0 }}
+        - name: HIBERNAUT_GO_MEMLIMIT_MIB
+          value: {{ int .Values.agent.goMemLimitMiB | quote }}
+        {{- end }}
+        {{- if gt (int (.Values.agent.nodeMemoryBudgetMiB | default 0)) 0 }}
+        - name: HIBERNAUT_NODE_MEMORY_BUDGET_MIB
+          value: {{ int .Values.agent.nodeMemoryBudgetMiB | quote }}
+        {{- end }}
+        - name: HIBERNAUT_AUTO_PATCH_KUBELET
+          value: {{ include "gke-hibernaut.boolStr" .Values.agent.autoPatchKubelet }}
+        - name: HIBERNAUT_TMPFS_HUGEPAGES
+          value: {{ include "gke-hibernaut.boolStr" .Values.agent.tmpfsHugepages }}
+        - name: TMPFS_HUGE_MODE
+          value: {{ .Values.agent.tmpfsHugeMode | default "always" | quote }}
+        - name: TMPFS_SIZE_PERCENT
+          value: {{ .Values.agent.tmpfsSizePercent | quote }}
+        {{- if (include "gke-hibernaut.bool" .Values.agent.ephemeralStaging.enabled) }}
+        - name: HIBERNAUT_EPHEMERAL_STAGING_DIR
+          value: {{ .Values.agent.ephemeralStaging.mountPath | default "/ephemeral-staging" | quote }}
+        {{- end }}
+        {{- if (include "gke-hibernaut.bool" .Values.metrics.enabled) }}
+        - name: METRICS_ADDR
+          value: {{ if or (include "gke-hibernaut.bool" .Values.metrics.bindAllInterfaces) (include "gke-hibernaut.bool" .Values.metrics.podMonitoring.enabled) }}{{ printf ":%d" (int .Values.metrics.agentPort) | quote }}{{ else }}{{ printf "127.0.0.1:%d" (int .Values.metrics.agentPort) | quote }}{{ end }}
+        {{- end }}
+        - name: GCP_REQUIRE_WORKLOAD_IDENTITY
+          value: {{ if eq $storageProvider "s3" }}"false"{{ else }}{{ include "gke-hibernaut.boolStr" .Values.workloadIdentity.requireWorkloadIdentity }}{{ end }}
+        {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.gcpServiceAccount }}
+        - name: GCP_SERVICE_ACCOUNT
+          value: {{ .Values.workloadIdentity.gcpServiceAccount | quote }}
+        {{- end }}
+        {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.workloadIdentityPool }}
+        - name: GCP_WORKLOAD_IDENTITY_POOL
+          value: {{ .Values.workloadIdentity.workloadIdentityPool | quote }}
+        - name: GCP_KSA_TOKEN_FILE
+          value: "/run/secrets/hibernaut.gke.io/wi/token"
+        {{- end }}
+        {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.workloadIdentityProvider }}
+        - name: GCP_WORKLOAD_IDENTITY_PROVIDER
+          value: {{ .Values.workloadIdentity.workloadIdentityProvider | quote }}
+        {{- end }}
+        - name: PATH
+          value: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        {{- if (include "gke-hibernaut.bool" .Values.metrics.enabled) }}
+        ports:
+        - name: metrics
+          containerPort: {{ .Values.metrics.agentPort }}
+        {{- end }}
+        readinessProbe:
+          httpGet:
+            scheme: HTTP
+            host: 127.0.0.1
+            port: 18443
+            path: /readyz
+          initialDelaySeconds: 2
+          periodSeconds: 10
+          timeoutSeconds: 3
+        livenessProbe:
+          httpGet:
+            scheme: HTTP
+            host: 127.0.0.1
+            port: 18443
+            path: /healthz
+          initialDelaySeconds: 15
+          periodSeconds: 20
+          timeoutSeconds: 5
+        # Smaller scheduling requests than the GPU agent; intentionally omits
+        # limits.memory (cgroup v2 charges /checkpoints tmpfs shmem pages to the
+        # writer cgroup) and limits.cpu (allows zstd capture burst inside Spot windows).
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+        volumeMounts:
+        - name: agent-run
+          mountPath: /run
+        - name: checkpoints
+          mountPath: /checkpoints
+          mountPropagation: HostToContainer
+        - name: host-proc
+          mountPath: /host/proc
+          readOnly: true
+        - name: containerd-sock
+          mountPath: /run/containerd
+        - name: hibernaut-run
+          mountPath: /run/hibernaut
+        - name: runtime-storage
+          mountPath: /var/lib/containerd
+          readOnly: true
+        - name: kubelet-pods
+          mountPath: /var/lib/kubelet/pods
+          readOnly: true
+        - name: kubelet-pod-resources
+          mountPath: /var/lib/kubelet/pod-resources
+          readOnly: true
+        - name: securityfs
+          mountPath: /sys/kernel/security
+          readOnly: true
+        - name: host-cgroup
+          mountPath: /sys/fs/cgroup
+        - name: criu-work
+          mountPath: /var/criu-work
+        - name: tmp
+          mountPath: /tmp
+        {{- if (include "gke-hibernaut.bool" .Values.agent.ephemeralStaging.enabled) }}
+        - name: ephemeral-staging
+          mountPath: {{ .Values.agent.ephemeralStaging.mountPath | default "/ephemeral-staging" }}
+        {{- end }}
+        - name: dshm
+          mountPath: /dev/shm
+        {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.workloadIdentityPool }}
+        - name: wi-ksa-token
+          mountPath: /run/secrets/hibernaut.gke.io/wi
+          readOnly: true
+        {{- end }}
+      volumes:
+      - name: agent-run
+        emptyDir:
+          medium: Memory
+      - name: checkpoints
+        hostPath:
+          path: /var/lib/hibernaut/checkpoints
+          type: DirectoryOrCreate
+      - name: host-proc
+        hostPath:
+          path: /proc
+      - name: containerd-sock
+        hostPath:
+          path: /run/containerd
+      - name: hibernaut-run
+        hostPath:
+          path: /run/hibernaut
+          type: DirectoryOrCreate
+      - name: runtime-storage
+        hostPath:
+          path: /var/lib/containerd
+      - name: kubelet-pods
+        hostPath:
+          path: /var/lib/kubelet/pods
+      - name: kubelet-pod-resources
+        hostPath:
+          path: /var/lib/kubelet/pod-resources
+      - name: securityfs
+        hostPath:
+          path: /sys/kernel/security
+      - name: host-cgroup
+        hostPath:
+          path: /sys/fs/cgroup
+      - name: criu-work
+        emptyDir: {}
+      - name: tmp
+        emptyDir: {}
+      {{- if (include "gke-hibernaut.bool" .Values.agent.ephemeralStaging.enabled) }}
+      - name: ephemeral-staging
+        {{- if .Values.agent.ephemeralStaging.sizeLimit }}
+        emptyDir:
+          sizeLimit: {{ .Values.agent.ephemeralStaging.sizeLimit | quote }}
+        {{- else }}
+        emptyDir: {}
+        {{- end }}
+      {{- end }}
+      - name: dshm
+        emptyDir:
+          medium: Memory
+      {{- if and (ne $storageProvider "s3") .Values.workloadIdentity.workloadIdentityPool }}
+      - name: wi-ksa-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: token
+              expirationSeconds: 3600
+              audience: {{ .Values.workloadIdentity.workloadIdentityPool | quote }}
+      {{- end }}
+{{- end }}

@@ -278,9 +278,11 @@ func TestRealNonMockedSubprocessSyncfsPositiveAndNegativeControl(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = unstructured.SetNestedField(curSM.Object, "Running", "status", "phase")
-	_, _ = dynClient.Resource(hibernautGVR).Namespace("default").UpdateStatus(ctx, curSM, metav1.UpdateOptions{})
 	podSeccomp := makePod("real-syncfs-pod-seccomp")
+	_ = unstructured.SetNestedField(curSM.Object, "Running", "status", "phase")
+	_ = unstructured.SetNestedField(curSM.Object, podSeccomp.Name, "status", "activePod")
+	_ = unstructured.SetNestedField(curSM.Object, string(podSeccomp.UID), "status", "activePodUID")
+	_, _ = dynClient.Resource(hibernautGVR).Namespace("default").UpdateStatus(ctx, curSM, metav1.UpdateOptions{})
 	_, _ = agent.clientset.CoreV1().Pods("default").Create(ctx, podSeccomp, metav1.CreateOptions{})
 	capturedUID = ""
 	agent.capturePodOnce(ctx, podSeccomp, "SimulatedPreemption")
@@ -312,11 +314,12 @@ func TestRealNonMockedSubprocessSyncfsPositiveAndNegativeControl(t *testing.T) {
 	}
 
 	syncfsPerMountTimeout = 8 * time.Second
+	podBad := makePod("real-syncfs-pod-1")
 	curSM, _ = dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "real-syncfs-job", metav1.GetOptions{})
 	_ = unstructured.SetNestedField(curSM.Object, "Running", "status", "phase")
+	_ = unstructured.SetNestedField(curSM.Object, podBad.Name, "status", "activePod")
+	_ = unstructured.SetNestedField(curSM.Object, string(podBad.UID), "status", "activePodUID")
 	_, _ = dynClient.Resource(hibernautGVR).Namespace("default").UpdateStatus(ctx, curSM, metav1.UpdateOptions{})
-
-	podBad := makePod("real-syncfs-pod-1")
 	_, _ = agent.clientset.CoreV1().Pods("default").Create(ctx, podBad, metav1.CreateOptions{})
 	capturedUID = ""
 	fifoStart := time.Now()
@@ -342,11 +345,12 @@ func TestRealNonMockedSubprocessSyncfsPositiveAndNegativeControl(t *testing.T) {
 	}
 	syncfsPerMountTimeout = 100 * time.Millisecond
 	t.Setenv("HIBERNAUT_TEST_SYNCFS_HANG_HELPER", "1")
+	podHang := makePod("real-syncfs-pod-2")
 	curSM, _ = dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "real-syncfs-job", metav1.GetOptions{})
 	_ = unstructured.SetNestedField(curSM.Object, "Running", "status", "phase")
+	_ = unstructured.SetNestedField(curSM.Object, podHang.Name, "status", "activePod")
+	_ = unstructured.SetNestedField(curSM.Object, string(podHang.UID), "status", "activePodUID")
 	_, _ = dynClient.Resource(hibernautGVR).Namespace("default").UpdateStatus(ctx, curSM, metav1.UpdateOptions{})
-
-	podHang := makePod("real-syncfs-pod-2")
 	_, _ = agent.clientset.CoreV1().Pods("default").Create(ctx, podHang, metav1.CreateOptions{})
 	capturedUID = ""
 	agent.capturePodOnce(ctx, podHang, "SimulatedPreemption")
@@ -856,6 +860,13 @@ func TestAgentDriverSkewDeduplicationAndNodeDriverReporting(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "trainer-0", Namespace: "default", UID: "uid-tr-0"},
 			Spec: corev1.PodSpec{
 				NodeSelector: map[string]string{"cloud.google.com/gke-accelerator": "nvidia-l4"},
+				Containers: []corev1.Container{{
+					Name:  "trainer",
+					Image: "pytorch:2.5",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+					},
+				}},
 			},
 		}
 

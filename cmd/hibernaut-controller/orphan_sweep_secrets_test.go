@@ -109,7 +109,11 @@ func TestNodeSetNeverQueriedByController(t *testing.T) {
 		Spec: batchv1.JobSpec{
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelEnabled: "true"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "ubuntu:24.04"}}},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name:      "trainer",
+					Image:     "ubuntu:24.04",
+					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}},
+				}}},
 			},
 		},
 	}
@@ -370,6 +374,7 @@ func TestRecreatedFailedJobPreservesSnapshotAcrossOrphanSweep(t *testing.T) {
 	// 3. Once failedSnapshotTTL expires (+25h), sweepOrphanSnapshots reclaims both snapshots cleanly.
 	curNow = baseNow.Add(25 * time.Hour)
 	ctrl.sweepOrphanSnapshots(ctx, nil)
+	ctrl.WaitAsyncDeletes()
 	if gcsSrv.hasSnapshotIndex("failed-recreate-bkt", "hibernaut", "default", snapFailed, "trainer") ||
 		gcsSrv.hasSnapshotIndex("failed-recreate-bkt", "hibernaut", "default", snapFailedPrev, "trainer") {
 		t.Fatalf("expected failed snapshots to expire and be swept after 24h failedSnapshotTTL")

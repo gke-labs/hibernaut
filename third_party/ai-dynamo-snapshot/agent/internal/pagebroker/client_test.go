@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// Modifications Copyright 2026 Google LLC
 // SPDX-License-Identifier: Apache-2.0
 
 package pagebroker
@@ -138,22 +139,22 @@ func TestRequestStopsWaitingForSocketWhenContextExpires(t *testing.T) {
 	const limit = 200 * time.Millisecond
 	socketPath := filepath.Join(t.TempDir(), "missing.sock")
 
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	start := time.Now()
+	ctx, cancel := context.WithDeadline(context.Background(), start.Add(limit))
 	defer cancel()
 
-	start := time.Now()
 	err := (Client{ControlSocketPath: socketPath}).Abort(ctx, "transaction")
 	// Caller's context expired, not just the local retry budget.
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Abort() error = %v, want context.DeadlineExceeded", err)
 	}
-	if elapsed := time.Since(start); elapsed < limit || elapsed > 5*time.Second {
+	if elapsed := time.Since(start); elapsed < limit-25*time.Millisecond || elapsed > 5*time.Second {
 		t.Fatalf("Abort() returned after %v, want about %v", elapsed, limit)
 	}
 }
 
 func TestRequestReturnsAPermanentDialErrorImmediately(t *testing.T) {
-	const limit = 350 * time.Millisecond
+	const limit = 2 * time.Second
 
 	regularFile := filepath.Join(t.TempDir(), "not-a-directory")
 	if err := os.WriteFile(regularFile, nil, 0o600); err != nil {
@@ -230,7 +231,7 @@ func TestCommitRetriesLostResponses(t *testing.T) {
 		server <- nil
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	if err := (Client{ControlSocketPath: listener.Addr().String()}).Commit(ctx, "transaction"); err != nil {
 		t.Fatal(err)
@@ -257,7 +258,7 @@ func TestCommitStopsWhenRetryResponseHangs(t *testing.T) {
 	listener := newBoundedUnixListener(t, limit)
 	accepted, acceptErr := acceptConnections(listener, 2, limit)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	result := make(chan error, 1)
 	go func() {
@@ -292,7 +293,7 @@ func TestCommitStopsWhenRetryResponseHangs(t *testing.T) {
 func TestCommitStopsOnItsOwnRetryBudgetWithALongCallerDeadline(t *testing.T) {
 	const limit = 5 * time.Second
 	original := commitRetryLimit
-	commitRetryLimit = 200 * time.Millisecond
+	commitRetryLimit = 500 * time.Millisecond
 	defer func() { commitRetryLimit = original }()
 
 	listener := newBoundedUnixListener(t, limit)

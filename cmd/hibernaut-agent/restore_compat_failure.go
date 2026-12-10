@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -136,6 +137,7 @@ func (a *HibernautAgent) casPromoteCommittedCaptureWithEarlyStatus(
 			curPhase, _, _ := unstructured.NestedString(cur.Object, "status", "phase")
 			curActivePod, _, _ := unstructured.NestedString(cur.Object, "status", "activePod")
 			curActivePodUID, _, _ := unstructured.NestedString(cur.Object, "status", "activePodUID")
+			curCollision, _, _ := unstructured.NestedBool(cur.Object, "status", "collision")
 			curCurrent, _, _ := unstructured.NestedString(cur.Object, "status", "currentNode")
 			curTarget, _, _ := unstructured.NestedString(cur.Object, "status", "targetNode")
 			curInProg = strings.TrimSpace(curInProg)
@@ -153,6 +155,9 @@ func (a *HibernautAgent) casPromoteCommittedCaptureWithEarlyStatus(
 				return promoteSuperseded, false, curCurrent, curTarget, curLast
 			}
 			if curActivePodUID != "" && pod.UID != "" && curActivePodUID != string(pod.UID) {
+				return promoteSuperseded, false, curCurrent, curTarget, curLast
+			}
+			if curCollision && curActivePodUID == "" && curActivePod == "" {
 				return promoteSuperseded, false, curCurrent, curTarget, curLast
 			}
 			if curCurrent != "" && myNode != "" && curCurrent != myNode {
@@ -310,8 +315,13 @@ func (a *HibernautAgent) verifyManifestCompatibility(ctx context.Context, pod *c
 	if a != nil && a.cfg != nil {
 		hostKernel = a.cfg.HostKernelVersion
 	}
+	var hostCPUFeatures []string
+	if readHostCPUFeaturesFn != nil {
+		hostCPUFeatures = readHostCPUFeaturesFn()
+	}
 	preflightTarget := compat.Environment{
 		CPUArch:       hostArch,
+		CPUFeatures:   hostCPUFeatures,
 		KernelVersion: hostKernel,
 	}
 	if mismatches := compat.Compare(compat.GatePreflight, sourceEnv, preflightTarget); len(mismatches) > 0 {
@@ -449,6 +459,9 @@ func (a *HibernautAgent) effectiveObservedNodeDriver() string {
 	if workload.IsNumericDriverVersion(cached) {
 		return cached
 	}
+	if a.isCPUNodeClass() {
+		return ""
+	}
 	drvPath := strings.TrimSpace(hostNVIDIADriverVersionPath)
 	if drvPath == "" {
 		return ""
@@ -469,7 +482,7 @@ func (a *HibernautAgent) effectiveObservedNodeDriver() string {
 }
 
 func (a *HibernautAgent) maybeScheduleNodeGPUDriverReport(ctx context.Context) {
-	if a == nil || !a.useControllerProxy() || ctx.Err() != nil {
+	if a == nil || a.isCPUNodeClass() || !a.useControllerProxy() || ctx.Err() != nil {
 		return
 	}
 	drv := a.effectiveObservedNodeDriver()
@@ -487,7 +500,7 @@ func (a *HibernautAgent) maybeScheduleNodeGPUDriverReport(ctx context.Context) {
 }
 
 func (a *HibernautAgent) maybeReportNodeGPUDriver(ctx context.Context) {
-	if a == nil || !a.useControllerProxy() || ctx.Err() != nil {
+	if a == nil || a.isCPUNodeClass() || !a.useControllerProxy() || ctx.Err() != nil {
 		return
 	}
 	drv := a.effectiveObservedNodeDriver()
@@ -533,6 +546,13 @@ func (a *HibernautAgent) isClusterWideKernelOrDriverSkew(
 ) bool {
 	wantKernel = strings.TrimSpace(wantKernel)
 	wantDriver = strings.TrimSpace(wantDriver)
+	if pod != nil && !workload.PodRequestsGPUs(pod) {
+		wantDriver = ""
+		callerNodeDriver = ""
+		if wantKernel == "" {
+			return false
+		}
+	}
 	if a == nil || (wantKernel == "" && wantDriver == "") {
 		return false
 	}
@@ -540,7 +560,7 @@ func (a *HibernautAgent) isClusterWideKernelOrDriverSkew(
 	if strings.TrimSpace(callerNodeKernel) == "" && a.cfg != nil {
 		callerNodeKernel = strings.TrimSpace(a.cfg.HostKernelVersion)
 	}
-	if !workload.IsNumericDriverVersion(callerNodeDriver) {
+	if (pod == nil || workload.PodRequestsGPUs(pod)) && !workload.IsNumericDriverVersion(callerNodeDriver) {
 		if obs := a.effectiveObservedNodeDriver(); obs != "" {
 			callerNodeDriver = obs
 		}
@@ -579,7 +599,7 @@ func (a *HibernautAgent) isClusterWideKernelOrDriverSkew(
 	for i := range nodeList.Items {
 		nodePtrs[i] = &nodeList.Items[i]
 	}
-	return workload.EvaluateClusterWideKernelOrDriverSkew(nodePtrs, pod, ccObj, wantKernel, wantDriver, callerNode, callerNodeKernel, callerNodeDriver, nil)
+	return workload.EvaluateClusterWideKernelOrDriverSkew(nodePtrs, pod, ccObj, wantKernel, wantDriver, callerNode, callerNodeKernel, callerNodeDriver, nil, a.effectiveCPUAgentNodeSelector())
 }
 
 func (a *HibernautAgent) loadSnapshotManifestForSkewCheck(ctx context.Context, pod *corev1.Pod, snapID, snapBucket, containerName string) *types.CheckpointManifest {
@@ -628,6 +648,25 @@ func (a *HibernautAgent) snapshotManifestHasClusterWideKernelOrDriverSkew(
 	return a.isClusterWideKernelOrDriverSkew(ctx, pod, env.KernelVersion, env.DriverVersion, callerNodeKernel, callerNodeDriver)
 }
 
+func isZeroGPUCPUFeaturesOnlyPreflightMismatch(pod *corev1.Pod, err error) bool {
+	if pod == nil || workload.PodRequestsGPUs(pod) || err == nil {
+		return false
+	}
+	var incompatErr *compat.IncompatibleError
+	if !errors.As(err, &incompatErr) || incompatErr == nil || len(incompatErr.Mismatches) == 0 {
+		return false
+	}
+	if incompatErr.Gate != compat.GatePreflight && incompatErr.Gate != compat.GateInspect {
+		return false
+	}
+	for _, m := range incompatErr.Mismatches {
+		if m.Check != compat.CheckCPUFeatureSet {
+			return false
+		}
+	}
+	return true
+}
+
 func isIncompatibleOrStuckRestoreError(err error) bool {
 	if err == nil {
 		return false
@@ -652,9 +691,12 @@ func isIncompatibleOrStuckRestoreError(err error) bool {
 		"refused as incompatible",
 		"compatibility check failed",
 		"hardware incompatible",
+		"does not support cuda checkpointing",
 		"driver version",
 		"gpu model",
 		"cpu arch",
+		"cpu-features",
+		"cpu features",
 		"mig slice",
 		"source and target gpu counts differ",
 		"stuck restore helper",
@@ -745,6 +787,62 @@ func (a *HibernautAgent) canFallbackToPreviousSnapshot(ctx context.Context, pod 
 	return bkt, ok
 }
 
+const maxHostGPUFaultExemptNodes = 2
+
+func effectiveHostFaultNodeAvoidTTL() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("HIBERNAUT_HOST_FAULT_NODE_AVOID_TTL")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return workload.ClampHostFaultNodeAvoidTTL(d)
+		}
+	}
+	return workload.DefaultHostFaultNodeAvoidTTL
+}
+
+func countDistinctHostGPUFaultNodes(raw []interface{}, now time.Time) int {
+	entries := workload.ParseHostFaultRestoreNodes(raw)
+	if len(entries) == 0 {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(entries))
+	for _, ent := range entries {
+		if ent.Node == "" || ent.Reason != workload.FailureReasonHostGPURestoreFault || ent.ExpiresAt == "" {
+			continue
+		}
+		exp, err := time.Parse(time.RFC3339, ent.ExpiresAt)
+		if err != nil || !now.Before(exp) {
+			continue
+		}
+		seen[ent.Node] = struct{}{}
+	}
+	return len(seen)
+}
+
+func pruneHostFaultRestoreNodesOnSuccess(raw []interface{}, succeededNode string, now time.Time) []interface{} {
+	entries := workload.ParseHostFaultRestoreNodes(raw)
+	succeededNode = strings.TrimSpace(succeededNode)
+	out := make([]interface{}, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, ent := range entries {
+		if ent.Node == "" || ent.Node == succeededNode || ent.ExpiresAt == "" {
+			continue
+		}
+		exp, err := time.Parse(time.RFC3339, ent.ExpiresAt)
+		if err != nil || !now.Before(exp) {
+			continue
+		}
+		if _, dup := seen[ent.Node]; dup {
+			continue
+		}
+		seen[ent.Node] = struct{}{}
+		out = append(out, map[string]interface{}{
+			"node":      ent.Node,
+			"reason":    ent.Reason,
+			"expiresAt": exp.UTC().Format(time.RFC3339),
+		})
+	}
+	return out
+}
+
 // handleRestoreAttemptFailure implements safe restore retry and fallback:
 //   - Never deletes committed snapshots in GCS on restore failure.
 //   - Records transient vs incompatible node failures (failedRestoreNodes vs incompatibleRestoreNodes)
@@ -781,6 +879,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 		failedNodes       []string
 		incompatNodes     []string
 		incompatAccels    []string
+		hostFaultNodes    []workload.HostFaultRestoreNode
 		targetAccel       string
 	)
 	if target, ok := resolvePodMigrationTarget(pod); ok && target.HibernautName != "" && a.dynClient != nil {
@@ -864,6 +963,9 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 			failedNodes, _, _ = unstructured.NestedStringSlice(sm.Object, "status", "failedRestoreNodes")
 			incompatNodes, _, _ = unstructured.NestedStringSlice(sm.Object, "status", "incompatibleRestoreNodes")
 			incompatAccels, _, _ = unstructured.NestedStringSlice(sm.Object, "status", "incompatibleAccelerators")
+			if rawHostFaults, _, _ := unstructured.NestedSlice(sm.Object, "status", "hostFaultRestoreNodes"); len(rawHostFaults) > 0 {
+				hostFaultNodes = workload.ParseHostFaultRestoreNodes(rawHostFaults)
+			}
 			targetAccel, _, _ = unstructured.NestedString(sm.Object, "status", "targetAccelerator")
 		}
 	}
@@ -884,7 +986,10 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 		attemptedSnapID = cmp.Or(restoreTarget, lastSnapID)
 	}
 
-	nowRFC := time.Now().UTC().Format(time.RFC3339)
+	nowTime := time.Now().UTC()
+	nowRFC := nowTime.Format(time.RFC3339)
+	hostFaultTTL := effectiveHostFaultNodeAvoidTTL()
+	hostFaultNodesOut := workload.UpsertHostFaultRestoreNode(hostFaultNodes, "", "", nowTime, hostFaultTTL, workload.MaxHostFaultRestoreNodes)
 	nodeName := strings.TrimSpace(a.effectiveNodeName())
 	avoidNode := ""
 	if preempted {
@@ -941,6 +1046,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 			)
 			interruptFields := map[string]interface{}{
 				"phase":                    "Migrating",
+				"failureReason":            "",
 				"lastSnapshotID":           lastSnapID,
 				"snapshotBucket":           lastSnapBucket,
 				"previousSnapshotID":       prevSnapID,
@@ -956,6 +1062,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 				"failedRestoreNodes":       toInterfaceSlice(failedNodes),
 				"incompatibleRestoreNodes": toInterfaceSlice(incompatNodes),
 				"incompatibleAccelerators": toInterfaceSlice(incompatAccels),
+				"hostFaultRestoreNodes":    hostFaultNodesOut,
 				"currentNode":              "",
 				"targetNode":               "",
 				"preemptedNode":            avoidNode,
@@ -1013,6 +1120,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 				}
 				sm := a.updateHibernaut(opCtx, pod, map[string]interface{}{
 					"phase":                    "Migrating",
+					"failureReason":            "",
 					"lastSnapshotID":           lastSnapID,
 					"snapshotBucket":           lastSnapBucket,
 					"previousSnapshotID":       prevSnapID,
@@ -1025,6 +1133,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 					"postRestoreCrashCount":    int64(0),
 					"activeRestoreSnapshotID":  "",
 					"activeRestoreStartedAt":   "",
+					"hostFaultRestoreNodes":    hostFaultNodesOut,
 					"lastRestoreFailureTime":   nowRFC,
 					"currentNode":              "",
 					"targetNode":               "",
@@ -1052,6 +1161,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 			a.writeRestoreFailedSentinelBestEffort(opCtx, pod, containerID, containerName, failMsg)
 			failFields := map[string]interface{}{
 				"phase":                    "Failed",
+				"failureReason":            "",
 				"lastSnapshotID":           lastSnapID,
 				"snapshotBucket":           lastSnapBucket,
 				"previousSnapshotID":       prevSnapID,
@@ -1063,6 +1173,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 				"restoreAttempts":          prevAttempts + 1,
 				"activeRestoreSnapshotID":  "",
 				"activeRestoreStartedAt":   "",
+				"hostFaultRestoreNodes":    hostFaultNodesOut,
 				"lastRestoreFailureTime":   nowRFC,
 				"currentNode":              "",
 				"targetNode":               "",
@@ -1106,6 +1217,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 					attemptedSnapID, failErr, duration)
 				inPlaceFields := map[string]interface{}{
 					"phase":                    "Running (ColdRestart)",
+					"failureReason":            "",
 					"activePod":                pod.Name,
 					"activePodUID":             string(pod.UID),
 					"lastSnapshotID":           lastSnapID,
@@ -1123,6 +1235,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 					"activeRestoreStartedAt":   "",
 					"incompatibleRestoreNodes": []interface{}{},
 					"incompatibleAccelerators": []interface{}{},
+					"hostFaultRestoreNodes":    hostFaultNodesOut,
 					"targetAccelerator":        nil,
 					"lastRestoreFailureTime":   nowRFC,
 					"coldRestartCount":         coldCount,
@@ -1157,6 +1270,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 		}
 		coldFields := map[string]interface{}{
 			"phase":                    "Migrating (ColdRestart)",
+			"failureReason":            "",
 			"activePod":                "",
 			"activePodUID":             "",
 			"lastSnapshotID":           lastSnapID,
@@ -1175,6 +1289,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 			"failedRestoreNodes":       toInterfaceSlice(failedNodes),
 			"incompatibleRestoreNodes": []interface{}{},
 			"incompatibleAccelerators": []interface{}{},
+			"hostFaultRestoreNodes":    hostFaultNodesOut,
 			"targetAccelerator":        nil,
 			"lastRestoreFailureTime":   nowRFC,
 			"coldRestartCount":         coldCount,
@@ -1205,20 +1320,27 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 	if !isPostRestoreCrash {
 		if wantKernel, wantDriver, gotKernel, gotDriver, isStrictKD := extractStrictKernelOrDriverMismatches(failErr); isStrictKD {
 			if a.isClusterWideKernelOrDriverSkew(opCtx, pod, wantKernel, wantDriver, gotKernel, gotDriver) {
+				skewSubject := "kernel/driver mismatches all Ready GPU nodes"
+				skewClusterSubject := "kernel/driver mismatches all matching Ready GPU nodes"
+				if pod != nil && !workload.PodRequestsGPUs(pod) {
+					skewSubject = "kernel mismatches all Ready CPU nodes"
+					skewClusterSubject = "kernel mismatches all matching Ready CPU nodes"
+				}
 				if prevSnapID != "" && prevSnapID != attemptedSnapID {
 					if verifiedPrevBkt, ok, prevExpired, prevExpReason := a.evaluatePreviousSnapshotForFallback(opCtx, pod, prevSnapID, prevSnapBucket, containerName); ok {
 						if verifiedPrevBkt != "" {
 							prevSnapBucket = verifiedPrevBkt
 						}
 						if !a.snapshotManifestHasClusterWideKernelOrDriverSkew(opCtx, pod, prevSnapID, prevSnapBucket, containerName, gotKernel, gotDriver) {
-							fbMsg := fmt.Sprintf("Snapshot %s kernel/driver mismatches all Ready GPU nodes (%v), while previous snapshot %s remains compatible; falling back immediately to %s",
-								attemptedSnapID, failErr, prevSnapID, prevSnapID)
+							fbMsg := fmt.Sprintf("Snapshot %s %s (%v), while previous snapshot %s remains compatible; falling back immediately to %s",
+								attemptedSnapID, skewSubject, failErr, prevSnapID, prevSnapID)
 							if controllerlessPod {
-								fbMsg = fmt.Sprintf("Snapshot %s kernel/driver mismatches all Ready GPU nodes (%v), while previous snapshot %s remains compatible; falling back in-place on controllerless pod %s to %s",
-									attemptedSnapID, failErr, prevSnapID, pod.Name, prevSnapID)
+								fbMsg = fmt.Sprintf("Snapshot %s %s (%v), while previous snapshot %s remains compatible; falling back in-place on controllerless pod %s to %s",
+									attemptedSnapID, skewSubject, failErr, prevSnapID, pod.Name, prevSnapID)
 							}
 							sm := a.updateHibernaut(opCtx, pod, map[string]interface{}{
 								"phase":                    "Migrating",
+								"failureReason":            "",
 								"lastSnapshotID":           lastSnapID,
 								"snapshotBucket":           lastSnapBucket,
 								"previousSnapshotID":       prevSnapID,
@@ -1231,6 +1353,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 								"postRestoreCrashCount":    int64(0),
 								"activeRestoreSnapshotID":  "",
 								"activeRestoreStartedAt":   "",
+								"hostFaultRestoreNodes":    hostFaultNodesOut,
 								"lastRestoreFailureTime":   nowRFC,
 								"currentNode":              "",
 								"targetNode":               "",
@@ -1254,11 +1377,12 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 					}
 				}
 				if getFallbackPolicy(pod) != workload.FallbackColdRestart {
-					failMsg := fmt.Sprintf("Snapshot %s kernel/driver mismatches all matching Ready GPU nodes in cluster (%v); fallbackPolicy=Fail preserving snapshots in %s",
-						attemptedSnapID, failErr, storageLabelForClient(a.gcsClient))
+					failMsg := fmt.Sprintf("Snapshot %s %s in cluster (%v); fallbackPolicy=Fail preserving snapshots in %s",
+						attemptedSnapID, skewClusterSubject, failErr, storageLabelForClient(a.gcsClient))
 					a.writeRestoreFailedSentinelBestEffort(opCtx, pod, containerID, containerName, failMsg)
 					failFields := map[string]interface{}{
 						"phase":                    "Failed",
+						"failureReason":            "",
 						"lastSnapshotID":           lastSnapID,
 						"snapshotBucket":           lastSnapBucket,
 						"previousSnapshotID":       prevSnapID,
@@ -1270,6 +1394,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 						"restoreAttempts":          prevAttempts + 1,
 						"activeRestoreSnapshotID":  "",
 						"activeRestoreStartedAt":   "",
+						"hostFaultRestoreNodes":    hostFaultNodesOut,
 						"lastRestoreFailureTime":   nowRFC,
 						"currentNode":              "",
 						"targetNode":               "",
@@ -1309,10 +1434,11 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 					if prepErr == nil {
 						postCtx, cancelPost := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 						defer cancelPost()
-						coldMsg := fmt.Sprintf("Snapshot %s kernel/driver mismatches all matching Ready GPU nodes (%v); fallbackPolicy=ColdRestart started workload in-place from step 0 in %s",
-							attemptedSnapID, failErr, duration)
+						coldMsg := fmt.Sprintf("Snapshot %s %s (%v); fallbackPolicy=ColdRestart started workload in-place from step 0 in %s",
+							attemptedSnapID, skewClusterSubject, failErr, duration)
 						inPlaceFields := map[string]interface{}{
 							"phase":                    "Running (ColdRestart)",
+							"failureReason":            "",
 							"activePod":                pod.Name,
 							"activePodUID":             string(pod.UID),
 							"lastSnapshotID":           lastSnapID,
@@ -1330,6 +1456,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 							"activeRestoreStartedAt":   "",
 							"incompatibleRestoreNodes": []interface{}{},
 							"incompatibleAccelerators": []interface{}{},
+							"hostFaultRestoreNodes":    hostFaultNodesOut,
 							"targetAccelerator":        nil,
 							"lastRestoreFailureTime":   nowRFC,
 							"coldRestartCount":         coldCount,
@@ -1351,12 +1478,12 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 				}
 				postCtx, cancelPost := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 				defer cancelPost()
-				coldMsg := fmt.Sprintf("Snapshot %s kernel/driver mismatches all matching Ready GPU nodes after %s (%v); fallbackPolicy=ColdRestart recreating pod immediately from step 0",
-					attemptedSnapID, duration, failErr)
+				coldMsg := fmt.Sprintf("Snapshot %s %s after %s (%v); fallbackPolicy=ColdRestart recreating pod immediately from step 0",
+					attemptedSnapID, skewClusterSubject, duration, failErr)
 				if controllerlessPod {
 					isEntrypointOnly := pod.Annotations[annEntrypointContainer] == "true"
-					coldMsg = fmt.Sprintf("Snapshot %s kernel/driver mismatches all matching Ready GPU nodes after %s (%v); controllerless pod %s cannot cold-restart in place and has no controller owner (failing placeholder without deleting pod)",
-						attemptedSnapID, duration, failErr, pod.Name)
+					coldMsg = fmt.Sprintf("Snapshot %s %s after %s (%v); controllerless pod %s cannot cold-restart in place and has no controller owner (failing placeholder without deleting pod)",
+						attemptedSnapID, skewClusterSubject, duration, failErr, pod.Name)
 					if isEntrypointOnly || pod.Spec.RestartPolicy == corev1.RestartPolicyNever {
 						a.clearPodControlSentinelsBestEffort(postCtx, pod, containerID, containerName, false)
 						a.writeRestoreFailedSentinelBestEffort(postCtx, pod, containerID, containerName, coldMsg)
@@ -1364,6 +1491,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 				}
 				coldFields := map[string]interface{}{
 					"phase":                    "Migrating (ColdRestart)",
+					"failureReason":            "",
 					"activePod":                "",
 					"activePodUID":             "",
 					"lastSnapshotID":           lastSnapID,
@@ -1382,6 +1510,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 					"failedRestoreNodes":       toInterfaceSlice(failedNodes),
 					"incompatibleRestoreNodes": []interface{}{},
 					"incompatibleAccelerators": []interface{}{},
+					"hostFaultRestoreNodes":    hostFaultNodesOut,
 					"targetAccelerator":        nil,
 					"lastRestoreFailureTime":   nowRFC,
 					"coldRestartCount":         coldCount,
@@ -1411,8 +1540,70 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 		}
 	}
 
+	var failureReasonField string
 	if !isPostRestoreCrash && isIncompatibleOrStuckRestoreError(failErr) {
 		incompatNodes = appendUniqueBoundedStrings(incompatNodes, nodeName, 16)
+		if isZeroGPUCPUFeaturesOnlyPreflightMismatch(pod, failErr) && !controllerlessPod {
+			distinctIncompatNodes := len(incompatNodes)
+			nextCPUFeatureInterruptions := prevInterruptions + 1
+			if distinctIncompatNodes <= int(maxPreemptionRestoreInterruptions) && nextCPUFeatureInterruptions <= maxPreemptionRestoreInterruptions {
+				cpuFeatMsg := fmt.Sprintf("Restore of snapshot %s hit CPU feature mismatch on node %s (%d/%d; %v); recording node in incompatibleRestoreNodes and rescheduling without charging restoreAttempts",
+					attemptedSnapID, nodeName, nextCPUFeatureInterruptions, maxPreemptionRestoreInterruptions, failErr)
+				a.log.Info("0-GPU restore hit preflight CPUFeatures mismatch; recording incompatible node and rescheduling without charging restoreAttempts",
+					"pod", pod.Name,
+					"node", nodeName,
+					"snapshotID", attemptedSnapID,
+					"restoreAttempts", prevAttempts,
+					"restoreInterruptions", nextCPUFeatureInterruptions,
+					"distinctIncompatibleNodes", distinctIncompatNodes,
+					"cap", maxPreemptionRestoreInterruptions,
+				)
+				cpuFeatFields := map[string]interface{}{
+					"phase":                    "Migrating",
+					"failureReason":            "",
+					"lastSnapshotID":           lastSnapID,
+					"snapshotBucket":           lastSnapBucket,
+					"previousSnapshotID":       prevSnapID,
+					"previousSnapshotBucket":   prevSnapBucket,
+					"inProgressSnapshotID":     "",
+					"inProgressSnapshotBucket": "",
+					"restoreTargetSnapshotID":  attemptedSnapID,
+					"restoreAttempts":          prevAttempts,
+					"restoreInterruptions":     nextCPUFeatureInterruptions,
+					"postRestoreCrashCount":    prevCrashCount,
+					"activeRestoreSnapshotID":  "",
+					"activeRestoreStartedAt":   "",
+					"failedRestoreNodes":       toInterfaceSlice(failedNodes),
+					"incompatibleRestoreNodes": toInterfaceSlice(incompatNodes),
+					"incompatibleAccelerators": toInterfaceSlice(incompatAccels),
+					"hostFaultRestoreNodes":    hostFaultNodesOut,
+					"lastRestoreFailureTime":   nowRFC,
+					"currentNode":              "",
+					"targetNode":               "",
+					"preemptedNode":            avoidNode,
+					"message":                  cpuFeatMsg,
+				}
+				sm := a.updateHibernaut(opCtx, pod, cpuFeatFields, preempted)
+				a.persistWorkloadState(opCtx, pod, sm, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, "Migrating")
+				floorBackoff := computeRestoreBackoffDuration(1)
+				sleepCtx, cancelSleep := context.WithTimeout(context.WithoutCancel(ctx), max(30*time.Second, floorBackoff+5*time.Second))
+				_ = restoreBackoffSleepFn(sleepCtx, floorBackoff)
+				cancelSleep()
+				postCtx, cancelPost := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				defer cancelPost()
+				a.disownAndDeletePod(postCtx, pod)
+				return
+			}
+			nextInterruptions = nextCPUFeatureInterruptions
+			a.log.Info("WARNING: 0-GPU preflight CPUFeatures mismatch exemptions exceeded cap; falling back to normal restoreAttempts accounting",
+				"pod", pod.Name,
+				"node", nodeName,
+				"snapshotID", attemptedSnapID,
+				"distinctIncompatibleNodes", distinctIncompatNodes,
+				"restoreInterruptions", nextCPUFeatureInterruptions,
+				"cap", maxPreemptionRestoreInterruptions,
+			)
+		}
 		if isGPUModelOrNVSwitchIncompatibleError(failErr) {
 			if targetAccel == "" {
 				targetAccel = inferTargetAcceleratorFromIncompatibleError(failErr)
@@ -1428,8 +1619,82 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 					fmt.Sprintf("Node %s has no cloud.google.com/gke-accelerator label during GPU restore compatibility mismatch (%v); unable to populate status.incompatibleAccelerators", nodeName, failErr))
 			}
 		}
-	} else {
+	} else if !isPostRestoreCrash && workload.IsHostGPURestoreFaultError(failErr) {
+		failureReasonField = workload.FailureReasonHostGPURestoreFault
 		failedNodes = appendUniqueBoundedStrings(failedNodes, nodeName, 8)
+		hostFaultNodesOut = workload.UpsertHostFaultRestoreNode(hostFaultNodes, nodeName, workload.FailureReasonHostGPURestoreFault, nowTime, hostFaultTTL, workload.MaxHostFaultRestoreNodes)
+		distinctHostFaultNodes := countDistinctHostGPUFaultNodes(hostFaultNodesOut, nowTime)
+		nextHostFaultInterruptions := prevInterruptions + 1
+		if !controllerlessPod && distinctHostFaultNodes <= maxHostGPUFaultExemptNodes && nextHostFaultInterruptions <= maxPreemptionRestoreInterruptions {
+			faultMsg := fmt.Sprintf("Restore of snapshot %s failed due to host GPU/CUDA fault on node %s (%d/%d; %v); promoting node to TTL-bounded hard avoid and rescheduling without charging restoreAttempts",
+				attemptedSnapID, nodeName, nextHostFaultInterruptions, maxPreemptionRestoreInterruptions, failErr)
+			a.log.Info("Restore failed with fatal host GPU/CUDA fault; promoting node to TTL hard-avoid and preserving restoreAttempts",
+				"pod", pod.Name,
+				"node", nodeName,
+				"snapshotID", attemptedSnapID,
+				"restoreAttempts", prevAttempts,
+				"restoreInterruptions", nextHostFaultInterruptions,
+				"distinctHostFaultNodes", distinctHostFaultNodes,
+				"hostFaultTTL", hostFaultTTL.String(),
+			)
+			faultFields := map[string]interface{}{
+				"phase":                    "Migrating",
+				"failureReason":            workload.FailureReasonHostGPURestoreFault,
+				"lastSnapshotID":           lastSnapID,
+				"snapshotBucket":           lastSnapBucket,
+				"previousSnapshotID":       prevSnapID,
+				"previousSnapshotBucket":   prevSnapBucket,
+				"inProgressSnapshotID":     "",
+				"inProgressSnapshotBucket": "",
+				"restoreTargetSnapshotID":  attemptedSnapID,
+				"restoreAttempts":          prevAttempts,
+				"restoreInterruptions":     nextHostFaultInterruptions,
+				"postRestoreCrashCount":    prevCrashCount,
+				"activeRestoreSnapshotID":  "",
+				"activeRestoreStartedAt":   "",
+				"failedRestoreNodes":       toInterfaceSlice(failedNodes),
+				"incompatibleRestoreNodes": toInterfaceSlice(incompatNodes),
+				"incompatibleAccelerators": toInterfaceSlice(incompatAccels),
+				"hostFaultRestoreNodes":    hostFaultNodesOut,
+				"lastRestoreFailureTime":   nowRFC,
+				"currentNode":              "",
+				"targetNode":               "",
+				"preemptedNode":            avoidNode,
+				"message":                  faultMsg,
+			}
+			if targetAccel != "" {
+				faultFields["targetAccelerator"] = targetAccel
+			}
+			sm := a.updateHibernaut(opCtx, pod, faultFields, preempted)
+			a.persistWorkloadState(opCtx, pod, sm, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, "Migrating")
+			floorBackoff := computeRestoreBackoffDuration(1)
+			sleepCtx, cancelSleep := context.WithTimeout(context.WithoutCancel(ctx), max(30*time.Second, floorBackoff+5*time.Second))
+			_ = restoreBackoffSleepFn(sleepCtx, floorBackoff)
+			cancelSleep()
+			postCtx, cancelPost := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancelPost()
+			a.disownAndDeletePod(postCtx, pod)
+			return
+		}
+		if !controllerlessPod {
+			nextInterruptions = nextHostFaultInterruptions
+			a.log.Info("WARNING: Host GPU/CUDA fault restore exemptions exceeded cap; falling back to normal restoreAttempts accounting",
+				"pod", pod.Name,
+				"node", nodeName,
+				"snapshotID", attemptedSnapID,
+				"distinctHostFaultNodes", distinctHostFaultNodes,
+				"maxDistinctHostFaultNodes", maxHostGPUFaultExemptNodes,
+				"restoreInterruptions", nextHostFaultInterruptions,
+				"cap", maxPreemptionRestoreInterruptions,
+			)
+		}
+	} else {
+		repeatSameNode := !isPostRestoreCrash && nodeName != "" && slices.Contains(failedNodes, nodeName)
+		failedNodes = appendUniqueBoundedStrings(failedNodes, nodeName, 8)
+		if repeatSameNode {
+			failureReasonField = workload.FailureReasonRepeatSameNodeRestoreFailure
+			hostFaultNodesOut = workload.UpsertHostFaultRestoreNode(hostFaultNodes, nodeName, workload.FailureReasonRepeatSameNodeRestoreFailure, nowTime, hostFaultTTL, workload.MaxHostFaultRestoreNodes)
+		}
 	}
 
 	var targetAccelField interface{}
@@ -1467,8 +1732,9 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 		}
 		a.log.Info("Scheduling bounded restore retry (committed snapshots preserved)",
 			"pod", pod.Name, "snapshotID", attemptedSnapID, "attempt", attempts, "maxAttempts", maxAttempts, "backoff", backoff.String(), "controllerless", controllerlessPod)
-		sm := a.updateHibernaut(opCtx, pod, map[string]interface{}{
+		retryFields := map[string]interface{}{
 			"phase":                    "Migrating",
+			"failureReason":            failureReasonField,
 			"lastSnapshotID":           lastSnapID,
 			"snapshotBucket":           lastSnapBucket,
 			"previousSnapshotID":       prevSnapID,
@@ -1484,13 +1750,15 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 			"failedRestoreNodes":       toInterfaceSlice(failedNodes),
 			"incompatibleRestoreNodes": toInterfaceSlice(incompatNodes),
 			"incompatibleAccelerators": toInterfaceSlice(incompatAccels),
+			"hostFaultRestoreNodes":    hostFaultNodesOut,
 			"targetAccelerator":        targetAccelField,
 			"lastRestoreFailureTime":   nowRFC,
 			"currentNode":              "",
 			"targetNode":               "",
 			"preemptedNode":            avoidNode,
 			"message":                  retryMsg,
-		}, preempted)
+		}
+		sm := a.updateHibernaut(opCtx, pod, retryFields, preempted)
 		a.persistWorkloadState(opCtx, pod, sm, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, "Migrating")
 		if controllerlessPod {
 			if !preempted {
@@ -1543,8 +1811,9 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 			}
 			a.log.Info("Falling back from exhausted snapshot N to previous committed snapshot N-1 (both snapshots preserved in GCS)",
 				"pod", pod.Name, "exhaustedN", attemptedSnapID, "fallbackPreviousSnapshotID", prevSnapID, "backoff", backoff.String(), "controllerless", controllerlessPod)
-			sm := a.updateHibernaut(opCtx, pod, map[string]interface{}{
+			fbFields := map[string]interface{}{
 				"phase":                    "Migrating",
+				"failureReason":            failureReasonField,
 				"lastSnapshotID":           lastSnapID,
 				"snapshotBucket":           lastSnapBucket,
 				"previousSnapshotID":       prevSnapID,
@@ -1560,13 +1829,15 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 				"failedRestoreNodes":       toInterfaceSlice(failedNodes),
 				"incompatibleRestoreNodes": toInterfaceSlice(incompatNodes),
 				"incompatibleAccelerators": toInterfaceSlice(incompatAccels),
+				"hostFaultRestoreNodes":    hostFaultNodesOut,
 				"targetAccelerator":        targetAccelField,
 				"lastRestoreFailureTime":   nowRFC,
 				"currentNode":              "",
 				"targetNode":               "",
 				"preemptedNode":            avoidNode,
 				"message":                  fbMsg,
-			}, preempted)
+			}
+			sm := a.updateHibernaut(opCtx, pod, fbFields, preempted)
 			a.persistWorkloadState(opCtx, pod, sm, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, "Migrating")
 			if controllerlessPod {
 				if !preempted {
@@ -1615,6 +1886,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 		}
 		failFields := map[string]interface{}{
 			"phase":                    "Failed",
+			"failureReason":            failureReasonField,
 			"lastSnapshotID":           lastSnapID,
 			"snapshotBucket":           lastSnapBucket,
 			"previousSnapshotID":       prevSnapID,
@@ -1631,6 +1903,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 			"failedRestoreNodes":       toInterfaceSlice(failedNodes),
 			"incompatibleRestoreNodes": toInterfaceSlice(incompatNodes),
 			"incompatibleAccelerators": toInterfaceSlice(incompatAccels),
+			"hostFaultRestoreNodes":    hostFaultNodesOut,
 			"targetAccelerator":        targetAccelField,
 			"lastRestoreFailureTime":   nowRFC,
 			"currentNode":              "",
@@ -1670,6 +1943,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 					attemptedSnapID, attempts, duration, failErr, pod.Name, storageLabelForClient(a.gcsClient))
 				inPlaceFields := map[string]interface{}{
 					"phase":                    "Running (ColdRestart)",
+					"failureReason":            "",
 					"activePod":                pod.Name,
 					"activePodUID":             string(pod.UID),
 					"lastSnapshotID":           lastSnapID,
@@ -1688,6 +1962,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 					"failedRestoreNodes":       toInterfaceSlice(failedNodes),
 					"incompatibleRestoreNodes": []interface{}{},
 					"incompatibleAccelerators": []interface{}{},
+					"hostFaultRestoreNodes":    hostFaultNodesOut,
 					"targetAccelerator":        nil,
 					"lastRestoreFailureTime":   nowRFC,
 					"coldRestartCount":         coldCount,
@@ -1717,6 +1992,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 		}
 		coldFields := map[string]interface{}{
 			"phase":                    "Migrating (ColdRestart)",
+			"failureReason":            "",
 			"activePod":                "",
 			"activePodUID":             "",
 			"lastSnapshotID":           lastSnapID,
@@ -1735,6 +2011,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 			"failedRestoreNodes":       toInterfaceSlice(failedNodes),
 			"incompatibleRestoreNodes": []interface{}{},
 			"incompatibleAccelerators": []interface{}{},
+			"hostFaultRestoreNodes":    hostFaultNodesOut,
 			"targetAccelerator":        nil,
 			"lastRestoreFailureTime":   nowRFC,
 			"coldRestartCount":         coldCount,
@@ -1774,6 +2051,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 	)
 	coldFields := map[string]interface{}{
 		"phase":                    "Migrating (ColdRestart)",
+		"failureReason":            "",
 		"activePod":                "",
 		"activePodUID":             "",
 		"lastSnapshotID":           lastSnapID,
@@ -1792,6 +2070,7 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 		"failedRestoreNodes":       toInterfaceSlice(failedNodes),
 		"incompatibleRestoreNodes": []interface{}{},
 		"incompatibleAccelerators": []interface{}{},
+		"hostFaultRestoreNodes":    hostFaultNodesOut,
 		"targetAccelerator":        nil,
 		"lastRestoreFailureTime":   nowRFC,
 		"coldRestartCount":         coldCount,

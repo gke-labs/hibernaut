@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from .common import (
@@ -107,11 +108,40 @@ def _verify_leg_1a(client: ClusterClient) -> dict[str, Any]:
     }
 
 
+_SECURITY_VIOLATION_LINE_RE = re.compile(r"^\s*SECURITY_VIOLATION:")
+_TRIPWIRE_RESTORED_CLEAN_LINE_RE = re.compile(r"^\s*TRIPWIRE_RESTORED_CLEAN\b")
+
+
+def has_security_violation(logs: str) -> bool:
+    """Returns True only when a real tripwire violation line is emitted (never matching echoed cmdline scripts)."""
+    for line in (logs or "").splitlines():
+        if "snapshot-restore-proxy" in line or "cmdline=" in line:
+            continue
+        if _SECURITY_VIOLATION_LINE_RE.match(line):
+            return True
+    return False
+
+
+def is_tripwire_restore_clean(logs: str) -> bool:
+    """Returns True when TRIPWIRE_RESTORED_CLEAN is logged on its own line with zero SECURITY_VIOLATION lines."""
+    has_clean = any(
+        _TRIPWIRE_RESTORED_CLEAN_LINE_RE.match(line)
+        for line in (logs or "").splitlines()
+        if "snapshot-restore-proxy" not in line and "cmdline=" not in line
+    )
+    return has_clean and not has_security_violation(logs)
+
+
 def _verify_leg_1d_tripwire(client: ClusterClient, cfg: DriverConfig) -> dict[str, Any]:
     ns = client.create_isolated_namespace("gate1d")
     job_name = "gate1d-tripwire-probe"
     client.kubectl(["-n", ns, "delete", "job", job_name, "--ignore-not-found"], check=False)
-    manifest = build_tripwire_job_manifest(job_name, ns, cfg.bench_image)
+    manifest = build_tripwire_job_manifest(
+        job_name,
+        ns,
+        cfg.bench_image,
+        compute_class=cfg.resolve_compute_class("nvidia-l4", gpu_count=1),
+    )
     client.kubectl(["apply", "-f", "-"], input_str=json.dumps(manifest))
 
     def _running_pod() -> dict[str, Any] | None:
@@ -138,7 +168,7 @@ def _verify_leg_1d_tripwire(client: ClusterClient, cfg: DriverConfig) -> dict[st
     combined_logs = "\n".join(
         client.kubectl(["-n", ns, "logs", p["metadata"]["name"]], check=False) for p in pods_after
     )
-    clean_restore = "TRIPWIRE_RESTORED_CLEAN" in combined_logs and "SECURITY_VIOLATION" not in combined_logs
+    clean_restore = is_tripwire_restore_clean(combined_logs)
     client.kubectl(["delete", "namespace", ns, "--ignore-not-found"], check=False)
     return {"leg": "1D", "executed": True, "tripwire_restored_clean": clean_restore, "passed": clean_restore}
 

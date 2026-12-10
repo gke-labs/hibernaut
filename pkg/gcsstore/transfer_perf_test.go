@@ -123,6 +123,8 @@ func TestAcquireCompressedBufSizeClassesAndSafety(t *testing.T) {
 		defer srv.Close()
 
 		const chunkSize = 512 * 1024
+		resetSharedDefaultCompLimiterForTest()
+		t.Cleanup(resetSharedDefaultCompLimiterForTest)
 		c := newTestGCSClient(srv, "perf-test-bkt", "hibernaut", chunkSize)
 		c.ChunkCompressionEnabled = true
 		c.MaxCompressedInflightBytes = 64 * 1024 * 1024

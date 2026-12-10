@@ -5,6 +5,63 @@ All notable changes to **GKE Hibernaut** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-10
+
+Safety hardening, sub-node 8x 1-GPU co-packing, high-concurrency Kueue controller scaling, audited least-privilege RBAC trims, soak reliability fixes, and Experimental single-node x86_64 CPU-only workload support, while keeping a single container image/digest and zero extra Helm configuration flags for basic single-cluster GPU installs.
+
+### Upgrade notes
+
+1. **Apply the updated CRD before `helm upgrade`:** The CRD adds `status.hostFaultRestoreNodes`, `status.collision`, and `status.collisionPods`. Always run `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml` before `helm upgrade` so the API server preserves these fields without emitting `StaleHibernautCRDSchema`.
+2. **New `hibernaut-agent-cpu` DaemonSet (Experimental CPU-only, zero extra Helm flags):** When `agent.gpuNodesOnly: true` (default) and `agent.nodeSelector` does not set `hibernaut-enabled` to a non-`"true"` value, the chart renders a companion `hibernaut-agent-cpu` DaemonSet (same single image and digest, zero `/usr/local/nvidia` mount) targeting non-GPU/non-TPU nodes matching `merge(agent.nodeSelector, {"hibernaut-enabled": "true"})`. It schedules 0 Pods on unlabeled CPU pools and `kube-system`, and enabling CPU pools later triggers zero GPU DaemonSet rollout. **Important:** Any pre-existing CPU node pool already carrying `hibernaut-enabled=true` (and matching `agent.nodeSelector`) will receive `hibernaut-agent-cpu` automatically on upgrade.
+3. **Controller resource sizing (`2 CPU` / `4 GiB`):** Default `controller.resources` requests and limits are `2 CPU` and `4 GiB` with `RollingUpdate` (`maxSurge: 0`, `maxUnavailable: 1` for `replicas >= 2`) for high-concurrency Kueue fleets. On small test clusters whose system nodes have fewer than 2 allocatable vCPUs or 4 GiB RAM, override `controller.resources.requests` in `my-values.yaml`.
+4. **Rebuild and upgrade with `-f my-values.yaml`:** Rebuild the runtime image from `v0.2.0`, update `image.tag: "v0.2.0"` and `image.digest` in `my-values.yaml`, and upgrade with `-f my-values.yaml` (never `--reuse-values`). Verify any `CuInterposeVersionSkew` events on already-running GPU Pods and upgrade all MultiKueue worker clusters together.
+
+### Added
+
+- **Experimental CPU-only workload support (`hibernaut-agent-cpu`):**
+  - Added zero-flag companion DaemonSet `deploy/charts/gke-hibernaut/templates/agent-cpu-daemonset.yaml` (`app: hibernaut-agent-cpu`, same single image and digest, `hibernaut-agent-sa`, `system-node-critical`, `HIBERNAUT_NODE_CLASS="cpu"`, `100m` CPU / `256Mi` memory requests with no memory limit for cgroup v2 `tmpfs` safety, zero `/usr/local/nvidia` mounts or NVIDIA env vars) targeting `amd64`/`linux` non-GPU/non-TPU nodes (`cloud.google.com/gke-accelerator: DoesNotExist`, `nvidia.com/gpu.present: NotIn ["true"]`, `cloud.google.com/gke-tpu-accelerator: DoesNotExist`, `kubernetes.io/arch: In ["amd64"]`, `kubernetes.io/os: In ["linux"]`) via AND-composed `effectiveCPUSelector = merge(agent.nodeSelector, {"hibernaut-enabled": "true"})` wired to controller `HIBERNAUT_CPU_AGENT_NODE_SELECTOR`.
+  - Added safe Helm skip guards when `agent.gpuNodesOnly=false` or `agent.nodeSelector` sets `hibernaut-enabled` to a value other than `"true"` (handling YAML boolean `true` cleanly), omitting `hibernaut-agent-cpu`, `HIBERNAUT_CPU_AGENT_NODE_SELECTOR`, and `PodMonitoring/hibernaut-agent-cpu-metrics` while emitting clear `NOTES.txt` warnings instead of colliding on `hostNetwork` ports `18443`/`2113`.
+  - Added third `PodMonitoring/hibernaut-agent-cpu-metrics` targeting `app: hibernaut-agent-cpu` when `metrics.podMonitoring.enabled: true` and CPU agent is enabled, and updated `hack/collect-debug.sh` to query `-l 'app in (hibernaut-agent,hibernaut-agent-cpu)'` and allowlist `HIBERNAUT_NODE_CLASS`.
+  - Added homogeneous Spot CPU `ComputeClass` example ([`examples/spot-cpu-computeclass.yaml`](./examples/spot-cpu-computeclass.yaml)) using Warden-safe `hibernaut-enabled: "true"`, `nodePoolAutoCreation.enabled: true`, and the 120 s Spot preemption notice (`shutdownGracePeriodSeconds: 120`, `shutdownGracePeriodCriticalPodsSeconds: 5`; ComputeClass graceful-shutdown fields need GKE 1.36.0-gke.3204000 or later) alongside 30s fallback support across `n2d`, `n4`, `n2`, `c4d`, and `e2` x86_64 families.
+  - Added 0-GPU runtime support across controller and agent: 0-GPU restore bandwidth floor (10 Gbps minimum scaling with snapshot size), kernel-only cluster skew checks on Ready labeled `amd64`/`linux` non-GPU/non-TPU nodes, strict CPU-only `ComputeClass` validation, source machine-family restore steering and per-hostname `status.incompatibleRestoreNodes` exclusion on `CPUFeatures` mismatch across heterogeneous `e2` fleets, `CapacityAdvisor` 0-GPU no-op, single CPU-worded Node grace warning under `HIBERNAUT_NODE_CLASS=cpu`, and dropping `amx_` from required restore ISA checks (matching Hibernaut's AMX-blocking seccomp profile).
+- **Five fail-open admission safety guards:**
+  - `WorkloadKeyCollision`: 3-layer protection across admission webhook (`podByMigrationIndex`), controller reconciler (`status.collision` and `status.collisionPods`), and agent capture UID verification so concurrent active Pods sharing a workload key without distinct replica indexes never corrupt sibling checkpoints.
+  - Multi-worker LeaderWorkerSet (`LWS_GROUP_SIZE > 1` and `leaderworkerset.sigs.k8s.io/size > 1` evaluated before StatefulSet owner matching) and container argument `--nnodes > 1` scanning (`MultiNodeUnsupported`).
+  - Per-Pod `RDMAUnsupported` admission bypass (for `rdma/*`, `networking.gke.io.networks/*`, `/dev/infiniband`, and GKE RDMA annotations) plus defense-in-depth agent `/dev/infiniband/uverbs*` open-FD check, allowing non-RDMA 1-GPU Pods on RDMA nodes to warm-restore normally.
+  - `RayUnsupported` admission bypass for KubeRay `RayCluster` and `RayJob` Pods (including `K8sJobMode` submitter Jobs), directing users to single-node `ray.init()` inside a `batch/v1` Job.
+  - `CPUOnlyUnsupported` and `TPUUnsupported` admission bypasses for `google.com/tpu` Pods and for 0-GPU Pods without Ready labeled CPU nodes or an eligible CPU-only `ComputeClass`.
+- **High-concurrency Kueue controller scaling:**
+  - Scoped controller Pod informer to `hibernaut.gke.io/enabled=true`, added slim informer object transforms, incremental Kueue `Workload` eviction indexing, controller and agent CR informer wake filters, enlarged snapshot-index and `TokenReview` caches, raised client-go QPS/burst, bounded 16-worker async Cloud Storage snapshot deletion pool, reconcile-pass and webhook latency histograms, and synthetic high-concurrency scale benchmarks.
+- **Manual trigger RBAC & Indexed sweep examples:**
+  - Added least-privilege namespaced `Role`/`RoleBinding` ([`examples/manual-trigger-rbac.yaml`](./examples/manual-trigger-rbac.yaml)) for custom controllers invoking `hibernaut.gke.io/trigger-preemption: "true"`, added [`examples/workloads/jobset-sweep.yaml`](./examples/workloads/jobset-sweep.yaml), and graduated Indexed `Job` and Indexed `JobSet` sweeps to `Supported`.
+
+### Changed
+
+- **Sub-node co-packing hardening (8x 1-GPU Pods per 8-GPU host):**
+  - Narrowed the shared node-wide compressed upload buffer pool when `gcs.maxCompressedInflightMiB > 0` instead of replacing it with per-session limiters, and enabled the shared node-wide upload worker semaphore (`HIBERNAUT_GCS_SHARED_UPLOAD_WORKERS`) by default to prevent connection oversubscription across simultaneous co-packed captures.
+  - Capped each node's aggregate restore egress lease charge at `min(sum(node_leases), controller.estimatedNodeRestoreGbps)` so 8 concurrent 1-GPU restores on one node cannot claim the full regional egress budget and starve sibling nodes.
+  - Resolved per-Pod live VRAM via kubelet `PodResources` with pre-NVML-pause caching and bounded static memcg fallback.
+- **Controller rollout & ComputeClass ergonomics:**
+  - Raised default `controller.resources` to `2 CPU` / `4 GiB` and configured `RollingUpdate` (`maxSurge: 0`, `maxUnavailable: 1`) when `controller.replicas >= 2`.
+  - Moved `shutdownGracePeriodSeconds` onto per-priority Spot rules when `computeClasses.flexStartFallback: true` so mixed Spot and Flex-Start ComputeClasses never attach Spot grace settings to Flex-Start priorities.
+- **Admission and Kueue API efficiency:** Spot Capacity Advisor lookups no longer block Pod admission (cached zone scores with a deduplicated background refresh), and the controller no longer issues redundant Kueue `v1beta1` `LocalQueue` list calls that emitted deprecation warnings.
+- **Documentation:** Documented `containers[0]`-only multi-container checkpointing and sidecar cold-start semantics, `controller.regionalEgressBudgetGbps: 1000` tuning for 1 Tbps Cloud Storage quotas, Cloud Storage prefix-scoped IAM Conditions and optional minimal custom role, and updated LeaderWorkerSet and Experimental CPU-only setup guides.
+
+### Fixed
+
+- **Multi-rank CUDA quiesce unlock parallelism:** Parallelized `unlockLockedQuiescePIDs`, bounded ambiguous `getState` checks, and scaled quiesce timeouts from the capture budget so a single wedged or busy rank cannot exhaust the multi-rank quiesce budget serially.
+- **Post-CRIU fast-exit restore handling:** Treated `ENOENT`/`ESRCH` during post-CRIU `nsrestore --fixup-restored-proc` as clean completion strictly when the restored container is verified to have exited cleanly with exit code 0, while failing closed on non-zero or unconfirmed exit status.
+- **Uncordoned faulty GPU node avoidance:** Added hard node avoidance (`status.hostFaultRestoreNodes`) for host GPU hardware faults (such as `Xid 79`) without consuming restore attempts on healthy snapshots.
+- **Zonal Rapid quota fast-fail & rollback hygiene:** Failed fast on HTTP 429 `rapid_zonal_bytes` quota errors with `SnapshotQuotaExhausted` instead of prolonged retry storms, and ensured fallback restores keep accurate `restore-from` annotations.
+- **First-launch `snapshot-bucket` guard & MultiKueue backoff:** Stripped and warned on user-supplied `hibernaut.gke.io/snapshot-bucket` annotations on first-launch Pods while preserving controller-stamped restore routing; fixed the MultiKueue stockout hold backoff decay window so multi-cluster 10-minute round-trips properly escalate hold durations; and preserved Kueue `PodGroup` `role-hash` parity across warm restores.
+- **Multi-bucket snapshot lookup:** When a snapshot index is missing, Hibernaut now checks the recorded and primary buckets in priority order and then the remaining `gcs.allowedBuckets` in parallel with a bound, so `fallback-policy: Fail` and `ColdRestart` take effect promptly on clusters with many peer buckets instead of timing out with HTTP 500 retries, and `ColdRestart` no longer disowns replacement Pods repeatedly.
+- **Cloud Build pre-build verification:** Added `go vet` and `go test` across all three Go modules as the first step in `cloudbuild.yaml`.
+
+### Security
+
+- **Audited least-privilege RBAC trims (`deploy/charts/gke-hibernaut/templates/rbac.yaml`):** Removed unused `events.k8s.io`, `namespaces`, `statefulsets/status`, `jobs/status`, `jobsets/status`, `pytorchjobs/status`, non-`create` core `events` verbs, and unused `patch` verbs across `hibernaut-controller-role`, controller `Role`, and `hibernaut-agent-role`, and narrowed `persistentvolumeclaims` to `get` (while retaining required `batch/jobs:patch`, ungated `update` for `fallback-policy: Fail` halting and single-cluster stockout eviction, and `serviceaccounts/token:create`), enforced by an automated RBAC-vs-clientset unit test.
+- **Runtime image hardening:** Refreshed the SHA-pinned `ubuntu:24.04` runtime base image digest (`UBUNTU_DIGEST`) in `Dockerfile`, removed unused `procps` and `uuid-runtime` runtime packages, added `HIBERNAUT_CPU_AGENT_NODE_SELECTOR` and `HIBERNAUT_NODE_CLASS` to Helm `validateExtraEnv` reserved keys, and added a structured log and the `hibernaut_agent_action_forbidden_total` metric for rejected node agent requests.
+
 ## [0.1.5] - 2026-12-04
 
 Security and dependency maintenance release that resolves all open Dependabot, `govulncheck`, and Artifact Analysis Go/stdlib vulnerability findings (`GHSA-vwhp-8p66-mq4f`, `GHSA-mjcv-p78q-w5fw`, `GHSA-q7gw-24fr-5p69`, `GHSA-fpmh-frq8-7rj8`, `GO-2026-6859`, `GO-2026-6860`, `GO-2026-6866`, and `go 1.27.3` stdlib/toolchain advisories), updates Go to `1.27.4`, Go modules, the `CuInterpose` Rust build toolchain (`rust:1.100.0-slim-bookworm`), and GitHub Actions workflow pins, synchronizes `THIRD_PARTY_NOTICES.md`, and cleans up synthetic secret-scanner test fixtures and documentation wording. This release introduces zero feature, CRD, CRIU, CUDA, or storage-engine logic changes relative to `v0.1.2`.
@@ -173,7 +230,8 @@ Initial experimental release (`hibernaut.gke.io/v1alpha1` API) of **GKE Hibernau
   - Agent-rooted `criu restore` (`criu-agent-nsenter` + `criu-pinned-exec`), `fexecve`-based `nsrestore --extract-criu-tmpfs-fd` `/dev/shm` extraction, `openat2`-confined `(st_dev, st_ino)` overlay/`emptyDir` capture and restore with `setuid`/`setgid`/`security.capability` stripping, permanent `MS_RDONLY` `/proc/sys` confinement, pod-slice frozen-cgroup `/proc` alignment, and two-layer `workload.PodRequiresSecurityBypass` admission/runtime refusal.
   - Keyless GKE Workload Identity Federation, namespace-bound `HMAC-SHA256` manifest signing with live zero-restart `Secret` rotation, `TokenReview`-authenticated `/internal/agent-action` proxy, three chart-managed CEL `ValidatingAdmissionPolicy` guards (`hibernaut-agent-node-scope-status`, `hibernaut-pod-annotation-guard`, `hibernaut-spec-guard`), immutable Helm `@sha256` image digest validation, Cloud Build SLSA provenance + SPDX/CycloneDX SBOM generation (`cloudbuild.yaml`), `hack/setup-tester-namespace.sh`, and `hack/collect-debug.sh`.
 
-[Unreleased]: https://github.com/gke-labs/hibernaut/compare/v0.1.5...HEAD
+[Unreleased]: https://github.com/gke-labs/hibernaut/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/gke-labs/hibernaut/compare/v0.1.5...v0.2.0
 [0.1.5]: https://github.com/gke-labs/hibernaut/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/gke-labs/hibernaut/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/gke-labs/hibernaut/compare/v0.1.2...v0.1.3

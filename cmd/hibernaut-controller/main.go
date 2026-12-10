@@ -87,7 +87,7 @@ const (
 	lastAppliedConfigAnnotation  = "kubectl.kubernetes.io/last-applied-configuration"
 	podByMigrationIndex          = "byMigration"
 	pendingRestorePrefix         = "pending:"
-	webhookConfigName            = "hibernaut-webhook"
+	webhookConfigName            = "z-hibernaut-webhook"
 	gcFinalizer                  = "hibernaut.gke.io/gcs-cleanup"
 
 	reasonTightMemoryLimitAdvisory              = "TightMemoryLimitAdvisory"
@@ -100,6 +100,8 @@ const (
 	defaultRegionalBudgetGbps                   = 200.0
 	defaultNodeRestoreGbps                      = 80.0
 	defaultSmallPodRestoreGbps                  = 25.0
+	defaultZeroGPURestoreFloorGbps              = 10.0
+	defaultZeroGPURestoreTargetSeconds          = 15.0
 	defaultRestoreSlotLeaseTTL                  = 180 * time.Second
 	defaultAntiAffinityRelaxAfter               = 30 * time.Second
 	defaultIncompatibleAccelPendingTimeout      = 3 * time.Minute
@@ -128,13 +130,16 @@ const (
 	reconcileHydrationTimeout                   = 15 * time.Second
 	danglingStateClearTimeout                   = 5 * time.Second
 	webhookExpiryStateSaveTimeout               = 2 * time.Second
-	defaultSnapshotIndexCacheMaxEntries         = 2048
+	defaultSnapshotIndexCacheMaxEntries         = 16384
 	defaultSnapshotIndexCacheTTL                = 60 * time.Second
+	defaultZeroGPUSnapshotBytesCacheMaxEntries  = 4096
+	defaultZeroGPUSnapshotBytesCacheTTL         = 60 * time.Second
+	defaultZeroGPUSnapshotBytesLookupTimeout    = 300 * time.Millisecond
 	minRestoreStartupWindowSec                  = int32(900)
-	defaultControllerKubeQPS                    = float32(50.0)
-	defaultControllerKubeBurst                  = 100
-	defaultWebhookKubeQPS                       = float32(100.0)
-	defaultWebhookKubeBurst                     = 200
+	defaultControllerKubeQPS                    = float32(100.0)
+	defaultControllerKubeBurst                  = 200
+	defaultWebhookKubeQPS                       = float32(150.0)
+	defaultWebhookKubeBurst                     = 300
 )
 
 var (
@@ -198,9 +203,12 @@ type restoreSlotWaiter struct {
 }
 
 type asyncDeleteTask struct {
+	dedupKey     string
+	bucket       string
 	ns           string
 	snapID       string
 	extraBuckets []string
+	orphanSweep  bool
 }
 
 type snapshotIndexCacheKey struct {
@@ -212,10 +220,11 @@ type snapshotIndexCacheKey struct {
 }
 
 type snapshotIndexCacheEntry struct {
-	key       snapshotIndexCacheKey
-	container string
-	bucket    string
-	expiresAt time.Time
+	key        snapshotIndexCacheKey
+	container  string
+	bucket     string
+	totalBytes int64
+	expiresAt  time.Time
 }
 
 type committedSnapshotLRU struct {
@@ -286,6 +295,10 @@ func (l *committedSnapshotLRU) Get(key snapshotIndexCacheKey, now time.Time) (st
 }
 
 func (l *committedSnapshotLRU) Put(key snapshotIndexCacheKey, container, bucket string, now time.Time) {
+	l.PutWithBytes(key, container, bucket, 0, now)
+}
+
+func (l *committedSnapshotLRU) PutWithBytes(key snapshotIndexCacheKey, container, bucket string, totalBytes int64, now time.Time) {
 	if l == nil || key.contentUID == "" {
 		return
 	}
@@ -296,6 +309,9 @@ func (l *committedSnapshotLRU) Put(key snapshotIndexCacheKey, container, bucket 
 		ent := elem.Value.(*snapshotIndexCacheEntry)
 		ent.container = container
 		ent.bucket = bucket
+		if totalBytes > 0 {
+			ent.totalBytes = totalBytes
+		}
 		ent.expiresAt = now.Add(l.ttl)
 		l.ll.MoveToFront(elem)
 		return
@@ -304,10 +320,11 @@ func (l *committedSnapshotLRU) Put(key snapshotIndexCacheKey, container, bucket 
 		l.removeElementLocked(l.ll.Back())
 	}
 	ent := &snapshotIndexCacheEntry{
-		key:       key,
-		container: container,
-		bucket:    bucket,
-		expiresAt: now.Add(l.ttl),
+		key:        key,
+		container:  container,
+		bucket:     bucket,
+		totalBytes: totalBytes,
+		expiresAt:  now.Add(l.ttl),
 	}
 	elem := l.ll.PushFront(ent)
 	l.items[key] = elem
@@ -317,6 +334,190 @@ func (l *committedSnapshotLRU) Put(key snapshotIndexCacheKey, container, bucket 
 		l.bySnapID[key.contentUID] = keys
 	}
 	keys[key] = struct{}{}
+}
+
+func (l *committedSnapshotLRU) GetTotalBytesBySnapshotID(namespace, contentUID string, now time.Time) (int64, bool) {
+	namespace = strings.TrimSpace(namespace)
+	contentUID = strings.TrimSpace(contentUID)
+	if l == nil || contentUID == "" {
+		return 0, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	keys, exists := l.bySnapID[contentUID]
+	if !exists {
+		return 0, false
+	}
+	var best int64
+	var expired []*list.Element
+	for k := range keys {
+		if namespace != "" && k.namespace != namespace {
+			continue
+		}
+		elem, ok := l.items[k]
+		if !ok {
+			continue
+		}
+		ent := elem.Value.(*snapshotIndexCacheEntry)
+		if !now.Before(ent.expiresAt) {
+			expired = append(expired, elem)
+			continue
+		}
+		if ent.totalBytes > best {
+			best = ent.totalBytes
+		}
+	}
+	for _, elem := range expired {
+		l.removeElementLocked(elem)
+	}
+	return best, best > 0
+}
+
+type zeroGPUSnapBytesKey struct {
+	namespace string
+	snapID    string
+}
+
+type zeroGPUSnapBytesEntry struct {
+	key        zeroGPUSnapBytesKey
+	totalBytes int64
+	expiresAt  time.Time
+}
+
+type zeroGPUSnapBytesLRU struct {
+	mu         sync.Mutex
+	maxEntries int
+	ttl        time.Duration
+	ll         *list.List
+	items      map[zeroGPUSnapBytesKey]*list.Element
+	bySnapID   map[string]map[zeroGPUSnapBytesKey]struct{}
+}
+
+func (l *zeroGPUSnapBytesLRU) ensureInitLocked() {
+	if l.maxEntries <= 0 {
+		l.maxEntries = defaultZeroGPUSnapshotBytesCacheMaxEntries
+	}
+	if l.ttl <= 0 {
+		l.ttl = defaultZeroGPUSnapshotBytesCacheTTL
+	}
+	if l.ll == nil {
+		l.ll = list.New()
+	}
+	if l.items == nil {
+		l.items = make(map[zeroGPUSnapBytesKey]*list.Element)
+	}
+	if l.bySnapID == nil {
+		l.bySnapID = make(map[string]map[zeroGPUSnapBytesKey]struct{})
+	}
+}
+
+func (l *zeroGPUSnapBytesLRU) removeElementLocked(elem *list.Element) {
+	if elem == nil {
+		return
+	}
+	l.ll.Remove(elem)
+	ent, ok := elem.Value.(*zeroGPUSnapBytesEntry)
+	if !ok || ent == nil {
+		return
+	}
+	delete(l.items, ent.key)
+	if keys, exists := l.bySnapID[ent.key.snapID]; exists {
+		delete(keys, ent.key)
+		if len(keys) == 0 {
+			delete(l.bySnapID, ent.key.snapID)
+		}
+	}
+}
+
+func (l *zeroGPUSnapBytesLRU) Get(namespace, snapID string, now time.Time) (int64, bool) {
+	if l == nil {
+		return 0, false
+	}
+	key := zeroGPUSnapBytesKey{
+		namespace: strings.TrimSpace(namespace),
+		snapID:    strings.TrimSpace(snapID),
+	}
+	if key.snapID == "" {
+		return 0, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.items == nil {
+		return 0, false
+	}
+	elem, exists := l.items[key]
+	if !exists {
+		return 0, false
+	}
+	ent := elem.Value.(*zeroGPUSnapBytesEntry)
+	if !now.Before(ent.expiresAt) {
+		l.removeElementLocked(elem)
+		return 0, false
+	}
+	l.ll.MoveToFront(elem)
+	return ent.totalBytes, true
+}
+
+func (l *zeroGPUSnapBytesLRU) Put(namespace, snapID string, totalBytes int64, now time.Time) {
+	if l == nil {
+		return
+	}
+	key := zeroGPUSnapBytesKey{
+		namespace: strings.TrimSpace(namespace),
+		snapID:    strings.TrimSpace(snapID),
+	}
+	if key.snapID == "" {
+		return
+	}
+	if totalBytes < 0 {
+		totalBytes = 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureInitLocked()
+	if elem, exists := l.items[key]; exists {
+		ent := elem.Value.(*zeroGPUSnapBytesEntry)
+		ent.totalBytes = totalBytes
+		ent.expiresAt = now.Add(l.ttl)
+		l.ll.MoveToFront(elem)
+		return
+	}
+	for l.ll.Len() >= l.maxEntries {
+		l.removeElementLocked(l.ll.Back())
+	}
+	ent := &zeroGPUSnapBytesEntry{
+		key:        key,
+		totalBytes: totalBytes,
+		expiresAt:  now.Add(l.ttl),
+	}
+	elem := l.ll.PushFront(ent)
+	l.items[key] = elem
+	keys := l.bySnapID[key.snapID]
+	if keys == nil {
+		keys = make(map[zeroGPUSnapBytesKey]struct{})
+		l.bySnapID[key.snapID] = keys
+	}
+	keys[key] = struct{}{}
+}
+
+func (l *zeroGPUSnapBytesLRU) InvalidateSnapshot(snapID string) {
+	snapID = strings.TrimSpace(snapID)
+	if l == nil || snapID == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	keys, exists := l.bySnapID[snapID]
+	if !exists {
+		return
+	}
+	for k := range keys {
+		if elem, ok := l.items[k]; ok {
+			l.ll.Remove(elem)
+			delete(l.items, k)
+		}
+	}
+	delete(l.bySnapID, snapID)
 }
 
 func (l *committedSnapshotLRU) InvalidateSnapshot(contentUID string) {
@@ -438,6 +639,8 @@ type Controller struct {
 	allowLegacyAgentSA                      bool
 	initImage                               string
 	agentNodeSelector                       map[string]string
+	cpuAgentNodeSelector                    map[string]string
+	hostFaultNodeAvoidTTL                   time.Duration
 	prestopHMACKey                          []byte
 	orphanSweepGraceSec                     int64
 	orphanSweepTimeout                      time.Duration
@@ -486,6 +689,9 @@ type Controller struct {
 	podLister                               corelisters.PodLister
 	podIndexer                              cache.Indexer
 	podInformerSynced                       cache.InformerSynced
+	disownedPodLister                       corelisters.PodLister
+	disownedPodIndexer                      cache.Indexer
+	disownedPodInformerSynced               cache.InformerSynced
 	nodeLister                              corelisters.NodeLister
 	nodeInformerSynced                      cache.InformerSynced
 	jobLister                               batchlisters.JobLister
@@ -502,12 +708,18 @@ type Controller struct {
 	computeClassInformerSynced              cache.InformerSynced
 	kueueWorkloadLister                     cache.GenericLister
 	kueueWorkloadInformerSynced             cache.InformerSynced
+	kueueEvictionIdx                        *kueueEvictionIndex
+	kueueEvictionIdxReady                   atomic.Bool
 	dynFactory                              dynamicinformer.DynamicSharedInformerFactory
 	optionalWakeHandler                     cache.ResourceEventHandlerFuncs
 	pendingOptionalGVRs                     []schema.GroupVersionResource
 	lastOptionalCRDProbe                    time.Time
 	reconcileWakeCh                         chan struct{}
 	disabledStockoutHoldCleaned             atomic.Bool
+	stockoutHoldIdleScanMu                  sync.Mutex
+	stockoutHoldLastIdleScan                time.Time
+	stockoutHoldIdleScanGen                 uint64
+	stockoutHoldNeedConsistentScan          bool
 	leaderFwdMu                             sync.Mutex
 	leaderFwdLeaderID                       string
 	leaderFwdPodIP                          string
@@ -521,6 +733,7 @@ type Controller struct {
 	lastPatchedWebhookCA                    []byte
 	lastPatchedWebhookAt                    time.Time
 	snapshotIndexCache                      committedSnapshotLRU
+	zeroGPUSnapBytesCache                   zeroGPUSnapBytesLRU
 	snapshotVerifySF                        snapshotSingleflightGroup
 	warnMu                                  sync.Mutex
 	multiNodeWarned                         map[string]time.Time
@@ -537,9 +750,12 @@ type Controller struct {
 	restoreSlotLeases                       map[string]restoreSlotLease
 	restoreSlotWaiters                      []restoreSlotWaiter
 	asyncDeleteMu                           sync.Mutex
+	asyncDeleteCtx                          context.Context
 	asyncDeleteCh                           chan asyncDeleteTask
+	asyncDeleteClosed                       bool
 	asyncDeletePending                      map[string]bool
 	asyncDeleteWG                           sync.WaitGroup
+	asyncDeleteWorkerWG                     sync.WaitGroup
 	hydrationBackoffMu                      sync.Mutex
 	hydrationBackoff                        map[string]hydrationBackoffEntry
 	reconcileHydrationPassBudget            time.Duration
@@ -558,8 +774,17 @@ type Controller struct {
 	standbyTombstoneOnce                    sync.Once
 	standbyHibernautLister                  cache.GenericLister
 	standbyHibernautInformerSynced          cache.InformerSynced
+	standbyPodIndexer                       cache.Indexer
+	standbyPodInformerSynced                cache.InformerSynced
+	standbyJobLister                        batchlisters.JobLister
+	standbyJobInformerSynced                cache.InformerSynced
+	standbyNodeLister                       corelisters.NodeLister
+	standbyNodeInformerSynced               cache.InformerSynced
 	nodeObservedDriversMu                   sync.RWMutex
 	nodeObservedDrivers                     map[string]string
+	sourceMachineFamilyMu                   sync.RWMutex
+	nodeMachineFamilies                     map[string]string
+	migrationSourceFamily                   map[string]string
 	recentAgentAuthMu                       sync.Mutex
 	recentAgentAuthNodes                    map[string]time.Time
 }
@@ -617,6 +842,7 @@ type desiredMigration struct {
 	Suspended            bool
 	KueueEvicted         bool
 	EvictionReason       string
+	TemplatePod          *corev1.Pod
 }
 
 func main() {
@@ -625,6 +851,9 @@ func main() {
 		return
 	}
 	log := logging.ConfigureLogger("stdout").WithName("hibernaut-controller")
+	gcsstore.SetXMLTransitionLogger(func(bucket, endpoint string) {
+		log.Info("Bucket transitioned to GCS XML API mode", "bucket", bucket, "endpoint", endpoint)
+	})
 	log.Info("Starting GKE Hibernaut controller",
 		"version", buildinfo.EffectiveVersion(),
 		"gitCommit", buildinfo.EffectiveGitCommit(),
@@ -717,6 +946,12 @@ func main() {
 		log.Error(nsSelErr, "Invalid HIBERNAUT_AGENT_NODE_SELECTOR environment variable")
 		os.Exit(1)
 	}
+	cpuAgentNodeSelector, cpuSelErr := parseNodeSelectorEnv("HIBERNAUT_CPU_AGENT_NODE_SELECTOR", os.Getenv("HIBERNAUT_CPU_AGENT_NODE_SELECTOR"))
+	if cpuSelErr != nil {
+		log.Error(cpuSelErr, "Invalid HIBERNAUT_CPU_AGENT_NODE_SELECTOR environment variable")
+		os.Exit(1)
+	}
+	hostFaultNodeAvoidTTL := workload.ClampHostFaultNodeAvoidTTL(parsePositiveDurationEnv("HIBERNAUT_HOST_FAULT_NODE_AVOID_TTL", workload.DefaultHostFaultNodeAvoidTTL))
 	orphanSweepGraceSec := parseOrphanSweepGraceSec(os.Getenv("HIBERNAUT_ORPHAN_SWEEP_GRACE"))
 	failedSnapshotTTL := parseFailedSnapshotTTLEnv()
 	defaultCrossClusterStockout, defaultCrossClusterStockoutDisabled := parseDefaultCrossClusterStockoutEnv()
@@ -782,6 +1017,8 @@ func main() {
 		allowLegacyAgentSA:                      allowLegacySA,
 		initImage:                               initImage,
 		agentNodeSelector:                       agentNodeSelector,
+		cpuAgentNodeSelector:                    cpuAgentNodeSelector,
+		hostFaultNodeAvoidTTL:                   hostFaultNodeAvoidTTL,
 		prestopHMACKey:                          prestopKey,
 		orphanSweepGraceSec:                     orphanSweepGraceSec,
 		failedSnapshotTTL:                       failedSnapshotTTL,
@@ -810,7 +1047,7 @@ func main() {
 	}
 	ctrl.setTLSCertificate(tlsCert, caPEM)
 	ctrl.reloadAuthKeysFromSecret(ctx)
-	ctrl.startAsyncDeleteWorkers(ctx, 4)
+	ctrl.startAsyncDeleteWorkers(ctx, defaultAsyncDeleteWorkers)
 
 	initTokCtx, initTokCancel := context.WithTimeout(ctx, 10*time.Second)
 	if rErr := gcsClient.RefreshAccessToken(initTokCtx); rErr != nil {
@@ -1027,8 +1264,18 @@ func (c *Controller) startStandbyParentTombstoneInformers(ctx context.Context) {
 			},
 			DeleteFunc: func(obj interface{}) { c.recordParentTombstone(workload.KindJob, obj) },
 		})
-		podInf := kubeFactory.Core().V1().Pods()
+		podFactory := informers.NewSharedInformerFactoryWithOptions(
+			c.clientset,
+			defaultInformerResyncPeriod,
+			informers.WithTweakListOptions(func(o *metav1.ListOptions) {
+				o.LabelSelector = labelEnabled + "=true"
+			}),
+		)
+		podInf := podFactory.Core().V1().Pods()
 		_ = podInf.Informer().SetTransform(transformFn)
+		_ = podInf.Informer().AddIndexers(cache.Indexers{
+			podByMigrationIndex: podMigrationIndexFunc,
+		})
 		_, _ = podInf.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 			AddFunc: func(obj interface{}) {
 				if p, ok := obj.(*corev1.Pod); ok && p != nil && p.Status.Phase == corev1.PodSucceeded {
@@ -1045,6 +1292,12 @@ func (c *Controller) startStandbyParentTombstoneInformers(ctx context.Context) {
 			},
 			DeleteFunc: func(obj interface{}) { c.recordParentTombstone(workload.KindPod, obj) },
 		})
+		nodeInf := kubeFactory.Core().V1().Nodes()
+		_ = nodeInf.Informer().SetTransform(transformFn)
+		_, _ = nodeInf.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+			AddFunc:    func(obj interface{}) { c.recordNodeMachineFamilyFromObj(obj) },
+			UpdateFunc: func(_, newObj interface{}) { c.recordNodeMachineFamilyFromObj(newObj) },
+		})
 
 		dynFactory := dynamicinformer.NewDynamicSharedInformerFactory(c.dynClient, defaultInformerResyncPeriod)
 		hibInf := dynFactory.ForResource(hibernautGVR)
@@ -1052,10 +1305,16 @@ func (c *Controller) startStandbyParentTombstoneInformers(ctx context.Context) {
 		c.informersMu.Lock()
 		c.standbyHibernautLister = hibInf.Lister()
 		c.standbyHibernautInformerSynced = hibInf.Informer().HasSynced
+		c.standbyPodIndexer = podInf.Informer().GetIndexer()
+		c.standbyPodInformerSynced = podInf.Informer().HasSynced
+		c.standbyJobLister = jobInf.Lister()
+		c.standbyJobInformerSynced = jobInf.Informer().HasSynced
+		c.standbyNodeLister = nodeInf.Lister()
+		c.standbyNodeInformerSynced = nodeInf.Informer().HasSynced
 		c.informersMu.Unlock()
 
 		var syncFuncs []cache.InformerSynced
-		syncFuncs = append(syncFuncs, jobInf.Informer().HasSynced, podInf.Informer().HasSynced, hibInf.Informer().HasSynced)
+		syncFuncs = append(syncFuncs, jobInf.Informer().HasSynced, podInf.Informer().HasSynced, nodeInf.Informer().HasSynced, hibInf.Informer().HasSynced)
 		for _, entry := range []struct {
 			gvr  schema.GroupVersionResource
 			kind string
@@ -1087,6 +1346,7 @@ func (c *Controller) startStandbyParentTombstoneInformers(ctx context.Context) {
 		}
 
 		kubeFactory.Start(ctx.Done())
+		podFactory.Start(ctx.Done())
 		dynFactory.Start(ctx.Done())
 		syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
@@ -1109,12 +1369,22 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 	transformFn := c.informerTransformFunc()
 
 	kubeFactory := informers.NewSharedInformerFactory(c.clientset, defaultInformerResyncPeriod)
-	podInf := kubeFactory.Core().V1().Pods()
+	// Scope the controller Pod informer to hibernaut.gke.io/enabled=true so unopted-in
+	// cluster Pod churn never enters controller memory, plus a strictly disjoint tiny informer
+	// for disowned migration-tagged Pods that had hibernaut.gke.io/enabled stripped on disown.
+	podFactory := informers.NewSharedInformerFactoryWithOptions(
+		c.clientset,
+		defaultInformerResyncPeriod,
+		informers.WithTweakListOptions(func(o *metav1.ListOptions) {
+			o.LabelSelector = labelEnabled + "=true"
+		}),
+	)
+	podInf := podFactory.Core().V1().Pods()
 	_ = podInf.Informer().SetTransform(transformFn)
 	_ = podInf.Informer().AddIndexers(cache.Indexers{
 		podByMigrationIndex: podMigrationIndexFunc,
 	})
-	_, _ = podInf.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+	podEventHandler := cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
 			if p, ok := obj.(*corev1.Pod); ok {
 				if p.Status.Phase == corev1.PodSucceeded {
@@ -1134,11 +1404,14 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 			if (oldPod == nil || oldPod.Status.Phase != corev1.PodSucceeded) && newPod.Status.Phase == corev1.PodSucceeded {
 				c.recordParentTombstone(workload.KindPod, newPod)
 			}
+			if oldPod != nil && oldPod.ResourceVersion != "" && oldPod.ResourceVersion == newPod.ResourceVersion {
+				return
+			}
 			if isHibernautManagedPod(newPod) || newPod.Namespace == c.podNamespace {
 				c.triggerReconcile()
 				return
 			}
-			if oldPod, ok := oldObj.(*corev1.Pod); ok && isHibernautManagedPod(oldPod) {
+			if oldPod != nil && isHibernautManagedPod(oldPod) {
 				c.triggerReconcile()
 			}
 		},
@@ -1146,10 +1419,38 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 			c.recordParentTombstone(workload.KindPod, obj)
 			c.triggerReconcile()
 		},
+	}
+	_, _ = podInf.Informer().AddEventHandler(podEventHandler)
+
+	disownedPodFactory := informers.NewSharedInformerFactoryWithOptions(
+		c.clientset,
+		defaultInformerResyncPeriod,
+		informers.WithTweakListOptions(func(o *metav1.ListOptions) {
+			o.LabelSelector = workload.LabelMigration + "," + labelEnabled + "!=true"
+		}),
+	)
+	disownedPodInf := disownedPodFactory.Core().V1().Pods()
+	_ = disownedPodInf.Informer().SetTransform(transformFn)
+	_ = disownedPodInf.Informer().AddIndexers(cache.Indexers{
+		podByMigrationIndex: podMigrationIndexFunc,
 	})
+	_, _ = disownedPodInf.Informer().AddEventHandler(podEventHandler)
+
 	nodeInf := kubeFactory.Core().V1().Nodes()
 	_ = nodeInf.Informer().SetTransform(transformFn)
-	_, _ = nodeInf.Informer().AddEventHandler(wakeHandler)
+	_, _ = nodeInf.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) {
+			c.recordNodeMachineFamilyFromObj(obj)
+			c.triggerReconcile()
+		},
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			c.recordNodeMachineFamilyFromObj(newObj)
+			if shouldWakeOnNodeUpdate(oldObj, newObj) {
+				c.triggerReconcile()
+			}
+		},
+		DeleteFunc: func(_ interface{}) { c.triggerReconcile() },
+	})
 
 	jobInf := kubeFactory.Batch().V1().Jobs()
 	_ = jobInf.Informer().SetTransform(transformFn)
@@ -1163,7 +1464,15 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 	dynFactory := dynamicinformer.NewDynamicSharedInformerFactory(c.dynClient, defaultInformerResyncPeriod)
 	hibInf := dynFactory.ForResource(hibernautGVR)
 	_ = hibInf.Informer().SetTransform(transformFn)
-	_, _ = hibInf.Informer().AddEventHandler(wakeHandler)
+	_, _ = hibInf.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc: func(_ interface{}) { c.triggerReconcile() },
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			if shouldWakeOnHibernautUpdate(oldObj, newObj) {
+				c.triggerReconcile()
+			}
+		},
+		DeleteFunc: func(_ interface{}) { c.triggerReconcile() },
+	})
 
 	var (
 		jsLister  cache.GenericLister
@@ -1202,23 +1511,29 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 			pendingOptional = append(pendingOptional, gvr)
 		}
 	}
+	termEvictionIdx := &kueueEvictionIndex{}
+	kueueWLHandler := c.kueueWorkloadEventHandler(termEvictionIdx)
+	kwIdxRegistered := false
 	if c.hasOptionalCRDResource(ctx, kueueWorkloadV1Beta2GVR) {
 		inf := dynFactory.ForResource(kueueWorkloadV1Beta2GVR)
 		_ = inf.Informer().SetTransform(transformFn)
-		_, _ = inf.Informer().AddEventHandler(wakeHandler)
+		reg, _ := inf.Informer().AddEventHandler(kueueWLHandler)
 		kwLister = inf.Lister()
-		kwSynced = inf.Informer().HasSynced
+		kwSynced = informerAndHandlerSynced(inf.Informer(), reg)
+		kwIdxRegistered = true
 	} else if c.hasOptionalCRDResource(ctx, kueueWorkloadV1Beta1GVR) {
 		inf := dynFactory.ForResource(kueueWorkloadV1Beta1GVR)
 		_ = inf.Informer().SetTransform(transformFn)
-		_, _ = inf.Informer().AddEventHandler(wakeHandler)
+		reg, _ := inf.Informer().AddEventHandler(kueueWLHandler)
 		kwLister = inf.Lister()
-		kwSynced = inf.Informer().HasSynced
+		kwSynced = informerAndHandlerSynced(inf.Informer(), reg)
+		kwIdxRegistered = true
 	} else {
 		pendingOptional = append(pendingOptional, kueueWorkloadV1Beta2GVR, kueueWorkloadV1Beta1GVR)
 	}
 
 	podSynced := podInf.Informer().HasSynced
+	disownedPodSynced := disownedPodInf.Informer().HasSynced
 	nodeSynced := nodeInf.Informer().HasSynced
 	jobSynced := jobInf.Informer().HasSynced
 	stsSynced := stsInf.Informer().HasSynced
@@ -1230,6 +1545,9 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 	c.podLister = podInf.Lister()
 	c.podIndexer = podInf.Informer().GetIndexer()
 	c.podInformerSynced = podSynced
+	c.disownedPodLister = disownedPodInf.Lister()
+	c.disownedPodIndexer = disownedPodInf.Informer().GetIndexer()
+	c.disownedPodInformerSynced = disownedPodSynced
 	c.nodeLister = nodeInf.Lister()
 	c.nodeInformerSynced = nodeSynced
 	c.jobLister = jobInf.Lister()
@@ -1246,6 +1564,12 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 	c.computeClassInformerSynced = ccSynced
 	c.kueueWorkloadLister = kwLister
 	c.kueueWorkloadInformerSynced = kwSynced
+	if kwIdxRegistered {
+		c.kueueEvictionIdx = termEvictionIdx
+	} else {
+		c.kueueEvictionIdx = nil
+	}
+	c.kueueEvictionIdxReady.Store(kwIdxRegistered)
 	c.dynFactory = dynFactory
 	c.optionalWakeHandler = wakeHandler
 	c.pendingOptionalGVRs = pendingOptional
@@ -1253,11 +1577,13 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 	c.informersMu.Unlock()
 
 	kubeFactory.Start(ctx.Done())
+	podFactory.Start(ctx.Done())
+	disownedPodFactory.Start(ctx.Done())
 	dynFactory.Start(ctx.Done())
 
 	syncCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	syncFuncs := []cache.InformerSynced{podSynced, nodeSynced, jobSynced, stsSynced, hibSynced}
+	syncFuncs := []cache.InformerSynced{podSynced, disownedPodSynced, nodeSynced, jobSynced, stsSynced, hibSynced}
 	if jsSynced != nil {
 		syncFuncs = append(syncFuncs, jsSynced)
 	}
@@ -1292,6 +1618,9 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 			c.podLister = nil
 			c.podIndexer = nil
 			c.podInformerSynced = nil
+			c.disownedPodLister = nil
+			c.disownedPodIndexer = nil
+			c.disownedPodInformerSynced = nil
 			c.nodeLister = nil
 			c.nodeInformerSynced = nil
 			c.jobLister = nil
@@ -1308,6 +1637,8 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 			c.computeClassInformerSynced = nil
 			c.kueueWorkloadLister = nil
 			c.kueueWorkloadInformerSynced = nil
+			c.kueueEvictionIdx = nil
+			c.kueueEvictionIdxReady.Store(false)
 			c.dynFactory = nil
 			c.pendingOptionalGVRs = nil
 		}
@@ -1316,6 +1647,10 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 }
 
 func parseAgentNodeSelectorEnv(raw string) (map[string]string, error) {
+	return parseNodeSelectorEnv("HIBERNAUT_AGENT_NODE_SELECTOR", raw)
+}
+
+func parseNodeSelectorEnv(envName, raw string) (map[string]string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "{}" || trimmed == "null" {
 		return nil, nil
@@ -1323,7 +1658,7 @@ func parseAgentNodeSelectorEnv(raw string) (map[string]string, error) {
 	if strings.HasPrefix(trimmed, "{") {
 		var parsed map[string]string
 		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-			return nil, fmt.Errorf("parse JSON HIBERNAUT_AGENT_NODE_SELECTOR: %w", err)
+			return nil, fmt.Errorf("parse JSON %s: %w", envName, err)
 		}
 		out := make(map[string]string, len(parsed))
 		for k, v := range parsed {
@@ -1347,7 +1682,7 @@ func parseAgentNodeSelectorEnv(raw string) (map[string]string, error) {
 		}
 		k, v, ok := strings.Cut(pair, "=")
 		if !ok || strings.TrimSpace(k) == "" {
-			return nil, fmt.Errorf("invalid key=value entry %q in HIBERNAUT_AGENT_NODE_SELECTOR", pair)
+			return nil, fmt.Errorf("invalid key=value entry %q in %s", pair, envName)
 		}
 		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
@@ -1682,9 +2017,16 @@ func (c *Controller) probePendingOptionalCRDs(ctx context.Context) {
 
 	var remaining []schema.GroupVersionResource
 	var newlyDiscovered []schema.GroupVersionResource
+	kueueWorkloadDiscovered := false
 	for _, gvr := range pendingSnapshot {
+		if (gvr == kueueWorkloadV1Beta2GVR || gvr == kueueWorkloadV1Beta1GVR) && kueueWorkloadDiscovered {
+			continue
+		}
 		if c.probeOptionalCRDResource(ctx, gvr, false) {
 			newlyDiscovered = append(newlyDiscovered, gvr)
+			if gvr == kueueWorkloadV1Beta2GVR || gvr == kueueWorkloadV1Beta1GVR {
+				kueueWorkloadDiscovered = true
+			}
 		} else {
 			remaining = append(remaining, gvr)
 		}
@@ -1696,26 +2038,33 @@ func (c *Controller) probePendingOptionalCRDs(ctx context.Context) {
 	if dynFac != nil && len(newlyDiscovered) > 0 {
 		transformFn := c.informerTransformFunc()
 		for _, gvr := range newlyDiscovered {
+			if (gvr == kueueWorkloadV1Beta2GVR || gvr == kueueWorkloadV1Beta1GVR) && c.kueueWorkloadLister != nil {
+				continue
+			}
 			inf := dynFac.ForResource(gvr)
 			_ = inf.Informer().SetTransform(transformFn)
-			_, _ = inf.Informer().AddEventHandler(wakeHandler)
 			switch gvr {
 			case jobSetGVR:
+				_, _ = inf.Informer().AddEventHandler(wakeHandler)
 				_, _ = inf.Informer().AddEventHandler(c.parentTombstoneHandler(workload.KindJobSet))
 				c.jobSetLister = inf.Lister()
 				c.jobSetInformerSynced = inf.Informer().HasSynced
 			case pyTorchJobGVR:
+				_, _ = inf.Informer().AddEventHandler(wakeHandler)
 				_, _ = inf.Informer().AddEventHandler(c.parentTombstoneHandler(workload.KindPyTorchJob))
 				c.pyTorchJobLister = inf.Lister()
 				c.pyTorchJobInformerSynced = inf.Informer().HasSynced
 			case computeClassGVR:
+				_, _ = inf.Informer().AddEventHandler(wakeHandler)
 				c.computeClassLister = inf.Lister()
 				c.computeClassInformerSynced = inf.Informer().HasSynced
 			case kueueWorkloadV1Beta2GVR, kueueWorkloadV1Beta1GVR:
-				if c.kueueWorkloadLister == nil {
-					c.kueueWorkloadLister = inf.Lister()
-					c.kueueWorkloadInformerSynced = inf.Informer().HasSynced
-				}
+				termEvictionIdx := &kueueEvictionIndex{}
+				reg, _ := inf.Informer().AddEventHandler(c.kueueWorkloadEventHandler(termEvictionIdx))
+				c.kueueEvictionIdx = termEvictionIdx
+				c.kueueWorkloadLister = inf.Lister()
+				c.kueueWorkloadInformerSynced = informerAndHandlerSynced(inf.Informer(), reg)
+				c.kueueEvictionIdxReady.Store(true)
 			}
 			c.log.Info("Detected newly installed optional CRD; started dynamic informer",
 				"group", gvr.Group, "version", gvr.Version, "resource", gvr.Resource)

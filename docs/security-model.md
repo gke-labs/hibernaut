@@ -1,4 +1,4 @@
-# Security & Data-Handling Architecture Guide (`v0.1.5`)
+# Security & Data-Handling Architecture Guide (`v0.2.0`)
 
 This guide describes the trust boundaries, privileges, host changes, confinement controls, and data handling of GKE Hibernaut (`hibernaut.gke.io/v1alpha1`) for security and platform engineering teams.
 
@@ -13,7 +13,7 @@ This guide describes the trust boundaries, privileges, host changes, confinement
 ## 1. Blast Radius, Trust Domains & Node IAM Requirements
 
 ### 1.1 Cluster & Bucket Blast Radius
-1. **Why Node Compromise Equals Cluster-Snapshot Compromise in `v0.1.x`:**
+1. **Why Node Compromise Equals Cluster-Snapshot Compromise:**
    - Every `hibernaut-agent` Pod authenticates via Workload Identity Federation as `hibernaut-agent-sa` (`roles/storage.objectAdmin` across `gcs.bucket` and `gcs.localBucket`) so any replacement GPU node in the cluster can stream, `LiveTail`, and restore snapshots captured on a preempted peer GPU node.
    - With `storage.provider: "s3"`, `hibernaut-controller` and `hibernaut-agent` instead authenticate with the static `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and optional `AWS_SESSION_TOKEN`) keys from the Kubernetes `Secret` named by `storage.s3.credentialsSecretRef` in `hibernaut-system` (injected as `secretKeyRef` environment variables only into those two components and never into workload Pods), so the same node-compromise blast radius covers the S3 snapshot bucket. Scope that key to the single snapshot bucket (object read, write, delete, and list), restrict read access to `Secrets` in `hibernaut-system`, and rotate it like any long-lived credential.
    - Every `hibernaut-agent` Pod also holds the cluster's `manifest-hmac-key` (`hibernaut-manifest-hmac` or `hibernaut-internal-auth`) to sign captured `gcs-index.json` manifests and verify manifests during pre-stage/restore.
@@ -22,7 +22,33 @@ This guide describes the trust boundaries, privileges, host changes, confinement
    - **Hostile or compliance-separated tenants:** Deploy **one GKE cluster + one regional GCS bucket + one independent HMAC Secret set per trust domain**. Never share `gcs.bucket`, `gcs.localBucket`, `gcs.allowedBuckets`, or `hibernaut-manifest-hmac` across untrusted boundaries.
    - **Cooperative teams in one organization:** Share one `hibernaut-system` release, set `agent.nodeSelector` (`hibernaut-enabled: "true"`) so non-Hibernaut GPU node pools never run `hibernaut-agent`, keep `gcs.namespaceIsolation: true` and `gcs.requireSignedManifests: true` enabled, and onboard each team into a separate namespace via [`hack/setup-tester-namespace.sh`](../hack/setup-tester-namespace.sh) (`--iam-member <user@domain>` required, enforcing PSA `baseline` at `v1.33`, omitting `pods/ephemeralcontainers`, and scoping `Role` + `ResourceQuota` per namespace).
 
-### 1.2 Mandatory Dedicated Minimal Node Service Account & `GKE_METADATA`
+### 1.2 Narrowing Cloud Storage IAM with IAM Conditions & Optional Custom Role
+
+While a dedicated snapshot bucket per trust domain is strongly recommended, operators who share a bucket with non-Hibernaut prefixes or want tighter object permissions can narrow the Workload Identity IAM bindings for `hibernaut-controller-sa` and `hibernaut-agent-sa`:
+
+1. **Prefix-scoped IAM Conditions (`gs://<bucket>/<prefix>/*`):** Bind `roles/storage.objectAdmin` (or the custom role below) with an IAM Condition restricting object access to Hibernaut's `gcs.prefix` (default `hibernaut`):
+   ```bash
+   export PREFIX="hibernaut"
+   for KSA in hibernaut-controller-sa hibernaut-agent-sa; do
+     gcloud storage buckets add-iam-policy-binding "gs://${SNAPSHOT_BUCKET}" \
+       --member="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/hibernaut-system/sa/${KSA}" \
+       --role="roles/storage.objectAdmin" \
+       --condition="expression=resource.name.startsWith(\"projects/_/buckets/${SNAPSHOT_BUCKET}/objects/${PREFIX}/\"),title=hibernaut-prefix-only,description=Scope Hibernaut object access to ${PREFIX}/"
+   done
+   ```
+   Keep `storage.objects.list` allowed on the bucket for `hibernaut-controller-sa` when using prefix-scoped conditions so periodic orphan sweeps and completion GC can list `hibernaut/ns/` and `hibernaut/workloads/` (for example by pairing the prefix condition with a minimal list permission or an optional custom role).
+2. **Optional custom IAM role (instead of `roles/storage.objectAdmin`):** If your organization restricts predefined `objectAdmin` bindings, create a project-level custom role granting only the object permissions Hibernaut uses (`storage.objects.create`, `storage.objects.delete`, `storage.objects.get`, `storage.objects.list`, and `storage.objects.update` for atomic conditional overwrites; `storage.buckets.get` is not required, including for Zonal Rapid Storage detection):
+   ```bash
+   gcloud iam roles create hibernautSnapshotObjectOperator \
+     --project="${PROJECT_ID}" \
+     --title="Hibernaut Snapshot Object Operator" \
+     --description="Minimal Cloud Storage object permissions for GKE Hibernaut" \
+     --permissions="storage.objects.create,storage.objects.delete,storage.objects.get,storage.objects.list,storage.objects.update" \
+     --stage=GA
+   ```
+   Bind `projects/${PROJECT_ID}/roles/hibernautSnapshotObjectOperator` on `gs://${SNAPSHOT_BUCKET}` (optionally with the prefix IAM Condition above) instead of `roles/storage.objectAdmin`. For read-only peer buckets in `gcs.allowedBuckets` (MultiKueue), bind `roles/storage.objectViewer` scoped to the same prefix condition.
+
+### 1.3 Mandatory Dedicated Minimal Node Service Account & `GKE_METADATA`
 Never run Hibernaut GPU node pools (or GKE Node Auto-Provisioning defaults) with the Compute Engine `default` service account (`<PROJECT_NUMBER>-compute@developer.gserviceaccount.com`), which often carries legacy project-wide `roles/editor` permissions:
 1. Create a dedicated minimal node IAM service account with only the GKE baseline node roles (`roles/logging.logWriter`, `roles/monitoring.metricWriter`, `roles/monitoring.viewer`, `roles/stackdriver.resourceMetadata.writer`, and `roles/autoscaling.metricsWriter`) plus `roles/artifactregistry.reader` on the container image repository. [Quickstart section 1.2](./quickstart.md) shows the commands.
 2. Enable GKE Workload Identity Federation (`--workload-pool="${PROJECT_ID}.svc.id.goog"`) so node pools automatically enforce `--workload-metadata=GKE_METADATA`, preventing workload Pods from querying raw VM instance credentials on `169.254.169.254` and ensuring `hibernaut-controller` and `hibernaut-agent` authenticate via keyless STS token exchange (`workloadIdentity.requireWorkloadIdentity: true`).
@@ -37,16 +63,19 @@ Never run Hibernaut GPU node pools (or GKE Node Auto-Provisioning defaults) with
 | Component | Runtime Identity & Linux Capabilities | Kubernetes RBAC Scope | Primary Responsibility |
 | :--- | :--- | :--- | :--- |
 | **`hibernaut-controller`** (`Deployment`, `2` HA replicas in `hibernaut-system`) | Non-root (`65532:65532`), `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `RuntimeDefault` seccomp; preferred anti-affinity off Spot and GPU nodes. | Reads/writes `Hibernaut` CRs (sole principal allowed by `hibernaut-spec-guard` to create CRs or mutate `Hibernaut.spec`); watches `Pods`, `Nodes`, `Jobs`, `JobSets`, `PyTorchJobs`, `StatefulSets`, Kueue `Workloads`; reads `LocalQueues` (`get`/`list`/`watch` plus `update` [never `patch`] strictly for MultiKueue / `cross-cluster` stockout cooldowns when `controller.multiKueueStockoutHold.enabled=true`; read-only `get`/`list`/`watch` when `false`, emitting `Warning StockoutHoldReleaseFailed` on `403` if downgraded mid-hold); Secret access restricted by `resourceNames` in `hibernaut-system`. | Pod admission mutation (`/mutate-pods`), live owner-chain + `SpecFingerprint` verification, fail-open unsupported-pod bypass, `TokenReview`-verified `/internal/agent-action` proxy, stale-CRD `/status` schema detection (`StaleHibernautCRDSchema`), Capacity Advisor scoring, and GCS `N-1` / finalizer / orphan GC. |
-| **`hibernaut-agent`** (`DaemonSet` on GPU nodes matching `agent.nodeSelector`) | `privileged: true`, `readOnlyRootFilesystem: true`, `hostPID: true`, `hostNetwork: true` (listeners bound to `127.0.0.1:18443` and `127.0.0.1:2113` unless `metrics.bindAllInterfaces` or `metrics.podMonitoring.enabled` is set), `priorityClassName: system-node-critical`. Required by Linux CRIU (`ptrace`, `process_vm_readv`, namespace FDs), `cgroup v2` freeze/memcg, and NVIDIA `cuda-checkpoint`. | **Zero Kubernetes write permissions** on `Nodes`, `Pods`, `Jobs`, or `Secrets` (`hibernaut-agent-role`). Reads `Pods`/`Nodes`/`Hibernauts`/Kueue `Workloads` (`Events` create/patch) and updates `hibernauts/status` **only** for CRs fenced to its bound node via CEL `ValidatingAdmissionPolicy`. | `500 ms` GCE preemption detection (enabled under `storage.provider: "gcs"`; disabled under `storage.provider: "s3"`), authenticated `/prestop` handler, non-cooperative CUDA + CRIU checkpoint/restore on unprivileged GPU Pods, sharded object-store streaming, and local `/checkpoints` + `/ephemeral-staging` management. |
+| **`hibernaut-agent`** (`DaemonSet` on GPU nodes matching `agent.nodeSelector`) | `privileged: true`, `readOnlyRootFilesystem: true`, `hostPID: true`, `hostNetwork: true` (listeners bound to `127.0.0.1:18443` and `127.0.0.1:2113` unless `metrics.bindAllInterfaces` or `metrics.podMonitoring.enabled` is set), `priorityClassName: system-node-critical`. Required by Linux CRIU (`ptrace`, `process_vm_readv`, namespace FDs), `cgroup v2` freeze/memcg, and NVIDIA `cuda-checkpoint`. | **Zero Kubernetes write permissions** on `Nodes`, `Pods`, `Jobs`, or `Secrets` (`hibernaut-agent-role`). Reads `Pods`/`Nodes`/`Hibernauts`/Kueue `Workloads` (`Events` `create` only) and updates `hibernauts/status` (`get`/`update`, no `patch`) **only** for CRs fenced to its bound node via CEL `ValidatingAdmissionPolicy`. | `500 ms` GCE preemption detection (enabled under `storage.provider: "gcs"`; disabled under `storage.provider: "s3"`), authenticated `/prestop` handler, non-cooperative CUDA + CRIU checkpoint/restore on unprivileged GPU Pods, sharded object-store streaming, and local `/checkpoints` + `/ephemeral-staging` management. |
+| **`hibernaut-agent-cpu`** (`DaemonSet` on labeled `amd64`/`linux` non-GPU/non-TPU nodes matching `merge(agent.nodeSelector, {"hibernaut-enabled": "true"})`, Experimental) | Same single image/digest and `hibernaut-agent-sa` identity as `hibernaut-agent` (`HIBERNAUT_NODE_CLASS=cpu`, `privileged: true`, `readOnlyRootFilesystem: true`, `hostPID: true`, `hostNetwork: true`, `system-node-critical`), with **zero `/usr/local/nvidia` hostPath mount** (`9` `hostPath` volumes instead of `10`). Schedules `0` Pods until an `amd64`/`linux` non-GPU/non-TPU pool is explicitly labeled `hibernaut-enabled=true`. | Shares `hibernaut-agent-sa` and `hibernaut-agent-role` (same zero-write Pod/Node/Job/Secret posture, node-fenced CEL `hibernauts/status` VAP, `TokenReview` `/internal/agent-action`, and `hibernaut-critical-pods-quota`). | GCE Spot preemption detection (120 s notice on GKE 1.35 or later, or the 30 s default), authenticated `/prestop` handler, and CPU-only CRIU checkpoint/restore for opted-in 0-GPU x86_64 Pods. |
 | **`Injected hibernaut-*-init` Containers** (`cuinterpose-init`, `control-init`, `restore-init`) | Non-root (`65532:65532`), `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`. Zero `hostPath` volumes on workload Pods. | None (writes only into Pod-private `emptyDir` volumes `/snapshot-control` and `/tmp/snapshot-cuda`). | Stages pure CUDA-only `libcuinterpose*.so`, `cuinterpose-launch`, or `snapshot-restore-proxy` into Pod-private `emptyDir`s before main container start. |
+
+> **Node-label trust boundary for `hibernaut-enabled`:** `hibernaut-enabled` is intentionally not under the `node-restriction.kubernetes.io/` prefix because GKE Warden forbids `node-restriction.kubernetes.io/` keys in `ComputeClass` `spec.nodePoolConfig.nodeLabels`. This places `hibernaut-enabled` in the same node-label trust boundary as `nvidia.com/gpu.present` on GPU nodes: a compromised kubelet (under Kubernetes `NodeRestriction`) or any principal permitted to label `Node` objects can add `hibernaut-enabled=true` to an `amd64`/`linux` node and schedule `hibernaut-agent-cpu` there. This is consistent with Hibernaut's one-cluster-one-trust-domain model in [Section 1.1](#11-cluster--bucket-blast-radius).
 
 > **Why Default Installs Grant `update` on `kueue.x-k8s.io/localqueues` (and How Single-Cluster Installs Opt Out):** By default (`controller.multiKueueStockoutHold.enabled: true`), `ClusterRole/hibernaut-controller-role` includes cluster-wide `update` alongside `get`/`list`/`watch` (never `patch`) on `kueue.x-k8s.io/localqueues` so MultiKueue worker clusters work turnkey without a manual RBAC re-upgrade when regional Spot capacity stocks out. At runtime, `hibernaut-controller` writes `LocalQueue` `stopPolicy: Hold` **only** when a Kueue workload carries `kueue.x-k8s.io/multikueue-origin` or `hibernaut.gke.io/cross-cluster: "true"` (never modifying single-cluster Kueue `LocalQueue`s unless a user explicitly sets cross-cluster metadata). On strictly single-cluster deployments that never use MultiKueue and prefer minimal RBAC, pass `--set controller.multiKueueStockoutHold.enabled=false` to restrict `localqueues` RBAC to read-only `get`/`list`/`watch`.
 
 ### 2.2 Exact `hibernaut-agent` `hostPath` Volume Inventory (`10` Volumes: `6` `ro`, `4` `rw`)
 
-`hibernaut-agent` mounts a container-private `/run` (`emptyDir: Memory`), `/var/criu-work` (`emptyDir`), `/tmp` (`emptyDir`), `/dev/shm` (`emptyDir: Memory`), `/ephemeral-staging` (`emptyDir` when `agent.ephemeralStaging.enabled=true`), optional projected KSA token `wi-ksa-token` (`ro`), and the exact **10 `hostPath` volumes** below (never mounting host `/var/run` with `Bidirectional` propagation):
+`hibernaut-agent` mounts a container-private `/run` (`emptyDir: Memory`), `/var/criu-work` (`emptyDir`), `/tmp` (`emptyDir`), `/dev/shm` (`emptyDir: Memory`), `/ephemeral-staging` (`emptyDir` when `agent.ephemeralStaging.enabled=true`), optional projected KSA token `wi-ksa-token` (`ro`), and the exact **10 `hostPath` volumes** below (never mounting host `/var/run` with `Bidirectional` propagation). The Experimental `hibernaut-agent-cpu` DaemonSet omits volume #2 (`nvidia-install-dir-host` / `/usr/local/nvidia`) completely, mounting only the remaining **9 `hostPath` volumes**:
 
-| # | Volume Name | Host Path | Container Mount Path | Mode (`v0.1.5`) | `mountPropagation` | Purpose |
+| # | Volume Name | Host Path | Container Mount Path | Mode (`v0.2.0`) | `mountPropagation` | Purpose |
 | :-: | :--- | :--- | :--- | :---: | :---: | :--- |
 | 1 | `checkpoints` | `/var/lib/hibernaut/checkpoints` (`DirectoryOrCreate`) | `/checkpoints` | **`rw`** | `HostToContainer` | Node-local `0700` `huge=always` `tmpfs` staging for CRIU metadata, `CuInterpose` carriers, and `LiveTail`/restore chunks. |
 | 2 | `nvidia-install-dir-host` | `/home/kubernetes/bin/nvidia` *(default; configurable via `agent.nvidiaDriverHostPath`)* | `/usr/local/nvidia` | **`ro`** | `HostToContainer` | Host NVIDIA driver libraries (`libcuda.so.1`, `R570+` / `R580+` on GKE) and `cuda-checkpoint` utility verified by `(st_dev, st_ino)`. |
@@ -60,7 +89,7 @@ Never run Hibernaut GPU node pools (or GKE Node Auto-Provisioning defaults) with
 | 10 | `host-cgroup` | `/sys/fs/cgroup` | `/sys/fs/cgroup` | **`rw`** | `None` | Unified Linux `cgroup v2` hierarchy control (`cgroup.freeze`, `cgroup.events`, `cgroup.kill`, proactive `memory.reclaim` clean page-cache reclaim, and crash-safe disk-marker-backed temporary `memory.max` / `memory.high` elevation during capture evacuation and warm restore). |
 
 ### 2.3 Exact Host Filesystem & Cgroup Mutations
-With `agent.autoPatchKubelet: false` (default; `/home/kubernetes/kubelet-config.yaml` is **never** modified and `kubelet` is **never** restarted), `hibernaut-agent` performs only the following **3** host filesystem mutations plus bounded `cgroup v2` control writes on GPU nodes where it runs:
+With `agent.autoPatchKubelet: false` (default; `/home/kubernetes/kubelet-config.yaml` is **never** modified and `kubelet` is **never** restarted), `hibernaut-agent` performs only the following **3** host filesystem mutations plus bounded `cgroup v2` control writes on GPU nodes where it runs (`hibernaut-agent-cpu` performs the same mutations on labeled CPU-only nodes):
 1. **`4` Kubelet Seccomp Profiles (`/var/lib/kubelet/seccomp/profiles/`):** Writes `hibernaut-runtime-default.json` (merged containerd `RuntimeDefault` filter plus `ENOSYS`/`EPERM` blocks on `io_uring_setup` and Intel AMX `arch_prctl(0x1023)` so process state stays CRIU-checkpointable), `hibernaut-criu.json`, `criu-seccomp.json`, and `block-iouring.json` atomically (`0644`).
 2. **Rolling-Upgrade Binary Staging Mount (`/var/lib/hibernaut/bin`):** Creates `/var/lib/hibernaut/bin` and bind-remounts it with **`exec,nosuid,nodev`** for rolling-upgrade compatibility (`snapshot-restore-proxy` and `snapshot-cuda` artifacts; newly admitted Pods stage binaries via non-root `initContainer`s into Pod-private `emptyDir`s and never mount `/var/lib/hibernaut/bin`).
 3. **Host `systemd-logind` Shutdown Inhibitor Drop-In (`/etc/systemd/logind.conf.d/99-zz-hibernaut.conf`):** Writes `[Login]\nInhibitDelayMaxSec=150s\n` (`0644`) and reloads `systemd-logind` so `GracefulNodeShutdown` (`120 s` kubelet total shutdown grace / `5 s` critical-pod grace) is never truncated by systemd's default `5 s` inhibitor cap.
@@ -68,7 +97,7 @@ With `agent.autoPatchKubelet: false` (default; `/home/kubernetes/kubelet-config.
 
 ---
 
-## 3. `v0.1.5` Capture & Restore Confinement Architecture
+## 3. `v0.2.0` Capture & Restore Confinement Architecture
 
 ### 3.1 Exact Capture & Restore Confinement Controls
 1. **Post-Dump Cgroup Re-Freeze, FD-Pinned `openat2` Capture & Confined `O_PATH` `syncfs`:**
@@ -108,7 +137,8 @@ Opted-in workload Pods matching any unsafe criterion are **bypassed fail-open at
 - `spec.shareProcessNamespace: true` or any `volumes[].hostPath`.
 - Unsafe `volumeMounts` at `/`, `/etc`, `/etc/ld.so.*`, `/var`, `/var/criu-work`, `/snapshot-control`, `/spot-bin`, or user-defined `/tmp` / `/tmp/*` mounts, or reserved Hibernaut volume names (`hibernaut-tmp*`, `hibernaut-criu-work*`, `snapshot-control`, `snapshot-cuda`, `hibernaut-cuinterpose`, `spot-bin`), while allowing harmless sibling mounts (`/etc/localtime`, `/etc/ssl/certs`, `/etc/pki`, `/etc/hosts`, `/etc/resolv.conf`) and supporting `readOnlyRootFilesystem: true` GPU Pods via isolated per-container `hibernaut-tmp*` and `hibernaut-criu-work*` `emptyDir`s.
 - Elevated Linux capabilities (`SYS_ADMIN`, `SYS_PTRACE`, `SYS_RAWIO`, `DAC_READ_SEARCH`, `ALL`), `procMount: Unmasked`, `seccompProfile.type: Unconfined` or custom non-Hibernaut `seccompProfile.type: Localhost`, active `spec.ephemeralContainers`, or reserved `hostPort`s `18443` / `2113`.
-- Slinky Slurm `NodeSet` / `slurmd` Pods (`Warning SlurmUnsupported`), multi-pod gang jobs, multi-Pod `PyTorchJob`s, or `NonIndexed` `independent-tasks` jobs (`Warning MultiNodeUnsupported`), and bare Pods without `hibernaut.gke.io/workload-key` or `kueue.x-k8s.io/pod-group-name`, unsupported built-in controllers (`ReplicaSet`/`Deployment`/`DaemonSet`), `LeaderWorkerSet` Pods without `workload-key` + `replica-index`, or Pods that fail the live owner check (`blockOwnerDeletion: true`, owner UID, and Pod template fingerprint) (`Warning UnsupportedWorkload`).
+- Slinky Slurm `NodeSet` / `slurmd` Pods (`Warning SlurmUnsupported`), multi-pod gang jobs, multi-Pod `PyTorchJob`s, multi-worker `LeaderWorkerSet` gangs (`LWS_GROUP_SIZE > 1` or the `leaderworkerset.sigs.k8s.io/size > 1` annotation, with label compatibility fallback), or `NonIndexed` `independent-tasks` jobs (`Warning MultiNodeUnsupported`), and bare Pods without `hibernaut.gke.io/workload-key` or `kueue.x-k8s.io/pod-group-name`, unsupported built-in controllers (`ReplicaSet`/`Deployment`/`DaemonSet`), `StatefulSet` (including single-worker `LeaderWorkerSet`) without `allow-statefulset`, or Pods that fail the live owner check (`blockOwnerDeletion: true`, owner UID, and Pod template fingerprint) (`Warning UnsupportedWorkload`).
+- RDMA-attached Pods (`Warning RDMAUnsupported`), KubeRay `RayCluster` and `RayJob` Pods (`Warning RayUnsupported`), Cloud TPU Pods (`Warning TPUUnsupported`), 0-GPU Pods without a labeled CPU pool or eligible CPU-only ComputeClass (`Warning CPUOnlyUnsupported`), Pods with `--nnodes > 1` (`Warning MultiNodeUnsupported`), and a second active Pod on an already-bound workload key (`Warning WorkloadKeyCollision`).
 
 ---
 
@@ -129,7 +159,7 @@ Opted-in workload Pods matching any unsafe criterion are **bypassed fail-open at
 - **Three Chart-Managed CEL `ValidatingAdmissionPolicy` Guards & CRD `spec` Immutability:**
   1. `hibernaut-agent-node-scope-status` restricts `hibernaut-agent-sa` `hibernauts/status` updates strictly to CRs whose `status.currentNode` or `status.targetNode` matches the agent's bound node.
   2. `hibernaut-pod-annotation-guard` blocks non-system principals from spoofing or mutating internal `hibernaut.gke.io/*` or `nvidia.com/*` snapshot metadata on `Pod` objects.
-  3. `hibernaut-spec-guard` (paired with root `required: ["spec"]` and `x-kubernetes-validations` CEL rules on `crds/hibernauts.yaml`) enforces two CEL rules: first, **only** `system:serviceaccount:<release-ns>:hibernaut-controller-sa` may `CREATE` a `Hibernaut` CR or mutate `object.spec` (`has(oldObject.spec) && has(object.spec) && object.spec == oldObject.spec` required for all other callers); second, **only** `hibernaut-controller-sa` may add, modify, or delete controller-owned `hibernaut.gke.io/*` annotations (except user-triggerable `hibernaut.gke.io/trigger-preemption` and `hibernaut.gke.io/purge-on-delete`), `kueue.x-k8s.io/*` annotations, or `hibernaut.gke.io/*` / `kueue.x-k8s.io/*` labels on `Hibernaut` CRs. GC and retention metadata span `Hibernaut.status` (`status.{abandonedSnapshots,gcFirstFailedAt,hydratedStateUID,lastSnapshotCreatedAt,previousSnapshotCreatedAt}`) plus controller-locked `Hibernaut.metadata.annotations` (`hibernaut.gke.io/authorized-gc`, `hibernaut.gke.io/recorded-gc-snapshots`, `hibernaut.gke.io/expired-snapshot-id`, `hibernaut.gke.io/owner-uid`, and mirrored retention overrides `hibernaut.gke.io/max-fallback-snapshots`, `hibernaut.gke.io/max-snapshot-age`, and `hibernaut.gke.io/orphan-grace-period`).
+  3. `hibernaut-spec-guard` (paired with root `required: ["spec"]` and `x-kubernetes-validations` CEL rules on `crds/hibernauts.yaml`) enforces two CEL rules: first, **only** `system:serviceaccount:<release-ns>:hibernaut-controller-sa` may `CREATE` a `Hibernaut` CR or mutate `object.spec` (`has(oldObject.spec) && has(object.spec) && object.spec == oldObject.spec` required for all other callers); second, **only** `hibernaut-controller-sa` may add, modify, or delete controller-owned `hibernaut.gke.io/*` annotations (except user-triggerable `hibernaut.gke.io/trigger-preemption` and `hibernaut.gke.io/purge-on-delete`), `kueue.x-k8s.io/*` annotations, or `hibernaut.gke.io/*` / `kueue.x-k8s.io/*` labels on `Hibernaut` CRs. GC and retention metadata span `Hibernaut.status` (`status.{abandonedSnapshots,gcFirstFailedAt,hydratedStateUID,lastSnapshotCreatedAt,previousSnapshotCreatedAt}`) plus controller-locked `Hibernaut.metadata.annotations` (`hibernaut.gke.io/authorized-gc`, `hibernaut.gke.io/recorded-gc-snapshots`, `hibernaut.gke.io/expired-snapshot-id`, `hibernaut.gke.io/owner-uid`, and mirrored retention overrides `hibernaut.gke.io/max-fallback-snapshots`, `hibernaut.gke.io/max-snapshot-age`, and `hibernaut.gke.io/orphan-grace-period`). Custom controllers that trigger manual checkpoints via `hibernaut.gke.io/trigger-preemption: "true"` can bind the minimal namespaced `Role` in [`examples/manual-trigger-rbac.yaml`](../examples/manual-trigger-rbac.yaml) (zero cluster-wide rights and zero `hibernauts/status` or Pod-annotation write access; see [`preemption.md`](./preemption.md#manual-checkpoint-trigger-for-custom-controllers)).
 
 ---
 
@@ -228,10 +258,13 @@ If a control-plane defect in Hibernaut interferes with Pod creation on a cluster
 
    The webhook's `objectSelector` matches only Pods labeled `hibernaut.gke.io/enabled: "true"`, so other Pods never pass through it.
 
-2. **Pause node-local captures, if needed.** Give `hibernaut-agent` a node selector that no node matches. The DaemonSet then removes its Pods from all nodes, without deleting the CRD or any snapshots:
+2. **Pause node-local captures, if needed.** Give `hibernaut-agent`, and `hibernaut-agent-cpu` if you labeled CPU-only pools, a node selector that no node matches. The DaemonSet then removes its Pods from all nodes, without deleting the CRD or any snapshots:
 
    ```bash
    kubectl -n hibernaut-system patch daemonset hibernaut-agent --type=merge \
+     -p '{"spec":{"template":{"spec":{"nodeSelector":{"hibernaut-break-glass":"paused"}}}}}'
+   # If hibernaut-agent-cpu is deployed:
+   kubectl -n hibernaut-system patch daemonset hibernaut-agent-cpu --type=merge \
      -p '{"spec":{"template":{"spec":{"nodeSelector":{"hibernaut-break-glass":"paused"}}}}}'
    ```
 
@@ -242,6 +275,9 @@ If a control-plane defect in Hibernaut interferes with Pod creation on a cluster
 
    ```bash
    kubectl -n hibernaut-system patch daemonset hibernaut-agent --type=json \
+     -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector/hibernaut-break-glass"}]'
+   # If hibernaut-agent-cpu is deployed:
+   kubectl -n hibernaut-system patch daemonset hibernaut-agent-cpu --type=json \
      -p '[{"op":"remove","path":"/spec/template/spec/nodeSelector/hibernaut-break-glass"}]'
    helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut -n hibernaut-system -f my-values.yaml
    ```

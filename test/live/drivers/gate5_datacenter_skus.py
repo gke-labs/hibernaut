@@ -22,6 +22,8 @@ from .common import (
     BIT_EXACT_TRAINER_PY,
     ClusterClient,
     DriverConfig,
+    GPU_SPOT_TOLERATIONS,
+    build_gpu_spot_node_selector,
     execute_smoke_gate,
     parse_step_progress,
     wait_until,
@@ -56,19 +58,18 @@ SKU_LEGS: list[dict[str, Any]] = [
 ]
 
 
-def run_single_sku_leg(
-    client: ClusterClient,
-    cfg: DriverConfig,
+def build_single_sku_job_manifest(
+    namespace: str,
+    image: str,
     spec: dict[str, Any],
     gpu_count: int = 1,
+    compute_class: str = "",
 ) -> dict[str, Any]:
-    ns = client.create_isolated_namespace(f"sku-{spec['leg'].lower()}")
     jname = spec["job"]
-    client.kubectl(["-n", ns, "delete", "job", jname, "--ignore-not-found"], check=False)
-    manifest = {
+    return {
         "apiVersion": "batch/v1",
         "kind": "Job",
-        "metadata": {"name": jname, "namespace": ns, "labels": {"hibernaut.gke.io/enabled": "true"}},
+        "metadata": {"name": jname, "namespace": namespace, "labels": {"hibernaut.gke.io/enabled": "true"}},
         "spec": {
             "backoffLimit": 4,
             "template": {
@@ -76,19 +77,17 @@ def run_single_sku_leg(
                 "spec": {
                     "restartPolicy": "Never",
                     "terminationGracePeriodSeconds": 180,
-                    "nodeSelector": {
-                        "cloud.google.com/gke-accelerator": spec["accelerator"],
-                        "cloud.google.com/gke-spot": "true",
-                    },
-                    "tolerations": [
-                        {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
-                        {"key": "cloud.google.com/gke-spot", "operator": "Exists", "effect": "NoSchedule"},
-                    ],
+                    "nodeSelector": build_gpu_spot_node_selector(
+                        accelerator=spec["accelerator"],
+                        compute_class=compute_class,
+                        gpu_count=gpu_count,
+                    ),
+                    "tolerations": GPU_SPOT_TOLERATIONS,
                     "volumes": [{"name": "dshm", "emptyDir": {"medium": "Memory", "sizeLimit": "512Mi"}}],
                     "containers": [
                         {
                             "name": "trainer",
-                            "image": cfg.bench_image,
+                            "image": image,
                             "command": ["python3", "-u", "-c", BIT_EXACT_TRAINER_PY],
                             "env": [
                                 {"name": "GATE_TAG", "value": spec["tag"]},
@@ -114,6 +113,28 @@ def run_single_sku_leg(
             },
         },
     }
+
+
+def run_single_sku_leg(
+    client: ClusterClient,
+    cfg: DriverConfig,
+    spec: dict[str, Any],
+    gpu_count: int = 1,
+) -> dict[str, Any]:
+    ns = client.create_isolated_namespace(f"sku-{spec['leg'].lower()}")
+    jname = spec["job"]
+    client.kubectl(["-n", ns, "delete", "job", jname, "--ignore-not-found"], check=False)
+    manifest = build_single_sku_job_manifest(
+        namespace=ns,
+        image=cfg.bench_image,
+        spec=spec,
+        gpu_count=gpu_count,
+        compute_class=cfg.resolve_compute_class(
+            spec["accelerator"],
+            gpu_count=gpu_count,
+            spec_compute_class=str(spec.get("compute_class", "")),
+        ),
+    )
     client.kubectl(["apply", "-f", "-"], input_str=json.dumps(manifest))
 
     def _step_10_pod() -> dict[str, Any] | None:

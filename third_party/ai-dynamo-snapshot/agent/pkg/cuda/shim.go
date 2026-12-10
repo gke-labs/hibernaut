@@ -253,7 +253,8 @@ func scrubbedCoordinatorBaseEnv() []string {
 }
 
 const (
-	helperWaitDelay = 2 * time.Second
+	helperWaitDelay     = 2 * time.Second
+	stateProbeWaitDelay = 200 * time.Millisecond
 
 	actionLock       = "lock"
 	actionCheckpoint = "checkpoint"
@@ -405,9 +406,15 @@ func getStateWithJobFile(ctx context.Context, pid int, jobFile, helperBinaryPath
 	cmd, closeCmd := CommandWithLoaderInhibitCache(ctx, helperBinaryPath, args...)
 	defer closeCmd()
 	cmd.Env = scrubbedCUDAHelperEnvWithContext(ctx, jobFile)
+	if !isProcSelfFDPath(helperBinaryPath) {
+		snapshotruntime.SetProcessGroupCancellation(cmd, stateProbeWaitDelay)
+	}
 	output, err := cmd.CombinedOutput()
 	state := strings.TrimSpace(string(output))
 	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return "", fmt.Errorf("cuda-checkpoint-helper --get-state failed for pid %d: %w (output: %s)", pid, err, state)
 	}
 	if state == "" {

@@ -1,0 +1,71 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Least-privilege namespaced RBAC Role and RoleBinding for custom controllers
+# or schedulers that trigger manual in-place Hibernaut checkpoints via the
+# Hibernaut CR annotation `hibernaut.gke.io/trigger-preemption: "true"`.
+#
+# Security fencing:
+# - ValidatingAdmissionPolicy `hibernaut-pod-annotation-guard` keeps Pod
+#   annotation edits blocked for non-system principals.
+# - ValidatingAdmissionPolicy `hibernaut-spec-guard` restricts Hibernaut CR
+#   creation, `spec` edits, and controller-owned `hibernaut.gke.io/*` and
+#   `kueue.x-k8s.io/*` annotations/labels exclusively to `hibernaut-controller-sa`,
+#   while allowing namespace-authorized callers to patch
+#   `hibernaut.gke.io/trigger-preemption` and `hibernaut.gke.io/purge-on-delete`.
+#   Note that `hibernaut-spec-guard` does not pin `metadata.finalizers` or
+#   `metadata.ownerReferences`, so bind this Role only to trusted workload
+#   controllers in the workload namespace.
+# - This Role grants zero cluster-wide permissions, zero `create`, `delete`,
+#   `watch`, or `update` verbs, and zero write access to `hibernauts/status`.
+#
+# Supported workloads for manual `trigger-preemption`:
+# - `batch/v1` Job
+# - Single-node JobSet and Indexed JobSet sweeps (`hibernaut.gke.io/independent-tasks: "true"`)
+# - Single-Pod Kubeflow PyTorchJob
+# - Controllerless or custom-controller `restartPolicy: Never` Pods carrying
+#   `hibernaut.gke.io/workload-key` (or `kueue.x-k8s.io/pod-group-name`)
+#
+# Usage:
+#   1. Replace `ml-spot` and `custom-scheduler` below with your workload
+#      namespace and controller ServiceAccount/namespace.
+#   2. Apply in the workload namespace:
+#      kubectl apply -f ./examples/manual-trigger-rbac.yaml
+#   3. Trigger an in-place checkpoint from your controller (for example via
+#      Kubernetes strategic/merge patch or kubectl):
+#      kubectl annotate hibernaut -n ml-spot <HIBERNAUT_NAME> \
+#        hibernaut.gke.io/trigger-preemption=true --overwrite
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hibernaut-manual-trigger
+  namespace: ml-spot
+rules:
+- apiGroups: ["hibernaut.gke.io"]
+  resources: ["hibernauts"]
+  verbs: ["get", "list", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hibernaut-manual-trigger
+  namespace: ml-spot
+subjects:
+- kind: ServiceAccount
+  name: custom-scheduler
+  namespace: ml-spot
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: hibernaut-manual-trigger

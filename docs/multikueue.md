@@ -27,7 +27,7 @@ flowchart LR
 - Install Hibernaut on every worker with the same image digest. Hibernaut runs where the workload Pods run, so the manager only needs Kueue.
 - Keep GKE node patch versions aligned across workers. See [Keep node versions aligned](#keep-node-versions-aligned).
 - On the manager, enable only the Kueue frameworks whose CRDs exist on every worker. If the manager enables `kubeflow.org/pytorchjob` and a worker lacks the PyTorchJob CRD, Kueue marks that worker inactive and stops dispatching to it.
-- Run the commands from the root of a local clone of the repository (`git clone --branch v0.1.5 https://github.com/gke-labs/hibernaut.git`), with kubectl contexts for the manager and for each worker.
+- Run the commands from the root of a local clone of the repository (`git clone --branch v0.2.0 https://github.com/gke-labs/hibernaut.git`), with kubectl contexts for the manager and for each worker.
 
 The commands in this guide use the following variables. Set the worker variables again for each worker:
 
@@ -319,10 +319,12 @@ The following table lists the settings that control how fast a workload leaves a
 | `hibernaut.gke.io/stockout-evict-after` | Not set | Per-workload override. Single-cluster Kueue workloads can also set it. Plain Jobs without Kueue ignore it and emit `StockoutAnnotationIgnored`. |
 | `controller.multiKueueStockoutHold.enabled` | `true` | Holds the worker's `LocalQueue` before the eviction, so the manager does not dispatch the workload straight back to the same region. Applies only to MultiKueue and `cross-cluster` workloads. |
 | `controller.multiKueueStockoutHold.holdDuration` | `45s` | First hold. Accepted range: 5s to 60m. |
-| `controller.multiKueueStockoutHold.backoffFactor` | `2.0` | Multiplies the hold for each repeated stockout on the same queue within `max(15m, 2 x previous hold)`. `1.0` keeps the hold constant. |
+| `controller.multiKueueStockoutHold.backoffFactor` | `2.0` | Multiplies the hold for each repeated stockout on the same queue within `max(45m, 3 x the workload's stockout eviction timeout, 2 x previous hold)`. `1.0` keeps the hold constant. |
 | `controller.multiKueueStockoutHold.maxHoldDuration` | `15m` | Upper limit for the growing hold, up to 60m. The streak resets when a MultiKueue Pod on that queue reaches `Running`. |
 
 For fleets with three or more workers and long regional stockouts, increase `holdDuration` and `maxHoldDuration`. Use a separate `LocalQueue` for each GPU flavor on the workers, so that a hold for one flavor does not pause the others. Within a region, list each verified GPU zone as its own entry in custom ComputeClass priorities, and set the cluster `--autoprovisioning-locations` to the same zones, so that a single-zone stockout moves to a sibling zone before the cross-region timer runs out.
+
+To drain a worker on purpose, for example before maintenance, first set `stopPolicy: Hold` on the matching `LocalQueue` of the peer workers, then set `stopPolicy: HoldAndDrain` on the source worker, and release the peers after the source `Hibernaut` resources report `SnapshotSaved`. Otherwise the manager can dispatch the workload to a peer within seconds, before the checkpoint finishes uploading. Hibernaut never overrides a `stopPolicy` that you set.
 
 ## Keep node versions aligned
 

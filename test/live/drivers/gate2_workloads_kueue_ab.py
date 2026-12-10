@@ -72,7 +72,13 @@ def _run_ab_benchmark_leg(client: ClusterClient, cfg: DriverConfig) -> dict[str,
     for label, enabled in (("baseline", False), ("cuinterpose", True)):
         jname = f"gate2e-ab-{label}"
         client.kubectl(["-n", ns, "delete", "job", jname, "--ignore-not-found"], check=False)
-        manifest = build_cuinterpose_ab_job_manifest(jname, ns, cfg.bench_image, enable_hibernaut=enabled)
+        manifest = build_cuinterpose_ab_job_manifest(
+            jname,
+            ns,
+            cfg.bench_image,
+            enable_hibernaut=enabled,
+            compute_class=cfg.resolve_compute_class("nvidia-l4", gpu_count=1),
+        )
         client.kubectl(["apply", "-f", "-"], input_str=json.dumps(manifest))
 
         def _done(jn: str = jname) -> bool:

@@ -585,6 +585,9 @@ func (a *HibernautAgent) getNode(ctx context.Context) (*corev1.Node, error) {
 }
 
 func (a *HibernautAgent) currentNodeGKEAccelerator(ctx context.Context) string {
+	if a.isCPUNodeClass() {
+		return ""
+	}
 	node, err := a.getNode(ctx)
 	if err != nil || node == nil || len(node.Labels) == 0 {
 		return ""
@@ -594,6 +597,9 @@ func (a *HibernautAgent) currentNodeGKEAccelerator(ctx context.Context) string {
 
 func (a *HibernautAgent) probeHostNVIDIAInventory(ctx context.Context) hostNVIDIAInventory {
 	var inv hostNVIDIAInventory
+	if a.isCPUNodeClass() {
+		return inv
+	}
 	procRoot := strings.TrimSpace(agentProcRootPath)
 	if procRoot != "" {
 		nvidiaDir := filepath.Join(procRoot, "driver/nvidia")
@@ -849,77 +855,89 @@ func (a *HibernautAgent) preflightRemoteManifestCompatibilityForPod(ctx context.
 	}
 
 	if !parsedManifest.CUDA.IsEmpty() || len(sourceEnv.GPUDevices) > 0 {
-		for _, srcDev := range sourceEnv.GPUDevices {
-			if mName := strings.TrimSpace(srcDev.ProductName); mName != "" && !isKnownNVIDIAGPUProductName(mName) {
-				podKey := ""
-				if pod != nil {
-					podKey = pod.Namespace + "/" + pod.Name
-				}
-				a.emitUnrecognizedAcceleratorWarningOnce(pCtx, pod, nil, "manifest-model|"+podKey+"|"+mName,
-					fmt.Sprintf("Checkpoint manifest %s records unrecognized GPU model %q during preflight compatibility evaluation", snapshotID, mName))
-			}
-		}
-		inv := a.probeHostNVIDIAInventory(pCtx)
 		srcCount := len(sourceEnv.GPUDevices)
 		if srcCount == 0 {
 			srcCount = len(parsedManifest.CUDA.SourceGPUUUIDs)
 		}
-		if pod != nil {
-			if podGPUs := int(workload.PodGPUCount(pod)); podGPUs > 0 && srcCount > 0 && podGPUs != srcCount {
-				mismatches = append(mismatches, compat.Mismatch{
-					Check:  compat.CheckGPUCount,
-					Source: strconv.Itoa(srcCount),
-					Target: strconv.Itoa(podGPUs),
-				})
+		if a.isCPUNodeClass() {
+			wantGPUs := srcCount
+			if wantGPUs <= 0 {
+				wantGPUs = 1
 			}
-		}
-		if inv.hasGPUInventory {
-			if srcCount > 0 && len(inv.devices) < srcCount {
-				mismatches = append(mismatches, compat.Mismatch{
-					Check:  compat.CheckGPUCount,
-					Source: strconv.Itoa(srcCount),
-					Target: strconv.Itoa(len(inv.devices)),
-				})
-			}
-			srcSummary, srcCounts, srcOK := summarizeGPUModelsForCompat(sourceEnv.GPUDevices)
-			hostSummary, hostCounts, hostOK := summarizeGPUModelsForCompat(inv.devices)
-			if srcOK && hostOK {
-				modelCompat := true
-				for model, need := range srcCounts {
-					if hostCounts[model] < need {
-						modelCompat = false
-						break
+			mismatches = append(mismatches, compat.Mismatch{
+				Check:  compat.CheckGPUCount,
+				Source: strconv.Itoa(wantGPUs),
+				Target: "0",
+			})
+		} else {
+			for _, srcDev := range sourceEnv.GPUDevices {
+				if mName := strings.TrimSpace(srcDev.ProductName); mName != "" && !isKnownNVIDIAGPUProductName(mName) {
+					podKey := ""
+					if pod != nil {
+						podKey = pod.Namespace + "/" + pod.Name
 					}
+					a.emitUnrecognizedAcceleratorWarningOnce(pCtx, pod, nil, "manifest-model|"+podKey+"|"+mName,
+						fmt.Sprintf("Checkpoint manifest %s records unrecognized GPU model %q during preflight compatibility evaluation", snapshotID, mName))
 				}
-				if !modelCompat {
+			}
+			inv := a.probeHostNVIDIAInventory(pCtx)
+			if pod != nil {
+				if podGPUs := int(workload.PodGPUCount(pod)); podGPUs > 0 && srcCount > 0 && podGPUs != srcCount {
 					mismatches = append(mismatches, compat.Mismatch{
-						Check:  compat.CheckGPUModel,
-						Source: srcSummary,
-						Target: hostSummary,
+						Check:  compat.CheckGPUCount,
+						Source: strconv.Itoa(srcCount),
+						Target: strconv.Itoa(podGPUs),
 					})
 				}
 			}
-		}
-		if reqSw, swDesc := manifestRequiresNVSwitch(parsedManifest); reqSw > 0 && inv.hasNVSwitchInventory && inv.nvswitchCount < reqSw {
-			mismatches = append(mismatches, compat.Mismatch{
-				Check:  compat.Check("nvswitch"),
-				Source: swDesc,
-				Target: fmt.Sprintf("nvswitch x%d", inv.nvswitchCount),
-			})
-		}
-		if inv.driverVersion != "" {
-			if drvMinErr := compat.CheckMinimumDriverVersion(inv.driverVersion); drvMinErr != nil {
-				var drvIncompat *compat.IncompatibleError
-				if errors.As(drvMinErr, &drvIncompat) {
-					mismatches = append(mismatches, drvIncompat.Mismatches...)
+			if inv.hasGPUInventory {
+				if srcCount > 0 && len(inv.devices) < srcCount {
+					mismatches = append(mismatches, compat.Mismatch{
+						Check:  compat.CheckGPUCount,
+						Source: strconv.Itoa(srcCount),
+						Target: strconv.Itoa(len(inv.devices)),
+					})
+				}
+				srcSummary, srcCounts, srcOK := summarizeGPUModelsForCompat(sourceEnv.GPUDevices)
+				hostSummary, hostCounts, hostOK := summarizeGPUModelsForCompat(inv.devices)
+				if srcOK && hostOK {
+					modelCompat := true
+					for model, need := range srcCounts {
+						if hostCounts[model] < need {
+							modelCompat = false
+							break
+						}
+					}
+					if !modelCompat {
+						mismatches = append(mismatches, compat.Mismatch{
+							Check:  compat.CheckGPUModel,
+							Source: srcSummary,
+							Target: hostSummary,
+						})
+					}
 				}
 			}
-			if sourceEnv.DriverVersion != "" && sourceEnv.DriverVersion != inv.driverVersion {
+			if reqSw, swDesc := manifestRequiresNVSwitch(parsedManifest); reqSw > 0 && inv.hasNVSwitchInventory && inv.nvswitchCount < reqSw {
 				mismatches = append(mismatches, compat.Mismatch{
-					Check:  compat.CheckDriverVersion,
-					Source: sourceEnv.DriverVersion,
-					Target: inv.driverVersion,
+					Check:  compat.Check("nvswitch"),
+					Source: swDesc,
+					Target: fmt.Sprintf("nvswitch x%d", inv.nvswitchCount),
 				})
+			}
+			if inv.driverVersion != "" {
+				if drvMinErr := compat.CheckMinimumDriverVersion(inv.driverVersion); drvMinErr != nil {
+					var drvIncompat *compat.IncompatibleError
+					if errors.As(drvMinErr, &drvIncompat) {
+						mismatches = append(mismatches, drvIncompat.Mismatches...)
+					}
+				}
+				if sourceEnv.DriverVersion != "" && sourceEnv.DriverVersion != inv.driverVersion {
+					mismatches = append(mismatches, compat.Mismatch{
+						Check:  compat.CheckDriverVersion,
+						Source: sourceEnv.DriverVersion,
+						Target: inv.driverVersion,
+					})
+				}
 			}
 		}
 	}

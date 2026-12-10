@@ -69,6 +69,13 @@ metadata:
     {{- include "gke-hibernaut.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.controller.replicas }}
+  {{- if ge (int .Values.controller.replicas) 2 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  {{- end }}
   selector:
     matchLabels:
       app: hibernaut-controller
@@ -160,6 +167,11 @@ spec:
         {{- end }}
         - name: HIBERNAUT_AGENT_NODE_SELECTOR
           value: {{ toJson $agentNodeSel | quote }}
+        {{- end }}
+        {{- $cpuAgentNodeSel := include "gke-hibernaut.effectiveCPUSelectorJSON" . }}
+        {{- if $cpuAgentNodeSel }}
+        - name: HIBERNAUT_CPU_AGENT_NODE_SELECTOR
+          value: {{ $cpuAgentNodeSel | quote }}
         {{- end }}
         - name: HIBERNAUT_ORPHAN_SWEEP_GRACE
           value: {{ .Values.controller.orphanSweepGraceSeconds | quote }}

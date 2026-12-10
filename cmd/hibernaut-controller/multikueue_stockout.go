@@ -677,13 +677,22 @@ func (c *Controller) applyLocalQueueStockoutHold(ctx context.Context, dm desired
 		}
 		if trimmedStop == "Hold" && existingHoldUntil != "" {
 			if existingUntil, pErr := time.Parse(time.RFC3339, existingHoldUntil); pErr == nil && now.Before(existingUntil) {
+				c.invalidateStockoutHoldIdleScan()
 				c.log.Info("LocalQueue already under active Hibernaut stockout hold; preserving current hold window and backoff streak",
 					"localQueue", queueName, "namespace", dm.Namespace, "holdUntil", existingHoldUntil)
 				return nil
 			}
 		}
 
-		holdDur, nextStreak := computeStockoutHoldBackoff(baseHoldDur, maxHoldDur, backoffFactor, origAnns, now)
+		stockoutEvictAfter, okEvict := c.resolveEffectiveStockoutTimeout(dm)
+		if !okEvict || stockoutEvictAfter <= 0 {
+			if c.defaultCrossClusterStockoutEvict > 0 {
+				stockoutEvictAfter = c.defaultCrossClusterStockoutEvict
+			} else {
+				stockoutEvictAfter = defaultCrossClusterStockoutEvictAfter
+			}
+		}
+		holdDur, nextStreak := computeStockoutHoldBackoffWithEvictAfter(baseHoldDur, maxHoldDur, backoffFactor, stockoutEvictAfter, origAnns, now)
 		holdUntil := now.Add(holdDur).Format(time.RFC3339)
 
 		lqCopy := lq.DeepCopy()
@@ -711,6 +720,7 @@ func (c *Controller) applyLocalQueueStockoutHold(ctx context.Context, dm desired
 		_ = unstructured.SetNestedField(lqCopy.Object, "Hold", "spec", "stopPolicy")
 		if _, uErr := c.dynClient.Resource(gvr).Namespace(dm.Namespace).Update(ctx, lqCopy, metav1.UpdateOptions{}); uErr == nil {
 			c.disabledStockoutHoldCleaned.Store(false)
+			c.invalidateStockoutHoldIdleScan()
 			if backoffFactor > 1.0 {
 				c.stockoutStreakMu.Lock()
 				if c.activeStockoutStreaks == nil {
@@ -749,6 +759,19 @@ func (c *Controller) applyLocalQueueStockoutHold(ctx context.Context, dm desired
 	return nil
 }
 
+const localQueueIdleStockoutScanInterval = 30 * time.Second
+
+func (c *Controller) invalidateStockoutHoldIdleScan() {
+	if c == nil {
+		return
+	}
+	c.stockoutHoldIdleScanMu.Lock()
+	c.stockoutHoldLastIdleScan = time.Time{}
+	c.stockoutHoldIdleScanGen++
+	c.stockoutHoldNeedConsistentScan = true
+	c.stockoutHoldIdleScanMu.Unlock()
+}
+
 func (c *Controller) releaseExpiredLocalQueueStockoutHolds(ctx context.Context) {
 	if c == nil || c.dynClient == nil {
 		return
@@ -757,20 +780,37 @@ func (c *Controller) releaseExpiredLocalQueueStockoutHolds(ctx context.Context) 
 		return
 	}
 	now := c.now().UTC()
+	var startIdleGen uint64
+	needConsistentScan := false
+	c.stockoutHoldIdleScanMu.Lock()
+	lastIdle := c.stockoutHoldLastIdleScan
+	startIdleGen = c.stockoutHoldIdleScanGen
+	needConsistentScan = c.stockoutHoldNeedConsistentScan
+	c.stockoutHoldIdleScanMu.Unlock()
+	if c.multiKueueStockoutHoldEnabled && !needConsistentScan && !lastIdle.IsZero() {
+		elapsed := now.Sub(lastIdle)
+		if elapsed >= 0 && elapsed < localQueueIdleStockoutScanInterval {
+			return
+		}
+	}
+	listOpts := metav1.ListOptions{ResourceVersion: "0"}
+	if needConsistentScan {
+		listOpts.ResourceVersion = ""
+	}
 	anyPendingOrFailed := false
 	probedAny := false
 	for _, gvr := range []schema.GroupVersionResource{kueueLocalQueueV1Beta2GVR, kueueLocalQueueV1Beta1GVR} {
-		list, err := listOptionalDynamicResource(ctx, c.dynClient, gvr)
+		list, err := listOptionalDynamicResourceWithOptions(ctx, c.dynClient, gvr, listOpts)
 		if err != nil {
 			if !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) {
 				anyPendingOrFailed = true
 			}
 			continue
 		}
-		probedAny = true
 		if list == nil {
 			continue
 		}
+		probedAny = true
 		for i := range list.Items {
 			lq := &list.Items[i]
 			anns := lq.GetAnnotations()
@@ -850,12 +890,30 @@ func (c *Controller) releaseExpiredLocalQueueStockoutHolds(ctx context.Context) 
 				}
 			}
 		}
-		if len(list.Items) > 0 && gvr == kueueLocalQueueV1Beta2GVR {
-			break
-		}
+		// Break immediately once the first LocalQueue API version succeeds (even with 0 items)
+		// because v1beta2 and v1beta1 serve the same CRD storage; querying v1beta1 redundantly
+		// doubles cluster-wide LISTs and emits v1beta1 deprecation warnings.
+		break
 	}
 	if !c.multiKueueStockoutHoldEnabled && probedAny && !anyPendingOrFailed {
 		c.disabledStockoutHoldCleaned.Store(true)
+		c.stockoutHoldIdleScanMu.Lock()
+		if c.stockoutHoldIdleScanGen == startIdleGen {
+			c.stockoutHoldNeedConsistentScan = false
+		}
+		c.stockoutHoldIdleScanMu.Unlock()
+	}
+	if c.multiKueueStockoutHoldEnabled {
+		c.stockoutHoldIdleScanMu.Lock()
+		if !anyPendingOrFailed && c.stockoutHoldIdleScanGen == startIdleGen {
+			if needConsistentScan || !c.stockoutHoldNeedConsistentScan {
+				c.stockoutHoldNeedConsistentScan = false
+				c.stockoutHoldLastIdleScan = now
+			}
+		} else if anyPendingOrFailed {
+			c.stockoutHoldLastIdleScan = time.Time{}
+		}
+		c.stockoutHoldIdleScanMu.Unlock()
 	}
 }
 
@@ -910,6 +968,9 @@ var rc15RequiredStatusSchemaKeys = []string{
 	"activePodUID",
 	"lastSnapshotCreatedAt",
 	"previousSnapshotCreatedAt",
+	"hostFaultRestoreNodes",
+	"collision",
+	"collisionPods",
 }
 
 func isStatusFieldNonEmptyForCRDCheck(val interface{}) bool {

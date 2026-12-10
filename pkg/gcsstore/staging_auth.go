@@ -65,11 +65,103 @@ func sharedDefaultCompLimiter(limit int64) *compressedByteLimiter {
 	}
 	sharedCompMu.Lock()
 	defer sharedCompMu.Unlock()
-	if sharedDefaultCompPoolPtr == nil || sharedDefaultCompLimit != limit {
+	if sharedDefaultCompPoolPtr == nil {
 		sharedDefaultCompLimit = limit
 		sharedDefaultCompPoolPtr = newCompressedByteLimiter(limit)
+		return sharedDefaultCompPoolPtr
 	}
+	sharedDefaultCompLimit = sharedDefaultCompPoolPtr.NarrowLimit(limit)
 	return sharedDefaultCompPoolPtr
+}
+
+func resetSharedDefaultCompLimiterForTest() {
+	sharedCompMu.Lock()
+	sharedDefaultCompPoolPtr = nil
+	sharedDefaultCompLimit = 0
+	sharedCompMu.Unlock()
+}
+
+const maxCompressedInflightEnvVar = "GCS_MAX_COMPRESSED_INFLIGHT_MIB"
+
+// parseEnvMaxCompressedInflightBytes parses GCS_MAX_COMPRESSED_INFLIGHT_MIB.
+// It returns (bytes, true) only when the env var is an integer in [1, 262144] MiB;
+// unset, "0", negative, non-numeric, or out-of-range values return (0, false) so
+// they never spuriously narrow an existing node pool.
+func parseEnvMaxCompressedInflightBytes() (int64, bool) {
+	raw := strings.TrimSpace(os.Getenv(maxCompressedInflightEnvVar))
+	if raw == "" {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 1 || n > 262144 {
+		return 0, false
+	}
+	return n * 1024 * 1024, true
+}
+
+const sharedUploadWorkersEnvVar = "HIBERNAUT_GCS_SHARED_UPLOAD_WORKERS"
+
+// parseSharedUploadWorkerLimit parses HIBERNAUT_GCS_SHARED_UPLOAD_WORKERS.
+// Unset, empty, "true", "yes", or "on" (as well as unrecognized or negative
+// values) enables the shared node-wide upload worker semaphore sized to
+// defaultCap (falling back to DefaultConcurrency when defaultCap <= 0) so
+// co-packed captures do not oversubscribe upload connections. Explicit "0",
+// "false", "no", or "off" (case-insensitive) disables the shared semaphore
+// (returning 0). A positive integer configures that exact node-wide worker cap.
+func parseSharedUploadWorkerLimit(raw string, defaultCap int) int {
+	fallback := defaultCap
+	if fallback <= 0 {
+		fallback = DefaultConcurrency
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fallback
+	}
+	if n, err := strconv.Atoi(trimmed); err == nil {
+		if n == 0 {
+			return 0
+		}
+		if n < 0 {
+			return fallback
+		}
+		return n
+	}
+	switch strings.ToLower(trimmed) {
+	case "false", "no", "off":
+		return 0
+	case "true", "yes", "on":
+		return fallback
+	default:
+		return fallback
+	}
+}
+
+func sharedNodeUploadWorkerSem(sessionConcurrency int) chan struct{} {
+	raw := strings.TrimSpace(os.Getenv(sharedUploadWorkersEnvVar))
+	if parseSharedUploadWorkerLimit(raw, 1) <= 0 {
+		return nil
+	}
+	sharedUploadWorkerMu.Lock()
+	defer sharedUploadWorkerMu.Unlock()
+	if sharedNodeUploadWorkerSemCh != nil {
+		return sharedNodeUploadWorkerSemCh
+	}
+	defaultUp, _ := defaultConcurrencyForHost()
+	if sessionConcurrency > defaultUp {
+		defaultUp = sessionConcurrency
+	}
+	limit := parseSharedUploadWorkerLimit(raw, defaultUp)
+	if limit <= 0 {
+		return nil
+	}
+	sharedNodeUploadWorkerSemCh = make(chan struct{}, limit)
+	return sharedNodeUploadWorkerSemCh
+}
+
+func resetSharedNodeUploadWorkerSemForTest() {
+	sharedUploadWorkerMu.Lock()
+	sharedNodeUploadWorkerSemCh = nil
+	sharedUploadWorkerMu.Unlock()
 }
 
 // DefaultNodeMemoryBudgetForHost returns a host-RAM-scaled default transfer memory budget
@@ -147,12 +239,9 @@ func ActiveNodeUploaderReserveMiB() uint64 {
 		limitBytes = pool.LimitBytes()
 		hasPool = limitBytes > 0
 	}
-	if raw := strings.TrimSpace(os.Getenv("GCS_MAX_COMPRESSED_INFLIGHT_MIB")); raw != "" {
-		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 && n <= 262144 {
-			envBytes := n * mib
-			if !hasPool || envBytes < limitBytes {
-				limitBytes = envBytes
-			}
+	if envBytes, ok := parseEnvMaxCompressedInflightBytes(); ok {
+		if !hasPool || envBytes < limitBytes {
+			limitBytes = envBytes
 		}
 	}
 	if limitBytes <= 0 {
@@ -896,7 +985,7 @@ type uploadTask struct {
 type compressedByteLimiter struct {
 	mu       sync.Mutex
 	cond     *sync.Cond
-	limit    int64
+	limit    atomic.Int64
 	inFlight int64
 	peak     int64
 }

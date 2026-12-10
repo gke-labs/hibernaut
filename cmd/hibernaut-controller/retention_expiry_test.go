@@ -32,6 +32,7 @@ import (
 	"github.com/go-logr/logr"
 	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -412,7 +413,11 @@ func TestMaxSnapshotAgeFreshExpiredColdRestartAndFail(t *testing.T) {
 			},
 		},
 		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:latest"}},
+			Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "pytorch:latest",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}},
 		},
 	}
 	// Ensure target Hibernaut CR name matches podFail's resolved target!
@@ -788,7 +793,11 @@ func TestControllerExplicitWorkloadKeyAndInterruptedSnapshotRotation(t *testing.
 					workload.AnnotationWorkloadKey:   "ml/my-standalone",
 				},
 			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "img:1"}}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "img:1",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}},
+			}}},
 		}
 		customInjected := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -812,7 +821,11 @@ func TestControllerExplicitWorkloadKeyAndInterruptedSnapshotRotation(t *testing.
 					Controller: &ctrlTrue,
 				}},
 			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "img:1"}}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "img:1",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}},
+			}}},
 		}
 		pgDefaultInjected := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -831,7 +844,11 @@ func TestControllerExplicitWorkloadKeyAndInterruptedSnapshotRotation(t *testing.
 					workload.AnnotationWorkloadKey:   "ml/podgroup-pg-def-0",
 				},
 			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "img:1"}}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "img:1",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}},
+			}}},
 		}
 		pgExplicitInjected := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
@@ -850,7 +867,11 @@ func TestControllerExplicitWorkloadKeyAndInterruptedSnapshotRotation(t *testing.
 					workload.AnnotationWorkloadKey:   "ml/pg-custom-0",
 				},
 			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "img:1"}}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "img:1",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}},
+			}}},
 		}
 
 		k8s := k8sfake.NewSimpleClientset(standaloneInjected, customInjected, pgDefaultInjected, pgExplicitInjected)

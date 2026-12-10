@@ -16,7 +16,7 @@ image:
   # Required container image repository in your Artifact Registry (for example:
   # "us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut").
   repository: ""
-  tag: v0.1.5
+  tag: v0.2.0
   # Required immutable image digest (for example: "sha256:abcdef..."). Renders <repo>:<tag>@<digest>.
   # Set allowTagOnly=true only when intentionally deploying by mutable tag without a digest.
   digest: ""
@@ -144,16 +144,18 @@ controller:
   tolerations: []
   resources:
     requests:
-      cpu: 100m
-      memory: 512Mi
+      cpu: "2"
+      memory: 4Gi
     limits:
-      cpu: "1"
-      memory: 2Gi
+      cpu: "2"
+      memory: 4Gi
 
 agent:
   # Restrict hibernaut-agent DaemonSet scheduling to GPU nodes (GKE cloud.google.com/gke-accelerator
   # or generic Kubernetes NVIDIA GPU Operator / NFD nvidia.com/gpu.present=true).
-  # CPU-only workloads are unsupported; keep gpuNodesOnly set to true.
+  # Keep gpuNodesOnly set to true: Experimental CPU-only workloads are served by the separate
+  # hibernaut-agent-cpu DaemonSet (which requires gpuNodesOnly: true and schedules only on
+  # amd64/linux non-GPU/non-TPU nodes carrying hibernaut-enabled=true).
   gpuNodesOnly: true
   # Optional nodeSelector scoping hibernaut-agent to dedicated Hibernaut GPU node pools on shared clusters
   # (for example: {"hibernaut-enabled": "true"}). Propagates to ComputeClass spec.nodePoolConfig.nodeLabels

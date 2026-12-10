@@ -43,4 +43,22 @@ spec:
   - port: metrics
     interval: {{ .Values.metrics.podMonitoring.interval }}
     path: /metrics
+{{- if (include "gke-hibernaut.cpuAgentEnabled" .) }}
+---
+apiVersion: monitoring.googleapis.com/v1
+kind: PodMonitoring
+metadata:
+  name: hibernaut-agent-cpu-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "gke-hibernaut.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      app: hibernaut-agent-cpu
+  endpoints:
+  - port: metrics
+    interval: {{ .Values.metrics.podMonitoring.interval }}
+    path: /metrics
+{{- end }}
 {{- end }}

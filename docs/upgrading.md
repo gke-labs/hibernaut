@@ -7,7 +7,7 @@ This runbook upgrades an existing Hibernaut installation in place with Helm, ver
 - Read the upgrade notes for the target version in [`CHANGELOG.md`](../CHANGELOG.md) and in [Version-specific notes](#version-specific-notes).
 - Keep your Helm values in a file, such as `my-values.yaml`, under version control. Every upgrade starts from that file.
 - Build or mirror the image for the new version and note its digest. See [quickstart section 2](./quickstart.md#2-build-the-runtime-image-in-your-gcp-project).
-- Check out the new release in your local clone of the repository (`git clone --branch v0.1.5 https://github.com/gke-labs/hibernaut.git`), so that the chart and the CRD match the image.
+- Check out the new release in your local clone of the repository (`git clone --branch v0.2.0 https://github.com/gke-labs/hibernaut.git`), so that the chart and the CRD match the image.
 - Plan the upgrade between restore waves. Running GPU workloads keep training while Hibernaut upgrades. However, when `hibernaut-agent` restarts on a node during the DaemonSet rollout, it cancels any warm restore in progress on that node, and the cancellation counts as one of the `agent.maxRestoreAttemptsPerSnapshot` attempts (2 by default).
 
 ## Upgrade Hibernaut
@@ -25,7 +25,7 @@ This runbook upgrades an existing Hibernaut installation in place with Helm, ver
    ```yaml
    image:
      repository: "<YOUR_IMAGE_REPO>"
-     tag: "v0.1.5"
+     tag: "v0.2.0"
      digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
    ```
 
@@ -49,7 +49,7 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
   --namespace hibernaut-system \
   --reset-then-reuse-values \
   --set image.repository="<YOUR_IMAGE_REPO>" \
-  --set image.tag=v0.1.5 \
+  --set image.tag=v0.2.0 \
   --set image.digest="sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 ```
 
@@ -60,6 +60,8 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
    ```bash
    kubectl rollout status -n hibernaut-system deployment/hibernaut-controller
    kubectl rollout status -n hibernaut-system daemonset/hibernaut-agent
+   # If Experimental CPU-only pools are labeled (hibernaut-enabled=true):
+   kubectl rollout status -n hibernaut-system daemonset/hibernaut-agent-cpu
    ```
 
 2. Confirm that every Hibernaut Pod runs the new digest. Each line ends with the digest you set:
@@ -82,6 +84,14 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
    ```
 
 ## Version-specific notes
+
+### From v0.1.5 to v0.2.0
+
+- **CRD fields (`kubectl apply` required before `helm upgrade`)**: The CRD adds `status.hostFaultRestoreNodes`, `status.collision`, and `status.collisionPods`. Apply `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml` before running `helm upgrade` so the Kubernetes API server preserves these fields without triggering `StaleHibernautCRDSchema`.
+- **New `hibernaut-agent-cpu` DaemonSet (Experimental CPU-only, zero extra Helm flags)**: When `agent.gpuNodesOnly: true` (default) and `agent.nodeSelector` does not set `hibernaut-enabled` to a non-`"true"` value, the chart renders a second DaemonSet (`hibernaut-agent-cpu`, same container image and digest, zero `/usr/local/nvidia` mount) targeting non-GPU/non-TPU nodes matching `merge(agent.nodeSelector, {"hibernaut-enabled": "true"})`. It schedules 0 Pods on unlabeled CPU pools and `kube-system`, and enabling CPU pools later causes zero `hibernaut-agent` GPU DaemonSet churn. **Important:** Any pre-existing CPU node pool already carrying `hibernaut-enabled=true` (and matching `agent.nodeSelector`) will receive `hibernaut-agent-cpu` automatically on upgrade.
+- **Controller default resource sizing (`2 CPU` / `4 GiB`)**: Default `controller.resources` requests and limits are `2 CPU` and `4 GiB` with `RollingUpdate` (`maxSurge: 0`, `maxUnavailable: 1` for `replicas >= 2`) to support high-concurrency Kueue fleets. On small test clusters with fewer than 2 allocatable vCPUs or 4 GiB RAM per system node, override `controller.resources.requests` in `my-values.yaml`.
+- **Audited least-privilege RBAC reductions**: Unused `events.k8s.io`, `namespaces`, `*/status` writes, and unused `patch` verbs have been removed from `hibernaut-controller-role` and `hibernaut-agent-role` (keeping required `batch/jobs:patch`, ungated `update` for `fallback-policy: Fail` halting and single-cluster stockout eviction, and `serviceaccounts/token:create`).
+- **One-time `CuInterposeVersionSkew` check**: Upgrading to `v0.2.0` refreshes the Ubuntu 24.04 runtime image digest and agent binaries; running GPU Pods keep training uninterrupted across the rollout. Verify whether any running Pods emit `CuInterposeVersionSkew`, and upgrade all MultiKueue worker clusters together before cross-cluster failover.
 
 ### From v0.1.4 to v0.1.5
 

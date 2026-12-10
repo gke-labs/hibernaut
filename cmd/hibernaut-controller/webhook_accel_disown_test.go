@@ -49,6 +49,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/utils/ptr"
 
+	"github.com/gke-labs/hibernaut/pkg/events"
 	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/internalauth"
 	"github.com/gke-labs/hibernaut/pkg/workload"
@@ -293,9 +294,10 @@ func TestKueueEvictedInProgressSnapshotGuard(t *testing.T) {
 				},
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{{
-						Name:    "trainer",
-						Image:   "pytorch:2.5",
-						Command: []string{"python3", "train.py"},
+						Name:      "trainer",
+						Image:     "pytorch:2.5",
+						Command:   []string{"python3", "train.py"},
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}},
 					}},
 				},
 			},
@@ -329,8 +331,12 @@ func TestKueueEvictedInProgressSnapshotGuard(t *testing.T) {
 			}},
 		},
 		Spec: corev1.PodSpec{
-			NodeName:   "gpu-node-a",
-			Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}},
+			NodeName: "gpu-node-a",
+			Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "pytorch:2.5",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}},
+			}},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
@@ -509,9 +515,10 @@ func TestHydrationExponentialBackoffAndBoundedOrphanSweep(t *testing.T) {
 
 	podSpec := corev1.PodSpec{
 		Containers: []corev1.Container{{
-			Name:    "trainer",
-			Image:   "pytorch:2.5",
-			Command: []string{"python3", "train.py"},
+			Name:      "trainer",
+			Image:     "pytorch:2.5",
+			Command:   []string{"python3", "train.py"},
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
 		}},
 	}
 	jobA := &batchv1.Job{
@@ -790,9 +797,10 @@ func TestWebhookFailClosedOnTransientApiserverGetErrors(t *testing.T) {
 						},
 						Spec: corev1.PodSpec{
 							Containers: []corev1.Container{{
-								Name:    "trainer",
-								Image:   "pytorch:2.5",
-								Command: []string{"python3", "train.py"},
+								Name:      "trainer",
+								Image:     "pytorch:2.5",
+								Command:   []string{"python3", "train.py"},
+								Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
 							}},
 						},
 					}
@@ -1478,7 +1486,12 @@ func TestCompleteWebhookFailClosedOnResetAndParentGetErrors(t *testing.T) {
 					}},
 				},
 				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5", Command: []string{"python3", "train.py"}}},
+					Containers: []corev1.Container{{
+						Name:      "trainer",
+						Image:     "pytorch:2.5",
+						Command:   []string{"python3", "train.py"},
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+					}},
 				},
 			}
 			rawPod, _ := json.Marshal(pod)
@@ -1581,7 +1594,12 @@ func TestCompleteWebhookFailClosedOnResetAndParentGetErrors(t *testing.T) {
 					Spec: batchv1.JobSpec{
 						Template: corev1.PodTemplateSpec{
 							Spec: corev1.PodSpec{
-								Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5", Command: []string{"python3", "train.py"}}},
+								Containers: []corev1.Container{{
+									Name:      "trainer",
+									Image:     "pytorch:2.5",
+									Command:   []string{"python3", "train.py"},
+									Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+								}},
 							},
 						},
 					},
@@ -1634,7 +1652,12 @@ func TestCompleteWebhookFailClosedOnResetAndParentGetErrors(t *testing.T) {
 				}
 			}
 			pod.Spec = corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5", Command: []string{"python3", "train.py"}}},
+				Containers: []corev1.Container{{
+					Name:      "trainer",
+					Image:     "pytorch:2.5",
+					Command:   []string{"python3", "train.py"},
+					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+				}},
 			}
 
 			k8sClient := k8sfake.NewSimpleClientset(k8sObjs...)
@@ -1650,7 +1673,13 @@ func TestCompleteWebhookFailClosedOnResetAndParentGetErrors(t *testing.T) {
 			}
 			switch kind {
 			case workload.KindJob:
-				k8sClient.PrependReactor("get", "jobs", failSecondGet)
+				// Job has Ray-submitter check, multi-pod check, owner-chain check, then buildDesiredMigrationFromPod's Get.
+				k8sClient.PrependReactor("get", "jobs", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+					if parentGets.Add(1) >= 4 {
+						return true, nil, apierrors.NewTooManyRequests("apiserver throttled parent Get", 1)
+					}
+					return false, nil, nil
+				})
 			case workload.KindStatefulSet:
 				// StatefulSet has 1 Get in verifyIncomingPodOwnerChain and the 2nd Get in buildDesiredMigrationFromPod.
 				k8sClient.PrependReactor("get", "statefulsets", func(_ k8stesting.Action) (bool, runtime.Object, error) {
@@ -1735,7 +1764,11 @@ func TestIncompatibleAcceleratorFallbackGuardsAndRaceProtection(t *testing.T) {
 			Completions: ptr.To(int32(1)),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelEnabled: "true"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}}},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name:      "trainer",
+					Image:     "pytorch:2.5",
+					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}},
+				}}},
 			},
 		},
 	}
@@ -1798,7 +1831,11 @@ func TestIncompatibleAcceleratorFallbackGuardsAndRaceProtection(t *testing.T) {
 				annRestoreFrom:                 snapID,
 			},
 		},
-		Spec:   corev1.PodSpec{Affinity: notInAffinity, Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}}},
+		Spec: corev1.PodSpec{Affinity: notInAffinity, Containers: []corev1.Container{{
+			Name:      "trainer",
+			Image:     "pytorch:2.5",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}},
+		}}},
 		Status: makeUnschedStatus(),
 	}
 	smStandalone := &unstructured.Unstructured{
@@ -2286,4 +2323,592 @@ func TestMidCaptureKueueReadmissionDisownUnlocksLiveTail(t *testing.T) {
 		t.Fatalf("expected replacement Pod admitted with %s%s for parallel LiveTail, allowed=%v patch=%s",
 			pendingRestorePrefix, inProgSnap, resp.Allowed, string(resp.Patch))
 	}
+}
+
+func TestColdRestartMissingSnapshotNoDisownLoop(t *testing.T) {
+	ctx := context.Background()
+	snapTime := time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)
+	replTime := snapTime.Add(15 * time.Second)
+	isCtrl := true
+
+	t.Run("deleted_gcs_index_cold_restart_clears_status_and_avoids_disown_loop", func(t *testing.T) {
+		gcsClient, _ := newFakeControllerGCS(t, "cold-bkt", "hibernaut")
+		gcsClient.NamespaceIsolation = true
+		snapDeleted := workload.FormatShardedSnapshotID("cold-job-0", snapTime)
+		// Seed committed snapshot first, then delete gcs-index.json to reproduce missing index.
+		seedCommittedSnapshotInFakeGCS(t, gcsClient, "default", snapDeleted, "trainer")
+		if err := gcsClient.WithNamespace("default").DeleteObject(ctx, gcsClient.WithNamespace("default").SnapshotIndexObjectName(snapDeleted, "trainer")); err != nil {
+			t.Fatalf("delete gcs-index.json: %v", err)
+		}
+
+		job := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cold-job",
+				Namespace: "default",
+				UID:       "uid-cold-job",
+			},
+			Spec: batchv1.JobSpec{
+				Template: corev1.PodTemplateSpec{
+					ObjectMeta: metav1.ObjectMeta{
+						Labels: map[string]string{labelEnabled: "true"},
+						Annotations: map[string]string{
+							workload.AnnotationFallbackPolicy: workload.FallbackColdRestart,
+						},
+					},
+					Spec: corev1.PodSpec{
+						RestartPolicy: corev1.RestartPolicyOnFailure,
+						Containers: []corev1.Container{{
+							Name:    "trainer",
+							Image:   "pytorch/pytorch:2.5",
+							Command: []string{"python3", "train.py"},
+							Resources: corev1.ResourceRequirements{
+								Limits: corev1.ResourceList{
+									corev1.ResourceMemory:                 resource.MustParse("32Gi"),
+									corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1"),
+								},
+							},
+						}},
+					},
+				},
+			},
+		}
+		nodeDest := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "node-dest-1"},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+			},
+		}
+		sm := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata": map[string]interface{}{
+					"name":       "cold-job",
+					"namespace":  "default",
+					"uid":        "uid-sm-cold-job",
+					"finalizers": []interface{}{gcFinalizer},
+					"ownerReferences": []interface{}{
+						map[string]interface{}{
+							"apiVersion": "batch/v1",
+							"kind":       "Job",
+							"name":       "cold-job",
+							"uid":        "uid-cold-job",
+							"controller": true,
+						},
+					},
+				},
+				"spec": map[string]interface{}{
+					"workloadKind":   workload.KindJob,
+					"workloadName":   "cold-job",
+					"logicalKey":     "default/cold-job",
+					"fallbackPolicy": workload.FallbackColdRestart,
+				},
+				"status": map[string]interface{}{
+					"phase":                   "Migrating",
+					"containerName":           "trainer",
+					"lastSnapshotID":          snapDeleted,
+					"snapshotBucket":          "cold-bkt",
+					"lastSnapshotCreatedAt":   snapTime.Format(time.RFC3339),
+					"previousSnapshotID":      "",
+					"restoreTargetSnapshotID": "",
+					"lastTransitionTime":      snapTime.Format(time.RFC3339),
+					"coldRestartCount":        int64(0),
+				},
+			},
+		}
+
+		scheme, listKinds := newAdmissionFencingDynamicScheme(t)
+		k8sClient := k8sfake.NewSimpleClientset(job, nodeDest)
+		var podDeleteCalls atomic.Int32
+		var podUpdateCalls atomic.Int32
+		k8sClient.PrependReactor("delete", "pods", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			podDeleteCalls.Add(1)
+			return false, nil, nil
+		})
+		k8sClient.PrependReactor("update", "pods", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			podUpdateCalls.Add(1)
+			return false, nil, nil
+		})
+		dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, sm)
+		ctrl := &Controller{
+			clientset:           k8sClient,
+			webhookClientset:    k8sClient,
+			dynClient:           dynClient,
+			webhookDynClient:    dynClient,
+			gcsClient:           gcsClient,
+			localBucket:         "cold-bkt",
+			stateBucketExplicit: true,
+			storageURI:          "gs://cold-bkt/hibernaut",
+			prestopHMACKey:      []byte("0123456789abcdef0123456789abcdef"),
+			nowFn:               func() time.Time { return replTime },
+			log:                 logr.Discard(),
+		}
+
+		replPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "cold-job-repl-1",
+				Namespace:         "default",
+				UID:               "uid-cold-job-repl-1",
+				CreationTimestamp: metav1.NewTime(replTime),
+				Labels: map[string]string{
+					labelEnabled:               "true",
+					workload.LabelBatchJobName: "cold-job",
+				},
+				Annotations: map[string]string{
+					workload.AnnotationFallbackPolicy: workload.FallbackColdRestart,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion:         "batch/v1",
+					Kind:               workload.KindJob,
+					Name:               "cold-job",
+					UID:                "uid-cold-job",
+					Controller:         &isCtrl,
+					BlockOwnerDeletion: &isCtrl,
+				}},
+			},
+			Spec: job.Spec.Template.Spec,
+		}
+		rawPod, err := json.Marshal(replPod)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// DryRun admission must not mutate Hibernaut.status or emit ColdRestartFallback.
+		dryResp := ctrl.mutatePod(ctx, &admissionv1.AdmissionRequest{
+			UID:       "req-cold-dry",
+			Operation: admissionv1.Create,
+			Namespace: "default",
+			DryRun:    ptr.To(true),
+			Object:    runtime.RawExtension{Raw: rawPod},
+		})
+		if !dryResp.Allowed {
+			t.Fatalf("expected DryRun ColdRestart admission allowed, got %+v", dryResp.Result)
+		}
+		afterDrySM, err := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "cold-job", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotLast, _, _ := unstructured.NestedString(afterDrySM.Object, "status", "lastSnapshotID"); gotLast != snapDeleted {
+			t.Fatalf("DryRun unexpectedly mutated lastSnapshotID: got %q, want %q", gotLast, snapDeleted)
+		}
+
+		// Live Pass-1 admission detects deleted gcs-index.json, transitions CR out of Migrating,
+		// clears snapshot pointers, increments coldRestartCount, and emits Warning ColdRestartFallback.
+		resp1 := ctrl.mutatePod(ctx, &admissionv1.AdmissionRequest{
+			UID:       "req-cold-live-1",
+			Operation: admissionv1.Create,
+			Namespace: "default",
+			Object:    runtime.RawExtension{Raw: rawPod},
+		})
+		if !resp1.Allowed {
+			t.Fatalf("expected ColdRestart replacement Pod to be admitted, got %+v", resp1.Result)
+		}
+		mutatedPod := applyAdmissionPodPatchForTest(t, replPod, resp1.Patch)
+		if gotRF := strings.TrimSpace(mutatedPod.Annotations[annRestoreFrom]); gotRF != "" {
+			t.Fatalf("expected restore-from omitted on ColdRestart admission, got %q", gotRF)
+		}
+
+		afterAdmitSM, err := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "cold-job", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotPhase, _, _ := unstructured.NestedString(afterAdmitSM.Object, "status", "phase")
+		gotLast, _, _ := unstructured.NestedString(afterAdmitSM.Object, "status", "lastSnapshotID")
+		gotBkt, _, _ := unstructured.NestedString(afterAdmitSM.Object, "status", "snapshotBucket")
+		gotPrev, _, _ := unstructured.NestedString(afterAdmitSM.Object, "status", "previousSnapshotID")
+		gotRT, _, _ := unstructured.NestedString(afterAdmitSM.Object, "status", "restoreTargetSnapshotID")
+		gotColdCount, _, _ := unstructured.NestedInt64(afterAdmitSM.Object, "status", "coldRestartCount")
+		if gotPhase != "Migrating (ColdRestart)" || gotLast != "" || gotBkt != "" || gotPrev != "" || gotRT != "" || gotColdCount != 1 {
+			t.Fatalf("unexpected Hibernaut status after ColdRestart admission: phase=%q last=%q bkt=%q prev=%q rt=%q coldRestartCount=%d",
+				gotPhase, gotLast, gotBkt, gotPrev, gotRT, gotColdCount)
+		}
+
+		// Simulated Pass-2 webhook reinvocation must be idempotent (coldRestartCount stays 1).
+		rawPass2, _ := json.Marshal(mutatedPod)
+		resp2 := ctrl.mutatePod(ctx, &admissionv1.AdmissionRequest{
+			UID:       "req-cold-live-2",
+			Operation: admissionv1.Create,
+			Namespace: "default",
+			Object:    runtime.RawExtension{Raw: rawPass2},
+		})
+		if !resp2.Allowed {
+			t.Fatalf("expected Pass-2 reinvocation allowed, got %+v", resp2.Result)
+		}
+		afterPass2SM, _ := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "cold-job", metav1.GetOptions{})
+		if gotCold2, _, _ := unstructured.NestedInt64(afterPass2SM.Object, "status", "coldRestartCount"); gotCold2 != 1 {
+			t.Fatalf("expected Pass-2 reinvocation not to double-increment coldRestartCount, got %d", gotCold2)
+		}
+
+		evList, err := k8sClient.CoreV1().Events("default").List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		coldEventsByKind := map[string]int{}
+		for _, ev := range evList.Items {
+			if ev.Type == corev1.EventTypeWarning && ev.Reason == events.ReasonColdRestartFallback {
+				coldEventsByKind[ev.InvolvedObject.Kind]++
+			}
+		}
+		if coldEventsByKind["Hibernaut"] != 1 || coldEventsByKind["Job"] != 1 || coldEventsByKind["Pod"] != 1 {
+			t.Fatalf("expected 1 Warning %s Event per ref (Hibernaut/Job/Pod), got %+v", events.ReasonColdRestartFallback, coldEventsByKind)
+		}
+
+		// Persist the admitted replacement Pod as scheduled and Running, then run multiple reconcile ticks.
+		mutatedPod.Spec.NodeName = "node-dest-1"
+		mutatedPod.Status.Phase = corev1.PodRunning
+		if _, err := k8sClient.CoreV1().Pods("default").Create(ctx, mutatedPod, metav1.CreateOptions{}); err != nil {
+			t.Fatalf("create replacement Pod: %v", err)
+		}
+		for tick := 0; tick < 3; tick++ {
+			ctrl.reconcileWorkloads(ctx)
+		}
+		if podDeleteCalls.Load() != 0 || podUpdateCalls.Load() != 0 {
+			t.Fatalf("expected 0 pod disown/delete calls across reconcile ticks after ColdRestart admission, got deletes=%d updates=%d",
+				podDeleteCalls.Load(), podUpdateCalls.Load())
+		}
+		livePod, err := k8sClient.CoreV1().Pods("default").Get(ctx, "cold-job-repl-1", metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("expected replacement Pod to remain alive, got %v", err)
+		}
+		if len(livePod.OwnerReferences) != 1 || livePod.OwnerReferences[0].UID != "uid-cold-job" {
+			t.Fatalf("expected replacement Pod OwnerReferences intact, got %+v", livePod.OwnerReferences)
+		}
+	})
+
+	t.Run("defense_in_depth_protects_new_cold_restart_pod_even_when_migrating_status_raced", func(t *testing.T) {
+		gcsClient, _ := newFakeControllerGCS(t, "race-bkt", "hibernaut")
+		snapID := workload.FormatShardedSnapshotID("race-job-0", snapTime)
+		scheme, listKinds := newAdmissionFencingDynamicScheme(t)
+
+		// Case A: Newly admitted cold-restart Pod created AFTER lastSnapshotCreatedAt must never be disowned
+		// even if Migrating + lastSnapshotID status persisted due to a race.
+		newColdPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "race-job-new",
+				Namespace:         "default",
+				UID:               "uid-race-new",
+				CreationTimestamp: metav1.NewTime(replTime),
+				Labels:            map[string]string{labelEnabled: "true", workload.LabelMigration: "race-job"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "batch/v1", Kind: workload.KindJob, Name: "race-job", UID: "uid-race-job", Controller: &isCtrl,
+				}},
+			},
+			Spec:   corev1.PodSpec{NodeName: "node-b"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		smRaced := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": "race-job", "namespace": "default"},
+				"spec":       map[string]interface{}{"workloadKind": workload.KindJob, "workloadName": "race-job", "logicalKey": "default/race-job"},
+				"status": map[string]interface{}{
+					"phase":                 "Migrating",
+					"activePod":             "race-job-new",
+					"lastSnapshotID":        snapID,
+					"lastSnapshotCreatedAt": snapTime.Format(time.RFC3339),
+					"lastTransitionTime":    snapTime.Format(time.RFC3339),
+				},
+			},
+		}
+		k8sRaced := k8sfake.NewSimpleClientset(newColdPod)
+		dynRaced := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, smRaced)
+		ctrlRaced := &Controller{
+			clientset: k8sRaced,
+			dynClient: dynRaced,
+			gcsClient: gcsClient,
+			nowFn:     func() time.Time { return replTime },
+			log:       logr.Discard(),
+		}
+		ctrlRaced.reconcileInterruptedOrSupersededSnapshots(ctx, smRaced, desiredMigration{
+			Namespace: "default", Name: "race-job", WorkloadKind: workload.KindJob, WorkloadName: "race-job",
+		})
+		stillNew, err := k8sRaced.CoreV1().Pods("default").Get(ctx, "race-job-new", metav1.GetOptions{})
+		if err != nil || len(stillNew.OwnerReferences) != 1 {
+			t.Fatalf("expected newly created cold-restart Pod not to be disowned on raced Migrating status, err=%v pod=%+v", err, stillNew)
+		}
+
+		// Case B: Genuine lingering source Pod created BEFORE the snapshot MUST still be disowned and deleted.
+		oldSourcePod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "race-job-old",
+				Namespace:         "default",
+				UID:               "uid-race-old",
+				CreationTimestamp: metav1.NewTime(snapTime.Add(-5 * time.Minute)),
+				Labels:            map[string]string{labelEnabled: "true", workload.LabelMigration: "race-job-old"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "batch/v1", Kind: workload.KindJob, Name: "race-job-old", UID: "uid-race-job-old", Controller: &isCtrl,
+				}},
+			},
+			Spec:   corev1.PodSpec{NodeName: "node-a"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		smLingering := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": "race-job-old", "namespace": "default"},
+				"spec":       map[string]interface{}{"workloadKind": workload.KindJob, "workloadName": "race-job-old", "logicalKey": "default/race-job-old"},
+				"status": map[string]interface{}{
+					"phase":                 "Migrating",
+					"activePod":             "race-job-old",
+					"lastSnapshotID":        snapID,
+					"lastSnapshotCreatedAt": snapTime.Format(time.RFC3339),
+					"lastTransitionTime":    snapTime.Format(time.RFC3339),
+				},
+			},
+		}
+		k8sOld := k8sfake.NewSimpleClientset(oldSourcePod)
+		dynOld := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, smLingering)
+		ctrlOld := &Controller{
+			clientset: k8sOld,
+			dynClient: dynOld,
+			gcsClient: gcsClient,
+			nowFn:     func() time.Time { return replTime },
+			log:       logr.Discard(),
+		}
+		ctrlOld.reconcileInterruptedOrSupersededSnapshots(ctx, smLingering, desiredMigration{
+			Namespace: "default", Name: "race-job-old", WorkloadKind: workload.KindJob, WorkloadName: "race-job-old",
+		})
+		if _, err := k8sOld.CoreV1().Pods("default").Get(ctx, "race-job-old", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("expected lingering source Pod created before snapshot to be disowned and deleted, got err=%v", err)
+		}
+
+		// Case C: Exhausted N-1 restoreTargetSnapshotID (exhaustedSnapshotID == restoreTargetSnapshotID)
+		// must protect a replacement ColdRestart Pod from disownment even before CR leaves Migrating,
+		// whereas rolling back to a live non-exhausted N-1 (exhausted == last, restoreTarget == prev)
+		// must still disown a lingering pre-snapshot source Pod.
+		snapPrev := workload.FormatShardedSnapshotID("race-job-exh-0", snapTime.Add(-10*time.Minute))
+		snapLast := workload.FormatShardedSnapshotID("race-job-exh-0", snapTime)
+		coldExhPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:              "race-exh-pod",
+				Namespace:         "default",
+				UID:               "uid-race-exh",
+				CreationTimestamp: metav1.NewTime(snapTime.Add(-1 * time.Minute)),
+				Labels:            map[string]string{labelEnabled: "true", workload.LabelMigration: "race-exh"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "batch/v1", Kind: workload.KindJob, Name: "race-exh", UID: "uid-race-exh-job", Controller: &isCtrl,
+				}},
+			},
+			Spec:   corev1.PodSpec{NodeName: "node-b"},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		}
+		smExhRT := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": "race-exh", "namespace": "default"},
+				"spec":       map[string]interface{}{"workloadKind": workload.KindJob, "workloadName": "race-exh", "logicalKey": "default/race-exh"},
+				"status": map[string]interface{}{
+					"phase":                   "Migrating",
+					"activePod":               "race-exh-pod",
+					"lastSnapshotID":          snapLast,
+					"previousSnapshotID":      snapPrev,
+					"restoreTargetSnapshotID": snapPrev,
+					"exhaustedSnapshotID":     snapPrev,
+				},
+			},
+		}
+		k8sExh := k8sfake.NewSimpleClientset(coldExhPod)
+		dynExh := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, smExhRT)
+		ctrlExh := &Controller{
+			clientset: k8sExh,
+			dynClient: dynExh,
+			gcsClient: gcsClient,
+			nowFn:     func() time.Time { return replTime },
+			log:       logr.Discard(),
+		}
+		ctrlExh.reconcileInterruptedOrSupersededSnapshots(ctx, smExhRT, desiredMigration{
+			Namespace: "default", Name: "race-exh", WorkloadKind: workload.KindJob, WorkloadName: "race-exh",
+		})
+		if stillExh, err := k8sExh.CoreV1().Pods("default").Get(ctx, "race-exh-pod", metav1.GetOptions{}); err != nil || len(stillExh.OwnerReferences) != 1 {
+			t.Fatalf("expected Pod under exhausted restoreTargetSnapshotID ColdRestart not to be disowned, err=%v pod=%+v", err, stillExh)
+		}
+	})
+
+	t.Run("cold_restart_conflict_retry_guards_concurrent_phases_and_new_snapshots", func(t *testing.T) {
+		scheme, listKinds := newAdmissionFencingDynamicScheme(t)
+		excludedLast := workload.FormatShardedSnapshotID("retry-job-0", snapTime)
+		excludedPrev := workload.FormatShardedSnapshotID("retry-job-0", snapTime.Add(-5*time.Minute))
+		newerSnap := workload.FormatShardedSnapshotID("retry-job-0", snapTime.Add(2*time.Minute))
+		target := workload.Target{
+			Namespace:     "default",
+			HibernautName: "retry-job",
+			LogicalKey:    "default/retry-job",
+		}
+
+		guardCases := []struct {
+			name       string
+			liveStatus map[string]interface{}
+		}{
+			{
+				name: "concurrent_completed_phase",
+				liveStatus: map[string]interface{}{
+					"phase":          "Completed",
+					"lastSnapshotID": excludedLast,
+				},
+			},
+			{
+				name: "concurrent_failed_phase",
+				liveStatus: map[string]interface{}{
+					"phase":          "Failed",
+					"lastSnapshotID": excludedLast,
+				},
+			},
+			{
+				name: "concurrent_snapshotting_phase",
+				liveStatus: map[string]interface{}{
+					"phase":          "Snapshotting",
+					"lastSnapshotID": excludedLast,
+					"currentNode":    "node-src",
+				},
+			},
+			{
+				name: "concurrent_restoring_phase",
+				liveStatus: map[string]interface{}{
+					"phase":          "Restoring",
+					"lastSnapshotID": excludedLast,
+				},
+			},
+			{
+				name: "concurrent_resumed_phase",
+				liveStatus: map[string]interface{}{
+					"phase":          "Resumed",
+					"lastSnapshotID": excludedLast,
+				},
+			},
+			{
+				name: "concurrent_in_progress_snapshot",
+				liveStatus: map[string]interface{}{
+					"phase":                "Migrating",
+					"lastSnapshotID":       excludedLast,
+					"inProgressSnapshotID": newerSnap,
+				},
+			},
+			{
+				name: "concurrent_newer_last_snapshot",
+				liveStatus: map[string]interface{}{
+					"phase":          "Migrating",
+					"lastSnapshotID": newerSnap,
+				},
+			},
+			{
+				name: "concurrent_newer_previous_snapshot",
+				liveStatus: map[string]interface{}{
+					"phase":              "Migrating",
+					"lastSnapshotID":     excludedLast,
+					"previousSnapshotID": newerSnap,
+				},
+			},
+			{
+				name: "concurrent_newer_restore_target_snapshot",
+				liveStatus: map[string]interface{}{
+					"phase":                   "Migrating",
+					"lastSnapshotID":          excludedLast,
+					"restoreTargetSnapshotID": newerSnap,
+				},
+			},
+		}
+
+		for _, tc := range guardCases {
+			t.Run(tc.name, func(t *testing.T) {
+				staleSM := &unstructured.Unstructured{
+					Object: map[string]interface{}{
+						"apiVersion": "hibernaut.gke.io/v1alpha1",
+						"kind":       "Hibernaut",
+						"metadata":   map[string]interface{}{"name": "retry-job", "namespace": "default", "resourceVersion": "1"},
+						"spec":       map[string]interface{}{"workloadKind": workload.KindJob, "workloadName": "retry-job", "logicalKey": "default/retry-job"},
+						"status": map[string]interface{}{
+							"phase":              "Migrating",
+							"lastSnapshotID":     excludedLast,
+							"previousSnapshotID": excludedPrev,
+						},
+					},
+				}
+				liveSM := &unstructured.Unstructured{
+					Object: map[string]interface{}{
+						"apiVersion": "hibernaut.gke.io/v1alpha1",
+						"kind":       "Hibernaut",
+						"metadata":   map[string]interface{}{"name": "retry-job", "namespace": "default", "resourceVersion": "2"},
+						"spec":       map[string]interface{}{"workloadKind": workload.KindJob, "workloadName": "retry-job", "logicalKey": "default/retry-job"},
+						"status":     tc.liveStatus,
+					},
+				}
+				dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, liveSM)
+				var updateAttempts atomic.Int32
+				dyn.PrependReactor("update", "hibernauts", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if updateAttempts.Add(1) == 1 {
+						return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "hibernaut.gke.io", Resource: "hibernauts"}, "retry-job", fmt.Errorf("stale resourceVersion"))
+					}
+					return false, nil, nil
+				})
+				ctrl := &Controller{
+					dynClient: dyn,
+					nowFn:     func() time.Time { return replTime },
+					log:       logr.Discard(),
+				}
+
+				got := ctrl.markHibernautColdRestartFromAdmission(ctx, staleSM, target, nil, "cold restart", []string{excludedLast, excludedPrev}, false)
+				if updateAttempts.Load() != 1 {
+					t.Fatalf("expected conflict retry to abort without a second UpdateStatus, got %d update attempts", updateAttempts.Load())
+				}
+				gotPhase, _, _ := unstructured.NestedString(got.Object, "status", "phase")
+				wantPhase, _, _ := unstructured.NestedString(liveSM.Object, "status", "phase")
+				if gotPhase != wantPhase {
+					t.Fatalf("expected live phase %q preserved unchanged, got %q", wantPhase, gotPhase)
+				}
+				persisted, err := dyn.Resource(hibernautGVR).Namespace("default").Get(ctx, "retry-job", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if pPhase, _, _ := unstructured.NestedString(persisted.Object, "status", "phase"); pPhase != wantPhase {
+					t.Fatalf("persisted CR phase was clobbered: got %q, want %q", pPhase, wantPhase)
+				}
+			})
+		}
+
+		// Positive conflict-retry case: benign concurrent edit while still Migrating with excluded IDs succeeds on retry.
+		t.Run("benign_conflict_on_excluded_migrating_snapshot_retries_cleanly", func(t *testing.T) {
+			staleSM := &unstructured.Unstructured{
+				Object: map[string]interface{}{
+					"apiVersion": "hibernaut.gke.io/v1alpha1",
+					"kind":       "Hibernaut",
+					"metadata":   map[string]interface{}{"name": "retry-job", "namespace": "default", "resourceVersion": "1"},
+					"spec":       map[string]interface{}{"workloadKind": workload.KindJob, "workloadName": "retry-job", "logicalKey": "default/retry-job"},
+					"status": map[string]interface{}{
+						"phase":              "Migrating",
+						"lastSnapshotID":     excludedLast,
+						"previousSnapshotID": excludedPrev,
+					},
+				},
+			}
+			liveSM := staleSM.DeepCopy()
+			liveSM.SetResourceVersion("2")
+			_ = unstructured.SetNestedField(liveSM.Object, "benign message update", "status", "message")
+			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, liveSM)
+			var updateAttempts atomic.Int32
+			dyn.PrependReactor("update", "hibernauts", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if updateAttempts.Add(1) == 1 {
+					return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "hibernaut.gke.io", Resource: "hibernauts"}, "retry-job", fmt.Errorf("stale resourceVersion"))
+				}
+				return false, nil, nil
+			})
+			ctrl := &Controller{
+				dynClient: dyn,
+				nowFn:     func() time.Time { return replTime },
+				log:       logr.Discard(),
+			}
+
+			got := ctrl.markHibernautColdRestartFromAdmission(ctx, staleSM, target, nil, "cold restart", []string{excludedLast, excludedPrev}, false)
+			if updateAttempts.Load() != 2 {
+				t.Fatalf("expected conflict retry to succeed on attempt 2, got %d update attempts", updateAttempts.Load())
+			}
+			gotPhase, _, _ := unstructured.NestedString(got.Object, "status", "phase")
+			gotLast, _, _ := unstructured.NestedString(got.Object, "status", "lastSnapshotID")
+			if gotPhase != "Migrating (ColdRestart)" || gotLast != "" {
+				t.Fatalf("expected Migrating (ColdRestart) with cleared lastSnapshotID, got phase=%q last=%q", gotPhase, gotLast)
+			}
+		})
+	})
 }

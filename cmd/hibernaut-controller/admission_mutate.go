@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -37,6 +38,7 @@ import (
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	"github.com/gke-labs/hibernaut/pkg/events"
 	"github.com/gke-labs/hibernaut/pkg/internalauth"
+	"github.com/gke-labs/hibernaut/pkg/metrics"
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
@@ -84,7 +86,11 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 	if wasInjectedPass1 {
 		stripPass1HibernautSpecMutations(&pod, wasEntrypointOnlyPass1)
 	}
+	var userSuppliedSnapshotBucket string
 	if isCreateOp {
+		if !wasInjectedPass1 && pod.Annotations != nil {
+			userSuppliedSnapshotBucket = strings.TrimSpace(pod.Annotations[annSnapshotBucket])
+		}
 		pod.Annotations = c.sanitizeIncomingPodAnnotationsOnCreate(pod.Annotations)
 	}
 
@@ -162,6 +168,79 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, secWarn)
 	}
 
+	if workload.PodRequestsTPUs(&pod) {
+		tpuWarn := "Pod requests google.com/tpu accelerator resources, which are not supported by Hibernaut; bypassing Hibernaut mutation"
+		if !isDryRun {
+			recordWebhookBypassed(workload.EventReasonTPUUnsupported)
+			if c.canEmitEvents() {
+				ownerRef := resolvePodPrimaryOwnerObjectRef(&pod, ns)
+				warnKey := fmt.Sprintf("tpu-unsup:%s/%s/%s", ns, cmp.Or(ownerRef.Kind, "Pod"), cmp.Or(ownerRef.Name, pod.Name, pod.GenerateName, "pod"))
+				if c.allowRateLimitedWarning(warnKey, 10*time.Minute) {
+					var refs []events.ObjectRef
+					if pod.Name != "" {
+						refs = append(refs, events.RefFromPod(&pod))
+					}
+					if ownerRef.Name != "" {
+						refs = append(refs, ownerRef)
+					}
+					c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonTPUUnsupported, tpuWarn, refs...)
+				}
+			}
+		}
+		if isDryRun && !wasInjectedPass1 {
+			return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{tpuWarn}}
+		}
+		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, tpuWarn)
+	}
+
+	if usesRDMA, rdmaDetail := workload.PodUsesRDMA(&pod); usesRDMA {
+		rdmaWarn := fmt.Sprintf("Pod uses RDMA / InfiniBand devices or GKE RDMA network configuration (%s), which CRIU cannot checkpoint or restore safely; bypassing Hibernaut mutation", rdmaDetail)
+		if !isDryRun {
+			recordWebhookBypassed(workload.EventReasonRDMAUnsupported)
+			if c.canEmitEvents() {
+				ownerRef := resolvePodPrimaryOwnerObjectRef(&pod, ns)
+				warnKey := fmt.Sprintf("rdma-unsup:%s/%s/%s", ns, cmp.Or(ownerRef.Kind, "Pod"), cmp.Or(ownerRef.Name, pod.Name, pod.GenerateName, "pod"))
+				if c.allowRateLimitedWarning(warnKey, 10*time.Minute) {
+					var refs []events.ObjectRef
+					if pod.Name != "" {
+						refs = append(refs, events.RefFromPod(&pod))
+					}
+					if ownerRef.Name != "" {
+						refs = append(refs, ownerRef)
+					}
+					c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonRDMAUnsupported, rdmaWarn, refs...)
+				}
+			}
+		}
+		if isDryRun && !wasInjectedPass1 {
+			return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{rdmaWarn}}
+		}
+		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, rdmaWarn)
+	}
+
+	if isRay, rayWarn, rayOwnerRef := c.detectRayPod(ctx, &pod, ns); isRay {
+		if !isDryRun {
+			recordWebhookBypassed(workload.EventReasonRayUnsupported)
+			if c.canEmitEvents() {
+				warnKey := fmt.Sprintf("ray-unsup:%s/%s/%s", ns, cmp.Or(rayOwnerRef.Kind, "Pod"), cmp.Or(rayOwnerRef.Name, pod.Name, pod.GenerateName, "pod"))
+				if c.allowRateLimitedWarning(warnKey, 10*time.Minute) {
+					var refs []events.ObjectRef
+					if pod.Name != "" {
+						refs = append(refs, events.RefFromPod(&pod))
+					}
+					if rayOwnerRef.Name != "" {
+						refs = append(refs, rayOwnerRef)
+					}
+					c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonRayUnsupported, rayWarn, refs...)
+				}
+			}
+		}
+		if isDryRun && !wasInjectedPass1 {
+			return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{rayWarn}}
+		}
+		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, rayWarn)
+	}
+
 	target, hasTarget := workload.ResolvePodTarget(&pod)
 	if isMulti, reason, ownerRef := c.detectMultiPodDistributedWorkload(ctx, &pod, target, hasTarget); isMulti {
 		if !isDryRun {
@@ -203,8 +282,57 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		containerName = strings.TrimSpace(pod.Spec.Containers[0].Name)
 	}
 
-	var restoreTarget, restoreBucket, preemptedNode, fallbackPolicy string
+	// CuInterpose is enabled whenever nvidia.com/gpu >= 1; 0-GPU/0-TPU Pods require an active
+	// CPU agent selector plus either a Ready non-GPU/non-TPU node in the informer cache or a
+	// verified strictly CPU-only ComputeClass with nodePoolAutoCreation.enabled=true.
+	cuInterpose := workload.PodRequestsGPUs(&pod)
+	var verifiedCPUCC bool
+	var effectiveCPUSelector map[string]string
+	var cpuNeedsContinuationCheck bool
+	var cpuBypassReason string
+	if !cuInterpose {
+		var cpuAllowed bool
+		var cpuStaticBypass bool
+		cpuAllowed, verifiedCPUCC, cpuStaticBypass, effectiveCPUSelector, cpuBypassReason = c.evaluateCPUOnlyPodAdmissionDetailed(ctx, &pod)
+		if !cpuAllowed && cpuStaticBypass {
+			return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, isDryRun, cpuBypassReason)
+		}
+		if !cpuAllowed {
+			cpuNeedsContinuationCheck = true
+		}
+	}
+
+	// Layer 1 WorkloadKeyCollision guard: query podByMigrationIndex for any active non-terminal
+	// Pod already bound to target.HibernautName without a distinct replica-index.
+	if colliding, collidingPodName, colReason := c.detectWorkloadKeyCollisionAtAdmission(ctx, ns, target.HibernautName, &pod); colliding {
+		if !isDryRun {
+			recordWebhookBypassed(workload.EventReasonWorkloadKeyCollision)
+			if c.canEmitEvents() {
+				warnKey := fmt.Sprintf("key-collision:%s/%s/%s", ns, target.HibernautName, cmp.Or(pod.Name, pod.GenerateName, collidingPodName))
+				if c.allowRateLimitedWarning(warnKey, 5*time.Minute) {
+					refs := []events.ObjectRef{
+						{APIVersion: "hibernaut.gke.io/v1alpha1", Kind: "Hibernaut", Namespace: ns, Name: target.HibernautName},
+					}
+					if pod.Name != "" {
+						refs = append(refs, events.RefFromPod(&pod))
+					}
+					if ownerRef := resolvePodPrimaryOwnerObjectRef(&pod, ns); ownerRef.Name != "" {
+						refs = append(refs, ownerRef)
+					}
+					c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonWorkloadKeyCollision, colReason, refs...)
+				}
+			}
+		}
+		if isDryRun && !wasInjectedPass1 {
+			return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{colReason}}
+		}
+		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, colReason)
+	}
+
+	var restoreTarget, restoreBucket, preemptedNode, currentNode, fallbackPolicy string
+	var restoreInterruptions int64
 	var failedRestoreNodes, incompatibleRestoreNodes, incompatibleAccelerators []string
+	var rawHostFaultNodes []interface{}
 	var antiAffinityRelaxed bool
 	var smObj *unstructured.Unstructured
 	var smAnns map[string]string
@@ -252,9 +380,17 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 				c.emitUnsupportedWorkloadWarningOnce(ctx, warnKey, spoofReason, refs...)
 			}
 			return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, spoofReason)
+		} else if preExistingSM != nil && !recreatedPre && preExistingSM.GetDeletionTimestamp() == nil {
+			if cpuNeedsContinuationCheck && !hibernautHasActiveSnapshotOrRestore(preExistingSM) {
+				return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, isDryRun, cpuBypassReason)
+			}
 		} else if preExistingSM == nil && !recreatedPre && (whDyn != nil || isDryRun) {
 			createdSM, ensureErr := c.ensureHibernautFromPod(ctx, target, &pod, isDryRun)
 			if ensureErr != nil {
+				var cpuBypassErr *cpuOnlyAdmissionBypassError
+				if errors.As(ensureErr, &cpuBypassErr) {
+					return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, isDryRun, cpuBypassErr.reason)
+				}
 				return &admissionv1.AdmissionResponse{
 					Allowed: false,
 					Result: &metav1.Status{
@@ -268,6 +404,8 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 			if isDryRun {
 				dryRunSM = createdSM
 			}
+		} else if cpuNeedsContinuationCheck && preExistingSM == nil {
+			return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, isDryRun, cpuBypassReason)
 		}
 		for wait := 0; wait < 12; wait++ {
 			var sm *unstructured.Unstructured
@@ -326,6 +464,10 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 			if sm.GetDeletionTimestamp() != nil || (!matchesOwner && recreatedOwner) {
 				refreshed, rErr := c.resetStaleHibernautForRecreatedWorkload(ctx, sm, target, &pod, isDryRun)
 				if rErr != nil {
+					var cpuBypassErr *cpuOnlyAdmissionBypassError
+					if errors.As(rErr, &cpuBypassErr) {
+						return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, isDryRun, cpuBypassErr.reason)
+					}
 					return &admissionv1.AdmissionResponse{
 						Allowed: false,
 						Result: &metav1.Status{
@@ -400,9 +542,11 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 			antiAffinityRelaxed, _, _ = unstructured.NestedBool(sm.Object, "status", "antiAffinityRelaxed")
 			failedRestoreNodes, _, _ = unstructured.NestedStringSlice(sm.Object, "status", "failedRestoreNodes")
 			incompatibleRestoreNodes, _, _ = unstructured.NestedStringSlice(sm.Object, "status", "incompatibleRestoreNodes")
+			rawHostFaultNodes, _, _ = unstructured.NestedSlice(sm.Object, "status", "hostFaultRestoreNodes")
 			incompatibleAccelerators, _, _ = unstructured.NestedStringSlice(sm.Object, "status", "incompatibleAccelerators")
 			preemptedNode, _, _ = unstructured.NestedString(sm.Object, "status", "preemptedNode")
-			currentNode, _, _ := unstructured.NestedString(sm.Object, "status", "currentNode")
+			currentNode, _, _ = unstructured.NestedString(sm.Object, "status", "currentNode")
+			restoreInterruptions, _, _ = unstructured.NestedInt64(sm.Object, "status", "restoreInterruptions")
 			fallbackPolicy, _, _ = unstructured.NestedString(sm.Object, "spec", "fallbackPolicy")
 			inProgressID = strings.TrimSpace(inProgressID)
 			inProgressBucket = strings.TrimSpace(inProgressBucket)
@@ -543,8 +687,16 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 							},
 						}
 					} else {
-						c.log.Info("Requested N-1 restoreTargetSnapshotID is not committed in GCS; omitting restore-from",
+						coldMsg := fmt.Sprintf("Requested N-1 snapshot %s for %s/%s is missing, uncommitted, or corrupted in %s; fallbackPolicy=ColdRestart restarting from step 0",
+							previousSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
+						c.log.Info("Requested N-1 restoreTargetSnapshotID is not committed in GCS; transitioning Hibernaut to ColdRestart and omitting restore-from",
 							"hibernaut", target.HibernautName, "previousSnapshotID", previousSnapshotID)
+						excludedIDs := []string{previousSnapshotID}
+						if lastSnapshotID != "" && lastSnapshotID != previousSnapshotID {
+							excludedIDs = append(excludedIDs, lastSnapshotID)
+						}
+						sm = c.markHibernautColdRestartFromAdmission(ctx, sm, target, &pod, coldMsg, excludedIDs, isDryRun)
+						smObj = sm
 					}
 				} else {
 					restoreTarget = previousSnapshotID
@@ -594,8 +746,9 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 							},
 						}
 					} else {
+						origLastSnapshotID := lastSnapshotID
 						c.log.Info("Webhook detected uncommitted or corrupt lastSnapshotID; checking previousSnapshotID for rollback",
-							"hibernaut", target.HibernautName, "uncommittedSnapshot", lastSnapshotID, "previousSnapshot", previousSnapshotID)
+							"hibernaut", target.HibernautName, "uncommittedSnapshot", origLastSnapshotID, "previousSnapshot", previousSnapshotID)
 						if previousSnapshotID != "" {
 							prevCtx, cancelPrev := context.WithTimeout(ctx, 4*time.Second)
 							_, prevBkt, prevOK, prevTransientErr := c.resolveCommittedSnapshotContainerAndBucketWithNSChecked(prevCtx, ns, sm, previousSnapshotID, containerName, previousSnapshotBucket)
@@ -625,19 +778,31 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 						} else {
 							lastSnapshotID = ""
 						}
-						if lastSnapshotID == "" && isFailClosed {
-							denyMsg := fmt.Sprintf("snapshot for %s/%s is missing, uncommitted, or corrupted in %s under fallback-policy=Fail; refusing step-0 cold restart",
-								ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
-							c.markHibernautFailedFromAdmission(ctx, sm, target, denyMsg, isDryRun)
-							return &admissionv1.AdmissionResponse{
-								Allowed: false,
-								Result: &metav1.Status{
-									Status:  metav1.StatusFailure,
-									Message: denyMsg,
-									Reason:  metav1.StatusReasonForbidden,
-									Code:    http.StatusForbidden,
-								},
+						if lastSnapshotID == "" {
+							if isFailClosed {
+								denyMsg := fmt.Sprintf("snapshot for %s/%s is missing, uncommitted, or corrupted in %s under fallback-policy=Fail; refusing step-0 cold restart",
+									ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
+								c.markHibernautFailedFromAdmission(ctx, sm, target, denyMsg, isDryRun)
+								return &admissionv1.AdmissionResponse{
+									Allowed: false,
+									Result: &metav1.Status{
+										Status:  metav1.StatusFailure,
+										Message: denyMsg,
+										Reason:  metav1.StatusReasonForbidden,
+										Code:    http.StatusForbidden,
+									},
+								}
 							}
+							coldMsg := fmt.Sprintf("Snapshot %s for %s/%s is missing, uncommitted, or corrupted in %s; fallbackPolicy=ColdRestart restarting from step 0",
+								origLastSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
+							excludedIDs := []string{origLastSnapshotID}
+							if previousSnapshotID != "" && previousSnapshotID != origLastSnapshotID {
+								coldMsg = fmt.Sprintf("Snapshot %s and N-1 fallback %s for %s/%s are missing, uncommitted, or corrupted in %s; fallbackPolicy=ColdRestart restarting from step 0",
+									origLastSnapshotID, previousSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
+								excludedIDs = append(excludedIDs, previousSnapshotID)
+							}
+							sm = c.markHibernautColdRestartFromAdmission(ctx, sm, target, &pod, coldMsg, excludedIDs, isDryRun)
+							smObj = sm
 						}
 					}
 				} else {
@@ -659,11 +824,32 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 	}
 	fallbackPolicy = workload.NormalizeFallbackPolicy(fallbackPolicy)
 
-	// Task 2.6: CuInterpose is automatically enabled whenever nvidia.com/gpu >= 1 and off for CPU-only pods.
-	cuInterpose := workload.PodRequestsGPUs(&pod)
 	entrypointOnly := len(pod.Spec.Containers) > 0 && len(pod.Spec.Containers[0].Command) == 0
 
 	var admissionWarnings []string
+	if userSuppliedSnapshotBucket != "" && restoreTarget == "" {
+		bktMsg := fmt.Sprintf(
+			"User-supplied annotation %s=%q was stripped on first-launch Pod admission; Hibernaut manages upload bucket routing via cluster gcs.bucket and gcs.localBucket to keep orphan garbage collection sound",
+			annSnapshotBucket, userSuppliedSnapshotBucket,
+		)
+		admissionWarnings = append(admissionWarnings, bktMsg)
+		if !isDryRun && c.canEmitEvents() {
+			warnKey := fmt.Sprintf("snapshot-bucket-ignored:%s/%s", ns, cmp.Or(target.HibernautName, pod.GenerateName, pod.Name, "pod"))
+			if c.allowRateLimitedWarning(warnKey, 10*time.Minute) {
+				var refs []events.ObjectRef
+				if smObj != nil {
+					refs = append(refs, events.RefFromUnstructured(smObj, "hibernaut.gke.io/v1alpha1", "Hibernaut"))
+				}
+				if ownerRef := resolvePodPrimaryOwnerObjectRef(&pod, ns); ownerRef.Name != "" {
+					refs = append(refs, ownerRef)
+				}
+				if pod.Name != "" {
+					refs = append(refs, events.RefFromPod(&pod))
+				}
+				c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonSnapshotBucketIgnored, bktMsg, refs...)
+			}
+		}
+	}
 	var tightMemAdvisory string
 	if cuInterpose {
 		if len(pod.Spec.Containers) > 1 && workload.ContainerGPUCount(&pod.Spec.Containers[0]) == 0 {
@@ -724,7 +910,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		}
 	}
 
-	if len(c.agentNodeSelector) > 0 && pod.Spec.NodeSelector != nil {
+	if cuInterpose && len(c.agentNodeSelector) > 0 && pod.Spec.NodeSelector != nil {
 		for k, reqVal := range c.agentNodeSelector {
 			if existingVal, exists := pod.Spec.NodeSelector[k]; exists && existingVal != reqVal {
 				msg := fmt.Sprintf("Pod nodeSelector %s=%q conflicts with Hibernaut agent.nodeSelector %s=%q", k, existingVal, k, reqVal)
@@ -1282,21 +1468,43 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 	}
 
 	var extraPreferredTerms []corev1.PreferredSchedulingTerm
-	if c.capacityAdvisor != nil {
-		extraPreferredTerms = append(extraPreferredTerms, c.capacityAdvisor.PreferredZoneTermsForPod(ctx, &pod)...)
+	if cuInterpose && c.capacityAdvisor != nil {
+		extraPreferredTerms = append(extraPreferredTerms, c.capacityAdvisor.PreferredZoneTermsForPodNonBlocking(&pod)...)
+	}
+	if !cuInterpose && restoreTarget != "" {
+		sourceFamily := c.resolveCPURestoreSourceMachineFamily(ctx, ns, target.HibernautName, smObj, restoreInterruptions, preemptedNode, currentNode)
+		if prefTerm, ok := workload.BuildCPURestoreMachineFamilyPreference(&pod, sourceFamily); ok {
+			extraPreferredTerms = append(extraPreferredTerms, prefTerm)
+		}
+	} else if !cuInterpose && restoreTarget == "" && !isDryRun && target.HibernautName != "" {
+		c.clearMigrationSourceMachineFamily(ns, target.HibernautName)
+		if smObj != nil {
+			if anns := smObj.GetAnnotations(); anns != nil && strings.TrimSpace(anns[workload.AnnotationSourceMachineFamily]) != "" {
+				clearCtx, cancelClear := context.WithTimeout(ctx, 1500*time.Millisecond)
+				c.persistSourceMachineFamilyOnHibernautWithClient(clearCtx, c.webhookDynamicClient(), ns, target.HibernautName, "")
+				cancelClear()
+			}
+		}
 	}
 	var softAvoidCandidates []string
 	if !antiAffinityRelaxed {
 		softAvoidCandidates = append(softAvoidCandidates, preemptedNode)
 		softAvoidCandidates = append(softAvoidCandidates, failedRestoreNodes...)
 	}
+	activeHostFaultNodes := c.resolveActiveHostFaultAvoidNodes(rawHostFaultNodes, c.now())
 	var requiredAvoidNodes []string
 	var requiredAvoidAccels []string
 	if restoreTarget != "" {
-		// Keep incompatibleRestoreNodes and incompatibleAccelerators hard-avoided in
-		// RequiredDuringSchedulingIgnoredDuringExecution even when antiAffinityRelaxed == true.
-		requiredAvoidNodes = dedupTrimmedStrings(incompatibleRestoreNodes...)
+		// Keep incompatibleRestoreNodes, active TTL-bounded hostFaultRestoreNodes, and
+		// incompatibleAccelerators hard-avoided in RequiredDuringSchedulingIgnoredDuringExecution
+		// even when antiAffinityRelaxed == true.
+		requiredAvoidNodes = dedupTrimmedStrings(append(append([]string(nil), incompatibleRestoreNodes...), activeHostFaultNodes...)...)
 		requiredAvoidAccels = dedupTrimmedStrings(incompatibleAccelerators...)
+	} else if len(activeHostFaultNodes) > 0 {
+		// Keep active TTL-bounded hostFaultRestoreNodes hard-avoided on ColdRestart replacement
+		// Pods as well, so an uncordoned node with a dead GPU does not trap ColdRestart Pods in
+		// a crash loop within the bounded avoidance TTL.
+		requiredAvoidNodes = activeHostFaultNodes
 	}
 	preferredAvoidNodes := dedupTrimmedStrings(softAvoidCandidates...)
 	if len(preferredAvoidNodes) > 0 {
@@ -1313,14 +1521,33 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 			},
 		})
 	}
-	verifiedCC, ccWarnings := c.inspectPodComputeClass(ctx, &pod, smObj, isDryRun)
-	if len(ccWarnings) > 0 {
-		admissionWarnings = append(admissionWarnings, ccWarnings...)
-	}
 	var requiredMatchExprs []corev1.NodeSelectorRequirement
-	if len(c.agentNodeSelector) > 0 && !verifiedCC {
-		selKeys := make([]string, 0, len(c.agentNodeSelector))
-		for k := range c.agentNodeSelector {
+	if cuInterpose {
+		verifiedCC, ccWarnings := c.inspectPodComputeClass(ctx, &pod, smObj, isDryRun)
+		if len(ccWarnings) > 0 {
+			admissionWarnings = append(admissionWarnings, ccWarnings...)
+		}
+		if len(c.agentNodeSelector) > 0 && !verifiedCC {
+			selKeys := make([]string, 0, len(c.agentNodeSelector))
+			for k := range c.agentNodeSelector {
+				selKeys = append(selKeys, k)
+			}
+			slices.Sort(selKeys)
+			for _, k := range selKeys {
+				requiredMatchExprs = append(requiredMatchExprs, corev1.NodeSelectorRequirement{
+					Key:      k,
+					Operator: corev1.NodeSelectorOpIn,
+					Values:   []string{c.agentNodeSelector[k]},
+				})
+			}
+		}
+	} else if !verifiedCPUCC {
+		// Non-ComputeClass CPU-only path: pin to effectiveCPUSelector and keep 0-GPU Pods off
+		// GPU and TPU nodes (copied GPU templates often carry GPU tolerations). On verified
+		// CPU-only ComputeClasses with nodePoolAutoCreation.enabled, omit extra nodeAffinity so
+		// GKE NAP 0->1 scale-up works cleanly.
+		selKeys := make([]string, 0, len(effectiveCPUSelector))
+		for k := range effectiveCPUSelector {
 			selKeys = append(selKeys, k)
 		}
 		slices.Sort(selKeys)
@@ -1328,9 +1555,34 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 			requiredMatchExprs = append(requiredMatchExprs, corev1.NodeSelectorRequirement{
 				Key:      k,
 				Operator: corev1.NodeSelectorOpIn,
-				Values:   []string{c.agentNodeSelector[k]},
+				Values:   []string{effectiveCPUSelector[k]},
 			})
 		}
+		requiredMatchExprs = append(requiredMatchExprs,
+			corev1.NodeSelectorRequirement{
+				Key:      "cloud.google.com/gke-accelerator",
+				Operator: corev1.NodeSelectorOpDoesNotExist,
+			},
+			corev1.NodeSelectorRequirement{
+				Key:      "nvidia.com/gpu.present",
+				Operator: corev1.NodeSelectorOpNotIn,
+				Values:   []string{"true"},
+			},
+			corev1.NodeSelectorRequirement{
+				Key:      "cloud.google.com/gke-tpu-accelerator",
+				Operator: corev1.NodeSelectorOpDoesNotExist,
+			},
+			corev1.NodeSelectorRequirement{
+				Key:      "kubernetes.io/arch",
+				Operator: corev1.NodeSelectorOpIn,
+				Values:   []string{"amd64"},
+			},
+			corev1.NodeSelectorRequirement{
+				Key:      "kubernetes.io/os",
+				Operator: corev1.NodeSelectorOpIn,
+				Values:   []string{"linux"},
+			},
+		)
 	}
 	if len(requiredAvoidNodes) > 0 {
 		requiredMatchExprs = append(requiredMatchExprs, corev1.NodeSelectorRequirement{
@@ -1416,6 +1668,105 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		PatchType: &pt,
 		Warnings:  admissionWarnings,
 	}
+}
+
+func (c *Controller) effectiveCPUAgentNodeSelector() map[string]string {
+	if c == nil || len(c.cpuAgentNodeSelector) == 0 {
+		return nil
+	}
+	return c.cpuAgentNodeSelector
+}
+
+func (c *Controller) respondCPUOnlyAdmissionBypass(
+	ctx context.Context,
+	pod *corev1.Pod,
+	ns string,
+	target workload.Target,
+	hadIncomingAnnotations, wasInjectedPass1, isDryRun bool,
+	cpuBypassReason string,
+) *admissionv1.AdmissionResponse {
+	if !isDryRun {
+		recordWebhookBypassed(workload.EventReasonCPUOnlyUnsupported)
+		if c.canEmitEvents() {
+			ownerRef := resolvePodPrimaryOwnerObjectRef(pod, ns)
+			warnKey := fmt.Sprintf("cpu-unsup:%s/%s/%s", ns, cmp.Or(target.WorkloadKind, ownerRef.Kind, "Pod"), cmp.Or(target.WorkloadName, ownerRef.Name, pod.Name, pod.GenerateName, "pod"))
+			if c.allowRateLimitedWarning(warnKey, 10*time.Minute) {
+				var refs []events.ObjectRef
+				if pod.Name != "" {
+					refs = append(refs, events.RefFromPod(pod))
+				}
+				if ownerRef.Name != "" {
+					refs = append(refs, ownerRef)
+				}
+				c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonCPUOnlyUnsupported, cpuBypassReason, refs...)
+			}
+		}
+	}
+	if isDryRun && !wasInjectedPass1 {
+		return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{cpuBypassReason}}
+	}
+	return c.buildSanitizedBypassAdmissionResponseWithReinvoke(pod, hadIncomingAnnotations, wasInjectedPass1, cpuBypassReason)
+}
+
+func hibernautHasActiveSnapshotOrRestore(sm *unstructured.Unstructured) bool {
+	if sm == nil {
+		return false
+	}
+	phase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
+	phase = strings.TrimSpace(phase)
+	if phase == "Completed" || phase == "Failed" {
+		return false
+	}
+	if lastSnap, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID"); strings.TrimSpace(lastSnap) != "" {
+		return true
+	}
+	if inProg, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotID"); strings.TrimSpace(inProg) != "" {
+		return true
+	}
+	switch phase {
+	case "Snapshotting", "Migrating", "Restoring", "Resumed", "Suspended":
+		return true
+	}
+	return false
+}
+
+// evaluateCPUOnlyPodAdmissionDetailed implements the fail-open admission predicate for
+// 0-GPU/0-TPU Pods, distinguishing static bypasses (isStaticBypass=true) from dynamic
+// cache/ComputeClass checks (isStaticBypass=false) so active snapshot continuations can
+// still be admitted during transient 0-Ready-node outages.
+func (c *Controller) evaluateCPUOnlyPodAdmissionDetailed(ctx context.Context, pod *corev1.Pod) (allowed bool, verifiedCPUCC bool, isStaticBypass bool, effectiveCPUSelector map[string]string, bypassReason string) {
+	effectiveCPUSelector = c.effectiveCPUAgentNodeSelector()
+	if staticBypass, reason := workload.EvaluateZeroGPUStaticBypass(pod, effectiveCPUSelector); staticBypass {
+		return false, false, true, effectiveCPUSelector, reason
+	}
+	if len(effectiveCPUSelector) == 0 {
+		return false, false, true, nil, "Pod requests 0 nvidia.com/gpu and CPU-only checkpointing is not configured (HIBERNAUT_CPU_AGENT_NODE_SELECTOR unset); bypassing Hibernaut mutation"
+	}
+	ccName := ""
+	if pod != nil && pod.Spec.NodeSelector != nil {
+		ccName = strings.TrimSpace(pod.Spec.NodeSelector["cloud.google.com/compute-class"])
+	}
+	if ccName != "" {
+		ccObj := c.lookupComputeClassObject(ctx, ccName)
+		if ok, reason := workload.ValidateCPUOnlyComputeClass(ccObj, effectiveCPUSelector); !ok {
+			// A fetched, non-nil ComputeClass that fails CPU-only validation (for example GPU,
+			// TPU, ARM64, or missing nodePoolAutoCreation/nodeLabels) is statically ineligible.
+			// When ccObj == nil (lookup failed/not found, e.g., transient standby GET timeout),
+			// keep isStaticBypass=false so active continuation restores are not dropped.
+			return false, false, ccObj != nil, effectiveCPUSelector, fmt.Sprintf("Pod requests 0 nvidia.com/gpu targeting ComputeClass %q which is not eligible for CPU-only checkpointing (%s); bypassing Hibernaut mutation", ccName, reason)
+		}
+		return true, true, false, effectiveCPUSelector, ""
+	}
+	if !c.hasMatchingReadyCPUAgentNodeInCache(effectiveCPUSelector, pod) {
+		return false, false, false, effectiveCPUSelector, "Pod requests 0 nvidia.com/gpu and no Ready amd64/linux non-GPU/non-TPU node matching HIBERNAUT_CPU_AGENT_NODE_SELECTOR and Pod scheduling constraints exists in the informer cache; bypassing Hibernaut mutation"
+	}
+	return true, false, false, effectiveCPUSelector, ""
+}
+
+// evaluateCPUOnlyPodAdmission implements the fail-open admission predicate for 0-GPU/0-TPU Pods.
+func (c *Controller) evaluateCPUOnlyPodAdmission(ctx context.Context, pod *corev1.Pod) (allowed bool, verifiedCPUCC bool, effectiveCPUSelector map[string]string, bypassReason string) {
+	allowed, verifiedCPUCC, _, effectiveCPUSelector, bypassReason = c.evaluateCPUOnlyPodAdmissionDetailed(ctx, pod)
+	return allowed, verifiedCPUCC, effectiveCPUSelector, bypassReason
 }
 
 func dedupTrimmedStrings(vals ...string) []string {
@@ -1840,6 +2191,120 @@ func (c *Controller) markHibernautFailedFromAdmission(ctx context.Context, sm *u
 		c.recordFailedSnapshotProtection(updated, c.now())
 		c.syncWorkloadStateToGCS(ctx, updated, target.LogicalKey)
 	}
+}
+
+func (c *Controller) markHibernautColdRestartFromAdmission(
+	ctx context.Context,
+	sm *unstructured.Unstructured,
+	target workload.Target,
+	pod *corev1.Pod,
+	msg string,
+	excludedSnapshotIDs []string,
+	isDryRun bool,
+) *unstructured.Unstructured {
+	if isDryRun || c == nil || sm == nil {
+		return sm
+	}
+	dyn := c.webhookDynamicClient()
+	if dyn == nil {
+		return sm
+	}
+	curSM := sm
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			liveSM, gErr := dyn.Resource(hibernautGVR).Namespace(target.Namespace).Get(ctx, target.HibernautName, metav1.GetOptions{})
+			if gErr != nil || liveSM == nil {
+				return curSM
+			}
+			curSM = liveSM
+		}
+		curPhase, _, _ := unstructured.NestedString(curSM.Object, "status", "phase")
+		curLast, _, _ := unstructured.NestedString(curSM.Object, "status", "lastSnapshotID")
+		curPrev, _, _ := unstructured.NestedString(curSM.Object, "status", "previousSnapshotID")
+		curRT, _, _ := unstructured.NestedString(curSM.Object, "status", "restoreTargetSnapshotID")
+		curInProg, _, _ := unstructured.NestedString(curSM.Object, "status", "inProgressSnapshotID")
+		curLast = strings.TrimSpace(curLast)
+		curPrev = strings.TrimSpace(curPrev)
+		curRT = strings.TrimSpace(curRT)
+		curInProg = strings.TrimSpace(curInProg)
+		if attempt > 0 {
+			switch curPhase {
+			case "Completed", "Failed", "Snapshotting", "Restoring", "Resumed":
+				return curSM
+			}
+			if curInProg != "" ||
+				(curLast != "" && !slices.Contains(excludedSnapshotIDs, curLast)) ||
+				(curPrev != "" && !slices.Contains(excludedSnapshotIDs, curPrev)) ||
+				(curRT != "" && !slices.Contains(excludedSnapshotIDs, curRT)) {
+				return curSM
+			}
+		}
+		if curLast == "" &&
+			curPrev == "" &&
+			curRT == "" &&
+			(curPhase == "Migrating (ColdRestart)" || curPhase == "Pending" || curPhase == "Running" || curPhase == "Running (ColdRestart)") {
+			return curSM
+		}
+		copySM := curSM.DeepCopy()
+		status, _, _ := unstructured.NestedMap(copySM.Object, "status")
+		if status == nil {
+			status = map[string]interface{}{}
+		}
+		coldCount, _, _ := unstructured.NestedInt64(copySM.Object, "status", "coldRestartCount")
+		nowStr := c.now().UTC().Format(time.RFC3339)
+		status["phase"] = "Migrating (ColdRestart)"
+		status["coldRestartCount"] = coldCount + 1
+		status["lastColdRestartReason"] = msg
+		status["lastSnapshotID"] = ""
+		status["snapshotBucket"] = ""
+		status["lastSnapshotCreatedAt"] = ""
+		status["previousSnapshotID"] = ""
+		status["previousSnapshotBucket"] = ""
+		status["previousSnapshotCreatedAt"] = ""
+		status["restoreTargetSnapshotID"] = ""
+		status["exhaustedSnapshotID"] = ""
+		status["activeRestoreSnapshotID"] = ""
+		status["activeRestoreStartedAt"] = ""
+		status["activePod"] = ""
+		status["activePodUID"] = ""
+		status["currentNode"] = ""
+		status["targetNode"] = ""
+		status["kueueEvicted"] = false
+		status["restoreAttempts"] = int64(0)
+		status["antiAffinityRelaxed"] = false
+		status["failedRestoreNodes"] = []interface{}{}
+		status["incompatibleRestoreNodes"] = []interface{}{}
+		status["incompatibleAccelerators"] = []interface{}{}
+		delete(status, "targetAccelerator")
+		status["message"] = msg
+		status["lastTransitionTime"] = nowStr
+		_ = unstructured.SetNestedMap(copySM.Object, status, "status")
+		updated, uErr := dyn.Resource(hibernautGVR).Namespace(target.Namespace).UpdateStatus(ctx, copySM, metav1.UpdateOptions{})
+		if uErr == nil && updated != nil {
+			metrics.Default().RecordColdRestart("restore")
+			if c.canEmitEvents() {
+				var refs []events.ObjectRef
+				refs = append(refs, events.RefFromUnstructured(updated, "hibernaut.gke.io/v1alpha1", "Hibernaut"))
+				if ownerRef := resolvePodPrimaryOwnerObjectRef(pod, target.Namespace); ownerRef.Name != "" {
+					refs = append(refs, ownerRef)
+				}
+				if pod != nil && pod.Name != "" {
+					refs = append(refs, events.RefFromPod(pod))
+				}
+				c.emitEvent(ctx, corev1.EventTypeWarning, events.ReasonColdRestartFallback, msg, refs...)
+			}
+			c.syncWorkloadStateToGCSAllowEmpty(ctx, updated, target.LogicalKey, true, excludedSnapshotIDs...)
+			return updated
+		}
+		if !apierrors.IsConflict(uErr) {
+			if uErr != nil {
+				c.log.Error(uErr, "Failed to update Hibernaut status for ColdRestart fallback during Pod admission",
+					"hibernaut", target.HibernautName, "namespace", target.Namespace)
+			}
+			return curSM
+		}
+	}
+	return curSM
 }
 
 func isHibernautPreStopHandler(h *corev1.LifecycleHandler) bool {

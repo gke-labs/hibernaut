@@ -172,8 +172,9 @@ if [[ "$args" == *"port-forward"* ]]; then
   sleep 10
   exit 0
 fi
-if [[ "$args" == *"get pods -n hibernaut-system -l app=hibernaut-agent"* ]]; then
+if [[ "$args" == *"get pods -n hibernaut-system -l app in (hibernaut-agent,hibernaut-agent-cpu)"* ]]; then
   echo "hibernaut-agent-xyz gpu-node-1"
+  echo "hibernaut-agent-cpu-abc cpu-node-1"
   exit 0
 fi
 if [[ "$args" == *"get pods -n hibernaut-system"* ]]; then
@@ -193,6 +194,9 @@ echo "https://storage.googleapis.com/bkt/obj?X-Goog-Signature=deadbeefcafebabe&X
                         encoding="utf-8",
                     )
                     fake_kubectl.chmod(0o755)
+                    fake_helm = bin_dir / "helm"
+                    fake_helm.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+                    fake_helm.chmod(0o755)
 
                     env = dict(os.environ)
                     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
@@ -222,8 +226,15 @@ echo "https://storage.googleapis.com/bkt/obj?X-Goog-Signature=deadbeefcafebabe&X
                     self.assertNotIn(fake_oauth_metric, metrics_txt)
                     self.assertIn("[REDACTED]", metrics_txt)
 
+                    cpu_metrics_file = out_dir / "metrics" / "hibernaut-agent-cpu-abc-cpu-node-1-metrics.txt"
+                    self.assertTrue(cpu_metrics_file.is_file(), "cpu agent metrics file missing")
+                    cpu_metrics_txt = cpu_metrics_file.read_text(encoding="utf-8")
+                    self.assertIn("hibernaut_kubelet_noncritical_grace_seconds 115", cpu_metrics_txt)
+                    self.assertNotIn(fake_oauth_metric, cpu_metrics_txt)
+
                     grace_summary = (out_dir / "cluster" / "nodes-kubelet-grace-summary.txt").read_text(encoding="utf-8")
                     self.assertIn("gpu-node-1\tnoncritical_grace_seconds=115\tinsufficient=0", grace_summary)
+                    self.assertIn("cpu-node-1\tnoncritical_grace_seconds=115\tinsufficient=0", grace_summary)
 
                     events_txt = (out_dir / "namespace" / "events.txt").read_text(encoding="utf-8")
                     self.assertNotIn("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9", events_txt)
@@ -312,7 +323,7 @@ if [[ "$args" == *"port-forward"* ]]; then
   sleep 5
   exit 0
 fi
-if [[ "$args" == *"get pods -n hibernaut-system -l app=hibernaut-agent"* ]]; then
+if [[ "$args" == *"get pods -n hibernaut-system -l app in (hibernaut-agent,hibernaut-agent-cpu)"* ]]; then
   echo "hibernaut-agent-hung gpu-node-hung"
   exit 0
 fi
@@ -322,6 +333,9 @@ exit 0
                         encoding="utf-8",
                     )
                     fake_kubectl.chmod(0o755)
+                    fake_helm = bin_dir / "helm"
+                    fake_helm.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+                    fake_helm.chmod(0o755)
 
                     env = dict(os.environ)
                     env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
@@ -433,6 +447,49 @@ exit 0
                 "AWS_SECRET_ACCESS_KEY": "[REDACTED]",
             },
         )
+
+    def test_cpu_agent_selector_dry_run_and_node_class_env_allowlist(self) -> None:
+        dry_run = subprocess.run(
+            ["bash", str(COLLECT_DEBUG), "--dry-run", "--namespace", "ml-spot"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("agent_selector:      app in (hibernaut-agent,hibernaut-agent-cpu)", dry_run.stdout)
+        self.assertIn("-l 'app in (hibernaut-agent,hibernaut-agent-cpu)'", dry_run.stdout)
+
+        json_payload = json.dumps(
+            {
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "hibernaut-agent",
+                            "env": [
+                                {"name": "HIBERNAUT_NODE_CLASS", "value": "cpu"},
+                                {"name": "UNLISTED_SECRET_TOKEN", "value": "secret-cpu-token-42"},
+                            ],
+                        }
+                    ]
+                }
+            }
+        )
+        redacted_json = json.loads(run_redact(json_payload))
+        env_map = {item["name"]: item["value"] for item in redacted_json["spec"]["containers"][0]["env"]}
+        self.assertEqual(env_map["HIBERNAUT_NODE_CLASS"], "cpu")
+        self.assertEqual(env_map["UNLISTED_SECRET_TOKEN"], "[REDACTED]")
+
+        describe_payload = """Name: hibernaut-agent-cpu-abc
+Namespace: hibernaut-system
+Containers:
+  hibernaut-agent:
+    Environment:
+      HIBERNAUT_NODE_CLASS: cpu
+      UNLISTED_SECRET_TOKEN: secret-describe-token-99
+"""
+        redacted_describe = run_redact(describe_payload)
+        self.assertIn("HIBERNAUT_NODE_CLASS: cpu", redacted_describe)
+        self.assertNotIn("secret-describe-token-99", redacted_describe)
+        self.assertIn("UNLISTED_SECRET_TOKEN: [REDACTED]", redacted_describe)
 
 
 if __name__ == "__main__":

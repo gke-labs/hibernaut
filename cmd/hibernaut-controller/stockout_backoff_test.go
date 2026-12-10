@@ -34,11 +34,13 @@ import (
 	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -556,7 +558,13 @@ func TestStockoutStreakPruneFailClosedAndCustomCRDRetentionGuards(t *testing.T) 
 				},
 			},
 			Spec: corev1.PodSpec{
-				Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:test"}},
+				Containers: []corev1.Container{{
+					Name:  "trainer",
+					Image: "pytorch:test",
+					Resources: corev1.ResourceRequirements{
+						Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")},
+					},
+				}},
 			},
 		}
 		target, ok := workload.ResolvePodTarget(webhookPod)
@@ -952,7 +960,10 @@ func TestRecordSnapshotGCScopedAndSameSecondKindPodReuse(t *testing.T) {
 					workload.LabelReplicaIndex:            "0",
 				},
 			},
-			Spec:   corev1.PodSpec{NodeName: "gpu-1", Containers: []corev1.Container{{Name: "trainer"}}},
+			Spec: corev1.PodSpec{NodeName: "gpu-1", Containers: []corev1.Container{{
+				Name:      "trainer",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}},
+			}}},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}
 		target, ok := workload.ResolvePodTarget(run2Pod)
@@ -1831,4 +1842,322 @@ func TestAuthorizedGCConfinementAtomicDedupAndRefresh(t *testing.T) {
 			t.Fatalf("expected status.message [GC: deleted ...] defense-in-depth to deduplicate, got skipped=%v err=%v", skippedMsg, errMsg)
 		}
 	})
+}
+
+func TestReleaseExpiredLocalQueueStockoutHoldsSkipsV1Beta1AndThrottlesIdle(t *testing.T) {
+	ctx := context.Background()
+	curNow := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	getNow := func() time.Time { return curNow }
+
+	scheme := runtime.NewScheme()
+	listKinds := map[schema.GroupVersionResource]string{
+		kueueLocalQueueV1Beta2GVR: "LocalQueueList",
+		kueueLocalQueueV1Beta1GVR: "LocalQueueList",
+	}
+
+	t.Run("breaks_after_v1beta2_and_throttles_idle_sweeps_until_new_hold", func(t *testing.T) {
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds)
+		var v1beta2Lists atomic.Int32
+		var v1beta1Lists atomic.Int32
+		dyn.PrependReactor("list", "localqueues", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			switch action.GetResource().Version {
+			case "v1beta2":
+				v1beta2Lists.Add(1)
+			case "v1beta1":
+				v1beta1Lists.Add(1)
+			}
+			return false, nil, nil
+		})
+		ctrl := &Controller{
+			dynClient:                         dyn,
+			multiKueueStockoutHoldEnabled:     true,
+			multiKueueStockoutHoldDuration:    45 * time.Second,
+			multiKueueStockoutMaxHoldDuration: 15 * time.Minute,
+			multiKueueStockoutBackoffFactor:   2.0,
+			nowFn:                             getNow,
+			log:                               logr.Discard(),
+		}
+
+		// 1. First scan succeeds on v1beta2 with 0 items: MUST NOT poll v1beta1.
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		if v1beta2Lists.Load() != 1 || v1beta1Lists.Load() != 0 {
+			t.Fatalf("expected v1beta2Lists=1 v1beta1Lists=0 after empty scan, got v1beta2=%d v1beta1=%d",
+				v1beta2Lists.Load(), v1beta1Lists.Load())
+		}
+
+		// 2. Subsequent idle 4s ticks within 30s execute ZERO LocalQueue LISTs.
+		for _, delta := range []time.Duration{4 * time.Second, 8 * time.Second, 16 * time.Second, 24 * time.Second} {
+			curNow = curNow.Add(4 * time.Second)
+			_ = delta
+			ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		}
+		if v1beta2Lists.Load() != 1 || v1beta1Lists.Load() != 0 {
+			t.Fatalf("expected idle ticks within 30s to execute 0 extra LISTs, got v1beta2=%d v1beta1=%d",
+				v1beta2Lists.Load(), v1beta1Lists.Load())
+		}
+
+		// 3. Advancing past 30s triggers exactly one idle sweep on v1beta2 only.
+		curNow = curNow.Add(15 * time.Second)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		if v1beta2Lists.Load() != 2 || v1beta1Lists.Load() != 0 {
+			t.Fatalf("expected v1beta2Lists=2 v1beta1Lists=0 past 30s idle throttle, got v1beta2=%d v1beta1=%d",
+				v1beta2Lists.Load(), v1beta1Lists.Load())
+		}
+
+		// 4. Placing a new hold immediately invalidates the idle throttle even 4s after the last idle scan.
+		lq := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "kueue.x-k8s.io/v1beta2",
+				"kind":       "LocalQueue",
+				"metadata":   map[string]interface{}{"name": "lq-throttle", "namespace": "ml"},
+				"spec":       map[string]interface{}{"stopPolicy": "None"},
+			},
+		}
+		if _, err := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("ml").Create(ctx, lq, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		curNow = curNow.Add(4 * time.Second)
+		dm := desiredMigration{
+			Namespace:    "ml",
+			CrossCluster: true,
+			Labels:       map[string]string{workload.LabelKueueQueueName: "lq-throttle"},
+		}
+		ctrl.applyLocalQueueStockoutHold(ctx, dm, nil)
+
+		curNow = curNow.Add(4 * time.Second)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		if v1beta2Lists.Load() != 3 || v1beta1Lists.Load() != 0 {
+			t.Fatalf("expected new hold to invalidate idle throttle immediately (want v1beta2=3, v1beta1=0), got v1beta2=%d v1beta1=%d",
+				v1beta2Lists.Load(), v1beta1Lists.Load())
+		}
+
+		// While hold is active (anyPendingOrFailed=true), 4s reconcile ticks continue scanning without throttling.
+		curNow = curNow.Add(4 * time.Second)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		if v1beta2Lists.Load() != 4 || v1beta1Lists.Load() != 0 {
+			t.Fatalf("expected active hold scan not to be throttled (want v1beta2=4, v1beta1=0), got v1beta2=%d v1beta1=%d",
+				v1beta2Lists.Load(), v1beta1Lists.Load())
+		}
+
+		// Expire the hold, release it, and confirm idle throttling resumes on the next 4s tick.
+		curNow = curNow.Add(50 * time.Second)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		gotLQ, err := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("ml").Get(ctx, "lq-throttle", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sp, _, _ := unstructured.NestedString(gotLQ.Object, "spec", "stopPolicy"); sp != "None" {
+			t.Fatalf("expected expired hold released back to None, got %q", sp)
+		}
+		if v1beta2Lists.Load() != 5 || v1beta1Lists.Load() != 0 {
+			t.Fatalf("expected v1beta2Lists=5 v1beta1Lists=0 after hold release, got v1beta2=%d v1beta1=%d",
+				v1beta2Lists.Load(), v1beta1Lists.Load())
+		}
+		curNow = curNow.Add(4 * time.Second)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		if v1beta2Lists.Load() != 5 || v1beta1Lists.Load() != 0 {
+			t.Fatalf("expected idle throttle to resume after all holds released, got v1beta2=%d v1beta1=%d",
+				v1beta2Lists.Load(), v1beta1Lists.Load())
+		}
+	})
+
+	t.Run("falls_back_to_v1beta1_when_v1beta2_not_found", func(t *testing.T) {
+		lqV1B1 := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "kueue.x-k8s.io/v1beta1",
+				"kind":       "LocalQueue",
+				"metadata": map[string]interface{}{
+					"name":      "lq-legacy",
+					"namespace": "ml",
+					"annotations": map[string]interface{}{
+						annStockoutHoldUntil:      curNow.Add(-1 * time.Minute).Format(time.RFC3339),
+						annStockoutPrevStopPolicy: "None",
+					},
+				},
+				"spec": map[string]interface{}{"stopPolicy": "Hold"},
+			},
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, lqV1B1)
+		dyn.PrependReactor("list", "localqueues", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetResource().Version == "v1beta2" {
+				return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "localqueues"}, "")
+			}
+			return false, nil, nil
+		})
+		ctrl := &Controller{
+			dynClient:                     dyn,
+			multiKueueStockoutHoldEnabled: true,
+			nowFn:                         getNow,
+			log:                           logr.Discard(),
+		}
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		gotLQ, err := dyn.Resource(kueueLocalQueueV1Beta1GVR).Namespace("ml").Get(ctx, "lq-legacy", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sp, _, _ := unstructured.NestedString(gotLQ.Object, "spec", "stopPolicy"); sp != "None" {
+			t.Fatalf("expected v1beta1 fallback to release expired hold to None, got %q", sp)
+		}
+	})
+
+	t.Run("consistent_linearizable_list_after_invalidation_then_throttled_watch_cache_scans", func(t *testing.T) {
+		lq := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "kueue.x-k8s.io/v1beta2",
+				"kind":       "LocalQueue",
+				"metadata":   map[string]interface{}{"name": "lq-consistent", "namespace": "ml"},
+				"spec":       map[string]interface{}{"stopPolicy": "None"},
+			},
+		}
+		baseDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, lq)
+		recDyn := &recordingListRVClient{Interface: baseDyn}
+		ctrl := &Controller{
+			dynClient:                         recDyn,
+			multiKueueStockoutHoldEnabled:     true,
+			multiKueueStockoutHoldDuration:    10 * time.Second,
+			multiKueueStockoutMaxHoldDuration: 15 * time.Minute,
+			multiKueueStockoutBackoffFactor:   2.0,
+			nowFn:                             getNow,
+			log:                               logr.Discard(),
+		}
+
+		// 1. Leader election startup calls invalidateStockoutHoldIdleScan(): first scan MUST use RV "" (consistent).
+		ctrl.invalidateStockoutHoldIdleScan()
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		if got := recDyn.snapshotRVs(); !slices.Equal(got, []string{""}) {
+			t.Fatalf("expected first scan after invalidateStockoutHoldIdleScan to use consistent RV \"\", got %#v", got)
+		}
+
+		// 2. Subsequent idle 4s ticks within 30s are throttled (0 extra LISTs).
+		curNow = curNow.Add(4 * time.Second)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		if got := recDyn.snapshotRVs(); len(got) != 1 {
+			t.Fatalf("expected 4s tick after empty consistent scan to be throttled, got RVs=%#v", got)
+		}
+
+		// 3. Past 30s idle interval, periodic idle scan drops back to watch-cache RV "0".
+		curNow = curNow.Add(31 * time.Second)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		if got := recDyn.snapshotRVs(); !slices.Equal(got, []string{"", "0"}) {
+			t.Fatalf("expected post-30s idle scan to use watch-cache RV \"0\", got %#v", got)
+		}
+
+		// 4. Placing a short 10s hold calls invalidateStockoutHoldIdleScan(): same-pass scan MUST use RV ""
+		// so a lagging watch cache cannot miss the hold and arm the 30s throttle.
+		dm := desiredMigration{
+			Namespace:    "ml",
+			CrossCluster: true,
+			Labels:       map[string]string{workload.LabelKueueQueueName: "lq-consistent"},
+		}
+		ctrl.applyLocalQueueStockoutHold(ctx, dm, nil)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		if got := recDyn.snapshotRVs(); !slices.Equal(got, []string{"", "0", ""}) {
+			t.Fatalf("expected same-pass scan after hold placement to use consistent RV \"\", got %#v", got)
+		}
+
+		// Hold is still active at T+4s (10s hold), so scan is not throttled and remains consistent until idle.
+		curNow = curNow.Add(4 * time.Second)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		if got := recDyn.snapshotRVs(); !slices.Equal(got, []string{"", "0", "", ""}) {
+			t.Fatalf("expected active-hold scan at T+4s to continue scanning with RV \"\", got %#v", got)
+		}
+
+		// Advance past 10s hold expiry (T+11s): hold releases cleanly and arms idle throttle.
+		curNow = curNow.Add(7 * time.Second)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		gotLQ, err := baseDyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("ml").Get(ctx, "lq-consistent", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sp, _, _ := unstructured.NestedString(gotLQ.Object, "spec", "stopPolicy"); sp != "None" {
+			t.Fatalf("expected 10s hold to release on time back to None, got %q", sp)
+		}
+		if got := recDyn.snapshotRVs(); !slices.Equal(got, []string{"", "0", "", "", ""}) {
+			t.Fatalf("expected release scan to use RV \"\", got %#v", got)
+		}
+
+		// Next 4s tick is throttled, and next >30s idle tick returns to watch-cache RV "0".
+		curNow = curNow.Add(4 * time.Second)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		if got := recDyn.snapshotRVs(); len(got) != 5 {
+			t.Fatalf("expected 4s tick after hold release to be throttled, got RVs=%#v", got)
+		}
+		curNow = curNow.Add(31 * time.Second)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		if got := recDyn.snapshotRVs(); !slices.Equal(got, []string{"", "0", "", "", "", "0"}) {
+			t.Fatalf("expected idle scan 35s after release to use watch-cache RV \"0\", got %#v", got)
+		}
+
+		// 5. Concurrent invalidation during an in-flight scan must NOT clear stockoutHoldNeedConsistentScan
+		// or arm the idle throttle; the next 4s tick must immediately run a consistent RV "" scan.
+		var injectInvalidation atomic.Bool
+		injectInvalidation.Store(true)
+		baseDyn.PrependReactor("list", "localqueues", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if injectInvalidation.CompareAndSwap(true, false) {
+				ctrl.invalidateStockoutHoldIdleScan()
+			}
+			return false, nil, nil
+		})
+		curNow = curNow.Add(31 * time.Second)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		curNow = curNow.Add(4 * time.Second)
+		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
+		if got := recDyn.snapshotRVs(); !slices.Equal(got, []string{"", "0", "", "", "", "0", "0", ""}) {
+			t.Fatalf("expected concurrent invalidation mid-scan to force immediate consistent RV \"\" scan on next tick, got %#v", got)
+		}
+	})
+}
+
+type recordingListRVClient struct {
+	dynamic.Interface
+	mu  sync.Mutex
+	rvs []string
+}
+
+func (r *recordingListRVClient) Resource(resource schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	return &recordingListRVNamespaceable{
+		NamespaceableResourceInterface: r.Interface.Resource(resource),
+		parent:                         r,
+	}
+}
+
+func (r *recordingListRVClient) record(rv string) {
+	r.mu.Lock()
+	r.rvs = append(r.rvs, rv)
+	r.mu.Unlock()
+}
+
+func (r *recordingListRVClient) snapshotRVs() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, len(r.rvs))
+	copy(out, r.rvs)
+	return out
+}
+
+type recordingListRVNamespaceable struct {
+	dynamic.NamespaceableResourceInterface
+	parent *recordingListRVClient
+}
+
+func (n *recordingListRVNamespaceable) Namespace(ns string) dynamic.ResourceInterface {
+	return &recordingListRVResource{
+		ResourceInterface: n.NamespaceableResourceInterface.Namespace(ns),
+		parent:            n.parent,
+	}
+}
+
+func (n *recordingListRVNamespaceable) List(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+	n.parent.record(opts.ResourceVersion)
+	return n.NamespaceableResourceInterface.List(ctx, opts)
+}
+
+type recordingListRVResource struct {
+	dynamic.ResourceInterface
+	parent *recordingListRVClient
+}
+
+func (r *recordingListRVResource) List(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+	r.parent.record(opts.ResourceVersion)
+	return r.ResourceInterface.List(ctx, opts)
 }

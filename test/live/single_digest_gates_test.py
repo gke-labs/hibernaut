@@ -31,6 +31,10 @@ if str(_LIVE_DIR) not in sys.path:
     sys.path.insert(0, str(_LIVE_DIR))
 
 import drivers.common as drivers_common  # pylint: disable=wrong-import-position
+import drivers.gate1_confinement_upgrades as drivers_gate1  # pylint: disable=wrong-import-position
+import drivers.gate4_csi_gcsfuse_statefulset as drivers_gate4  # pylint: disable=wrong-import-position
+import drivers.gate5_datacenter_skus as drivers_gate5  # pylint: disable=wrong-import-position
+import drivers.tier_a_regressions as drivers_tier_a  # pylint: disable=wrong-import-position
 
 _MOD_PATH = _LIVE_DIR / "single_digest_gates.py"
 _SPEC = importlib.util.spec_from_file_location("single_digest_gates", _MOD_PATH)
@@ -305,6 +309,112 @@ class SingleDigestGatesTest(unittest.TestCase):
             with mock.patch.object(client, "run", side_effect=responses):
                 pod = client.wait_for_pod_running("ns-test", "sts-0", timeout_s=5.0, interval_s=0.01, ready_log_marker="STS_READY")
             self.assertEqual(pod["spec"]["nodeName"], "node-a")
+
+    def test_compute_class_selector_rendering_across_live_drivers(self) -> None:
+        # 1. Explicit compute_class emits strictly cloud.google.com/compute-class without gke-accelerator/gke-spot.
+        with mock.patch.dict("os.environ", {"HIBERNAUT_COMPUTE_CLASS": ""}, clear=False):
+            tw_legacy = drivers_common.build_tripwire_job_manifest("tw", "ns", "example/img:v1")
+            self.assertEqual(
+                tw_legacy["spec"]["template"]["spec"]["nodeSelector"],
+                {"cloud.google.com/gke-accelerator": "nvidia-l4", "cloud.google.com/gke-spot": "true"},
+            )
+
+            tw_cc = drivers_common.build_tripwire_job_manifest(
+                "tw", "ns", "example/img:v1", compute_class="hibernaut-spot-l4"
+            )
+            self.assertEqual(
+                tw_cc["spec"]["template"]["spec"]["nodeSelector"],
+                {"cloud.google.com/compute-class": "hibernaut-spot-l4"},
+            )
+
+            ab_cc = drivers_common.build_cuinterpose_ab_job_manifest(
+                "ab", "ns", "example/img:v1", enable_hibernaut=True, compute_class="auto"
+            )
+            self.assertEqual(
+                ab_cc["spec"]["template"]["spec"]["nodeSelector"],
+                {"cloud.google.com/compute-class": "hibernaut-spot-l4"},
+            )
+
+            t1_cc = drivers_tier_a.build_t1_sparse_shm_job_manifest(
+                "t1", "ns", "example/img:v1", compute_class="hibernaut-spot-l4"
+            )
+            self.assertEqual(
+                t1_cc["spec"]["template"]["spec"]["nodeSelector"],
+                {"cloud.google.com/compute-class": "hibernaut-spot-l4"},
+            )
+
+            sts_cc = drivers_gate4.build_gate4d_statefulset_manifest(
+                "sts", "ns", "example/img:v1", compute_class="hibernaut-spot-l4"
+            )
+            self.assertEqual(
+                sts_cc["spec"]["template"]["spec"]["nodeSelector"],
+                {"cloud.google.com/compute-class": "hibernaut-spot-l4"},
+            )
+
+            sku_h100 = drivers_gate5.build_single_sku_job_manifest(
+                "ns",
+                "example/img:v1",
+                drivers_gate5.SKU_LEGS[1],
+                gpu_count=1,
+                compute_class="auto",
+            )
+            self.assertEqual(
+                sku_h100["spec"]["template"]["spec"]["nodeSelector"],
+                {"cloud.google.com/compute-class": "hibernaut-spot-h100"},
+            )
+
+            # 16-GPU A100 maps to hibernaut-spot-a100-mega in auto mode.
+            self.assertEqual(
+                drivers_common.build_gpu_spot_node_selector("nvidia-tesla-a100", compute_class="auto", gpu_count=16),
+                {"cloud.google.com/compute-class": "hibernaut-spot-a100-mega"},
+            )
+
+        # 2. HIBERNAUT_COMPUTE_CLASS env var enables ComputeClass selection natively without wrappers.
+        with mock.patch.dict("os.environ", {"HIBERNAUT_COMPUTE_CLASS": "auto"}, clear=False):
+            cfg = drivers_common.DriverConfig(
+                project="example-poc-project",
+                cluster_prefix="hibernaut-eval",
+                bucket_prefix="hibernaut-eval-snapshots",
+                image="us-central1-docker.pkg.dev/example-poc-project/gke-hibernaut/gke-hibernaut:v0.1.5",
+                bench_image="pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime",
+                results_dir=pathlib.Path("/tmp"),
+            )
+            self.assertEqual(cfg.resolve_compute_class("nvidia-a100-80gb", gpu_count=1), "hibernaut-spot-a100-80gb")
+            self.assertEqual(
+                drivers_common.build_gpu_spot_node_selector("nvidia-rtx-pro-6000", gpu_count=8),
+                {"cloud.google.com/compute-class": "hibernaut-spot-rtx-pro-6000"},
+            )
+
+    def test_gate1_security_violation_matching_is_anchored_against_proxy_cmdline(self) -> None:
+        # Echoed snapshot-restore-proxy cmdline containing the shell script must NEVER false-match SECURITY_VIOLATION.
+        clean_with_proxy_echo = "\n".join(
+            [
+                '[snapshot-restore-proxy] starting pid=1 cmdline=["/bin/sh","-c","if [ -f /dev/shm/tripwire/hits.log ]; then\\n  echo \\"SECURITY_VIOLATION: $(cat /dev/shm/tripwire/hits.log)\\"\\n  exit 42\\nfi\\necho \\"TRIPWIRE_RESTORED_CLEAN ...\\""]',
+                '  echo "SECURITY_VIOLATION: $(cat /dev/shm/tripwire/hits.log)"',
+                "TRIPWIRE_READY boot_id=aaa sha256=111",
+                "TRIPWIRE_RESTORED_CLEAN boot_id=bbb sha256=111 hits=0",
+            ]
+        )
+        self.assertFalse(drivers_gate1.has_security_violation(clean_with_proxy_echo))
+        self.assertTrue(drivers_gate1.is_tripwire_restore_clean(clean_with_proxy_echo))
+
+        # Only echoed cmdline without a real TRIPWIRE_RESTORED_CLEAN line must NOT pass.
+        proxy_echo_only = (
+            '[snapshot-restore-proxy] cmdline=["/bin/sh","-c","echo TRIPWIRE_RESTORED_CLEAN"]\n'
+            '  echo "TRIPWIRE_RESTORED_CLEAN boot_id=x"\n'
+        )
+        self.assertFalse(drivers_gate1.is_tripwire_restore_clean(proxy_echo_only))
+
+        # Real anchored SECURITY_VIOLATION line must fail even if TRIPWIRE_RESTORED_CLEAN also appears.
+        real_violation = "\n".join(
+            [
+                "TRIPWIRE_READY boot_id=aaa sha256=111",
+                "SECURITY_VIOLATION: TRIPWIRE_EXEC bin=tar cap_eff=000001ffffffffff pid=99",
+                "TRIPWIRE_RESTORED_CLEAN boot_id=bbb sha256=111 hits=0",
+            ]
+        )
+        self.assertTrue(drivers_gate1.has_security_violation(real_violation))
+        self.assertFalse(drivers_gate1.is_tripwire_restore_clean(real_violation))
 
 
 if __name__ == "__main__":

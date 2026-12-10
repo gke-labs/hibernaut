@@ -45,6 +45,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
+	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
@@ -1057,14 +1058,31 @@ func TestIdempotentInitStagingLocalQueueHoldAndStockoutRateLimit(t *testing.T) {
 		nowMu.Unlock()
 	}
 
-	ctrl := &Controller{
-		clientset:        k8sClient,
-		dynClient:        dynClient,
-		webhookClientset: k8sClient,
-		webhookDynClient: dynClient,
-		nowFn:            getNow,
-		log:              logr.Discard(),
+	cpuNodeIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	if err := cpuNodeIndexer.Add(&corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "cpu-agent-node-1",
+			Labels: map[string]string{"hibernaut.gke.io/cpu-agent": "true"},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}); err != nil {
+		t.Fatal(err)
 	}
+
+	ctrl := &Controller{
+		clientset:            k8sClient,
+		dynClient:            dynClient,
+		webhookClientset:     k8sClient,
+		webhookDynClient:     dynClient,
+		cpuAgentNodeSelector: map[string]string{"hibernaut.gke.io/cpu-agent": "true"},
+		nodeLister:           corev1listers.NewNodeLister(cpuNodeIndexer),
+		nodeInformerSynced:   func() bool { return true },
+		nowFn:                getNow,
+		log:                  logr.Discard(),
+	}
+	ctrl.informersSynced.Store(true)
 
 	extractInitScript := func(t *testing.T, patch []byte, wantName string) string {
 		t.Helper()

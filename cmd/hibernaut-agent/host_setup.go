@@ -50,6 +50,74 @@ import (
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
+const nodeClassCPU = "cpu"
+
+func isCPUNodeClassEnv() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("HIBERNAUT_NODE_CLASS")), nodeClassCPU)
+}
+
+func (a *HibernautAgent) isCPUNodeClass() bool {
+	if a != nil {
+		if nc := strings.TrimSpace(a.nodeClass); nc != "" {
+			return strings.EqualFold(nc, nodeClassCPU)
+		}
+	}
+	return isCPUNodeClassEnv()
+}
+
+func parseAgentNodeSelectorEnv(raw string) map[string]string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if strings.HasPrefix(s, "{") {
+		var m map[string]string
+		if err := json.Unmarshal([]byte(s), &m); err == nil && len(m) > 0 {
+			out := make(map[string]string, len(m))
+			for k, v := range m {
+				k = strings.TrimSpace(k)
+				if k != "" {
+					out[k] = strings.TrimSpace(v)
+				}
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+		return nil
+	}
+	out := make(map[string]string)
+	for _, part := range strings.Split(s, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		if k != "" {
+			out[k] = strings.TrimSpace(v)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func (a *HibernautAgent) effectiveCPUAgentNodeSelector() map[string]string {
+	if a != nil && len(a.cpuAgentNodeSelector) > 0 {
+		out := make(map[string]string, len(a.cpuAgentNodeSelector))
+		for k, v := range a.cpuAgentNodeSelector {
+			out[k] = v
+		}
+		return out
+	}
+	return parseAgentNodeSelectorEnv(os.Getenv("HIBERNAUT_CPU_AGENT_NODE_SELECTOR"))
+}
+
 func copyHostAssetAtomic(src, dst string, mode os.FileMode) error {
 	data, err := os.ReadFile(src)
 	if err != nil {
@@ -105,14 +173,16 @@ func ensureHostPrerequisites(log logr.Logger) error {
 		}
 	}
 
-	if rawDriverVer, err := os.ReadFile(hostNVIDIADriverVersionPath); err == nil {
-		if verStr, major, ok := parseNVIDIADriverMajorVersion(string(rawDriverVer)); ok {
-			if major < 580 {
-				log.Error(nil, "Host NVIDIA driver is older than R580; CUDA GPU checkpointing requires NVIDIA driver >= R580 (for example GKE COS_CONTAINERD with gpu-driver-version=LATEST)",
-					"driverVersion", verStr, "major", major)
-			} else {
-				log.Info("Verified host NVIDIA driver supports CUDA checkpointing (>= R580)",
-					"driverVersion", verStr, "major", major)
+	if !isCPUNodeClassEnv() {
+		if rawDriverVer, err := os.ReadFile(hostNVIDIADriverVersionPath); err == nil {
+			if verStr, major, ok := parseNVIDIADriverMajorVersion(string(rawDriverVer)); ok {
+				if major < 580 {
+					log.Error(nil, "Host NVIDIA driver is older than R580; CUDA GPU checkpointing requires NVIDIA driver >= R580 (for example GKE COS_CONTAINERD with gpu-driver-version=LATEST)",
+						"driverVersion", verStr, "major", major)
+				} else {
+					log.Info("Verified host NVIDIA driver supports CUDA checkpointing (>= R580)",
+						"driverVersion", verStr, "major", major)
+				}
 			}
 		}
 	}
@@ -128,24 +198,26 @@ func ensureHostPrerequisites(log logr.Logger) error {
 		}
 	}
 
-	cuInterposeAssets := []struct {
-		src  string
-		name string
-		mode os.FileMode
-	}{
-		{src: "/snapshot-binaries/snapshot-cuda/libcuinterpose.so", name: "libcuinterpose.so", mode: 0o644},
-		{src: "/snapshot-binaries/snapshot-cuda/libcuinterpose_core.so", name: "libcuinterpose_core.so", mode: 0o644},
-		{src: "/usr/local/bin/cuinterpose-launch", name: "cuinterpose-launch", mode: 0o755},
-	}
-	installedCuInterpose := 0
-	for _, asset := range cuInterposeAssets {
-		dst := filepath.Join(hostSnapshotCudaDir, asset.name)
-		if err := copyHostAssetAtomic(asset.src, dst, asset.mode); err == nil {
-			installedCuInterpose++
+	if !isCPUNodeClassEnv() {
+		cuInterposeAssets := []struct {
+			src  string
+			name string
+			mode os.FileMode
+		}{
+			{src: "/snapshot-binaries/snapshot-cuda/libcuinterpose.so", name: "libcuinterpose.so", mode: 0o644},
+			{src: "/snapshot-binaries/snapshot-cuda/libcuinterpose_core.so", name: "libcuinterpose_core.so", mode: 0o644},
+			{src: "/usr/local/bin/cuinterpose-launch", name: "cuinterpose-launch", mode: 0o755},
 		}
-	}
-	if installedCuInterpose == len(cuInterposeAssets) {
-		log.Info("Installed CuInterpose NVLink/cuMem shim bundle on node hostPath for rolling-upgrade continuity", "dir", hostSnapshotCudaDir)
+		installedCuInterpose := 0
+		for _, asset := range cuInterposeAssets {
+			dst := filepath.Join(hostSnapshotCudaDir, asset.name)
+			if err := copyHostAssetAtomic(asset.src, dst, asset.mode); err == nil {
+				installedCuInterpose++
+			}
+		}
+		if installedCuInterpose == len(cuInterposeAssets) {
+			log.Info("Installed CuInterpose NVLink/cuMem shim bundle on node hostPath for rolling-upgrade continuity", "dir", hostSnapshotCudaDir)
+		}
 	}
 
 	// Configure host systemd-logind InhibitDelayMaxSec=150s via 99-zz-hibernaut.conf
@@ -512,6 +584,25 @@ func (a *HibernautAgent) emitKubeletGraceWarning(ctx context.Context, key string
 	events.Emit(ctx, a.clientset, "hibernaut-agent", a.effectiveNodeName(), corev1.EventTypeWarning, events.ReasonKubeletShutdownGraceTooShort, msg, refs...)
 }
 
+func (a *HibernautAgent) emitCPUKubeletGraceWarningOnce(ctx context.Context, nonCrit time.Duration, nodeRef events.ObjectRef) {
+	if a == nil || a.clientset == nil || nodeRef.Name == "" {
+		return
+	}
+	a.kubeletGraceEventMu.Lock()
+	if a.cpuGraceNodeWarnEmitted {
+		a.kubeletGraceEventMu.Unlock()
+		return
+	}
+	a.cpuGraceNodeWarnEmitted = true
+	a.kubeletGraceEventMu.Unlock()
+
+	msg := fmt.Sprintf(
+		"Host kubelet non-critical shutdown grace on CPU node is %s (<100s); capture timeout is automatically clamped to the available Spot window. For larger CPU checkpoints, configure GKE 1.35+ preemptionNoticeDuration: 120s (and kubelet shutdownGracePeriod: 120s / shutdownGracePeriodCriticalPods: 5s) on the node pool or ComputeClass",
+		nonCrit.Round(time.Second),
+	)
+	events.Emit(ctx, a.clientset, "hibernaut-agent", a.effectiveNodeName(), corev1.EventTypeWarning, events.ReasonKubeletShutdownGraceTooShort, msg, nodeRef)
+}
+
 func (a *HibernautAgent) auditHostKubeletGracefulShutdown(ctx context.Context) {
 	if a == nil {
 		return
@@ -522,6 +613,16 @@ func (a *HibernautAgent) auditHostKubeletGracefulShutdown(ctx context.Context) {
 	}
 	if a.recordKubeletGraceGauge(nonCrit) {
 		nodeName := a.effectiveNodeName()
+		if a.isCPUNodeClass() {
+			a.log.Info("CPU node kubelet non-critical shutdown grace is shorter than 100s; capture timeout clamps dynamically to the available Spot window (configure GKE 1.35+ preemptionNoticeDuration: 120s for larger CPU checkpoints)",
+				"node", nodeName,
+				"nonCriticalGrace", nonCrit.String(),
+			)
+			if nodeRef := events.RefFromNode(nodeName); nodeRef.Name != "" {
+				a.emitCPUKubeletGraceWarningOnce(ctx, nonCrit, nodeRef)
+			}
+			return
+		}
 		a.log.Info("WARNING: Host kubelet non-critical shutdown grace is shorter than 100s; GCE hypervisor only grants 120s Spot preemption notice when shutdownGracePeriodSeconds=120 is configured on the GKE NodePool API or ComputeClass",
 			"node", nodeName,
 			"nonCriticalGrace", nonCrit.String(),
@@ -607,7 +708,9 @@ func (a *HibernautAgent) startStartupWarmupAsync(ctx context.Context, maxAuthWai
 				return
 			}
 			a.warmControllerTLSConnection(ctx)
-			a.maybeReportNodeGPUDriver(ctx)
+			if !a.isCPUNodeClass() {
+				a.maybeReportNodeGPUDriver(ctx)
+			}
 		}()
 		if a.gcsClient != nil {
 			wg.Add(1)

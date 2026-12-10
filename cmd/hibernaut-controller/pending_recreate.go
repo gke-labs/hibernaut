@@ -148,6 +148,12 @@ func (c *Controller) syncScheduledTargetNode(ctx context.Context, sm *unstructur
 	initPhase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
 	initPhase = strings.TrimSpace(initPhase)
 	if initPhase == "Completed" || initPhase == "Failed" {
+		c.clearMigrationSourceMachineFamily(dm.Namespace, dm.Name)
+		if anns := sm.GetAnnotations(); anns != nil && strings.TrimSpace(anns[workload.AnnotationSourceMachineFamily]) != "" {
+			if cleared := c.persistSourceMachineFamilyOnHibernautWithClient(ctx, c.dynClient, dm.Namespace, dm.Name, ""); cleared != nil {
+				return cleared
+			}
+		}
 		return sm
 	}
 	pods, err := c.listPodsForMigrationReadOnly(ctx, dm.Namespace, dm.Name)
@@ -173,6 +179,14 @@ func (c *Controller) syncScheduledTargetNode(ctx context.Context, sm *unstructur
 		}
 	}
 	if bestPod == nil {
+		if initPhase == "Migrating (ColdRestart)" {
+			c.clearMigrationSourceMachineFamily(dm.Namespace, dm.Name)
+			if anns := sm.GetAnnotations(); anns != nil && strings.TrimSpace(anns[workload.AnnotationSourceMachineFamily]) != "" {
+				if cleared := c.persistSourceMachineFamilyOnHibernautWithClient(ctx, c.dynClient, dm.Namespace, dm.Name, ""); cleared != nil {
+					return cleared
+				}
+			}
+		}
 		return sm
 	}
 	if bestPod.Status.Phase == corev1.PodRunning {
@@ -197,6 +211,12 @@ func (c *Controller) syncScheduledTargetNode(ctx context.Context, sm *unstructur
 	curActivePodUID, _, _ := unstructured.NestedString(sm.Object, "status", "activePodUID")
 	curPhase = strings.TrimSpace(curPhase)
 	if curPhase == "Completed" || curPhase == "Failed" {
+		c.clearMigrationSourceMachineFamily(dm.Namespace, dm.Name)
+		if anns := sm.GetAnnotations(); anns != nil && strings.TrimSpace(anns[workload.AnnotationSourceMachineFamily]) != "" {
+			if cleared := c.persistSourceMachineFamilyOnHibernautWithClient(ctx, c.dynClient, dm.Namespace, dm.Name, ""); cleared != nil {
+				return cleared
+			}
+		}
 		return sm
 	}
 	curInProg = strings.TrimSpace(curInProg)
@@ -221,13 +241,32 @@ func (c *Controller) syncScheduledTargetNode(ctx context.Context, sm *unstructur
 	needMigratingActivePodSync := !activeParallelSnap && len(liveMatching) == 1 && bestPod.Name != "" &&
 		(curPhase == "Migrating" || curPhase == "Migrating (ColdRestart)" || curPhase == "Suspended") &&
 		(curActivePod != bestPod.Name || (bestPodUID != "" && curActivePodUID != bestPodUID))
-	if curTarget == targetNode && (activeParallelSnap || curCurrent == "" || curCurrent == targetNode) && !needActivePodUIDSync && !needKindPodActiveSync && !needMigratingActivePodSync {
+	needRunningActivePodRebind := false
+	if !activeParallelSnap && len(liveMatching) == 1 && bestPod.Name != "" &&
+		(curPhase == "Running" || curPhase == "Resumed" || curPhase == "Running (ColdRestart)") &&
+		!(curPhase == "Resumed" && bestIsUnrestoredPlaceholder) &&
+		curActivePod != "" && curActivePod != bestPod.Name {
+		oldPod, oldErr := c.clientset.CoreV1().Pods(dm.Namespace).Get(ctx, curActivePod, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(oldErr):
+			needRunningActivePodRebind = true
+		case oldErr == nil && oldPod != nil:
+			if oldPod.DeletionTimestamp != nil ||
+				isPodDisowned(oldPod) ||
+				oldPod.Status.Phase == corev1.PodSucceeded ||
+				oldPod.Status.Phase == corev1.PodFailed ||
+				(curActivePodUID != "" && string(oldPod.UID) != curActivePodUID) {
+				needRunningActivePodRebind = true
+			}
+		}
+	}
+	if curTarget == targetNode && (activeParallelSnap || curCurrent == "" || curCurrent == targetNode) && !needActivePodUIDSync && !needKindPodActiveSync && !needMigratingActivePodSync && !needRunningActivePodRebind {
 		if curCurrent != "" && curCurrent == targetNode {
 			sm = c.refreshActiveHolderGCAuthIfNeeded(ctx, c.dynClient, sm, curCurrent)
 		} else if curCurrent == "" && curTarget == targetNode {
 			sm = c.refreshActiveHolderGCAuthIfNeeded(ctx, c.dynClient, sm, curTarget)
 		}
-		return sm
+		return c.syncSourceMachineFamilyAfterStatus(ctx, sm, dm, curPhase, bestPod, targetNode, bestIsUnrestoredPlaceholder, activeParallelSnap)
 	}
 	hasOtherReachableLivePod := false
 	for _, p := range liveMatching {
@@ -255,7 +294,7 @@ func (c *Controller) syncScheduledTargetNode(ctx context.Context, sm *unstructur
 	if !activeParallelSnap && curCurrent != "" && curCurrent != targetNode {
 		status["currentNode"] = ""
 	}
-	if needKindPodActiveSync || needMigratingActivePodSync {
+	if needKindPodActiveSync || needMigratingActivePodSync || needRunningActivePodRebind {
 		status["activePod"] = bestPod.Name
 		if bestPodUID != "" {
 			status["activePodUID"] = bestPodUID
@@ -267,15 +306,61 @@ func (c *Controller) syncScheduledTargetNode(ctx context.Context, sm *unstructur
 	}
 	_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
 	if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil {
+		resSM := updated
 		if refreshed := c.persistAuthorizedGCOnHibernautWithClient(ctx, c.dynClient, dm.Namespace, dm.Name, targetNode, podRestoreFromSnapshotID(bestPod)); refreshed != nil {
-			return refreshed
+			resSM = refreshed
+		} else if refreshed, gErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).Get(ctx, dm.Name, metav1.GetOptions{}); gErr == nil && refreshed != nil {
+			resSM = refreshed
 		}
-		if refreshed, gErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).Get(ctx, dm.Name, metav1.GetOptions{}); gErr == nil && refreshed != nil {
-			return refreshed
-		}
-		return updated
+		return c.syncSourceMachineFamilyAfterStatus(ctx, resSM, dm, curPhase, bestPod, targetNode, bestIsUnrestoredPlaceholder, activeParallelSnap)
 	}
 	return sm
+}
+
+// syncSourceMachineFamilyAfterStatus runs strictly AFTER UpdateStatus (or on the
+// no-status-change return path) so metadata updates never bump sm's resourceVersion
+// ahead of UpdateStatus and bypass optimistic concurrency checks against concurrent
+// agent status writes.
+func (c *Controller) syncSourceMachineFamilyAfterStatus(
+	ctx context.Context,
+	curSM *unstructured.Unstructured,
+	dm desiredMigration,
+	curPhase string,
+	bestPod *corev1.Pod,
+	targetNode string,
+	bestIsUnrestoredPlaceholder, activeParallelSnap bool,
+) *unstructured.Unstructured {
+	if curSM == nil {
+		return curSM
+	}
+	if curPhase == "Migrating (ColdRestart)" {
+		c.clearMigrationSourceMachineFamily(dm.Namespace, dm.Name)
+		if anns := curSM.GetAnnotations(); anns != nil && strings.TrimSpace(anns[workload.AnnotationSourceMachineFamily]) != "" {
+			if cleared := c.persistSourceMachineFamilyOnHibernautWithClient(ctx, c.dynClient, dm.Namespace, dm.Name, ""); cleared != nil {
+				return cleared
+			}
+		}
+		return curSM
+	}
+	if workload.PodRequestsGPUs(bestPod) ||
+		bestPod.Status.Phase != corev1.PodRunning ||
+		targetNode == "" ||
+		bestIsUnrestoredPlaceholder ||
+		activeParallelSnap {
+		return curSM
+	}
+	if restoreInterruptions, _, _ := unstructured.NestedInt64(curSM.Object, "status", "restoreInterruptions"); restoreInterruptions != 0 {
+		return curSM
+	}
+	if fam := c.lookupNodeMachineFamily(ctx, targetNode); fam != "" {
+		c.recordMigrationSourceMachineFamily(dm.Namespace, dm.Name, fam)
+		if anns := curSM.GetAnnotations(); anns == nil || strings.TrimSpace(anns[workload.AnnotationSourceMachineFamily]) != fam {
+			if updated := c.persistSourceMachineFamilyOnHibernautWithClient(ctx, c.dynClient, dm.Namespace, dm.Name, fam); updated != nil {
+				return updated
+			}
+		}
+	}
+	return curSM
 }
 
 func podHasRelaxableHardHostnameAntiAffinity(p *corev1.Pod, hardKeep []string) bool {
@@ -1167,11 +1252,20 @@ func (c *Controller) checkPendingAntiAffinityRelaxation(ctx context.Context, sm 
 		return sm
 	}
 	incompat, _, _ := unstructured.NestedStringSlice(sm.Object, "status", "incompatibleRestoreNodes")
+	rawHostFaultNodes, _, _ := unstructured.NestedSlice(sm.Object, "status", "hostFaultRestoreNodes")
 	failedNodes, _, _ := unstructured.NestedStringSlice(sm.Object, "status", "failedRestoreNodes")
 	preemptedNode, _, _ := unstructured.NestedString(sm.Object, "status", "preemptedNode")
 	relaxed, _, _ := unstructured.NestedBool(sm.Object, "status", "antiAffinityRelaxed")
+	now := c.now()
+	activeHostFaultNodes := c.resolveActiveHostFaultAvoidNodes(rawHostFaultNodes, now)
+	hardAvoidNodes := dedupTrimmedStrings(append(append([]string(nil), incompat...), activeHostFaultNodes...)...)
 	hasTransientAvoid := len(dedupTrimmedStrings(append(failedNodes, preemptedNode)...)) > 0
-	if !hasTransientAvoid && !relaxed {
+	var allHostFaultNodes []string
+	for _, ent := range workload.ParseHostFaultRestoreNodes(rawHostFaultNodes) {
+		allHostFaultNodes = append(allHostFaultNodes, ent.Node)
+	}
+	hasExpiredHostFault := len(dedupTrimmedStrings(allHostFaultNodes...)) > len(activeHostFaultNodes)
+	if !hasTransientAvoid && !relaxed && !hasExpiredHostFault {
 		return sm
 	}
 	relaxAfter := c.effectiveAntiAffinityRelaxAfter()
@@ -1184,7 +1278,6 @@ func (c *Controller) checkPendingAntiAffinityRelaxation(ctx context.Context, sm 
 	if err != nil {
 		return sm
 	}
-	now := c.now()
 	for _, p := range pods {
 		if ctx.Err() != nil {
 			return sm
@@ -1199,7 +1292,7 @@ func (c *Controller) checkPendingAntiAffinityRelaxation(ctx context.Context, sm 
 		if !isUnsched {
 			continue
 		}
-		if !podHasRelaxableHardHostnameAntiAffinity(p, incompat) {
+		if !podHasRelaxableHardHostnameAntiAffinity(p, hardAvoidNodes) {
 			// this release injects failedRestoreNodes and preemptedNode
 			// avoidance as preferred terms only, and a preferred term never makes a Pod
 			// Unschedulable, so recreating this Pod cannot help. Leave it alone and only record

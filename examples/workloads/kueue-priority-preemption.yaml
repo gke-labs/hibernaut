@@ -101,6 +101,7 @@ metadata:
     kueue.x-k8s.io/priority-class: hibernaut-low-priority
 spec:
   suspend: true
+  podReplacementPolicy: Failed
   completions: 1
   parallelism: 1
   backoffLimit: 6
@@ -208,6 +209,7 @@ metadata:
     kueue.x-k8s.io/priority-class: hibernaut-high-priority
 spec:
   suspend: true
+  podReplacementPolicy: Failed
   completions: 1
   parallelism: 1
   backoffLimit: 6

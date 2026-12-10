@@ -687,8 +687,12 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 			return false, nil
 		}
 		jobPodSynth := corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Labels: mergeStringMaps(job.Labels, job.Spec.Template.Labels)},
-			Spec:       job.Spec.Template.Spec,
+			ObjectMeta: metav1.ObjectMeta{
+				Labels:          mergeStringMaps(job.Labels, job.Spec.Template.Labels),
+				Annotations:     mergeStringMaps(job.Annotations, job.Spec.Template.Annotations),
+				OwnerReferences: job.OwnerReferences,
+			},
+			Spec: job.Spec.Template.Spec,
 		}
 		if evReason, _ := c.detectSlurmOrPrivilegedBypass(&jobPodSynth); evReason != "" {
 			return false, nil
@@ -728,7 +732,14 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 		if !workload.IsStatefulSetAllowed(mergedLabels, mergedAnns) || podSpecUsesHostNamespaces(&sts.Spec.Template.Spec) {
 			return false, nil
 		}
-		stsPodSynth := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: mergedLabels}, Spec: sts.Spec.Template.Spec}
+		stsPodSynth := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Labels:          mergedLabels,
+				Annotations:     mergedAnns,
+				OwnerReferences: sts.OwnerReferences,
+			},
+			Spec: sts.Spec.Template.Spec,
+		}
 		if evReason, _ := c.detectSlurmOrPrivilegedBypass(&stsPodSynth); evReason != "" {
 			return false, nil
 		}
@@ -766,6 +777,7 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 			}
 			repName, _ := rj["name"].(string)
 			podLabels, _, _ := unstructured.NestedStringMap(rj, "template", "spec", "template", "metadata", "labels")
+			podAnns, _, _ := unstructured.NestedStringMap(rj, "template", "spec", "template", "metadata", "annotations")
 			if !topEnabled && podLabels[labelEnabled] != "true" {
 				continue
 			}
@@ -776,6 +788,8 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 				workload.LabelJobSetName:        wlName,
 				workload.LabelReplicatedJobName: repName,
 			}, rj, "template", "spec", "template", "spec")
+			jsPodSynth.Annotations = mergeStringMaps(js.GetAnnotations(), podAnns)
+			jsPodSynth.OwnerReferences = js.GetOwnerReferences()
 			if evReason, _ := c.detectSlurmOrPrivilegedBypass(&jsPodSynth); evReason != "" {
 				continue
 			}
@@ -822,6 +836,7 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 				continue
 			}
 			podLabels, _, _ := unstructured.NestedStringMap(specMap, "template", "metadata", "labels")
+			podAnns, _, _ := unstructured.NestedStringMap(specMap, "template", "metadata", "annotations")
 			if !topEnabled && podLabels[labelEnabled] != "true" {
 				continue
 			}
@@ -829,6 +844,8 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 				continue
 			}
 			ptjPodSynth := syntheticPodFromUnstructuredSpec(mergeStringMaps(ptj.GetLabels(), podLabels), nil, specMap, "template", "spec")
+			ptjPodSynth.Annotations = mergeStringMaps(ptj.GetAnnotations(), podAnns)
+			ptjPodSynth.OwnerReferences = ptj.GetOwnerReferences()
 			if evReason, _ := c.detectSlurmOrPrivilegedBypass(&ptjPodSynth); evReason != "" {
 				continue
 			}
@@ -1477,8 +1494,14 @@ func (c *Controller) sweepOrphanSnapshots(ctx context.Context, baseReferenced ma
 	if graceSec < minOrphanSweepGraceSec {
 		graceSec = minOrphanSweepGraceSec
 	}
+	maxSweepEnqueues := 0
+	if qCap := c.asyncDeleteQueueCap(); qCap > 0 {
+		maxSweepEnqueues = max(1, qCap/2)
+	}
+	enqueuedThisSweep := 0
+	stopSweep := false
 	for _, bkt := range sweepBuckets {
-		if sweepCtx.Err() != nil {
+		if sweepCtx.Err() != nil || stopSweep {
 			return
 		}
 		client := gcs.WithBucket(bkt)
@@ -1491,6 +1514,15 @@ func (c *Controller) sweepOrphanSnapshots(ctx context.Context, baseReferenced ma
 		for _, ref := range refs {
 			if sweepCtx.Err() != nil {
 				return
+			}
+			if maxSweepEnqueues > 0 && enqueuedThisSweep >= maxSweepEnqueues {
+				c.log.Info("Reached per-sweep async delete enqueue cap; deferring remaining orphan snapshots to next sweep",
+					"enqueued", enqueuedThisSweep,
+					"cap", maxSweepEnqueues,
+					"bucket", bkt,
+				)
+				stopSweep = true
+				break
 			}
 			snapID := ref.SnapshotID
 			if referenced[snapID] || c.isProtectedFailedSnapshot(snapID, nowTime) {
@@ -1522,7 +1554,14 @@ func (c *Controller) sweepOrphanSnapshots(ctx context.Context, baseReferenced ma
 				"bucket", bkt,
 				"graceSec", graceSec,
 			)
-			_, _ = client.DeleteSnapshotInNamespace(sweepCtx, ref.Namespace, snapID, c.log)
+			enqueued, queueFull := c.enqueueAsyncBucketSnapshotDeleteWithStatus(sweepCtx, bkt, ref.Namespace, snapID)
+			if queueFull {
+				stopSweep = true
+				break
+			}
+			if enqueued {
+				enqueuedThisSweep++
+			}
 		}
 	}
 }

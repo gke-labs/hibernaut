@@ -76,7 +76,9 @@ var (
 			_ = unix.Kill(pid, unix.SIGKILL)
 		}
 	}
-	hostCUDAHelperBinaryPath = cuda.DefaultHelperBinaryPath
+	hostCUDAHelperBinaryPath   = cuda.DefaultHelperBinaryPath
+	restoreHostProcPath        = snapshotruntime.HostProcPath
+	restoreNSRestoreBinaryPath = filepath.Join(nsmount.SnapshotBinSrc, "nsrestore")
 )
 
 type restoreManifestContextKey struct{}
@@ -94,6 +96,40 @@ func restoreManifestFromContext(ctx context.Context) *types.CheckpointManifest {
 	}
 	m, _ := ctx.Value(restoreManifestContextKey{}).(*types.CheckpointManifest)
 	return m
+}
+
+type containerExitZeroVerifierContextKey struct{}
+
+func withContainerExitZeroVerifier(ctx context.Context, fn func(context.Context) (bool, error)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, containerExitZeroVerifierContextKey{}, fn)
+}
+
+func containerExitZeroVerifierFromContext(ctx context.Context) func(context.Context) (bool, error) {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(containerExitZeroVerifierContextKey{}).(func(context.Context) (bool, error))
+	return fn
+}
+
+func makeContainerExitZeroVerifier(rt snapshotruntime.Runtime, containerID string) func(context.Context) (bool, error) {
+	if rt == nil || strings.TrimSpace(containerID) == "" {
+		return nil
+	}
+	exitRT, ok := rt.(snapshotruntime.ContainerExitStatusRuntime)
+	if !ok {
+		return nil
+	}
+	return func(ctx context.Context) (bool, error) {
+		exited, exitCode, err := exitRT.ResolveContainerExitStatus(ctx, containerID)
+		if err != nil {
+			return false, err
+		}
+		return exited && exitCode == 0, nil
+	}
 }
 
 const (
@@ -618,13 +654,33 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	if result.CleanupError != nil {
 		cleanupErr = errors.Join(cleanupErr, result.CleanupError)
 	}
-	if err := validateRestoredProcessFunc(snap.TargetRoot, result.RestoredPID, log); err != nil {
-		return RestoreResult{}, err
+	verifyContainerCleanExitZero := makeContainerExitZeroVerifier(rt, req.ContainerID)
+	if err := validateRestoredProcessFunc(ctx, snap.TargetRoot, result.RestoredPID, log); err != nil {
+		cleanExitVerified := false
+		if errors.Is(err, snapshotruntime.ErrRestoredProcGone) {
+			if verifyContainerCleanExitZero != nil {
+				if ok, vErr := verifyContainerCleanExitZero(ctx); vErr == nil && ok {
+					log.Info("Restored container exited cleanly with exit code 0 before post-restore validation; treating as clean completion",
+						"restored_pid", result.RestoredPID,
+						"container_id", req.ContainerID,
+					)
+					cleanExitVerified = true
+				}
+			}
+			if !cleanExitVerified {
+				restoreLogPath := filepath.Join(snap.TargetRoot, "var", "criu-work", criu.RestoreLogFilename)
+				logging.LogProcessDiagnostics(filepath.Join(snap.TargetRoot, "proc"), result.RestoredPID, restoreLogPath, log)
+			}
+		}
+		if !cleanExitVerified {
+			return RestoreResult{}, err
+		}
 	}
 	if err := restorePodSliceCgroupsFunc(snap.PlaceholderPID, snap.CgroupRoot, manifest.K8s.PodCgroupSlices, manifest.K8s.ProcessCgroups, log); err != nil {
 		log.Error(err, "Failed to reconcile sibling pod-slice cgroups after restore")
 	}
-	if err := alignRestoredProcFunc(ctx, snap.PlaceholderPID, snap.TargetRoot, result.RestoredPID, log); err != nil {
+	alignCtx := withContainerExitZeroVerifier(ctx, verifyContainerCleanExitZero)
+	if err := alignRestoredProcFunc(alignCtx, snap.PlaceholderPID, snap.TargetRoot, result.RestoredPID, log); err != nil {
 		if strings.TrimSpace(snap.CgroupRoot) != "" {
 			if kErr := snapshotruntime.KillContainerCgroup(nsRestoreHostCgroupPath, snap.CgroupRoot); kErr != nil {
 				log.Error(kErr, "Failed to write container leaf cgroup.kill after /proc alignment failure", "cgroup_root", snap.CgroupRoot)
@@ -742,9 +798,25 @@ func remainingDuration(wall time.Duration, parts ...time.Duration) time.Duration
 	return wall - sum
 }
 
-func validateRestoredProcess(targetRoot string, restoredPID int, log logr.Logger) error {
+func validateRestoredProcess(ctx context.Context, targetRoot string, restoredPID int, log logr.Logger) error {
 	procRoot := filepath.Join(targetRoot, "proc")
 	if err := snapshotruntime.ValidateProcessState(procRoot, restoredPID); err != nil {
+		// Inside targetRoot/proc, snapshot-restore-proxy is PID 1, so require
+		// PPid == 1 to guard against PID reuse before accepting a clean exit-0 zombie.
+		// Multi-threaded workloads (e.g. PyTorch/CUDA) calling exit_group(0) briefly
+		// present State: Z with num_threads > 1 while sibling threads finish kernel
+		// teardown, so wait boundedly for num_threads to drain to 1.
+		st, stErr := snapshotruntime.WaitProcCleanExitZero(ctx, procRoot, restoredPID, 1, 0)
+		if stErr == nil && st.ExitedCleanlyZero() {
+			log.Info("Restored process exited cleanly with exit code 0 before post-restore validation; treating as clean completion",
+				"restored_pid", restoredPID,
+				"state", st.State,
+			)
+			return nil
+		}
+		if errors.Is(stErr, os.ErrNotExist) || errors.Is(stErr, unix.ENOENT) || errors.Is(stErr, unix.ESRCH) {
+			return fmt.Errorf("restored process failed post-restore validation: %w: %w", snapshotruntime.ErrRestoredProcGone, err)
+		}
 		restoreLogPath := filepath.Join(targetRoot, "var", "criu-work", criu.RestoreLogFilename)
 		logging.LogProcessDiagnostics(procRoot, restoredPID, restoreLogPath, log)
 		return fmt.Errorf("restored process failed post-restore validation: %w", err)
@@ -753,14 +825,16 @@ func validateRestoredProcess(targetRoot string, restoredPID int, log logr.Logger
 }
 
 func alignRestoredWorkloadProc(ctx context.Context, placeholderHostPID int, targetRoot string, restoredPID int, log logr.Logger) error {
-	if _, err := os.Stat(snapshotruntime.HostProcPath); os.IsNotExist(err) {
+	hostProcPath := restoreHostProcPath
+	if _, err := os.Stat(hostProcPath); os.IsNotExist(err) {
 		return nil
 	}
 	if placeholderHostPID <= 0 || restoredPID <= 0 {
 		return nil
 	}
+	verifyContainerCleanExitZero := containerExitZeroVerifierFromContext(ctx)
 	workloadHostPID := 0
-	if resolved, err := snapshotruntime.ResolveHostPIDs(snapshotruntime.HostProcPath, filepath.Join(targetRoot, "proc"), []int{restoredPID}); err == nil && len(resolved) == 1 {
+	if resolved, err := snapshotruntime.ResolveHostPIDs(hostProcPath, filepath.Join(targetRoot, "proc"), []int{restoredPID}); err == nil && len(resolved) == 1 {
 		workloadHostPID = resolved[0]
 	}
 	if workloadHostPID == 0 {
@@ -768,7 +842,7 @@ func alignRestoredWorkloadProc(ctx context.Context, placeholderHostPID int, targ
 			if candidate == placeholderHostPID {
 				continue
 			}
-			if d, err := snapshotruntime.ReadProcessDetails(snapshotruntime.HostProcPath, candidate); err == nil && d.ParentPID == placeholderHostPID {
+			if d, err := snapshotruntime.ReadProcessDetails(hostProcPath, candidate); err == nil && d.ParentPID == placeholderHostPID {
 				if d.InnermostPID == 1 {
 					workloadHostPID = candidate
 					break
@@ -780,13 +854,32 @@ func alignRestoredWorkloadProc(ctx context.Context, placeholderHostPID int, targ
 		}
 	}
 	if workloadHostPID <= 0 {
+		if ok, source := snapshotruntime.VerifyRestoredProcCleanExitZero(
+			ctx,
+			filepath.Join(targetRoot, "proc"),
+			restoredPID,
+			1,
+			verifyContainerCleanExitZero,
+		); ok {
+			log.Info("Restored workload exited cleanly with exit code 0 before /proc alignment host PID resolution; treating as clean completion",
+				"restored_pid", restoredPID,
+				"placeholder_host_pid", placeholderHostPID,
+				"verification", source,
+			)
+			return nil
+		}
 		return fmt.Errorf("could not resolve host PID for restored workload PID %d under placeholder %d", restoredPID, placeholderHostPID)
 	}
-	return snapshotruntime.EnsureRestoredProcAligned(
+	return snapshotruntime.EnsureRestoredProcAlignedWithOptions(
 		ctx,
-		snapshotruntime.HostProcPath,
+		hostProcPath,
 		workloadHostPID,
-		filepath.Join(nsmount.SnapshotBinSrc, "nsrestore"),
+		restoreNSRestoreBinaryPath,
+		snapshotruntime.EnsureRestoredProcAlignedOptions{
+			AllowCleanExitZero:           true,
+			ExpectedParentPID:            placeholderHostPID,
+			VerifyContainerCleanExitZero: verifyContainerCleanExitZero,
+		},
 		log,
 	)
 }
@@ -1398,26 +1491,34 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	output := newNSRestoreOutput(os.Stderr)
 	output.Attach(cmd)
 	if needsHostCUDAIPC {
-		closeChildPhaseFDs, finishPhaseHook, err := attachHostCUDARestoreIPC(ctx, log, cmd, req, snap, checkpointPath)
+		hostIPC, err := attachHostCUDARestoreIPC(ctx, log, cmd, req, snap, checkpointPath)
 		if err != nil {
 			return nil, err
 		}
-		defer finishPhaseHook()
+		defer hostIPC.Finish()
 		if err := cmd.Start(); err != nil {
-			closeChildPhaseFDs()
+			hostIPC.CloseChildFDs()
 			stopEscalation()
 			return nil, output.failure(err, ctx.Err())
 		}
-		closeChildPhaseFDs()
+		hostIPC.CloseChildFDs()
 		err = cmd.Wait()
-		finishPhaseHook()
+		hostIPC.Finish()
+		hostErr := hostIPC.Err()
 		if err != nil {
 			stopEscalation()
 			failErr := output.failure(err, ctx.Err())
+			if hostErr != nil {
+				failErr = combineNSRestoreAndHostCUDAError(failErr, hostErr)
+			}
 			if didEscalate() || errors.Is(err, exec.ErrWaitDelay) {
 				return nil, &stuckRestoreError{cause: failErr}
 			}
 			return nil, failErr
+		}
+		if hostErr != nil {
+			stopEscalation()
+			return nil, hostErr
 		}
 		return output.result()
 	}
@@ -1432,8 +1533,63 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	return output.result()
 }
 
+type nsRestoreWithHostCauseError struct {
+	msg   string
+	cause error
+	inner error
+}
+
+func (e *nsRestoreWithHostCauseError) Error() string   { return e.msg }
+func (e *nsRestoreWithHostCauseError) Unwrap() []error { return []error{e.cause, e.inner} }
+
+func combineNSRestoreAndHostCUDAError(failErr, hostErr error) error {
+	if hostErr == nil {
+		return failErr
+	}
+	if failErr == nil {
+		return hostErr
+	}
+	if strings.Contains(failErr.Error(), hostErr.Error()) {
+		return &nsRestoreWithHostCauseError{
+			msg:   failErr.Error(),
+			cause: hostErr,
+			inner: failErr,
+		}
+	}
+	return fmt.Errorf("%w (%w)", hostErr, failErr)
+}
+
+type hostCUDARestoreIPC struct {
+	closeChildFDs func()
+	finish        func()
+	hostErr       func() error
+}
+
+func (h *hostCUDARestoreIPC) CloseChildFDs() {
+	if h != nil && h.closeChildFDs != nil {
+		h.closeChildFDs()
+	}
+}
+
+func (h *hostCUDARestoreIPC) Finish() {
+	if h != nil && h.finish != nil {
+		h.finish()
+	}
+}
+
+func (h *hostCUDARestoreIPC) Err() error {
+	if h == nil || h.hostErr == nil {
+		return nil
+	}
+	return h.hostErr()
+}
+
 func attachCUDAPhaseHookFiles(ctx context.Context, cmd *exec.Cmd, beforeCUDA func(context.Context) func()) (closeChildFDs func(), finish func(), err error) {
-	return attachHostCUDARestoreIPC(ctx, logr.Discard(), cmd, RestoreRequest{BeforeCUDARestore: beforeCUDA}, nil, "")
+	ipc, err := attachHostCUDARestoreIPC(ctx, logr.Discard(), cmd, RestoreRequest{BeforeCUDARestore: beforeCUDA}, nil, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	return ipc.CloseChildFDs, ipc.Finish, nil
 }
 
 func validateResolvedHostPIDs(resolved []int, expectedCount int) error {
@@ -1456,16 +1612,16 @@ func attachHostCUDARestoreIPC(
 	req RestoreRequest,
 	snap *types.RestoreContainerSnapshot,
 	hostCheckpointPath string,
-) (closeChildFDs func(), finish func(), err error) {
+) (*hostCUDARestoreIPC, error) {
 	notifyRead, notifyWrite, err := os.Pipe()
 	if err != nil {
-		return nil, nil, fmt.Errorf("create nsrestore CUDA notify pipe: %w", err)
+		return nil, fmt.Errorf("create nsrestore CUDA notify pipe: %w", err)
 	}
 	ackRead, ackWrite, err := os.Pipe()
 	if err != nil {
 		_ = notifyRead.Close()
 		_ = notifyWrite.Close()
-		return nil, nil, fmt.Errorf("create nsrestore CUDA ack pipe: %w", err)
+		return nil, fmt.Errorf("create nsrestore CUDA ack pipe: %w", err)
 	}
 	cmd.Args = append(cmd.Args,
 		"--cuda-phase-notify-fd", strconv.Itoa(firstExtraFileDescriptor+len(cmd.ExtraFiles)),
@@ -1489,12 +1645,29 @@ func attachHostCUDARestoreIPC(
 		hostRestorePIDs  []int
 		hostWakePIDs     []int
 		cleanReleaseSeen bool
+		hostCUDAErr      error
 
 		beforeOnce   sync.Once
 		quiescedOnce sync.Once
 		jobOnce      sync.Once
 		killOnce     sync.Once
 	)
+
+	recordHostCUDAErr := func(e error) {
+		if e == nil {
+			return
+		}
+		stateMu.Lock()
+		if hostCUDAErr == nil {
+			hostCUDAErr = e
+		}
+		stateMu.Unlock()
+	}
+	getHostCUDAErr := func() error {
+		stateMu.Lock()
+		defer stateMu.Unlock()
+		return hostCUDAErr
+	}
 
 	invokeCleanupJobFile := func() {
 		jobOnce.Do(func() {
@@ -1605,22 +1778,30 @@ func attachHostCUDARestoreIPC(
 
 		case cudaPhaseOpRestore:
 			if snap == nil || strings.TrimSpace(snap.TargetRoot) == "" {
-				sendAck(cudaPhaseIPCResponse{OK: false, Error: "missing container snapshot for host CUDA restore"})
+				hErr := errors.New("missing container snapshot for host CUDA restore")
+				recordHostCUDAErr(hErr)
+				sendAck(cudaPhaseIPCResponse{OK: false, Error: hErr.Error()})
 				return
 			}
 			if len(ipcReq.RestorePIDs) == 0 {
-				sendAck(cudaPhaseIPCResponse{OK: false, Error: "empty restore_pids in host CUDA restore request"})
+				hErr := errors.New("empty restore_pids in host CUDA restore request")
+				recordHostCUDAErr(hErr)
+				sendAck(cudaPhaseIPCResponse{OK: false, Error: hErr.Error()})
 				return
 			}
 
 			containerProc := filepath.Join(snap.TargetRoot, "proc")
 			resolvedRestorePIDs, rErr := resolveHostPIDsForCUDAFunc(nsRestoreHostProcPath, containerProc, ipcReq.RestorePIDs)
 			if rErr != nil {
-				sendAck(cudaPhaseIPCResponse{OK: false, Error: fmt.Sprintf("resolve restored CUDA host PIDs: %v", rErr)})
+				hErr := fmt.Errorf("resolve restored CUDA host PIDs: %w", rErr)
+				recordHostCUDAErr(hErr)
+				sendAck(cudaPhaseIPCResponse{OK: false, Error: hErr.Error()})
 				return
 			}
 			if vErr := validateResolvedHostPIDs(resolvedRestorePIDs, len(ipcReq.RestorePIDs)); vErr != nil {
-				sendAck(cudaPhaseIPCResponse{OK: false, Error: fmt.Sprintf("invalid restored CUDA host PIDs: %v", vErr)})
+				hErr := fmt.Errorf("invalid restored CUDA host PIDs: %w", vErr)
+				recordHostCUDAErr(hErr)
+				sendAck(cudaPhaseIPCResponse{OK: false, Error: hErr.Error()})
 				return
 			}
 
@@ -1628,11 +1809,15 @@ func attachHostCUDARestoreIPC(
 			if ipcReq.UsesCoordinator && len(ipcReq.StoppedSubtreePIDs) > 0 {
 				wPIDs, wErr := resolveHostPIDsForCUDAFunc(nsRestoreHostProcPath, containerProc, ipcReq.StoppedSubtreePIDs)
 				if wErr != nil {
-					sendAck(cudaPhaseIPCResponse{OK: false, Error: fmt.Sprintf("resolve stopped subtree host PIDs: %v", wErr)})
+					hErr := fmt.Errorf("resolve stopped subtree host PIDs: %w", wErr)
+					recordHostCUDAErr(hErr)
+					sendAck(cudaPhaseIPCResponse{OK: false, Error: hErr.Error()})
 					return
 				}
 				if vErr := validateResolvedHostPIDs(wPIDs, len(ipcReq.StoppedSubtreePIDs)); vErr != nil {
-					sendAck(cudaPhaseIPCResponse{OK: false, Error: fmt.Sprintf("invalid stopped subtree host PIDs: %v", vErr)})
+					hErr := fmt.Errorf("invalid stopped subtree host PIDs: %w", vErr)
+					recordHostCUDAErr(hErr)
+					sendAck(cudaPhaseIPCResponse{OK: false, Error: hErr.Error()})
 					return
 				}
 				resolvedWakePIDs = wPIDs
@@ -1652,25 +1837,28 @@ func attachHostCUDARestoreIPC(
 
 			wantCUDA, pErr := parseExpectedDevIno(snap.ExpectedLibCUDADevIno)
 			if pErr != nil {
+				hErr := fmt.Errorf("invalid ExpectedLibCUDADevIno on host: %w", pErr)
+				recordHostCUDAErr(hErr)
 				killHostRestoredTasksBeforeUnquiesce()
 				invokeReleaseBefore()
-				sendAck(cudaPhaseIPCResponse{OK: false, Error: fmt.Sprintf("invalid ExpectedLibCUDADevIno on host: %v", pErr)})
+				sendAck(cudaPhaseIPCResponse{OK: false, Error: hErr.Error()})
 				return
 			}
 			gotCUDA, sErr := statRegularDevIno(agentDriverLibCUDAPath)
 			if sErr != nil {
+				hErr := fmt.Errorf("stat agent libcuda.so.1 (%s): %w", agentDriverLibCUDAPath, sErr)
+				recordHostCUDAErr(hErr)
 				killHostRestoredTasksBeforeUnquiesce()
 				invokeReleaseBefore()
-				sendAck(cudaPhaseIPCResponse{OK: false, Error: fmt.Sprintf("stat agent libcuda.so.1 (%s): %v", agentDriverLibCUDAPath, sErr)})
+				sendAck(cudaPhaseIPCResponse{OK: false, Error: hErr.Error()})
 				return
 			}
 			if gotCUDA != wantCUDA {
+				hErr := fmt.Errorf("agent libcuda.so.1 (%s) changed (dev, ino): got (%d, %d), want (%d, %d)", agentDriverLibCUDAPath, gotCUDA.dev, gotCUDA.ino, wantCUDA.dev, wantCUDA.ino)
+				recordHostCUDAErr(hErr)
 				killHostRestoredTasksBeforeUnquiesce()
 				invokeReleaseBefore()
-				sendAck(cudaPhaseIPCResponse{
-					OK:    false,
-					Error: fmt.Sprintf("agent libcuda.so.1 (%s) changed (dev, ino): got (%d, %d), want (%d, %d)", agentDriverLibCUDAPath, gotCUDA.dev, gotCUDA.ino, wantCUDA.dev, wantCUDA.ino),
-				})
+				sendAck(cudaPhaseIPCResponse{OK: false, Error: hErr.Error()})
 				return
 			}
 
@@ -1678,6 +1866,7 @@ func attachHostCUDARestoreIPC(
 			if hostCheckpointPath != "" {
 				stagedJob, jErr := cuda.JobFileFromCheckpoint(hostCheckpointPath)
 				if jErr != nil {
+					recordHostCUDAErr(jErr)
 					killHostRestoredTasksBeforeUnquiesce()
 					invokeReleaseBefore()
 					sendAck(cudaPhaseIPCResponse{OK: false, Error: jErr.Error()})
@@ -1686,6 +1875,7 @@ func attachHostCUDARestoreIPC(
 				if stagedJob != "" {
 					workingJob, cleanJob, cErr := cuda.PrepareHostRestoreJobFile(stagedJob)
 					if cErr != nil {
+						recordHostCUDAErr(cErr)
 						killHostRestoredTasksBeforeUnquiesce()
 						invokeReleaseBefore()
 						sendAck(cudaPhaseIPCResponse{OK: false, Error: cErr.Error()})
@@ -1712,9 +1902,11 @@ func attachHostCUDARestoreIPC(
 			cudaStart := time.Now()
 			relQuiesced, qErr := quiesceHostCUDAProcessTreeFunc(quiesceCtx, resolvedRestorePIDs, resolvedWakePIDs, hostCUDAHelperBinaryPath, log)
 			if qErr != nil {
+				hErr := fmt.Errorf("quiesce restored CUDA process tree on host: %w", qErr)
+				recordHostCUDAErr(hErr)
 				killHostRestoredTasksBeforeUnquiesce()
 				invokeReleaseBefore()
-				sendAck(cudaPhaseIPCResponse{OK: false, Error: fmt.Sprintf("quiesce restored CUDA process tree on host: %v", qErr)})
+				sendAck(cudaPhaseIPCResponse{OK: false, Error: hErr.Error()})
 				return
 			}
 			stateMu.Lock()
@@ -1722,6 +1914,10 @@ func attachHostCUDARestoreIPC(
 			stateMu.Unlock()
 
 			if _, uErr := restoreAndUnlockHostCUDAFunc(cudaCtx, resolvedRestorePIDs, snap.CUDADeviceMap, hostCUDAHelperBinaryPath, log); uErr != nil {
+				// Record the host CUDA error before invoking cgroup.kill: nsrestore runs
+				// inside the container leaf cgroup and may be SIGKILLed (exit 137) before
+				// reading sendAck, so execNSRestore surfaces this root cause directly.
+				recordHostCUDAErr(fmt.Errorf("CUDA restore failed: %w", uErr))
 				invokeReleaseQuiesced()
 				invokeReleaseBefore()
 				sendAck(cudaPhaseIPCResponse{OK: false, Error: uErr.Error()})
@@ -1741,7 +1937,9 @@ func attachHostCUDARestoreIPC(
 			sendAck(cudaPhaseIPCResponse{OK: true})
 
 		default:
-			sendAck(cudaPhaseIPCResponse{OK: false, Error: fmt.Sprintf("unknown CUDA phase IPC op %q", ipcReq.Op)})
+			hErr := fmt.Errorf("unknown CUDA phase IPC op %q", ipcReq.Op)
+			recordHostCUDAErr(hErr)
+			sendAck(cudaPhaseIPCResponse{OK: false, Error: hErr.Error()})
 		}
 	}()
 
@@ -1775,7 +1973,11 @@ func attachHostCUDARestoreIPC(
 			invokeCleanupJobFile()
 		})
 	}
-	return closeChild, finishFn, nil
+	return &hostCUDARestoreIPC{
+		closeChildFDs: closeChild,
+		finish:        finishFn,
+		hostErr:       getHostCUDAErr,
+	}, nil
 }
 
 const firstExtraFileDescriptor = 3

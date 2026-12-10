@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -54,11 +55,12 @@ import (
 	"github.com/gke-labs/hibernaut/pkg/events"
 	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/internalauth"
+	"github.com/gke-labs/hibernaut/pkg/metrics"
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
 const (
-	defaultHibernautInitImage  = "gke-hibernaut:v0.1.5"
+	defaultHibernautInitImage  = "gke-hibernaut:v0.2.0"
 	leaderElectionLeaseName    = "hibernaut-controller-leader"
 	restoreSlotsConfigMapName  = "hibernaut-restore-slots"
 	restoreSlotWaiterStaleTTL  = 15 * time.Second
@@ -68,7 +70,7 @@ const (
 	annIndependentTasks        = "hibernaut.gke.io/independent-tasks"
 	annEntrypointContainer     = "hibernaut.gke.io/entrypoint-container"
 	tokenReviewCacheTTL        = 30 * time.Second
-	maxTokenReviewCacheEntries = 2048
+	maxTokenReviewCacheEntries = 8192
 )
 
 type cachedTokenReviewEntry struct {
@@ -537,6 +539,8 @@ func (c *Controller) podNonceAlreadyPersisted(ctx context.Context, ns, podName, 
 		c.informersMu.RLock()
 		lister := c.podLister
 		synced := c.podInformerSynced
+		disownedLister := c.disownedPodLister
+		disownedSynced := c.disownedPodInformerSynced
 		c.informersMu.RUnlock()
 		if lister != nil && synced != nil && synced() {
 			if items, err := lister.Pods(ns).List(labels.Everything()); err == nil {
@@ -545,7 +549,19 @@ func (c *Controller) podNonceAlreadyPersisted(ctx context.Context, ns, podName, 
 						return true
 					}
 				}
-				return false
+				if disownedLister == nil {
+					return false
+				}
+				if disownedSynced != nil && disownedSynced() {
+					if dItems, dErr := disownedLister.Pods(ns).List(labels.Everything()); dErr == nil {
+						for _, p := range dItems {
+							if p != nil && p.Annotations != nil && strings.TrimSpace(p.Annotations[internalauth.AnnPrestopNonce]) == nonce {
+								return true
+							}
+						}
+						return false
+					}
+				}
 			}
 		}
 	}
@@ -946,6 +962,7 @@ func (c *Controller) startLeaderElectedReconciler(ctx context.Context, identity 
 					}
 					c.isLeader.Store(true)
 					c.disabledStockoutHoldCleaned.Store(false)
+					c.invalidateStockoutHoldIdleScan()
 					idCopy := identity
 					c.currentLeaderID.Store(&idCopy)
 					c.log.Info("Acquired controller leader lease", "identity", identity, "lease", leaderElectionLeaseName)
@@ -1149,6 +1166,123 @@ func (c *Controller) verifyAgentCallerNode(ctx context.Context, bearerToken, req
 	return c.validateCallerIdentityAndNode(gotUser, boundNodes, reqNodeName)
 }
 
+var (
+	jwtSecretPattern      = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?`)
+	bearerSecretPattern   = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{4,}`)
+	kvSecretLogPattern    = regexp.MustCompile(`(?i)\b(token|secret|hmac|signature|authorization|password|access_token|id_token|apikey|api_key)\s*([:=])\s*("[^"]*"|'[^']*'|\S+)`)
+	gcpAccessTokenPattern = regexp.MustCompile(`\bya29\.[A-Za-z0-9._-]{8,}`)
+)
+
+// redactSecretsForLog scrubs bearer tokens, JWTs, OAuth2 access tokens, and key/value secret
+// pairs before writing /internal/agent-action denial details to controller logs.
+func redactSecretsForLog(msg string) string {
+	s := strings.TrimSpace(msg)
+	if s == "" {
+		return ""
+	}
+	s = jwtSecretPattern.ReplaceAllString(s, "[REDACTED_JWT]")
+	s = gcpAccessTokenPattern.ReplaceAllString(s, "[REDACTED_TOKEN]")
+	s = bearerSecretPattern.ReplaceAllString(s, "Bearer [REDACTED]")
+	s = kvSecretLogPattern.ReplaceAllString(s, "$1$2[REDACTED]")
+	return s
+}
+
+func boundedAgentActionMetricLabel(action string) string {
+	switch strings.TrimSpace(action) {
+	case internalauth.ActionCordonNode,
+		internalauth.ActionUncordonNode,
+		internalauth.ActionDisownPod,
+		internalauth.ActionDisownAndDeletePod,
+		internalauth.ActionDeleteFixedIdentityPod,
+		internalauth.ActionMarkPodRestoreDone,
+		internalauth.ActionClearPodRestoreDone,
+		internalauth.ActionMarkPodColdRestarted,
+		internalauth.ActionClearHibernautAnnotations,
+		internalauth.ActionClaimRestoreTarget,
+		internalauth.ActionCheckPoolKernelDriverCompat,
+		internalauth.ActionReportNodeGPUDriver,
+		internalauth.ActionRecordSnapshotGC,
+		internalauth.ActionMintWIToken,
+		workload.ActionAcquireRestoreSlot,
+		workload.ActionReleaseRestoreSlot:
+		return strings.TrimSpace(action)
+	case "AcquireRestoreSlot":
+		return workload.ActionAcquireRestoreSlot
+	case "ReleaseRestoreSlot":
+		return workload.ActionReleaseRestoreSlot
+	default:
+		return "unknown"
+	}
+}
+
+func classifyAgentActionForbiddenReason(isAuthErr, leaderForwarded bool, errMsg string) string {
+	if isAuthErr {
+		return "auth_failed"
+	}
+	if leaderForwarded {
+		return "leader_forwarded"
+	}
+	lower := strings.ToLower(strings.TrimSpace(errMsg))
+	switch {
+	case strings.Contains(lower, "fenced"):
+		return "fenced"
+	case strings.Contains(lower, "audience") || strings.Contains(lower, "invalid"):
+		return "invalid_request"
+	case strings.Contains(lower, "not scheduled on") || strings.Contains(lower, "not authorized") || strings.Contains(lower, "cannot claim") || strings.Contains(lower, "node"):
+		return "node_scope_denied"
+	default:
+		return "policy_denied"
+	}
+}
+
+const maxUntrustedAgentActionLogFieldLen = 253
+
+// sanitizeUntrustedLogField scrubs secrets, strips ASCII control characters (preventing log
+// injection), and bounds free-form request fields to <= 253 bytes before logging.
+func sanitizeUntrustedLogField(raw string) string {
+	s := redactSecretsForLog(raw)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxUntrustedAgentActionLogFieldLen))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			r = ' '
+		}
+		if b.Len()+utf8.RuneLen(r) > maxUntrustedAgentActionLogFieldLen {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (c *Controller) recordAndLogAgentActionForbidden(
+	action, reasonCat, verifiedNode, requestedNode, ns, podName, hibernautName, errMsg string,
+	leaderForwarded bool,
+) {
+	boundedAction := boundedAgentActionMetricLabel(action)
+	// Skip duplicate standby Prometheus counter increment on leader-forwarded 403s because
+	// the leader already incremented hibernaut_agent_action_forbidden_total with the real reason.
+	if !leaderForwarded {
+		metrics.RecordAgentActionForbidden(boundedAction, reasonCat)
+	}
+	if c != nil {
+		c.log.Info("Denied /internal/agent-action request with HTTP 403",
+			"action", boundedAction,
+			"reason", reasonCat,
+			"leaderForwarded", leaderForwarded,
+			"verifiedNode", sanitizeUntrustedLogField(verifiedNode),
+			"requestedNode", sanitizeUntrustedLogField(requestedNode),
+			"namespace", sanitizeUntrustedLogField(ns),
+			"pod", sanitizeUntrustedLogField(podName),
+			"hibernaut", sanitizeUntrustedLogField(hibernautName),
+			"detail", sanitizeUntrustedLogField(errMsg),
+		)
+	}
+}
+
 func writeAgentActionJSON(w http.ResponseWriter, statusCode int, resp any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
@@ -1186,24 +1320,32 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 
 	verifiedNode, authErr := c.verifyAgentCallerNode(r.Context(), bearer, req.NodeName)
 	if authErr != nil {
-		c.log.Info("Rejected unauthorized /internal/agent-action request",
-			"action", req.Action, "requestedNode", req.NodeName, "reason", authErr.Error())
+		reasonCat := classifyAgentActionForbiddenReason(true, false, authErr.Error())
+		c.recordAndLogAgentActionForbidden(req.Action, reasonCat, "", req.NodeName, req.PodNamespace, req.PodName, req.HibernautName, authErr.Error(), false)
 		writeAgentActionJSON(w, http.StatusForbidden, internalauth.AgentActionResponse{Error: authErr.Error()})
 		return
+	}
+
+	writeErrorResp := func(code int, resp any, errMsg string, leaderForwarded bool) {
+		if code == http.StatusForbidden {
+			reasonCat := classifyAgentActionForbiddenReason(false, leaderForwarded, errMsg)
+			c.recordAndLogAgentActionForbidden(req.Action, reasonCat, verifiedNode, req.NodeName, req.PodNamespace, req.PodName, req.HibernautName, errMsg, leaderForwarded)
+		}
+		writeAgentActionJSON(w, code, resp)
 	}
 
 	ctx := r.Context()
 	switch req.Action {
 	case internalauth.ActionCordonNode:
 		if err := c.cordonNodeScoped(ctx, verifiedNode, req.Preempting); err != nil {
-			writeAgentActionJSON(w, http.StatusInternalServerError, internalauth.AgentActionResponse{Error: err.Error()})
+			writeErrorResp(http.StatusInternalServerError, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true})
 
 	case internalauth.ActionUncordonNode:
 		if err := c.uncordonNodeScoped(ctx, verifiedNode); err != nil {
-			writeAgentActionJSON(w, http.StatusInternalServerError, internalauth.AgentActionResponse{Error: err.Error()})
+			writeErrorResp(http.StatusInternalServerError, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true})
@@ -1215,7 +1357,7 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			if strings.Contains(err.Error(), "forbidden") {
 				code = http.StatusForbidden
 			}
-			writeAgentActionJSON(w, code, internalauth.AgentActionResponse{Error: err.Error()})
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true, Skipped: skipped})
@@ -1227,7 +1369,7 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			if strings.Contains(err.Error(), "forbidden") {
 				code = http.StatusForbidden
 			}
-			writeAgentActionJSON(w, code, internalauth.AgentActionResponse{Error: err.Error()})
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true, Skipped: skipped})
@@ -1268,7 +1410,7 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			if strings.Contains(err.Error(), "forbidden") {
 				code = http.StatusForbidden
 			}
-			writeAgentActionJSON(w, code, internalauth.AgentActionResponse{Error: err.Error()})
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true, Skipped: skipped})
@@ -1279,7 +1421,7 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			if strings.Contains(err.Error(), "forbidden") {
 				code = http.StatusForbidden
 			}
-			writeAgentActionJSON(w, code, internalauth.AgentActionResponse{Error: err.Error()})
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true})
@@ -1291,7 +1433,7 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			if strings.Contains(err.Error(), "forbidden") {
 				code = http.StatusForbidden
 			}
-			writeAgentActionJSON(w, code, internalauth.AgentActionResponse{Error: err.Error()})
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true, Skipped: skipped})
@@ -1303,7 +1445,7 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			if strings.Contains(err.Error(), "forbidden") {
 				code = http.StatusForbidden
 			}
-			writeAgentActionJSON(w, code, internalauth.AgentActionResponse{Error: err.Error()})
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true, AllNodesMismatch: allMismatch})
@@ -1316,7 +1458,7 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			} else if strings.Contains(err.Error(), "forbidden") {
 				code = http.StatusForbidden
 			}
-			writeAgentActionJSON(w, code, internalauth.AgentActionResponse{Error: err.Error()})
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true})
@@ -1330,7 +1472,7 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			} else if strings.Contains(err.Error(), "forbidden") {
 				code = http.StatusForbidden
 			}
-			writeAgentActionJSON(w, code, internalauth.AgentActionResponse{Error: err.Error()})
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true, Applied: true, Skipped: skipped})
@@ -1338,7 +1480,7 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 	case workload.ActionAcquireRestoreSlot, "AcquireRestoreSlot":
 		if c.leaderElectionEnabled.Load() && !c.isLeader.Load() && r.Header.Get("X-Hibernaut-Leader-Forwarded") == "" {
 			if fwdResp, fwdCode, ok := c.forwardRestoreSlotToLeader(ctx, bearer, body); ok {
-				writeAgentActionJSON(w, fwdCode, fwdResp)
+				writeErrorResp(fwdCode, fwdResp, fwdResp.Error, true)
 				return
 			}
 			// Fail closed instead of granting split-brain standby slots when leader forwarding fails.
@@ -1362,7 +1504,7 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			if strings.Contains(resp.Error, "forbidden") {
 				code = http.StatusForbidden
 			}
-			writeAgentActionJSON(w, code, resp)
+			writeErrorResp(code, resp, resp.Error, false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, resp)
@@ -1370,7 +1512,7 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 	case workload.ActionReleaseRestoreSlot, "ReleaseRestoreSlot":
 		if c.leaderElectionEnabled.Load() && !c.isLeader.Load() && r.Header.Get("X-Hibernaut-Leader-Forwarded") == "" {
 			if fwdResp, fwdCode, ok := c.forwardRestoreSlotToLeader(ctx, bearer, body); ok {
-				writeAgentActionJSON(w, fwdCode, fwdResp)
+				writeErrorResp(fwdCode, fwdResp, fwdResp.Error, true)
 				return
 			}
 			writeAgentActionJSON(w, http.StatusOK, workload.RestoreSlotResponse{
@@ -1396,7 +1538,7 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			if strings.Contains(err.Error(), "forbidden") || strings.Contains(err.Error(), "invalid") {
 				code = http.StatusForbidden
 			}
-			writeAgentActionJSON(w, code, internalauth.AgentActionResponse{Error: err.Error()})
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{
@@ -1641,13 +1783,76 @@ func (c *Controller) forwardRestoreSlotToLeader(ctx context.Context, bearer stri
 	return out, httpResp.StatusCode, true
 }
 
+// estimateZeroGPURestoreGbps prices a 0-GPU restore using max(floor, snapshotBytes/target)
+// converted to Gbps and capped at nodeCapGbps so 0-GPU restores cannot trigger unthrottled
+// regional restore storms while large CPU RAM snapshots scale proportionally.
+func estimateZeroGPURestoreGbps(snapshotBytes int64, nodeCapGbps float64) float64 {
+	gbps := defaultZeroGPURestoreFloorGbps
+	if snapshotBytes > 0 && defaultZeroGPURestoreTargetSeconds > 0 {
+		scaled := (float64(snapshotBytes) * 8.0 / 1e9) / defaultZeroGPURestoreTargetSeconds
+		if scaled > gbps {
+			gbps = scaled
+		}
+	}
+	if nodeCapGbps > 0 && gbps > nodeCapGbps {
+		return nodeCapGbps
+	}
+	return gbps
+}
+
+func (c *Controller) resolveZeroGPUSnapshotBytes(ctx context.Context, podNS string, livePod *corev1.Pod, snapID string) int64 {
+	if c == nil {
+		return 0
+	}
+	podNS = strings.TrimSpace(podNS)
+	snapID = strings.TrimSpace(snapID)
+	if snapID == "" && livePod != nil {
+		snapID = podRestoreFromSnapshotID(livePod)
+	}
+	if snapID == "" {
+		return 0
+	}
+	now := c.now()
+	if totalBytes, ok := c.snapshotIndexCache.GetTotalBytesBySnapshotID(podNS, snapID, now); ok && totalBytes > 0 {
+		return totalBytes
+	}
+	if cachedBytes, hit := c.zeroGPUSnapBytesCache.Get(podNS, snapID, now); hit {
+		return cachedBytes
+	}
+	if c.currentGCSClient() == nil {
+		return 0
+	}
+	var prefContainer, extraBucket string
+	if livePod != nil {
+		if len(livePod.Spec.Containers) > 0 {
+			prefContainer = strings.TrimSpace(livePod.Spec.Containers[0].Name)
+		}
+		if livePod.Annotations != nil {
+			extraBucket = strings.TrimSpace(livePod.Annotations[annSnapshotBucket])
+		}
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, defaultZeroGPUSnapshotBytesLookupTimeout)
+	defer cancel()
+	if _, _, ok, _ := c.resolveCommittedSnapshotContainerAndBucketWithNSChecked(lookupCtx, podNS, nil, snapID, prefContainer, extraBucket); ok {
+		if totalBytes, hit := c.snapshotIndexCache.GetTotalBytesBySnapshotID(podNS, snapID, c.now()); hit && totalBytes > 0 {
+			c.zeroGPUSnapBytesCache.Put(podNS, snapID, totalBytes, c.now())
+			return totalBytes
+		}
+	}
+	// Negative cache miss/timeout for 60s so repeated restore-slot polls and standby
+	// forwarding (2s budget) stay non-blocking and use the 10 Gbps floor.
+	c.zeroGPUSnapBytesCache.Put(podNS, snapID, 0, c.now())
+	return 0
+}
+
 func (c *Controller) resolveRequestedRestoreGbps(ctx context.Context, verifiedNode string, req workload.RestoreSlotRequest) float64 {
 	gpuCount := req.GPUCount
 	hasLivePod := false
 	podNS := strings.TrimSpace(req.PodNamespace)
 	podName := strings.TrimSpace(req.PodName)
+	var livePod *corev1.Pod
 	if c != nil && podNS != "" && podName != "" {
-		livePod := c.getCachedPod(podNS, podName)
+		livePod = c.getCachedPod(podNS, podName)
 		if livePod == nil {
 			if kubeClient := c.webhookKubeClient(); kubeClient != nil {
 				if p, err := kubeClient.CoreV1().Pods(podNS).Get(ctx, podName, metav1.GetOptions{}); err == nil && p != nil {
@@ -1663,28 +1868,57 @@ func (c *Controller) resolveRequestedRestoreGbps(ctx context.Context, verifiedNo
 			}
 		}
 	}
-	// Verified 0-GPU live pods do not pull multi-GiB GPU VRAM carriers and must
-	// not consume GPU restore egress budget slots.
+	nodeCap := c.effectiveEstimatedNodeRestoreGbps()
+	// Verified 0-GPU live pods are priced at max(floor, snapshotBytes/target) with a
+	// 10 Gbps floor so CPU-only restore waves cannot trigger unthrottled GCS egress storms.
 	if hasLivePod && gpuCount == 0 {
-		return 0
+		snapBytes := c.resolveZeroGPUSnapshotBytes(ctx, podNS, livePod, req.SnapshotID)
+		return estimateZeroGPURestoreGbps(snapBytes, nodeCap)
 	}
 	if gpuCount > 0 && gpuCount < 8 {
-		return defaultSmallPodRestoreGbps
+		return capNodeRestoreGbps(defaultSmallPodRestoreGbps, nodeCap)
 	}
-	return c.effectiveEstimatedNodeRestoreGbps()
+	return nodeCap
 }
 
-func sweepRestoreSlotState(state *persistedRestoreSlotState, now time.Time) float64 {
+func capNodeRestoreGbps(sum, nodeCapGbps float64) float64 {
+	if sum < 0 {
+		return 0
+	}
+	if nodeCapGbps > 0 && sum > nodeCapGbps {
+		return nodeCapGbps
+	}
+	return sum
+}
+
+func aggregateRestoreSlotUsageByNode(leases map[string]restoreSlotLease, nodeCapGbps float64) (float64, map[string]float64) {
+	nodeRaw := make(map[string]float64, len(leases))
+	var unnamed float64
+	for _, lease := range leases {
+		if lease.Gbps <= 0 {
+			continue
+		}
+		if node := strings.TrimSpace(lease.NodeName); node != "" {
+			nodeRaw[node] += lease.Gbps
+		} else {
+			unnamed += lease.Gbps
+		}
+	}
+	used := unnamed
+	for _, sum := range nodeRaw {
+		used += capNodeRestoreGbps(sum, nodeCapGbps)
+	}
+	return used, nodeRaw
+}
+
+func sweepRestoreSlotState(state *persistedRestoreSlotState, now time.Time, nodeCapGbps float64) float64 {
 	if state.Leases == nil {
 		state.Leases = make(map[string]restoreSlotLease)
 	}
-	var used float64
 	for k, lease := range state.Leases {
 		if !now.Before(lease.ExpiresAt) {
 			delete(state.Leases, k)
-			continue
 		}
-		used += lease.Gbps
 	}
 	if len(state.Waiters) > 0 {
 		kept := state.Waiters[:0]
@@ -1699,6 +1933,7 @@ func sweepRestoreSlotState(state *persistedRestoreSlotState, now time.Time) floa
 		}
 		state.Waiters = kept
 	}
+	used, _ := aggregateRestoreSlotUsageByNode(state.Leases, nodeCapGbps)
 	return used
 }
 
@@ -1751,11 +1986,31 @@ func upsertRestoreSlotWaiter(waiters []restoreSlotWaiter, entry restoreSlotWaite
 	return append(waiters, entry), true
 }
 
+func (c *Controller) hasCachedActiveRestoreSlotLease(key string, now time.Time) bool {
+	if c == nil || key == "" {
+		return false
+	}
+	c.restoreSlotMu.Lock()
+	defer c.restoreSlotMu.Unlock()
+	if c.restoreSlotLeases == nil {
+		return false
+	}
+	lease, ok := c.restoreSlotLeases[key]
+	return ok && now.Before(lease.ExpiresAt)
+}
+
 func (c *Controller) mutateRestoreSlotState(ctx context.Context, fn func(*persistedRestoreSlotState) workload.RestoreSlotResponse) workload.RestoreSlotResponse {
+	resp, _ := c.mutateRestoreSlotStateConditional(ctx, func(st *persistedRestoreSlotState) (workload.RestoreSlotResponse, bool) {
+		return fn(st), true
+	})
+	return resp
+}
+
+func (c *Controller) mutateRestoreSlotStateConditional(ctx context.Context, fn func(*persistedRestoreSlotState) (workload.RestoreSlotResponse, bool)) (workload.RestoreSlotResponse, bool) {
 	c.restoreSlotMu.Lock()
 	defer c.restoreSlotMu.Unlock()
 
-	applyLocal := func() workload.RestoreSlotResponse {
+	applyLocal := func() (workload.RestoreSlotResponse, bool) {
 		st := persistedRestoreSlotState{
 			Leases:  c.restoreSlotLeases,
 			Waiters: slices.Clone(c.restoreSlotWaiters),
@@ -1763,20 +2018,23 @@ func (c *Controller) mutateRestoreSlotState(ctx context.Context, fn func(*persis
 		if st.Leases == nil {
 			st.Leases = make(map[string]restoreSlotLease)
 		}
-		resp := fn(&st)
+		resp, persist := fn(&st)
+		if !persist {
+			return resp, false
+		}
 		c.restoreSlotLeases = st.Leases
 		c.restoreSlotWaiters = st.Waiters
-		return resp
+		return resp, true
 	}
 
-	failClosedStandby := func() workload.RestoreSlotResponse {
+	failClosedStandby := func() (workload.RestoreSlotResponse, bool) {
 		return workload.RestoreSlotResponse{
 			AgentActionResponse: internalauth.AgentActionResponse{OK: true},
 			Granted:             false,
 			RetryAfterMs:        1000,
 			WaveActive:          true,
 			BudgetGbps:          c.effectiveRegionalBudgetGbps(),
-		}
+		}, true
 	}
 
 	kubeClient := c.webhookKubeClient()
@@ -1801,7 +2059,10 @@ func (c *Controller) mutateRestoreSlotState(ctx context.Context, fn func(*persis
 			st := persistedRestoreSlotState{
 				Leases: make(map[string]restoreSlotLease),
 			}
-			resp := fn(&st)
+			resp, persist := fn(&st)
+			if !persist {
+				return resp, false
+			}
 			raw, mErr := json.Marshal(st)
 			if mErr != nil {
 				return failClosedStandby()
@@ -1818,7 +2079,7 @@ func (c *Controller) mutateRestoreSlotState(ctx context.Context, fn func(*persis
 			if _, cErr := kubeClient.CoreV1().ConfigMaps(ns).Create(ctx, newCM, metav1.CreateOptions{}); cErr == nil {
 				c.restoreSlotLeases = st.Leases
 				c.restoreSlotWaiters = st.Waiters
-				return resp
+				return resp, true
 			} else if apierrors.IsAlreadyExists(cErr) {
 				continue
 			} else {
@@ -1834,7 +2095,10 @@ func (c *Controller) mutateRestoreSlotState(ctx context.Context, fn func(*persis
 		if st.Leases == nil {
 			st.Leases = make(map[string]restoreSlotLease)
 		}
-		resp := fn(&st)
+		resp, persist := fn(&st)
+		if !persist {
+			return resp, false
+		}
 		raw, mErr := json.Marshal(st)
 		if mErr != nil {
 			return failClosedStandby()
@@ -1847,7 +2111,7 @@ func (c *Controller) mutateRestoreSlotState(ctx context.Context, fn func(*persis
 		if _, uErr := kubeClient.CoreV1().ConfigMaps(ns).Update(ctx, cmCopy, metav1.UpdateOptions{}); uErr == nil {
 			c.restoreSlotLeases = st.Leases
 			c.restoreSlotWaiters = st.Waiters
-			return resp
+			return resp, true
 		} else if !apierrors.IsConflict(uErr) {
 			c.log.Info("Failing closed on restore-slot acquisition after ConfigMap update error", "error", uErr.Error())
 			return failClosedStandby()
@@ -2087,25 +2351,51 @@ func (c *Controller) acquireRestoreSlotScoped(ctx context.Context, verifiedNode 
 	now := c.now()
 	ttl := c.effectiveRestoreSlotLeaseTTL()
 	budget := c.effectiveRegionalBudgetGbps()
-	reqGbps := c.resolveRequestedRestoreGbps(ctx, verifiedNode, req)
+	nodeCap := c.effectiveEstimatedNodeRestoreGbps()
 	key := restoreSlotKey(verifiedNode, req)
 	snapID := strings.TrimSpace(req.SnapshotID)
 	podNS := strings.TrimSpace(req.PodNamespace)
 	podName := strings.TrimSpace(req.PodName)
 	podUID := cmp.Or(strings.TrimSpace(req.PodUID), strings.TrimSpace(req.ExpectedPodUID))
 
-	return c.mutateRestoreSlotState(ctx, func(st *persistedRestoreSlotState) workload.RestoreSlotResponse {
-		used := sweepRestoreSlotState(st, now)
-		if reqGbps <= 0 {
+	// Fast path for active-lease renewal: renew without calling resolveRequestedRestoreGbps
+	// (avoiding GCS lookups on 60s 0-GPU lease renewals). If the authoritative ConfigMap no
+	// longer holds key, fall through to normal pricing and admission.
+	if c.hasCachedActiveRestoreSlotLease(key, now) {
+		if resp, renewed := c.mutateRestoreSlotStateConditional(ctx, func(st *persistedRestoreSlotState) (workload.RestoreSlotResponse, bool) {
+			used := sweepRestoreSlotState(st, now, nodeCap)
+			existing, ok := st.Leases[key]
+			if !ok {
+				return workload.RestoreSlotResponse{}, false
+			}
+			existing.ExpiresAt = now.Add(ttl)
+			if podNS != "" {
+				existing.PodNamespace = podNS
+			}
+			if podName != "" {
+				existing.PodName = podName
+			}
+			if podUID != "" {
+				existing.PodUID = podUID
+			}
+			st.Leases[key] = existing
 			st.Waiters = removeRestoreSlotWaiter(st.Waiters, key, verifiedNode, "")
 			return workload.RestoreSlotResponse{
 				AgentActionResponse: internalauth.AgentActionResponse{OK: true},
 				Granted:             true,
-				WaveActive:          len(st.Leases) > 0 || len(st.Waiters) > 0,
+				WaveActive:          len(st.Leases) > 1 || len(st.Waiters) > 0,
 				UsedGbps:            used,
 				BudgetGbps:          budget,
-			}
+			}, true
+		}); renewed {
+			return resp
 		}
+	}
+
+	reqGbps := c.resolveRequestedRestoreGbps(ctx, verifiedNode, req)
+
+	return c.mutateRestoreSlotState(ctx, func(st *persistedRestoreSlotState) workload.RestoreSlotResponse {
+		used := sweepRestoreSlotState(st, now, nodeCap)
 		if existing, ok := st.Leases[key]; ok {
 			existing.ExpiresAt = now.Add(ttl)
 			if podNS != "" {
@@ -2127,24 +2417,52 @@ func (c *Controller) acquireRestoreSlotScoped(ctx context.Context, verifiedNode 
 				BudgetGbps:          budget,
 			}
 		}
+		if reqGbps <= 0 {
+			st.Waiters = removeRestoreSlotWaiter(st.Waiters, key, verifiedNode, "")
+			return workload.RestoreSlotResponse{
+				AgentActionResponse: internalauth.AgentActionResponse{OK: true},
+				Granted:             true,
+				WaveActive:          len(st.Leases) > 0 || len(st.Waiters) > 0,
+				UsedGbps:            used,
+				BudgetGbps:          budget,
+			}
+		}
 
-		// Work-conserving FIFO priority with 15s anti-starvation reservation:
-		// reserve headroom for earlier active waiters that fit within the regional budget
-		// while allowing smaller pods into slack for up to 15s; once the oldest waiter has
-		// waited >= 15s, unconditionally reserve its full bandwidth so continuous streams
-		// of small pods cannot starve an 8-GPU restore indefinitely.
+		// Work-conserving FIFO priority with 15s anti-starvation reservation and per-node
+		// egress capping: cap each node's aggregate lease charge at min(sum(node_leases), nodeCap)
+		// so co-packed sub-node restores (e.g. 8x 1-GPU on one node) share their physical node NIC
+		// budget instead of charging 200 Gbps and starving other nodes.
+		_, nodeRaw := aggregateRestoreSlotUsageByNode(st.Leases, nodeCap)
+		nodeReserved := make(map[string]float64, len(nodeRaw))
+		for n, sum := range nodeRaw {
+			nodeReserved[n] = sum
+		}
 		var reservedAhead float64
 		for idx, w := range st.Waiters {
 			if w.Key == key {
 				break
 			}
+			wNode := strings.TrimSpace(w.NodeName)
+			wDelta := w.Gbps
+			if wNode != "" {
+				curNode := nodeReserved[wNode]
+				wDelta = capNodeRestoreGbps(curNode+w.Gbps, nodeCap) - capNodeRestoreGbps(curNode, nodeCap)
+			}
 			oldestStarving := idx == 0 && !w.EnqueuedAt.IsZero() && now.Sub(w.EnqueuedAt) >= 15*time.Second
-			if oldestStarving || (len(st.Leases) == 0 && reservedAhead == 0 && w.Gbps > budget) || used+reservedAhead+w.Gbps <= budget {
-				reservedAhead += w.Gbps
+			if oldestStarving || (len(st.Leases) == 0 && reservedAhead == 0 && wDelta > budget) || used+reservedAhead+wDelta <= budget {
+				reservedAhead += wDelta
+				if wNode != "" {
+					nodeReserved[wNode] += w.Gbps
+				}
 			}
 		}
+		reqDelta := reqGbps
+		if vNode := strings.TrimSpace(verifiedNode); vNode != "" {
+			curNode := nodeReserved[vNode]
+			reqDelta = capNodeRestoreGbps(curNode+reqGbps, nodeCap) - capNodeRestoreGbps(curNode, nodeCap)
+		}
 
-		if (len(st.Leases) > 0 || reservedAhead > 0) && used+reservedAhead+reqGbps > budget {
+		if (len(st.Leases) > 0 || reservedAhead > 0) && used+reservedAhead+reqDelta > budget {
 			var enqueued bool
 			st.Waiters, enqueued = upsertRestoreSlotWaiter(st.Waiters, restoreSlotWaiter{
 				Key:          key,
@@ -2162,6 +2480,7 @@ func (c *Controller) acquireRestoreSlotScoped(ctx context.Context, verifiedNode 
 				"pod", req.PodName,
 				"snapshotID", req.SnapshotID,
 				"requestedGbps", reqGbps,
+				"marginalGbps", reqDelta,
 				"usedGbps", used,
 				"reservedAheadGbps", reservedAhead,
 				"budgetGbps", budget,
@@ -2189,13 +2508,14 @@ func (c *Controller) acquireRestoreSlotScoped(ctx context.Context, verifiedNode 
 			Gbps:         reqGbps,
 			ExpiresAt:    now.Add(ttl),
 		}
-		newUsed := used + reqGbps
+		newUsed, _ := aggregateRestoreSlotUsageByNode(st.Leases, nodeCap)
 		waveActive := len(st.Leases) > 1 || len(st.Waiters) > 0
 		c.log.Info("Granted regional restore bandwidth slot",
 			"node", verifiedNode,
 			"pod", req.PodName,
 			"snapshotID", req.SnapshotID,
 			"grantedGbps", reqGbps,
+			"marginalGbps", reqDelta,
 			"usedGbps", newUsed,
 			"budgetGbps", budget,
 			"activeSlots", len(st.Leases),
@@ -2215,6 +2535,7 @@ func (c *Controller) acquireRestoreSlotScoped(ctx context.Context, verifiedNode 
 func (c *Controller) releaseRestoreSlotScoped(ctx context.Context, verifiedNode string, req workload.RestoreSlotRequest) workload.RestoreSlotResponse {
 	now := c.now()
 	budget := c.effectiveRegionalBudgetGbps()
+	nodeCap := c.effectiveEstimatedNodeRestoreGbps()
 	key := restoreSlotKey(verifiedNode, req)
 	snap := strings.TrimSpace(req.SnapshotID)
 
@@ -2231,7 +2552,7 @@ func (c *Controller) releaseRestoreSlotScoped(ctx context.Context, verifiedNode 
 			}
 		}
 		st.Waiters = removeRestoreSlotWaiter(st.Waiters, key, verifiedNode, snap)
-		used := sweepRestoreSlotState(st, now)
+		used := sweepRestoreSlotState(st, now, nodeCap)
 		return workload.RestoreSlotResponse{
 			AgentActionResponse: internalauth.AgentActionResponse{OK: true},
 			Granted:             false,
@@ -3527,6 +3848,7 @@ func podHasMultiNodeEnv(pod *corev1.Pod) (bool, string) {
 		"NNODES",
 		"PET_NNODES",
 		"GROUP_WORLD_SIZE",
+		"LWS_GROUP_SIZE",
 	}
 	podGPUs := max(1, int(workload.PodGPUCount(pod)))
 	checkContainer := func(c corev1.Container) (bool, string) {
@@ -3778,6 +4100,12 @@ func (c *Controller) detectMultiPodDistributedWorkload(ctx context.Context, pod 
 	// Always enforce multi-node env checks (WORLD_SIZE / NNODES > 1 across pods)
 	// and parent CR inspection even when pod.Annotations carries independent-tasks=true.
 	if multiEnv, reason := podHasMultiNodeEnv(pod); multiEnv {
+		return true, reason + "; bypassing Hibernaut mutation so multi-node networking is not disrupted", events.ObjectRef{}
+	}
+	if multiLWS, reason := workload.IsMultiWorkerLWSPod(pod); multiLWS {
+		return true, reason + "; bypassing Hibernaut mutation so multi-worker LWS gang networking is not disrupted", events.ObjectRef{}
+	}
+	if multiArgs, reason := workload.PodHasMultiNodeArgs(pod); multiArgs {
 		return true, reason + "; bypassing Hibernaut mutation so multi-node networking is not disrupted", events.ObjectRef{}
 	}
 	if !hasTarget {
@@ -4092,6 +4420,9 @@ func (c *Controller) checkPoolKernelDriverCompatScoped(ctx context.Context, veri
 	if req.ExpectedPodUID != "" && string(livePod.UID) != strings.TrimSpace(req.ExpectedPodUID) {
 		return false, nil
 	}
+	if !workload.PodRequestsGPUs(livePod) && wantKernel == "" {
+		return false, nil
+	}
 	var nodes []*corev1.Node
 	if c.listersReady() {
 		c.informersMu.RLock()
@@ -4128,6 +4459,7 @@ func (c *Controller) checkPoolKernelDriverCompatScoped(ctx context.Context, veri
 		req.CallerNodeKernel,
 		req.CallerNodeDriver,
 		c.snapshotObservedDrivers(),
+		c.effectiveCPUAgentNodeSelector(),
 	)
 	return allMismatch, nil
 }
@@ -4761,6 +5093,8 @@ func (c *Controller) recordSnapshotGCScoped(ctx context.Context, verifiedNode st
 		preemptedNode, _, _ := unstructured.NestedString(sm.Object, "status", "preemptedNode")
 		failedNodes, _, _ := unstructured.NestedStringSlice(sm.Object, "status", "failedRestoreNodes")
 		incompatNodes, _, _ := unstructured.NestedStringSlice(sm.Object, "status", "incompatibleRestoreNodes")
+		rawHostFaultNodes, _, _ := unstructured.NestedSlice(sm.Object, "status", "hostFaultRestoreNodes")
+		activeHostFaultNodes := workload.ActiveHostFaultRestoreNodeNames(rawHostFaultNodes, c.now())
 		curLastSnap, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
 		curPrevSnap, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotID")
 		curInProgSnap, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotID")
@@ -4806,7 +5140,8 @@ func (c *Controller) recordSnapshotGCScoped(ctx context.Context, verifiedNode st
 			curTarget == verifiedNode ||
 			strings.TrimSpace(preemptedNode) == verifiedNode ||
 			slices.Contains(failedNodes, verifiedNode) ||
-			slices.Contains(incompatNodes, verifiedNode)
+			slices.Contains(incompatNodes, verifiedNode) ||
+			slices.Contains(activeHostFaultNodes, verifiedNode)
 		if !nodeAuthorized {
 			return false, fmt.Errorf("forbidden: caller node %q is not authorized to record snapshot GC on %s/%s", verifiedNode, ns, smName)
 		}

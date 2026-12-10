@@ -628,7 +628,13 @@ func TestActionReportNodeGPUDriverAndGKEChannelSkew(t *testing.T) {
 		Spec: corev1.PodSpec{
 			NodeName:     "node-a",
 			NodeSelector: map[string]string{"cloud.google.com/gke-accelerator": "nvidia-l4"},
-			Containers:   []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}},
+			Containers: []corev1.Container{{
+				Name:  "trainer",
+				Image: "pytorch:2.5",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+				},
+			}},
 		},
 	}
 

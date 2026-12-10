@@ -261,14 +261,14 @@ func TestReleaseAckPreventsPrematureNotifyCloseAndCgroupKill(t *testing.T) {
 		}
 
 		dummyCmd := exec.Command("true")
-		closeChild, finishFn, err := attachHostCUDARestoreIPC(context.Background(), logr.Discard(), dummyCmd, RestoreRequest{}, snap, "")
+		hostIPC, err := attachHostCUDARestoreIPC(context.Background(), logr.Discard(), dummyCmd, RestoreRequest{}, snap, "")
 		if err != nil {
 			t.Fatalf("iter %d attachHostCUDARestoreIPC: %v", iter, err)
 		}
 		if len(dummyCmd.ExtraFiles) != 2 {
 			t.Fatalf("expected 2 ExtraFiles, got %d", len(dummyCmd.ExtraFiles))
 		}
-		// Duplicate child ends before closeChild() closes dummyCmd.ExtraFiles in parent.
+		// Duplicate child ends before hostIPC.CloseChildFDs() closes dummyCmd.ExtraFiles in parent.
 		childNotify, err := dupOSFileForTest(dummyCmd.ExtraFiles[0])
 		if err != nil {
 			t.Fatal(err)
@@ -278,7 +278,7 @@ func TestReleaseAckPreventsPrematureNotifyCloseAndCgroupKill(t *testing.T) {
 			_ = childNotify.Close()
 			t.Fatal(err)
 		}
-		closeChild()
+		hostIPC.CloseChildFDs()
 
 		client := NewHostCUDARestoreClient(childNotify, childAck)
 		_, releaseFn, err := client.RestoreCUDAOnHost(context.Background(), HostCUDARestoreRequest{
@@ -289,7 +289,7 @@ func TestReleaseAckPreventsPrematureNotifyCloseAndCgroupKill(t *testing.T) {
 		if err != nil {
 			_ = childNotify.Close()
 			_ = childAck.Close()
-			finishFn()
+			hostIPC.Finish()
 			t.Fatalf("iter %d RestoreCUDAOnHost: %v", iter, err)
 		}
 
@@ -299,7 +299,7 @@ func TestReleaseAckPreventsPrematureNotifyCloseAndCgroupKill(t *testing.T) {
 		}
 		_ = childNotify.Close()
 		_ = childAck.Close()
-		finishFn()
+		hostIPC.Finish()
 
 		if got := killedCount.Load(); got != 0 {
 			t.Fatalf("iter %d: restored GPU tasks were spuriously killed (%d kills) after clean releaseFn(true)", iter, got)
@@ -327,7 +327,7 @@ func TestReleaseAckPreventsPrematureNotifyCloseAndCgroupKill(t *testing.T) {
 		}
 
 		dummyCmd := exec.Command("true")
-		closeChild, finishFn, err := attachHostCUDARestoreIPC(context.Background(), logr.Discard(), dummyCmd, RestoreRequest{}, snap, "")
+		hostIPC, err := attachHostCUDARestoreIPC(context.Background(), logr.Discard(), dummyCmd, RestoreRequest{}, snap, "")
 		if err != nil {
 			t.Fatalf("attachHostCUDARestoreIPC: %v", err)
 		}
@@ -340,7 +340,7 @@ func TestReleaseAckPreventsPrematureNotifyCloseAndCgroupKill(t *testing.T) {
 			_ = childNotify.Close()
 			t.Fatal(err)
 		}
-		closeChild()
+		hostIPC.CloseChildFDs()
 
 		// Send cuda_restore first and wait until restoreAndUnlockHostCUDAFunc is entered so
 		// json.Decoder/bufio.Reader has NOT yet read the release frame from notifyRead.
@@ -366,7 +366,7 @@ func TestReleaseAckPreventsPrematureNotifyCloseAndCgroupKill(t *testing.T) {
 
 		finishDone := make(chan struct{})
 		go func() {
-			finishFn()
+			hostIPC.Finish()
 			close(finishDone)
 		}()
 		// Give finishFn() time to enter its wait path while watcher is still inside restoreAndUnlockHostCUDAFunc.

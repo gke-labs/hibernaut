@@ -211,8 +211,9 @@ func TestMutatePodConsolidatedEngineAndEntrypointSupport(t *testing.T) {
 			Spec: corev1.PodSpec{
 				Containers: []corev1.Container{
 					{
-						Name:  "trainer",
-						Image: "pytorch/pytorch:2.5.1",
+						Name:      "trainer",
+						Image:     "pytorch/pytorch:2.5.1",
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
 						Lifecycle: &corev1.Lifecycle{
 							PostStart: &corev1.LifecycleHandler{
 								Exec: &corev1.ExecAction{
@@ -2283,16 +2284,31 @@ func TestPodAnnotationLockdownAndBucketAllowlist(t *testing.T) {
 		t.Fatalf("allowlisted policy annotations were not preserved properly: %+v", patchedAnns)
 	}
 
-	// 2. Allowlisted bucket in GCS_ALLOWED_BUCKETS is accepted on step-0 CREATE, BUT on restore
-	//    mutatePod ALWAYS enforces the verified checkpoint restoreBucket over user annSnapshotBucket.
+	// 2. User-supplied hibernaut.gke.io/snapshot-bucket is stripped on first-launch CREATE even if
+	//    the bucket is listed in GCS_ALLOWED_BUCKETS, emitting a Warning Event and admission warning,
+	//    while replacement Pod restore STILL enforces the controller-verified restoreBucket.
 	allowPodResp := ctrl.mutatePod(ctx, &admissionv1.AdmissionRequest{
 		Operation: admissionv1.Create,
 		Namespace: "default",
 		Object:    runtime.RawExtension{Raw: makePodRaw("euw4-job", map[string]string{annSnapshotBucket: "example-hibernaut-snapshots-euw4"})},
 	})
 	allowAnns := extractPatchedPodAnnotations(t, allowPodResp.Patch)
-	if allowAnns[annSnapshotBucket] != "example-hibernaut-snapshots-euw4" {
-		t.Fatalf("expected allowlisted GCS_ALLOWED_BUCKETS bucket to be preserved on cold start, got %q", allowAnns[annSnapshotBucket])
+	if allowAnns[annSnapshotBucket] != "" {
+		t.Fatalf("expected user-supplied snapshot-bucket to be stripped on first-launch CREATE, got %q", allowAnns[annSnapshotBucket])
+	}
+	if len(allowPodResp.Warnings) == 0 || !strings.Contains(strings.Join(allowPodResp.Warnings, " "), annSnapshotBucket) {
+		t.Fatalf("expected admission warning when stripping user-supplied snapshot-bucket on first launch, got %+v", allowPodResp.Warnings)
+	}
+	evListBucket, _ := k8sClient.CoreV1().Events("default").List(ctx, metav1.ListOptions{})
+	sawBucketIgnoredEvent := false
+	for _, ev := range evListBucket.Items {
+		if ev.Reason == workload.EventReasonSnapshotBucketIgnored {
+			sawBucketIgnoredEvent = true
+			break
+		}
+	}
+	if !sawBucketIgnoredEvent {
+		t.Fatalf("expected Warning Event %s when stripping user-supplied snapshot-bucket, events=%+v", workload.EventReasonSnapshotBucketIgnored, evListBucket.Items)
 	}
 
 	smRestore := &unstructured.Unstructured{
@@ -3043,8 +3059,9 @@ func TestTargetNodePendingPodRelaxationDisownTLSAndServerHardening(t *testing.T)
 
 	restCfg := &rest.Config{}
 	configureControllerRestConfig(restCfg)
-	if restCfg.QPS != 50 || restCfg.Burst != 100 {
-		t.Fatalf("expected default controller rest.Config QPS=50 Burst=100, got QPS=%v Burst=%d", restCfg.QPS, restCfg.Burst)
+	if restCfg.QPS != defaultControllerKubeQPS || restCfg.Burst != defaultControllerKubeBurst {
+		t.Fatalf("expected default controller rest.Config QPS=%v Burst=%d, got QPS=%v Burst=%d",
+			defaultControllerKubeQPS, defaultControllerKubeBurst, restCfg.QPS, restCfg.Burst)
 	}
 }
 
@@ -3256,7 +3273,12 @@ func TestFallbackFailTerminalEnforcementBlocksStep0RestartAndHaltsParentWorkload
 			},
 			Spec: corev1.PodSpec{
 				Containers: []corev1.Container{
-					{Name: "trainer", Image: "pytorch:test", Command: []string{"python3", "train.py"}},
+					{
+						Name:      "trainer",
+						Image:     "pytorch:test",
+						Command:   []string{"python3", "train.py"},
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+					},
 				},
 			},
 		}
@@ -3603,7 +3625,11 @@ func TestStatefulSetFixedPodIdentityBypassAndFailClosedAdmission(t *testing.T) {
 					Annotations: map[string]string{workload.AnnotationAllowStatefulSet: "true"},
 				},
 				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "trainer", Image: "pytorch/pytorch:2.5.1"}},
+					Containers: []corev1.Container{{
+						Name:      "trainer",
+						Image:     "pytorch/pytorch:2.5.1",
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+					}},
 				},
 			},
 		},
@@ -3983,7 +4009,12 @@ func TestStatefulSetFixedPodIdentityBypassAndFailClosedAdmission(t *testing.T) {
 			}},
 		},
 		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.4", Command: []string{"python3", "train.py"}}},
+			Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "pytorch:2.4",
+				Command:   []string{"python3", "train.py"},
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}},
 		},
 	}
 	rawStrictPod, _ := json.Marshal(strictPod)
@@ -4143,7 +4174,7 @@ func TestTokenReviewCacheZeroGPUSlotClaimTargetOrphanRefsAndDeadNodeCleanup(t *t
 		t.Fatalf("expected 1 cached TokenReview API call across 4 verifications, got %d", tokenReviewCalls.Load())
 	}
 
-	// 2. Verified 0-GPU live pod consumes 0 Gbps in regional restore budget!
+	// 2. Verified 0-GPU live pod overrides spoofed GPUCount=8 and charges the 10 Gbps 0-GPU floor.
 	slotResp := ctrl.acquireRestoreSlotScoped(ctx, "live-spot-node", workload.RestoreSlotRequest{
 		Action:       workload.ActionAcquireRestoreSlot,
 		PodNamespace: "default",
@@ -4152,8 +4183,8 @@ func TestTokenReviewCacheZeroGPUSlotClaimTargetOrphanRefsAndDeadNodeCleanup(t *t
 		SnapshotID:   "abcd-snap-live-pod-ref",
 		GPUCount:     8, // spoofed non-zero GPUCount overridden by live 0-GPU pod spec!
 	})
-	if !slotResp.Granted || slotResp.UsedGbps != 0 {
-		t.Fatalf("expected 0-GPU live pod to grant immediately with 0 UsedGbps, got %+v", slotResp)
+	if !slotResp.Granted || slotResp.UsedGbps != defaultZeroGPURestoreFloorGbps {
+		t.Fatalf("expected 0-GPU live pod to grant at %.1f Gbps floor (overriding spoofed GPUCount=8), got %+v", defaultZeroGPURestoreFloorGbps, slotResp)
 	}
 
 	// 3. claimRestoreTargetScoped updates status.targetNode for verified owning node and blocks cross-node spoofing.
@@ -4410,7 +4441,11 @@ func TestOwnerBindingRegressions(t *testing.T) {
 			}},
 		},
 		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "trainer", Image: "ubuntu:24.04"}},
+			Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "ubuntu:24.04",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}},
 		},
 	}
 	rawJS, _ := json.Marshal(spoofedJSPod)
@@ -4448,7 +4483,11 @@ func TestOwnerBindingRegressions(t *testing.T) {
 			}},
 		},
 		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "trainer", Image: "ubuntu:24.04"}},
+			Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "ubuntu:24.04",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}},
 		},
 	}
 	rawSTS, _ := json.Marshal(spoofedSTSPod)
@@ -4882,7 +4921,11 @@ func TestControllerWatchdogTransientGCS503AndKueueV1Beta1Cache(t *testing.T) {
 			}},
 		},
 		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "trainer", Image: "ubuntu:24.04"}},
+			Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "ubuntu:24.04",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}},
 		},
 	}
 	rawValid, _ := json.Marshal(validPod)
@@ -5087,11 +5130,17 @@ func TestRenderedManifestsAndValidatingAdmissionPolicies(t *testing.T) {
 		t.Fatal("missing hibernaut-controller Deployment in install.yaml")
 	}
 	cCtr := ctrlDep.Spec.Template.Spec.Containers[0]
-	if got := cCtr.Resources.Requests.Memory().String(); got != "512Mi" {
-		t.Fatalf("expected controller memory request 512Mi, got %q", got)
+	if got := cCtr.Resources.Requests.Cpu().String(); got != "2" {
+		t.Fatalf("expected controller cpu request 2, got %q", got)
 	}
-	if got := cCtr.Resources.Limits.Memory().String(); got != "2Gi" {
-		t.Fatalf("expected controller memory limit 2Gi, got %q", got)
+	if got := cCtr.Resources.Limits.Cpu().String(); got != "2" {
+		t.Fatalf("expected controller cpu limit 2, got %q", got)
+	}
+	if got := cCtr.Resources.Requests.Memory().String(); got != "4Gi" {
+		t.Fatalf("expected controller memory request 4Gi, got %q", got)
+	}
+	if got := cCtr.Resources.Limits.Memory().String(); got != "4Gi" {
+		t.Fatalf("expected controller memory limit 4Gi, got %q", got)
 	}
 	if cCtr.ReadinessProbe == nil || cCtr.ReadinessProbe.HTTPGet == nil || cCtr.ReadinessProbe.HTTPGet.Path != "/readyz" {
 		t.Fatalf("expected controller readinessProbe path /readyz, got %+v", cCtr.ReadinessProbe)

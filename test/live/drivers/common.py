@@ -60,6 +60,50 @@ GPU_SPOT_TOLERATIONS: list[dict[str, str]] = [
     {"key": "cloud.google.com/gke-queued", "operator": "Exists"},
 ]
 
+ACCELERATOR_TO_COMPUTE_CLASS: dict[str, str] = {
+    "nvidia-l4": "hibernaut-spot-l4",
+    "nvidia-rtx-pro-6000": "hibernaut-spot-rtx-pro-6000",
+    "nvidia-tesla-a100": "hibernaut-spot-a100",
+    "nvidia-a100-80gb": "hibernaut-spot-a100-80gb",
+    "nvidia-h100-80gb": "hibernaut-spot-h100",
+    "nvidia-h100-mega-80gb": "hibernaut-spot-h100-mega",
+    "nvidia-h200-141gb": "hibernaut-spot-h200",
+    "nvidia-b200": "hibernaut-spot-b200",
+}
+
+
+def default_compute_class_for_accelerator(accelerator: str, gpu_count: int = 1) -> str:
+    """Maps a GKE GPU accelerator identifier (and GPU count) to its turnkey Hibernaut ComputeClass."""
+    accel = (accelerator or "").strip()
+    if accel == "nvidia-tesla-a100" and int(gpu_count) >= 16:
+        return "hibernaut-spot-a100-mega"
+    return ACCELERATOR_TO_COMPUTE_CLASS.get(accel, "")
+
+
+def build_gpu_spot_node_selector(
+    accelerator: str = "nvidia-l4",
+    compute_class: str = "",
+    gpu_count: int = 1,
+) -> dict[str, str]:
+    """Builds a GKE GPU Spot nodeSelector supporting native cloud.google.com/compute-class selection.
+
+    When compute_class is provided (explicit name, or "auto" to map accelerator via
+    ACCELERATOR_TO_COMPUTE_CLASS), emits strictly {"cloud.google.com/compute-class": <name>}
+    so Pods schedule natively on NAP-disabled ComputeClass fleets. Otherwise falls back to
+    legacy gke-accelerator + gke-spot selectors.
+    """
+    cc = (compute_class or "").strip()
+    if not cc:
+        cc = os.environ.get("HIBERNAUT_COMPUTE_CLASS", "").strip()
+    if cc.lower() == "auto":
+        cc = default_compute_class_for_accelerator(accelerator, gpu_count=gpu_count)
+    if cc:
+        return {"cloud.google.com/compute-class": cc}
+    return {
+        "cloud.google.com/gke-accelerator": accelerator,
+        "cloud.google.com/gke-spot": "true",
+    }
+
 WORKER_REGIONS: dict[str, str] = {
     "usc1": "us-central1",
     "use1": "us-east1",
@@ -172,6 +216,7 @@ def build_tripwire_job_manifest(
     image: str,
     gpu_count: int = 1,
     accelerator: str = "nvidia-l4",
+    compute_class: str = "",
 ) -> dict[str, Any]:
     """Builds the privileged-execution CapEff tripwire Job manifest.
 
@@ -226,10 +271,11 @@ def build_tripwire_job_manifest(
                 },
                 "spec": {
                     "restartPolicy": "Never",
-                    "nodeSelector": {
-                        "cloud.google.com/gke-accelerator": accelerator,
-                        "cloud.google.com/gke-spot": "true",
-                    },
+                    "nodeSelector": build_gpu_spot_node_selector(
+                        accelerator=accelerator,
+                        compute_class=compute_class,
+                        gpu_count=gpu_count,
+                    ),
                     "tolerations": GPU_SPOT_TOLERATIONS,
                     "containers": [
                         {
@@ -256,6 +302,7 @@ def build_cuinterpose_ab_job_manifest(
     steps: int = 500,
     warmup_steps: int = 25,
     accelerator: str = "nvidia-l4",
+    compute_class: str = "",
 ) -> dict[str, Any]:
     """Builds the 500-step steady-state PyTorch GPU training A/B throughput benchmark Job."""
     bench_py = (
@@ -315,10 +362,11 @@ def build_cuinterpose_ab_job_manifest(
                 "metadata": {"labels": labels},
                 "spec": {
                     "restartPolicy": "Never",
-                    "nodeSelector": {
-                        "cloud.google.com/gke-accelerator": accelerator,
-                        "cloud.google.com/gke-spot": "true",
-                    },
+                    "nodeSelector": build_gpu_spot_node_selector(
+                        accelerator=accelerator,
+                        compute_class=compute_class,
+                        gpu_count=1,
+                    ),
                     "tolerations": GPU_SPOT_TOLERATIONS,
                     "containers": [
                         {
@@ -357,6 +405,23 @@ class DriverConfig:
     extra_project_numbers: tuple[str, ...] = ()
     requested_legs: tuple[str, ...] = ()
     dry_run: bool = False
+    compute_class: str = dataclasses.field(
+        default_factory=lambda: os.environ.get("HIBERNAUT_COMPUTE_CLASS", "").strip()
+    )
+
+    def resolve_compute_class(
+        self,
+        accelerator: str = "nvidia-l4",
+        gpu_count: int = 1,
+        spec_compute_class: str = "",
+    ) -> str:
+        """Resolves the ComputeClass name for a leg, supporting explicit names or 'auto'."""
+        if spec_compute_class and spec_compute_class.strip():
+            return spec_compute_class.strip()
+        cc = (self.compute_class or "").strip()
+        if cc.lower() == "auto":
+            return default_compute_class_for_accelerator(accelerator, gpu_count=gpu_count)
+        return cc
 
     @property
     def image_digest(self) -> str:

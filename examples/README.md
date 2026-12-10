@@ -4,7 +4,7 @@ This directory contains Kubernetes manifests and Helm values files that show Hib
 
 ## Prerequisites
 
-- Hibernaut v0.1.5 installed in the `hibernaut-system` namespace. See [`docs/quickstart.md`](../docs/quickstart.md).
+- Hibernaut v0.2.0 installed in the `hibernaut-system` namespace. See [`docs/quickstart.md`](../docs/quickstart.md).
 - A workload namespace with Pod Security Admission `baseline` pinned to `v1.33`, which Kubernetes 1.34 and later need for the Hibernaut `preStop` hook:
 
   ```bash
@@ -44,6 +44,8 @@ The following examples show each scenario:
 | [`workloads/priorityclass-preemption.yaml`](./workloads/priorityclass-preemption.yaml) | Plain kube-scheduler `PriorityClass` preemption (Experimental) | 1 L4 | [PriorityClass preemption](../docs/preemption.md#priorityclass-preemption-experimental) |
 | [`multikueue-spot-job.yaml`](./multikueue-spot-job.yaml) | MultiKueue cross-region Spot Job with stockout eviction | 1 L4 | [Run Hibernaut with MultiKueue](../docs/multikueue.md) |
 | [`workloads/pytorch-generic-gpu-job.yaml`](./workloads/pytorch-generic-gpu-job.yaml) | Cloud-neutral 1-GPU Job with no GKE ComputeClass or cloud-specific selectors (for `storage.provider: "s3"` or generic Kubernetes) | 1 GPU | [Use S3-compatible storage](../docs/storage.md#use-s3-compatible-storage) |
+| [`spot-cpu-computeclass.yaml`](./spot-cpu-computeclass.yaml) | Homogeneous Spot CPU ComputeClass (`n2d` AMD Milan, Warden-safe `hibernaut-enabled: "true"`, `nodePoolAutoCreation.enabled: true`, 120s/5s Spot preemption notice) for Experimental CPU-only workloads | 0 GPUs (CPU-only, Experimental) | [Spot VM preemption for CPU-only workloads](../docs/preemption.md#spot-vm-preemption-for-cpu-only-workloads-experimental) |
+| [`manual-trigger-rbac.yaml`](./manual-trigger-rbac.yaml) | Least-privilege namespaced RBAC `Role` and `RoleBinding` for custom controllers triggering `hibernaut.gke.io/trigger-preemption: "true"` on `Hibernaut` CRs | N/A | [Manual checkpoint trigger](../docs/preemption.md#manual-checkpoint-trigger-for-custom-controllers) |
 
 ## Workload types
 
@@ -56,9 +58,10 @@ The following examples cover each supported workload type:
 | [`kueue-pod-job.yaml`](./kueue-pod-job.yaml) | Kueue Pod and PodGroup with `max-fallback-snapshots: "0"`, `max-snapshot-age: "4h"`, and queue-wait retention beyond the 60 s standalone GC floor (`orphan-grace-period: "12h"`) | Supported | [Kueue Pod and PodGroup](../docs/workloads.md#kueue-pod-and-podgroup) |
 | [`workloads/workload-key-pod.yaml`](./workloads/workload-key-pod.yaml) | Standalone or custom-controller Pod with `workload-key` and `replica-index` | Supported | [Custom controllers and standalone Pods](../docs/workloads.md#custom-controllers-and-standalone-pods) |
 | [`workloads/statefulset-spot.yaml`](./workloads/statefulset-spot.yaml) | Opted-in StatefulSet | Experimental | [StatefulSet](../docs/workloads.md#statefulset-experimental) |
-| [`workloads/indexed-sweep-job.yaml`](./workloads/indexed-sweep-job.yaml) | Indexed Job sweep with `independent-tasks` | Experimental | [Indexed sweeps](../docs/workloads.md#indexed-job-and-jobset-sweeps-experimental) |
+| [`workloads/indexed-sweep-job.yaml`](./workloads/indexed-sweep-job.yaml) | Indexed Job sweep with `independent-tasks` | Supported | [Indexed sweeps](../docs/workloads.md#indexed-job-and-jobset-sweeps) |
+| [`workloads/jobset-sweep.yaml`](./workloads/jobset-sweep.yaml) | Indexed JobSet sweep with `independent-tasks` | Supported | [Indexed sweeps](../docs/workloads.md#indexed-job-and-jobset-sweeps) |
 
-The `batch/v1` Job examples use `restartPolicy: Never` with `podReplacementPolicy: Failed`, so the Job controller creates a replacement Pod only after the preempted Pod has terminated. The JobSet and PyTorchJob examples use `restartPolicy: OnFailure`, and the StatefulSet example uses the StatefulSet default, `Always`.
+The `batch/v1` Job examples and the Indexed JobSet sweep example (`workloads/jobset-sweep.yaml`) use `restartPolicy: Never` with `podReplacementPolicy: Failed`, so the controller creates a replacement Pod only after the preempted Pod has terminated. The single-node JobSet (`workloads/jobset-spot.yaml`) and PyTorchJob examples use `restartPolicy: OnFailure`, and the StatefulSet example uses the StatefulSet default, `Always`.
 
 ## Benchmark and soak manifests
 

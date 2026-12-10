@@ -78,12 +78,196 @@ func (a *HibernautAgent) startInformers(ctx context.Context) {
 		smInf := dynFactory.ForResource(hibernautGVR)
 		a.hibernautLister = smInf.Lister()
 		a.hibernautInformerSynced = smInf.Informer().HasSynced
-		_, _ = smInf.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc:    func(_ interface{}) { a.triggerReconcile() },
-			UpdateFunc: func(_, _ interface{}) { a.triggerReconcile() },
-			DeleteFunc: func(_ interface{}) { a.triggerReconcile() },
-		})
+		_, _ = smInf.Informer().AddEventHandler(a.hibernautInformerEventHandler())
 		dynFactory.Start(ctx.Done())
+	}
+}
+
+type hibernautWakeFields struct {
+	generation               int64
+	deleting                 bool
+	triggerPreemption        string
+	purgeOnDelete            string
+	maxSnapshotAge           string
+	kueuePreempted           string
+	phase                    string
+	currentNode              string
+	targetNode               string
+	activePod                string
+	activePodUID             string
+	inProgressSnapshotID     string
+	inProgressSnapshotBucket string
+	captureDeadline          string
+	lastSnapshotID           string
+	snapshotBucket           string
+	previousSnapshotID       string
+	previousSnapshotBucket   string
+	restoreTargetSnapshotID  string
+	exhaustedSnapshotID      string
+	kueueEvicted             bool
+	collision                bool
+}
+
+func unwrapUnstructuredObj(obj interface{}) *unstructured.Unstructured {
+	if obj == nil {
+		return nil
+	}
+	if u, ok := obj.(*unstructured.Unstructured); ok {
+		return u
+	}
+	if d, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		if u, ok := d.Obj.(*unstructured.Unstructured); ok {
+			return u
+		}
+	}
+	return nil
+}
+
+func extractHibernautWakeFields(sm *unstructured.Unstructured) hibernautWakeFields {
+	if sm == nil {
+		return hibernautWakeFields{}
+	}
+	anns := sm.GetAnnotations()
+	phase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
+	curNode, _, _ := unstructured.NestedString(sm.Object, "status", "currentNode")
+	targetNode, _, _ := unstructured.NestedString(sm.Object, "status", "targetNode")
+	activePod, _, _ := unstructured.NestedString(sm.Object, "status", "activePod")
+	activePodUID, _, _ := unstructured.NestedString(sm.Object, "status", "activePodUID")
+	inProgID, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotID")
+	inProgBkt, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotBucket")
+	capDeadline, _, _ := unstructured.NestedString(sm.Object, "status", "captureDeadline")
+	lastSnapID, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
+	snapBkt, _, _ := unstructured.NestedString(sm.Object, "status", "snapshotBucket")
+	prevSnapID, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotID")
+	prevSnapBkt, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotBucket")
+	restoreTarget, _, _ := unstructured.NestedString(sm.Object, "status", "restoreTargetSnapshotID")
+	exhaustedID, _, _ := unstructured.NestedString(sm.Object, "status", "exhaustedSnapshotID")
+	kueueEvicted, _, _ := unstructured.NestedBool(sm.Object, "status", "kueueEvicted")
+	collision, _, _ := unstructured.NestedBool(sm.Object, "status", "collision")
+	return hibernautWakeFields{
+		generation:               sm.GetGeneration(),
+		deleting:                 sm.GetDeletionTimestamp() != nil,
+		triggerPreemption:        strings.TrimSpace(anns[annTriggerPreemption]),
+		purgeOnDelete:            strings.TrimSpace(anns[workload.AnnotationPurgeOnDelete]),
+		maxSnapshotAge:           strings.TrimSpace(anns[workload.AnnotationMaxSnapshotAge]),
+		kueuePreempted:           strings.TrimSpace(anns[workload.AnnotationKueuePreempted]),
+		phase:                    strings.TrimSpace(phase),
+		currentNode:              strings.TrimSpace(curNode),
+		targetNode:               strings.TrimSpace(targetNode),
+		activePod:                strings.TrimSpace(activePod),
+		activePodUID:             strings.TrimSpace(activePodUID),
+		inProgressSnapshotID:     strings.TrimSpace(inProgID),
+		inProgressSnapshotBucket: strings.TrimSpace(inProgBkt),
+		captureDeadline:          strings.TrimSpace(capDeadline),
+		lastSnapshotID:           strings.TrimSpace(lastSnapID),
+		snapshotBucket:           strings.TrimSpace(snapBkt),
+		previousSnapshotID:       strings.TrimSpace(prevSnapID),
+		previousSnapshotBucket:   strings.TrimSpace(prevSnapBkt),
+		restoreTargetSnapshotID:  strings.TrimSpace(restoreTarget),
+		exhaustedSnapshotID:      strings.TrimSpace(exhaustedID),
+		kueueEvicted:             kueueEvicted,
+		collision:                collision,
+	}
+}
+
+func (a *HibernautAgent) hasLocalPodForHibernaut(ns, name string) bool {
+	name = strings.TrimSpace(name)
+	if a == nil || a.podLister == nil || name == "" {
+		return false
+	}
+	if a.podInformerSynced != nil && !a.podInformerSynced() {
+		return false
+	}
+	pods, err := a.podLister.Pods(ns).List(labels.SelectorFromSet(labels.Set{labelEnabled: "true"}))
+	if err != nil {
+		return false
+	}
+	nodeName := a.effectiveNodeName()
+	for _, p := range pods {
+		if p == nil {
+			continue
+		}
+		if nodeName != "" && strings.TrimSpace(p.Spec.NodeName) != nodeName {
+			continue
+		}
+		if !isHibernautManagedPod(p) {
+			continue
+		}
+		if strings.TrimSpace(p.Annotations[annMigrationName]) == name {
+			return true
+		}
+		if target, ok := resolvePodMigrationTarget(p); ok && target.HibernautName == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *HibernautAgent) isHibernautRelevantToNode(sm *unstructured.Unstructured) bool {
+	if a == nil || sm == nil {
+		return false
+	}
+	nodeName := a.effectiveNodeName()
+	if nodeName != "" {
+		if curNode, _, _ := unstructured.NestedString(sm.Object, "status", "currentNode"); strings.TrimSpace(curNode) == nodeName {
+			return true
+		}
+		if targetNode, _, _ := unstructured.NestedString(sm.Object, "status", "targetNode"); strings.TrimSpace(targetNode) == nodeName {
+			return true
+		}
+	}
+	return a.hasLocalPodForHibernaut(sm.GetNamespace(), sm.GetName())
+}
+
+func (a *HibernautAgent) shouldWakeOnHibernautAdd(obj interface{}) bool {
+	sm := unwrapUnstructuredObj(obj)
+	if sm == nil {
+		return false
+	}
+	return a.isHibernautRelevantToNode(sm)
+}
+
+func (a *HibernautAgent) shouldWakeOnHibernautUpdate(oldObj, newObj interface{}) bool {
+	oldSM := unwrapUnstructuredObj(oldObj)
+	newSM := unwrapUnstructuredObj(newObj)
+	if newSM == nil {
+		return oldSM != nil && a.isHibernautRelevantToNode(oldSM)
+	}
+	relevant := a.isHibernautRelevantToNode(newSM) || (oldSM != nil && a.isHibernautRelevantToNode(oldSM))
+	if !relevant {
+		return false
+	}
+	if oldSM == nil {
+		return true
+	}
+	return extractHibernautWakeFields(oldSM) != extractHibernautWakeFields(newSM)
+}
+
+func (a *HibernautAgent) shouldWakeOnHibernautDelete(obj interface{}) bool {
+	sm := unwrapUnstructuredObj(obj)
+	if sm == nil {
+		return false
+	}
+	return a.isHibernautRelevantToNode(sm)
+}
+
+func (a *HibernautAgent) hibernautInformerEventHandler() cache.ResourceEventHandler {
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc: func(obj interface{}) {
+			if a.shouldWakeOnHibernautAdd(obj) {
+				a.triggerReconcile()
+			}
+		},
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			if a.shouldWakeOnHibernautUpdate(oldObj, newObj) {
+				a.triggerReconcile()
+			}
+		},
+		DeleteFunc: func(obj interface{}) {
+			if a.shouldWakeOnHibernautDelete(obj) {
+				a.triggerReconcile()
+			}
+		},
 	}
 }
 

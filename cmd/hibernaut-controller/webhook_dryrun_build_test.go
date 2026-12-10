@@ -1073,7 +1073,11 @@ func TestBucketConsolidationMultiKueueGuardAndScopedOrphanGC(t *testing.T) {
 			Spec: batchv1.JobSpec{
 				Template: corev1.PodTemplateSpec{
 					ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelEnabled: "true", workload.LabelCrossCluster: "true"}},
-					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "ubuntu:24.04"}}},
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{
+						Name:      "trainer",
+						Image:     "ubuntu:24.04",
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+					}}},
 				},
 			},
 		}
@@ -1118,7 +1122,11 @@ func TestBucketConsolidationMultiKueueGuardAndScopedOrphanGC(t *testing.T) {
 					APIVersion: "batch/v1", Kind: "Job", Name: "multikueue-job", UID: "uid-mk-job", Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
 				}},
 			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "ubuntu:24.04"}}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "ubuntu:24.04",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}}},
 		}
 		rawPod, _ := json.Marshal(stockoutPod)
 		respImplicit := ctrl.mutatePod(ctx, &admissionv1.AdmissionRequest{
@@ -1871,7 +1879,7 @@ func TestHelmChartCloudBuildAndSetVersion(t *testing.T) {
 			t.Fatalf("expected _GIT_COMMIT substitution in cloudbuild.yaml:\n%s", cbText)
 		}
 
-		re := regexp.MustCompile(`(?s)- \|\n(.*)`)
+		re := regexp.MustCompile(`(?s)id: build-runtime-image.*?- \|\n(.*)`)
 		m := re.FindStringSubmatch(cbText)
 		if len(m) != 2 {
 			t.Fatalf("failed to extract bash script from cloudbuild.yaml:\n%s", cbText)

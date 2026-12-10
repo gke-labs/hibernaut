@@ -28,6 +28,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -91,7 +92,11 @@ func completionGCCompletedJob(uid types.UID) *batchv1.Job {
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelEnabled: "true"}},
 				Spec: corev1.PodSpec{
 					RestartPolicy: corev1.RestartPolicyNever,
-					Containers:    []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}},
+					Containers: []corev1.Container{{
+						Name:      "trainer",
+						Image:     "pytorch:2.5",
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+					}},
 				},
 			},
 		},

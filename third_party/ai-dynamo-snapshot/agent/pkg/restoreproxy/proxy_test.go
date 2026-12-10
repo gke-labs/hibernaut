@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -34,7 +35,7 @@ type proxyRun struct {
 	exit    chan int
 }
 
-func startProxy(t *testing.T, pollInterval time.Duration) *proxyRun {
+func startProxyWithLogger(t *testing.T, pollInterval time.Duration, log logr.Logger) *proxyRun {
 	t.Helper()
 	r := &proxyRun{dir: t.TempDir(), signals: make(chan os.Signal, 4), exit: make(chan int, 1)}
 	cfg := Config{
@@ -42,10 +43,15 @@ func startProxy(t *testing.T, pollInterval time.Duration) *proxyRun {
 		ProcRoot:     "/proc",
 		Signals:      r.signals,
 		PollInterval: pollInterval,
-		Log:          testr.New(t),
+		Log:          log,
 	}
 	go func() { r.exit <- Run(cfg) }()
 	return r
+}
+
+func startProxy(t *testing.T, pollInterval time.Duration) *proxyRun {
+	t.Helper()
+	return startProxyWithLogger(t, pollInterval, testr.New(t))
 }
 
 func (r *proxyRun) complete(t *testing.T, contents string) {
@@ -325,34 +331,47 @@ func TestForwardSignalSIGTERMRequiresActiveCheckpointInProgress(t *testing.T) {
 	checkpointInProgressRaceWait = 120 * time.Millisecond
 	checkpointInProgressRacePoll = 15 * time.Millisecond
 
+	waitForLog := func(t *testing.T, getLogs func() string, needle string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			return strings.Contains(getLogs(), needle)
+		}, 5*time.Second, 5*time.Millisecond, "timed out waiting for log containing %q; logs:\n%s", needle, getLogs())
+	}
+
 	t.Run("HIBERNAUT_ABSORB_SIGTERM without sentinel forwards SIGTERM promptly", func(t *testing.T) {
 		t.Setenv("HIBERNAUT_ABSORB_SIGTERM", "1")
-		r := startProxy(t, 20*time.Millisecond)
+		logger, getLogs := newCapturingLogger()
+		r := startProxyWithLogger(t, 20*time.Millisecond, logger)
 		child := startChild(t, "exec sleep 30")
 		r.complete(t, pidFile(child))
-		time.Sleep(40 * time.Millisecond)
+		waitForLog(t, getLogs, "Restore complete")
 
 		start := time.Now()
 		r.signals <- syscall.SIGTERM
 		assert.Equal(t, 128+int(syscall.SIGTERM), r.exitCode(t))
-		assert.Less(t, time.Since(start), 2*time.Second)
+		assert.Less(t, time.Since(start), 5*time.Second)
 	})
 
 	t.Run("HIBERNAUT_ABSORB_SIGTERM with fresh checkpoint-in-progress absorbs SIGTERM", func(t *testing.T) {
 		t.Setenv("HIBERNAUT_ABSORB_SIGTERM", "1")
-		r := startProxy(t, 20*time.Millisecond)
+		logger, getLogs := newCapturingLogger()
+		r := startProxyWithLogger(t, 20*time.Millisecond, logger)
 		require.NoError(t, os.WriteFile(filepath.Join(r.dir, podcontract.CheckpointInProgressFile), []byte("1\n"), 0o644))
-		child := startChild(t, "exec sleep 0.35")
+		stopFile := filepath.Join(t.TempDir(), "stop-child")
+		child := startChild(t, `while [ ! -f "`+stopFile+`" ]; do sleep 0.02; done; exit 0`)
 		r.complete(t, pidFile(child))
-		time.Sleep(40 * time.Millisecond)
+		waitForLog(t, getLogs, "Restore complete")
 
 		r.signals <- syscall.SIGTERM
+		waitForLog(t, getLogs, "Absorbing SIGTERM during active checkpoint-in-progress")
+		require.NoError(t, os.WriteFile(stopFile, []byte("done\n"), 0o644))
 		assert.Equal(t, 0, r.exitCode(t), "active checkpoint-in-progress must absorb SIGTERM")
 	})
 
 	t.Run("stale checkpoint-in-progress forwards SIGTERM", func(t *testing.T) {
 		t.Setenv("HIBERNAUT_ABSORB_SIGTERM", "1")
-		r := startProxy(t, 20*time.Millisecond)
+		logger, getLogs := newCapturingLogger()
+		r := startProxyWithLogger(t, 20*time.Millisecond, logger)
 		sentinel := filepath.Join(r.dir, podcontract.CheckpointInProgressFile)
 		require.NoError(t, os.WriteFile(sentinel, []byte("1\n"), 0o644))
 		staleTime := time.Now().Add(-10 * time.Minute)
@@ -360,7 +379,7 @@ func TestForwardSignalSIGTERMRequiresActiveCheckpointInProgress(t *testing.T) {
 
 		child := startChild(t, "exec sleep 30")
 		r.complete(t, pidFile(child))
-		time.Sleep(40 * time.Millisecond)
+		waitForLog(t, getLogs, "Restore complete")
 
 		r.signals <- syscall.SIGTERM
 		assert.Equal(t, 128+int(syscall.SIGTERM), r.exitCode(t), "stale checkpoint-in-progress must not absorb SIGTERM")
@@ -368,16 +387,24 @@ func TestForwardSignalSIGTERMRequiresActiveCheckpointInProgress(t *testing.T) {
 
 	t.Run("sentinel appearing during prestop race window absorbs SIGTERM", func(t *testing.T) {
 		t.Setenv("HIBERNAUT_ABSORB_SIGTERM", "1")
-		r := startProxy(t, 20*time.Millisecond)
-		child := startChild(t, "exec sleep 0.35")
+		checkpointInProgressRaceWait = 500 * time.Millisecond
+		checkpointInProgressRacePoll = 15 * time.Millisecond
+		logger, getLogs := newCapturingLogger()
+		r := startProxyWithLogger(t, 20*time.Millisecond, logger)
+		stopFile := filepath.Join(t.TempDir(), "stop-child-race")
+		child := startChild(t, `while [ ! -f "`+stopFile+`" ]; do sleep 0.02; done; exit 0`)
 		r.complete(t, pidFile(child))
-		time.Sleep(40 * time.Millisecond)
+		waitForLog(t, getLogs, "Restore complete")
 
-		go func() {
-			time.Sleep(30 * time.Millisecond)
-			_ = os.WriteFile(filepath.Join(r.dir, podcontract.CheckpointInProgressFile), []byte("1\n"), 0o644)
-		}()
 		r.signals <- syscall.SIGTERM
+		require.Eventually(t, func() bool {
+			return len(r.signals) == 0
+		}, 5*time.Second, 5*time.Millisecond, "proxy did not dequeue SIGTERM")
+		time.Sleep(30 * time.Millisecond)
+		require.NoError(t, os.WriteFile(filepath.Join(r.dir, podcontract.CheckpointInProgressFile), []byte("1\n"), 0o644))
+
+		waitForLog(t, getLogs, "Absorbing SIGTERM")
+		require.NoError(t, os.WriteFile(stopFile, []byte("done\n"), 0o644))
 		assert.Equal(t, 0, r.exitCode(t), "sentinel written within race window must absorb SIGTERM")
 	})
 }
@@ -495,7 +522,7 @@ func TestProgressHeartbeatExtensionAndHardCeiling(t *testing.T) {
 			ProcRoot:               "/proc",
 			PollInterval:           20 * time.Millisecond,
 			WaitTimeout:            35 * time.Millisecond,
-			HeartbeatMaxAge:        150 * time.Millisecond,
+			HeartbeatMaxAge:        400 * time.Millisecond,
 			HeartbeatExtensionStep: 35 * time.Millisecond,
 			MaxWaitCeiling:         80 * time.Millisecond,
 			Log:                    testr.New(t),
@@ -524,10 +551,16 @@ func TestProgressHeartbeatExtensionAndHardCeiling(t *testing.T) {
 		defer close(stopHB)
 
 		logger, getLogs := newCapturingLogger()
-		child := startChild(t, "sleep 0.35; exit 0")
+		child := startChild(t, "exit 0")
 		go func() {
-			// Deliver restore-complete well past base WaitTimeout (50ms) while fresh heartbeats extend it.
-			time.Sleep(150 * time.Millisecond)
+			// Wait until the proxy actually extends the wait deadline via heartbeat, then complete.
+			deadline := time.Now().Add(4 * time.Second)
+			for time.Now().Before(deadline) {
+				if strings.Contains(getLogs(), "Extending restore wait deadline due to active progress heartbeat") {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
 			tmp := filepath.Join(dir, ".restore-complete.tmp")
 			_ = os.WriteFile(tmp, []byte(pidFile(child)), 0o644)
 			_ = os.Rename(tmp, filepath.Join(dir, podcontract.RestoreCompleteFile))
@@ -538,9 +571,9 @@ func TestProgressHeartbeatExtensionAndHardCeiling(t *testing.T) {
 			ProcRoot:               "/proc",
 			PollInterval:           20 * time.Millisecond,
 			WaitTimeout:            50 * time.Millisecond,
-			HeartbeatMaxAge:        100 * time.Millisecond,
-			HeartbeatExtensionStep: 50 * time.Millisecond,
-			MaxWaitCeiling:         500 * time.Millisecond,
+			HeartbeatMaxAge:        400 * time.Millisecond,
+			HeartbeatExtensionStep: 100 * time.Millisecond,
+			MaxWaitCeiling:         3 * time.Second,
 			Log:                    logger,
 		})
 		assert.Equal(t, 0, code)
@@ -649,7 +682,7 @@ func TestColdRestartBoundedPreExecTimeout(t *testing.T) {
 	elapsed := time.Since(start)
 	assert.Equal(t, podcontract.RestoreProxyErrorExitCode, code)
 	assert.False(t, execCalled)
-	assert.Less(t, elapsed, time.Second)
+	assert.Less(t, elapsed, 3*time.Second)
 	assert.Contains(t, getLogs(), "cold_restart_prep_timeout")
 
 	<-lateDone

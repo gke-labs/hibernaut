@@ -902,6 +902,11 @@ func (c *Client) DownloadSnapshot(ctx context.Context, localBasePath, contentUID
 	var chunkTransferDur time.Duration
 	var firstErr atomicFirstErr
 	if len(tasks) > 0 {
+		beginLargeTransfer()
+		defer func() {
+			dlBytes := max(int64(0), idx.TotalBytes-tailedReusedBytes.Load()-zeroBytesElided)
+			endLargeTransfer(max(dlBytes, downloadedWireBytes.Load()))
+		}()
 		chunkTransferStart := time.Now()
 		workers = min(dlConc, len(tasks))
 		taskCh := make(chan downloadTask, len(tasks))
@@ -1183,6 +1188,7 @@ func (s *PipelinedUploadSession) Abort() {
 	s.closeUploadTaskChannels()
 	s.workerWG.Wait()
 	s.inProgWG.Wait()
+	s.finishLargeTransfer(0)
 }
 
 var downloadWorkerBufPool sync.Pool

@@ -285,6 +285,7 @@ func TestNSRestoreSignalAndCancelFDContext(t *testing.T) {
 	if os.Getenv("SNAPSHOT_TEST_NSRESTORE_SIGTERM") == "child" {
 		cgBase := os.Getenv("SNAPSHOT_TEST_CG_BASE")
 		targetLeaf := os.Getenv("SNAPSHOT_TEST_TARGET_LEAF")
+		procRoot := os.Getenv("SNAPSHOT_TEST_PROC_ROOT")
 
 		sigCtx, stopSignals := nsrestoreSignalContext()
 		defer stopSignals()
@@ -305,6 +306,7 @@ func TestNSRestoreSignalAndCancelFDContext(t *testing.T) {
 			CgroupRoot:    targetLeaf,
 			HostCgroupDir: cgBase,
 			FreezeTimeout: 30 * time.Second,
+			ProcRoot:      procRoot,
 		}, logr.Discard())
 		fmt.Println("DEFER_RAN")
 		return
@@ -368,11 +370,31 @@ func TestNSRestoreSignalAndCancelFDContext(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// Provide a synthetic misaligned procfs so FixupRestoredProcWithOptions
+		// never short-circuits when tests run as UID 0 in a container PID namespace
+		// where /proc/1/ns/pid is readable and matches /proc/self/ns/pid.
+		procRoot := t.TempDir()
+		for _, sub := range []string{"self/ns", "1/ns"} {
+			if err := os.MkdirAll(filepath.Join(procRoot, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, "self/ns/pid"), []byte("self"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, "1/ns/pid"), []byte("init"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, "self/mountinfo"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
 		child := exec.Command(os.Args[0], "-test.run=^TestNSRestoreSignalAndCancelFDContext$")
 		child.Env = append(os.Environ(),
 			"SNAPSHOT_TEST_NSRESTORE_SIGTERM=child",
 			"SNAPSHOT_TEST_CG_BASE="+cgBase,
 			"SNAPSHOT_TEST_TARGET_LEAF="+targetLeaf,
+			"SNAPSHOT_TEST_PROC_ROOT="+procRoot,
 		)
 		stdout, err := child.StdoutPipe()
 		if err != nil {
@@ -549,4 +571,96 @@ func TestHostCgroupFDValidation(t *testing.T) {
 	if out, err := nonDirCmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "--host-cgroup-fd 3 is not a directory") {
 		t.Fatalf("expected regular-file --host-cgroup-fd=3 to fail closed, err=%v out=%s", err, out)
 	}
+}
+
+func TestRunFixupRestoredProcExitCodes(t *testing.T) {
+	t.Run("ErrRestoredProcGone returns ExitCodeRestoredProcGone", func(t *testing.T) {
+		origFn := fixupRestoredProcFunc
+		t.Cleanup(func() { fixupRestoredProcFunc = origFn })
+		fixupRestoredProcFunc = func(context.Context, snapshotruntime.FixupRestoredProcOptions, logr.Logger) error {
+			return fmt.Errorf("%w: stat /proc/1/ns/pid after remount: %w", snapshotruntime.ErrRestoredProcGone, unix.ENOENT)
+		}
+
+		code := runFixupRestoredProc(context.Background(), snapshotruntime.FixupRestoredProcOptions{
+			CgroupRoot: "/kubepods.slice/pod1/cri-containerd-app.scope",
+		}, logr.Discard())
+		if code != snapshotruntime.ExitCodeRestoredProcGone {
+			t.Fatalf("exit code = %d, want ExitCodeRestoredProcGone (%d)", code, snapshotruntime.ExitCodeRestoredProcGone)
+		}
+	})
+
+	t.Run("ENOENT on /proc/self/mountinfo stays a hard error returning exit code 1", func(t *testing.T) {
+		procRoot := t.TempDir()
+		// Populate misaligned ns/pid so isAlreadyAligned returns false, but leave
+		// self/mountinfo missing; /proc/self/* errors must remain hard errors (exit 1).
+		for _, sub := range []string{"self/ns", "1/ns"} {
+			if err := os.MkdirAll(filepath.Join(procRoot, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, "self/ns/pid"), []byte("self"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, "1/ns/pid"), []byte("init"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		code := runFixupRestoredProc(context.Background(), snapshotruntime.FixupRestoredProcOptions{
+			CgroupRoot: "/kubepods.slice/pod1/cri-containerd-app.scope",
+			ProcRoot:   procRoot,
+		}, logr.Discard())
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1 for /proc/self/mountinfo ENOENT", code)
+		}
+	})
+
+	t.Run("non-ENOENT error returns exit code 1", func(t *testing.T) {
+		procRoot := t.TempDir()
+		for _, sub := range []string{"self/ns", "1/ns"} {
+			if err := os.MkdirAll(filepath.Join(procRoot, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, "self/ns/pid"), []byte("self"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, "1/ns/pid"), []byte("init"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(procRoot, "self/mountinfo"), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Empty CgroupRoot triggers a hard validation refusal (not ENOENT/ESRCH).
+		code := runFixupRestoredProc(context.Background(), snapshotruntime.FixupRestoredProcOptions{
+			CgroupRoot: "",
+			ProcRoot:   procRoot,
+		}, logr.Discard())
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+	})
+
+	t.Run("already aligned proc returns exit code 0", func(t *testing.T) {
+		procRoot := t.TempDir()
+		for _, sub := range []string{"self/ns", "1/ns"} {
+			if err := os.MkdirAll(filepath.Join(procRoot, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		nsFile := filepath.Join(procRoot, "self/ns/pid")
+		if err := os.WriteFile(nsFile, []byte("same"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Link(nsFile, filepath.Join(procRoot, "1/ns/pid")); err != nil {
+			t.Fatal(err)
+		}
+
+		code := runFixupRestoredProc(context.Background(), snapshotruntime.FixupRestoredProcOptions{
+			ProcRoot: procRoot,
+		}, logr.Discard())
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
+	})
 }

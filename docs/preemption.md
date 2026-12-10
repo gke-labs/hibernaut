@@ -10,9 +10,10 @@ The following table compares the preemption paths that Hibernaut handles:
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | [Spot VM with ComputeClasses](#spot-vm-preemption-with-computeclasses) | GCE metadata preemption or maintenance signal, kubelet graceful node shutdown | About 107 s, minus detection lag | Yes | Supported | [`pytorch-spot-1gpu-job.yaml`](../examples/workloads/pytorch-spot-1gpu-job.yaml) |
 | [Spot VM on manual node pools](#spot-vm-preemption-on-manual-node-pools) | Same as Spot VM with ComputeClasses | About 107 s with `system-config.yaml`; 13 s without it | Yes | Supported | [`pytorch-spot-nodepool-job.yaml`](../examples/workloads/pytorch-spot-nodepool-job.yaml) |
+| [Spot VM for CPU-only workloads](#spot-vm-preemption-for-cpu-only-workloads-experimental) | GCE Spot metadata preemption signal, kubelet graceful node shutdown | About 107 s on GKE 1.35+ 120s pools; 13 s on default 30s Spot CPU pools | Yes | Experimental | [`spot-cpu-computeclass.yaml`](../examples/spot-cpu-computeclass.yaml) |
 | [Kueue priority preemption](#kueue-priority-preemption) | Kueue `Workload` eviction | `min(300 s, terminationGracePeriodSeconds - 10 s)` | No | Supported | [`kueue-priority-preemption.yaml`](../examples/workloads/kueue-priority-preemption.yaml) |
 | [PriorityClass preemption](#priorityclass-preemption-experimental) | `DisruptionTarget` Pod condition set by kube-scheduler | Same as Kueue | No | Experimental | [`priorityclass-preemption.yaml`](../examples/workloads/priorityclass-preemption.yaml) |
-| [Simulated preemption](#simulated-preemption-for-testing) | `hibernaut.gke.io/trigger-preemption` annotation on the `Hibernaut` resource | Same as Kueue | No | Supported for testing | Any opted-in workload |
+| [Simulated and manual preemption](#simulated-preemption-for-testing) | `hibernaut.gke.io/trigger-preemption` annotation on the `Hibernaut` resource | Same as Kueue | No | Supported (testing and custom controllers) | Any opted-in workload; [`manual-trigger-rbac.yaml`](../examples/manual-trigger-rbac.yaml) |
 
 The capture budget is the time Hibernaut has to write the checkpoint before the node or Pod goes away. To check whether your workload state fits the Spot budget, see the [sizing guide](./known-issues.md#2-9-sku-state-sizing-guide-against-the-107-s-gce-spot-preemption-budget). For measured capture and restore times, see [`benchmarks.md`](./benchmarks.md).
 
@@ -28,7 +29,7 @@ Every scenario in this guide needs the following:
 - A local clone of the repository. Run all commands from its root directory:
 
   ```bash
-  git clone --branch v0.1.5 https://github.com/gke-labs/hibernaut.git
+  git clone --branch v0.2.0 https://github.com/gke-labs/hibernaut.git
   cd hibernaut
   ```
 
@@ -208,6 +209,49 @@ gcloud container node-pools delete hibernaut-l4-manual \
   --region="${REGION}" \
   --quiet
 ```
+
+## Spot VM preemption for CPU-only workloads (Experimental)
+
+Hibernaut supports Experimental checkpoint and warm restore for single-node x86_64 CPU-only workloads (`n2d`, `n4`, `n2`, `c4d`, and `e2`; `arm64` is not supported) with zero extra Helm flags.
+
+- **Zero-flag second DaemonSet (`hibernaut-agent-cpu`):** The chart renders a dedicated `hibernaut-agent-cpu` DaemonSet using the exact same container image and digest as `hibernaut-agent`, with `HIBERNAUT_NODE_CLASS=cpu`, smaller resource requests (`100m` CPU / `256Mi` memory), and zero `/usr/local/nvidia` hostPath mounts. It targets `amd64`/`linux` non-GPU, non-TPU nodes (`cloud.google.com/gke-accelerator: DoesNotExist`, `nvidia.com/gpu.present: NotIn ["true"]`, `cloud.google.com/gke-tpu-accelerator: DoesNotExist`, `kubernetes.io/arch: In ["amd64"]`, `kubernetes.io/os: In ["linux"]`) matching the AND-composed effective CPU selector `merge(agent.nodeSelector, {"hibernaut-enabled": "true"})`.
+- **Zero pods on unlabeled pools and zero GPU DaemonSet churn:** Until you label a CPU node pool or apply a CPU-only ComputeClass with `hibernaut-enabled=true` (plus any custom `agent.nodeSelector` keys), `hibernaut-agent-cpu` schedules 0 Pods, keeping `kube-system` and unlabeled CPU pools completely free of privileged agents. Enabling a CPU pool never modifies or rolls the GPU `hibernaut-agent` DaemonSet.
+- **120 s preemption notice vs. 30 s default:** Configure the 120 s Spot preemption notice with `120 s / 5 s` kubelet graceful shutdown through [`deploy/cluster/system-config.yaml`](../deploy/cluster/system-config.yaml) on manual node pools (GKE 1.35 or later) or through a ComputeClass (GKE 1.36.0-gke.3204000 or later) to get an approximately 107 s capture budget; in `v0.2.0` testing, a 64 GiB `n4` workload committed in 23.43 s. On existing 30 s Spot CPU pools, `hibernaut-agent-cpu` clamps the capture budget to 13 s, which fit a 4 GiB workload (5.65 s) but not a 32 GiB workload (aborted cleanly after 13.07 s and cold-restarted), and emits at most one CPU-worded Node warning recommending the 120 s notice.
+- **Persistent labels only:** Always configure `hibernaut-enabled=true` persistently via `gcloud container node-pools create --node-labels` or ComputeClass `spec.nodePoolConfig.nodeLabels`, never with ephemeral `kubectl label nodes` (which is lost on node replacement and auto-scaling).
+
+### Option A: Scaled-to-zero Spot CPU ComputeClass
+
+Apply [`examples/spot-cpu-computeclass.yaml`](../examples/spot-cpu-computeclass.yaml) (homogeneous `n2d` `AMD Milan` with `nodePoolAutoCreation.enabled: true`, Warden-safe `hibernaut-enabled: "true"`, and 120s/5s graceful shutdown):
+
+```bash
+kubectl apply -f ./examples/spot-cpu-computeclass.yaml
+```
+
+If you set additional keys in Helm `agent.nodeSelector` (for example `team: ml`), add those same key/value pairs under `spec.nodePoolConfig.nodeLabels` in the ComputeClass. Schedule opted-in 0-GPU Pods with `hibernaut.gke.io/enabled: "true"` and `nodeSelector: {cloud.google.com/compute-class: hibernaut-spot-cpu-n2d}`. Hibernaut verifies the ComputeClass is strictly CPU-only and auto-created before admitting the Pod, allowing GKE 0 -> 1 scale-up cleanly.
+
+### Option B: Manual Spot CPU node pool
+
+Create a dedicated Spot CPU node pool with `--node-labels=hibernaut-enabled=true` (plus any custom `agent.nodeSelector` labels) and `--system-config-from-file=./deploy/cluster/system-config.yaml`:
+
+```bash
+gcloud container node-pools create hibernaut-spot-cpu-n2d \
+  --cluster="${CLUSTER_NAME}" \
+  --project="${PROJECT_ID}" \
+  --region="${REGION}" \
+  --service-account="${NODE_SA}" \
+  --workload-metadata=GKE_METADATA \
+  --image-type=COS_CONTAINERD \
+  --machine-type=n2d-standard-16 \
+  --min-cpu-platform="AMD Milan" \
+  --spot \
+  --enable-gvnic \
+  --num-nodes=0 \
+  --enable-autoscaling --min-nodes=0 --max-nodes=4 \
+  --node-labels=hibernaut-enabled=true \
+  --system-config-from-file=./deploy/cluster/system-config.yaml
+```
+
+Without at least one Ready labeled `amd64`/`linux` non-GPU/non-TPU node in the cluster (or an eligible CPU-only ComputeClass), Hibernaut admits 0-GPU Pods unchanged with `Warning CPUOnlyUnsupported`. On heterogeneous `e2` pools (mixed Intel and AMD hosts), Hibernaut records each node hostname that fails preflight CPU feature checks in `status.incompatibleRestoreNodes` and excludes those hostnames on subsequent restore retries.
 
 ## Kueue priority preemption
 
@@ -400,7 +444,7 @@ kubectl delete priorityclass hibernaut-low-priority hibernaut-high-priority
 
 ## Simulated preemption for testing
 
-To test checkpoint and warm restore without losing a VM, annotate the `Hibernaut` resource with `hibernaut.gke.io/trigger-preemption=true`. Use the literal value `true`, not a timestamp.
+To test checkpoint and warm restore without losing a VM, or to trigger a manual checkpoint from a custom controller, annotate the `Hibernaut` resource with `hibernaut.gke.io/trigger-preemption=true`. Use the literal value `true`, not a timestamp.
 
 ```bash
 HB_NAME="$(kubectl get hibernauts -n "${WORKLOAD_NS}" -o jsonpath='{.items[0].metadata.name}')"
@@ -408,9 +452,25 @@ kubectl annotate hibernaut -n "${WORKLOAD_NS}" "${HB_NAME}" \
   hibernaut.gke.io/trigger-preemption=true --overwrite
 ```
 
-`hibernaut-agent` on the Pod's node checkpoints the Pod in place without cordoning the node and clears the annotation after the capture. The replacement Pod then warm-restores. The capture budget is `min(300 s, terminationGracePeriodSeconds - 10 s)`, the same as for Kueue preemption.
+`hibernaut-agent` on the Pod's node checkpoints the Pod in place without cordoning the node, terminates the stopped source container so GPUs are released before publishing `Migrating` status, and clears the annotation after the capture. The replacement Pod then warm-restores. The capture budget is `min(300 s, terminationGracePeriodSeconds - 10 s)`, the same as for Kueue preemption.
 
-Annotate the `Hibernaut` resource, not the Pod. The `hibernaut-pod-annotation-guard` admission policy blocks users from setting internal `hibernaut.gke.io/*` annotations on Pods, and `hibernaut-spec-guard` lets only the controller change the `Hibernaut` spec. Namespace editors can set this annotation on `Hibernaut` metadata.
+Annotate the `Hibernaut` resource, not the Pod. The `hibernaut-pod-annotation-guard` admission policy blocks non-system callers from setting internal `hibernaut.gke.io/*` annotations on Pods, and `hibernaut-spec-guard` lets only `hibernaut-controller-sa` create `Hibernaut` resources or change `Hibernaut.spec` and controller-owned metadata. Namespace-authorized callers can still patch `hibernaut.gke.io/trigger-preemption` on `Hibernaut` metadata.
+
+### Manual checkpoint trigger for custom controllers
+
+Custom job controllers and schedulers that manage preemption outside Kueue can use the same `Hibernaut` CR annotation (`hibernaut.gke.io/trigger-preemption: "true"`) with a least-privilege namespaced RBAC `Role`.
+
+- **Supported workloads:** `batch/v1` `Job`, single-node `JobSet` (and Indexed `JobSet` sweeps), single-Pod `PyTorchJob`, and controllerless or custom-controller `restartPolicy: Never` Pods carrying `hibernaut.gke.io/workload-key` (or `kueue.x-k8s.io/pod-group-name`).
+- **Least-privilege RBAC:** Apply [`examples/manual-trigger-rbac.yaml`](../examples/manual-trigger-rbac.yaml) in the workload namespace after setting your controller `ServiceAccount`. It grants only `get`, `list`, and `patch` on `hibernauts.hibernaut.gke.io` inside that namespace (zero cluster-wide rights, zero `create`/`delete`, and zero `hibernauts/status` writes). `hibernaut-spec-guard` blocks non-controller callers from creating `Hibernaut` CRs, mutating `spec`, or modifying controller-owned `hibernaut.gke.io/*` and `kueue.x-k8s.io/*` annotations or labels (except `hibernaut.gke.io/trigger-preemption` and `hibernaut.gke.io/purge-on-delete`), while leaving other metadata fields such as `finalizers` and `ownerReferences` outside the policy, so grant this `Role` only to trusted workload controllers.
+- **Programmatic trigger:** Patch the target `Hibernaut` CR metadata (for example via merge patch):
+
+  ```bash
+  kubectl patch hibernaut -n "${WORKLOAD_NS}" "${HB_NAME}" \
+    --type=merge \
+    -p '{"metadata":{"annotations":{"hibernaut.gke.io/trigger-preemption":"true"}}}'
+  ```
+
+- **Replacement scheduling:** On surviving nodes, `hibernaut-agent` releases the stopped container's GPUs before reporting `Migrating` so a higher-priority Pod or replacement Pod can claim the freed GPU immediately. For `Job`, `JobSet`, and `PyTorchJob`, the built-in controller recreates the replacement Pod; for controllerless or custom-controller `restartPolicy: Never` Pods, your controller recreates the replacement Pod with the same `hibernaut.gke.io/workload-key` (and `hibernaut.gke.io/replica-index`) whenever capacity is ready.
 
 To verify, run the [checks from the ComputeClass scenario](#verify) with your `Hibernaut` resource name.
 

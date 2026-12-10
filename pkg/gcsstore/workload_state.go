@@ -924,6 +924,55 @@ func (c *Client) DeleteObject(ctx context.Context, objectName string) error {
 	return c.deleteObjectWithRetry(ctx, objectName)
 }
 
+const defaultGlobalObjectDeleteConcurrency = 128
+
+var (
+	globalObjectDeleteSemMu sync.RWMutex
+	globalObjectDeleteSemCh = make(chan struct{}, defaultGlobalObjectDeleteConcurrency)
+)
+
+func acquireGlobalObjectDeleteSlot(ctx context.Context) (func(), error) {
+	globalObjectDeleteSemMu.RLock()
+	sem := globalObjectDeleteSemCh
+	globalObjectDeleteSemMu.RUnlock()
+	if sem == nil {
+		return func() {}, nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	select {
+	case sem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-sem
+			})
+		}, nil
+	case <-ctxDone:
+		return nil, ctx.Err()
+	}
+}
+
+func setGlobalObjectDeleteConcurrencyForTest(limit int) func() {
+	if limit <= 0 {
+		limit = defaultGlobalObjectDeleteConcurrency
+	}
+	globalObjectDeleteSemMu.Lock()
+	prev := globalObjectDeleteSemCh
+	globalObjectDeleteSemCh = make(chan struct{}, limit)
+	globalObjectDeleteSemMu.Unlock()
+	return func() {
+		globalObjectDeleteSemMu.Lock()
+		globalObjectDeleteSemCh = prev
+		globalObjectDeleteSemMu.Unlock()
+	}
+}
+
 func (c *Client) deleteObjectWithRetry(ctx context.Context, objectName string) error {
 	return c.deleteObjectWithGenerationMatchRetry(ctx, objectName, "")
 }
@@ -933,6 +982,11 @@ func (c *Client) deleteObjectWithRetry(ctx context.Context, objectName string) e
 // gcsHTTPStatusError wrapping ErrPreconditionFailed and is never retried.
 func (c *Client) deleteObjectWithGenerationMatchRetry(ctx context.Context, objectName, ifGenerationMatch string) error {
 	return c.doWithGCSRetry(ctx, "delete", objectName, func(_ int) error {
+		releaseSlot, semErr := acquireGlobalObjectDeleteSlot(ctx)
+		if semErr != nil {
+			return semErr
+		}
+		defer releaseSlot()
 		if c.IsS3() {
 			return c.deleteObjectS3Once(ctx, objectName, ifGenerationMatch)
 		}

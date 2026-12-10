@@ -16,12 +16,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import shutil
 import subprocess
 import tempfile
 import unittest
+import yaml
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 CHART_DIR = REPO_ROOT / "deploy" / "charts" / "gke-hibernaut"
@@ -949,6 +951,319 @@ class HelmChartStrictValuesTest(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(res.returncode, 0, msg=f"helm lint failed for {vf.name}: {res.stdout}\n{res.stderr}")
+
+    def test_controller_rollout_strategy_and_flex_start_grace_period(self) -> None:
+        # 1. Controller Deployment renders RollingUpdate maxSurge=0, maxUnavailable=1 when replicas >= 2,
+        # and omits the strategy override when replicas == 1.
+        for rep_args, want_strategy in (
+            ((), True),
+            (("--set", "controller.replicas=3"), True),
+            (("--set", "controller.replicas=1"), False),
+        ):
+            with self.subTest(rep_args=rep_args):
+                res = helm_template("-s", "templates/controller.yaml", *rep_args)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                expected_block = (
+                    "  strategy:\n"
+                    "    type: RollingUpdate\n"
+                    "    rollingUpdate:\n"
+                    "      maxSurge: 0\n"
+                    "      maxUnavailable: 1\n"
+                )
+                if want_strategy:
+                    self.assertIn(expected_block, res.stdout)
+                else:
+                    self.assertNotIn("strategy:", res.stdout)
+
+        # 2. Flex-Start ComputeClasses must omit shutdownGracePeriodSeconds (GKE rejects it on non-Spot),
+        # while Spot ComputeClasses preserve it. Verify both without zones and with explicit zones.
+        for extra_args, expect_flex_zones in (
+            (("--set", "computeClasses.flexStartClasses=true"), False),
+            (
+                (
+                    "--set",
+                    "computeClasses.flexStartClasses=true",
+                    "--set",
+                    "computeClasses.zones={us-central1-a,us-central1-b}",
+                ),
+                True,
+            ),
+        ):
+            with self.subTest(extra_args=extra_args):
+                res = helm_template("-s", "templates/computeclass.yaml", *extra_args)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                docs = [d for d in res.stdout.split("\n---\n") if "kind: ComputeClass" in d]
+                spot_docs = [d for d in docs if "name: hibernaut-spot-" in d]
+                flex_docs = [d for d in docs if "name: hibernaut-flex-start-" in d]
+                self.assertEqual(len(spot_docs), 9, msg=f"expected 9 Spot ComputeClasses, got {len(spot_docs)}")
+                self.assertEqual(len(flex_docs), 9, msg=f"expected 9 Flex-Start ComputeClasses, got {len(flex_docs)}")
+                for doc in spot_docs:
+                    self.assertIn("shutdownGracePeriodSeconds: 120", doc)
+                    self.assertIn("shutdownGracePeriodCriticalPodsSeconds: 5", doc)
+                for doc in flex_docs:
+                    self.assertNotIn("shutdownGracePeriodSeconds", doc)
+                    self.assertNotIn("shutdownGracePeriodCriticalPodsSeconds", doc)
+                    self.assertNotIn("nodeSystemConfig:", doc)
+                    if expect_flex_zones:
+                        self.assertIn("priorityDefaults:", doc)
+                        self.assertIn("us-central1-a", doc)
+                    else:
+                        self.assertNotIn("priorityDefaults:", doc)
+
+        # 3. Mixed Spot+Flex-Start ComputeClasses (computeClasses.flexStartFallback=true) must omit
+        # priorityDefaults.nodeSystemConfig, attach shutdownGracePeriodSeconds per-priority on every
+        # spot: true rule, and emit zero shutdownGracePeriodSeconds on every flexStart.enabled: true rule.
+        for extra_args, expect_zones in (
+            (("--set", "computeClasses.flexStartFallback=true"), False),
+            (
+                (
+                    "--set",
+                    "computeClasses.flexStartFallback=true",
+                    "--set",
+                    "computeClasses.zones={us-central1-a,us-central1-b}",
+                ),
+                True,
+            ),
+        ):
+            with self.subTest(mixed_args=extra_args):
+                res = helm_template("-s", "templates/computeclass.yaml", *extra_args)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                spot_docs = [
+                    d for d in res.stdout.split("\n---\n")
+                    if "kind: ComputeClass" in d and "name: hibernaut-spot-" in d
+                ]
+                self.assertEqual(len(spot_docs), 9, msg=f"expected 9 mixed Spot ComputeClasses, got {len(spot_docs)}")
+                for doc in spot_docs:
+                    header, priorities_body = doc.split("\n  priorities:\n", 1)
+                    self.assertNotIn("nodeSystemConfig:", header)
+                    self.assertNotIn("shutdownGracePeriodSeconds", header)
+                    self.assertNotIn("shutdownGracePeriodCriticalPodsSeconds", header)
+                    if expect_zones:
+                        self.assertIn("priorityDefaults:", header)
+                        self.assertIn("us-central1-a", header)
+                    else:
+                        self.assertNotIn("priorityDefaults:", header)
+
+                    priorities_section = priorities_body.split("\n  whenUnsatisfiable:", 1)[0]
+                    rules = [r for r in ("\n" + priorities_section).split("\n  - machineType: ") if r.strip()]
+                    spot_rules = [r for r in rules if "\n    spot: true\n" in r]
+                    flex_rules = [r for r in rules if "\n    flexStart:\n      enabled: true\n" in r]
+                    self.assertGreater(len(spot_rules), 0)
+                    self.assertEqual(len(spot_rules), len(flex_rules))
+                    self.assertEqual(len(spot_rules) + len(flex_rules), len(rules))
+                    for sr in spot_rules:
+                        self.assertIn("nodeSystemConfig:\n      kubeletConfig:\n        shutdownGracePeriodSeconds: 120", sr)
+                        self.assertIn("shutdownGracePeriodCriticalPodsSeconds: 5", sr)
+                    for fr in flex_rules:
+                        self.assertNotIn("nodeSystemConfig:", fr)
+                        self.assertNotIn("shutdownGracePeriodSeconds", fr)
+                        self.assertNotIn("shutdownGracePeriodCriticalPodsSeconds", fr)
+
+    def test_cpu_agent_daemonset_selector_skip_guards_podmonitoring_and_notes(self) -> None:
+        def parse_docs(raw_yaml: str) -> dict[str, dict]:
+            parsed: dict[str, dict] = {}
+            for doc in yaml.safe_load_all(raw_yaml):
+                if not isinstance(doc, dict):
+                    continue
+                kind = doc.get("kind", "")
+                name = (doc.get("metadata") or {}).get("name", "")
+                if kind and name:
+                    parsed[f"{kind}/{name}"] = doc
+            return parsed
+
+        def env_map(container: dict) -> dict[str, str]:
+            out: dict[str, str] = {}
+            for item in container.get("env") or []:
+                if isinstance(item, dict) and "name" in item and "value" in item:
+                    out[item["name"]] = str(item["value"])
+            return out
+
+        # 1. Default render: DaemonSet/hibernaut-agent-cpu renders alongside hibernaut-agent
+        # with disjoint selector, identical image/digest, zero NVIDIA mounts/envs, and
+        # HIBERNAUT_CPU_AGENT_NODE_SELECTOR matching nodeSelector.
+        default_res = helm_template("--set", "metrics.podMonitoring.enabled=true", "--set", "metrics.podMonitoring.interval=15s")
+        self.assertEqual(default_res.returncode, 0, msg=default_res.stderr)
+        docs = parse_docs(default_res.stdout)
+        self.assertIn("DaemonSet/hibernaut-agent", docs)
+        self.assertIn("DaemonSet/hibernaut-agent-cpu", docs)
+        self.assertIn("Deployment/hibernaut-controller", docs)
+        self.assertIn("PodMonitoring/hibernaut-controller-metrics", docs)
+        self.assertIn("PodMonitoring/hibernaut-agent-metrics", docs)
+        self.assertIn("PodMonitoring/hibernaut-agent-cpu-metrics", docs)
+
+        gpu_ds = docs["DaemonSet/hibernaut-agent"]
+        cpu_ds = docs["DaemonSet/hibernaut-agent-cpu"]
+        ctrl_dep = docs["Deployment/hibernaut-controller"]
+
+        self.assertEqual(cpu_ds["metadata"]["labels"]["app"], "hibernaut-agent-cpu")
+        self.assertEqual(cpu_ds["spec"]["selector"]["matchLabels"], {"app": "hibernaut-agent-cpu"})
+        self.assertEqual(cpu_ds["spec"]["template"]["metadata"]["labels"]["app"], "hibernaut-agent-cpu")
+
+        cpu_pod_spec = cpu_ds["spec"]["template"]["spec"]
+        gpu_pod_spec = gpu_ds["spec"]["template"]["spec"]
+        self.assertEqual(cpu_pod_spec["serviceAccountName"], "hibernaut-agent-sa")
+        self.assertEqual(cpu_pod_spec["priorityClassName"], "system-node-critical")
+        self.assertTrue(cpu_pod_spec["hostPID"])
+        self.assertTrue(cpu_pod_spec["hostNetwork"])
+        self.assertEqual(cpu_pod_spec["nodeSelector"], {"hibernaut-enabled": "true"})
+
+        # Exact 5-expression non-GPU/non-TPU amd64/linux nodeAffinity.
+        terms = cpu_pod_spec["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"]
+        self.assertEqual(len(terms), 1)
+        exprs = {e["key"]: (e["operator"], e.get("values")) for e in terms[0]["matchExpressions"]}
+        self.assertEqual(
+            exprs,
+            {
+                "cloud.google.com/gke-accelerator": ("DoesNotExist", None),
+                "nvidia.com/gpu.present": ("NotIn", ["true"]),
+                "cloud.google.com/gke-tpu-accelerator": ("DoesNotExist", None),
+                "kubernetes.io/arch": ("In", ["amd64"]),
+                "kubernetes.io/os": ("In", ["linux"]),
+            },
+        )
+        for tol in cpu_pod_spec.get("tolerations") or []:
+            self.assertNotEqual(tol.get("key"), "nvidia.com/gpu")
+
+        cpu_ctr = cpu_pod_spec["containers"][0]
+        gpu_ctr = gpu_pod_spec["containers"][0]
+        self.assertEqual(cpu_ctr["image"], gpu_ctr["image"])
+        cpu_envs = env_map(cpu_ctr)
+        gpu_envs = env_map(gpu_ctr)
+        ctrl_envs = env_map(ctrl_dep["spec"]["template"]["spec"]["containers"][0])
+
+        self.assertEqual(cpu_envs.get("HIBERNAUT_NODE_CLASS"), "cpu")
+        self.assertNotIn("HIBERNAUT_NODE_CLASS", gpu_envs)
+        self.assertEqual(json.loads(ctrl_envs["HIBERNAUT_CPU_AGENT_NODE_SELECTOR"]), {"hibernaut-enabled": "true"})
+        self.assertNotIn("LD_LIBRARY_PATH", cpu_envs)
+        self.assertNotIn("HIBERNAUT_PAUSE_NVML_COLLECTORS", cpu_envs)
+        self.assertNotIn("HIBERNAUT_CUDA_CHECKPOINT_CONCURRENCY", cpu_envs)
+        self.assertNotIn("/usr/local/nvidia", cpu_envs.get("PATH", ""))
+
+        # Zero NVIDIA hostPath volumes or volumeMounts.
+        for vm in cpu_ctr["volumeMounts"]:
+            self.assertNotEqual(vm["name"], "nvidia-install-dir-host")
+            self.assertNotIn("/usr/local/nvidia", vm["mountPath"])
+        for vol in cpu_pod_spec["volumes"]:
+            self.assertNotEqual(vol["name"], "nvidia-install-dir-host")
+            if "hostPath" in vol:
+                self.assertNotIn("nvidia", vol["hostPath"].get("path", ""))
+
+        # Smaller requests than GPU agent and no limits.memory (cgroup v2 tmpfs safety).
+        self.assertEqual(cpu_ctr["resources"]["requests"], {"cpu": "100m", "memory": "256Mi"})
+        self.assertNotIn("limits", cpu_ctr["resources"])
+
+        # PodMonitoring/hibernaut-agent-cpu-metrics assertions.
+        cpu_pm = docs["PodMonitoring/hibernaut-agent-cpu-metrics"]
+        self.assertEqual(cpu_pm["spec"]["selector"]["matchLabels"], {"app": "hibernaut-agent-cpu"})
+        self.assertEqual(cpu_pm["spec"]["endpoints"], [{"port": "metrics", "interval": "15s", "path": "/metrics"}])
+
+        # 2. Custom agent.nodeSelector AND-composes with hibernaut-enabled="true" and
+        # YAML bool true from --set agent.nodeSelector.hibernaut-enabled=true works cleanly.
+        for label_case, extra_args, want_sel in (
+            ("custom-team", ("--set", "agent.nodeSelector.team=ml"), {"hibernaut-enabled": "true", "team": "ml"}),
+            ("yaml-bool-true", ("--set", "agent.nodeSelector.hibernaut-enabled=true"), {"hibernaut-enabled": "true"}),
+            (
+                "yaml-bool-true-and-team",
+                ("--set", "agent.nodeSelector.hibernaut-enabled=true", "--set", "agent.nodeSelector.team=ml"),
+                {"hibernaut-enabled": "true", "team": "ml"},
+            ),
+        ):
+            with self.subTest(label_case=label_case):
+                res = helm_template(*extra_args)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                c_docs = parse_docs(res.stdout)
+                self.assertIn("DaemonSet/hibernaut-agent-cpu", c_docs)
+                self.assertEqual(c_docs["DaemonSet/hibernaut-agent-cpu"]["spec"]["template"]["spec"]["nodeSelector"], want_sel)
+                c_ctrl_envs = env_map(c_docs["Deployment/hibernaut-controller"]["spec"]["template"]["spec"]["containers"][0])
+                self.assertEqual(json.loads(c_ctrl_envs["HIBERNAUT_CPU_AGENT_NODE_SELECTOR"]), want_sel)
+
+        # 3. Skip guards: gpuNodesOnly=false or hibernaut-enabled != "true" skip CPU DS,
+        # omit HIBERNAUT_CPU_AGENT_NODE_SELECTOR, and omit PodMonitoring/hibernaut-agent-cpu-metrics.
+        for skip_case, extra_args in (
+            ("gpuNodesOnly=false", ("--set", "agent.gpuNodesOnly=false", "--set", "metrics.podMonitoring.enabled=true")),
+            ("hibernaut-enabled=yes", ("--set-string", "agent.nodeSelector.hibernaut-enabled=yes", "--set", "metrics.podMonitoring.enabled=true")),
+            ("hibernaut-enabled=false", ("--set", "agent.nodeSelector.hibernaut-enabled=false", "--set", "metrics.podMonitoring.enabled=true")),
+        ):
+            with self.subTest(skip_case=skip_case):
+                res = helm_template(*extra_args)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                s_docs = parse_docs(res.stdout)
+                self.assertNotIn("DaemonSet/hibernaut-agent-cpu", s_docs)
+                self.assertIn("DaemonSet/hibernaut-agent", s_docs)
+                self.assertNotIn("PodMonitoring/hibernaut-agent-cpu-metrics", s_docs)
+                self.assertIn("PodMonitoring/hibernaut-agent-metrics", s_docs)
+                s_ctrl_envs = env_map(s_docs["Deployment/hibernaut-controller"]["spec"]["template"]["spec"]["containers"][0])
+                self.assertNotIn("HIBERNAUT_CPU_AGENT_NODE_SELECTOR", s_ctrl_envs)
+
+        # 4. validateExtraEnv blocks HIBERNAUT_NODE_CLASS and HIBERNAUT_CPU_AGENT_NODE_SELECTOR.
+        for bad_scope, bad_env in (
+            ("agent", "HIBERNAUT_NODE_CLASS"),
+            ("controller", "HIBERNAUT_CPU_AGENT_NODE_SELECTOR"),
+        ):
+            with self.subTest(bad_scope=bad_scope, bad_env=bad_env):
+                bad = helm_template(
+                    "--set", f"{bad_scope}.extraEnv[0].name={bad_env}",
+                    "--set", f"{bad_scope}.extraEnv[0].value=override",
+                )
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn(bad_env, bad.stderr)
+
+        # 5. NOTES.txt warnings when skipped and upgrade note when enabled.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_chart = pathlib.Path(tmpdir) / "chart"
+            shutil.copytree(CHART_DIR, tmp_chart)
+            notes_raw = (tmp_chart / "templates" / "NOTES.txt").read_text(encoding="utf-8")
+            (tmp_chart / "templates" / "_notes_test.tpl").write_text(
+                '{{- define "notes_test" -}}\n' + notes_raw + '\n{{- end -}}\n',
+                encoding="utf-8",
+            )
+            (tmp_chart / "templates" / "notes-render.yaml").write_text(
+                'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: notes-render\ndata:\n  notes: |\n{{ include "notes_test" . | indent 4 }}\n',
+                encoding="utf-8",
+            )
+
+            def render_notes(*args: str) -> str:
+                r = subprocess.run(
+                    [
+                        HELM_BIN,
+                        "template",
+                        "gke-hibernaut",
+                        str(tmp_chart),
+                        "--show-only",
+                        "templates/notes-render.yaml",
+                        "--namespace",
+                        "hibernaut-system",
+                        "--set",
+                        "image.repository=example.pkg.dev/project/repo/gke-hibernaut",
+                        "--set",
+                        f"image.digest={DUMMY_DIGEST}",
+                        "--set",
+                        "gcs.bucket=example-snapshots-bucket",
+                        *args,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(r.returncode, 0, msg=r.stderr)
+                return r.stdout
+
+            default_notes = render_notes()
+            self.assertIn("CPU-ONLY UPGRADE NOTE", default_notes)
+            self.assertIn("pre-existing CPU node pool", default_notes)
+            self.assertIn("hibernaut-enabled=true", default_notes)
+            self.assertNotIn("hibernaut-agent-cpu DaemonSet was skipped", default_notes)
+
+            bool_notes = render_notes("--set", "agent.nodeSelector.hibernaut-enabled=true")
+            self.assertIn("CPU-ONLY UPGRADE NOTE", bool_notes)
+            self.assertNotIn("hibernaut-agent-cpu DaemonSet was skipped", bool_notes)
+
+            skip_gpu_notes = render_notes("--set", "agent.gpuNodesOnly=false")
+            self.assertIn("WARNING: hibernaut-agent-cpu DaemonSet was skipped because agent.gpuNodesOnly=false", skip_gpu_notes)
+
+            skip_conflict_notes = render_notes("--set-string", "agent.nodeSelector.hibernaut-enabled=yes")
+            self.assertIn("WARNING: hibernaut-agent-cpu DaemonSet was skipped because agent.nodeSelector sets", skip_conflict_notes)
+            self.assertIn('hibernaut-enabled="yes"', skip_conflict_notes)
 
 
 if __name__ == "__main__":

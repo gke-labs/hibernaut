@@ -96,6 +96,10 @@ const (
 	LabelStatefulSetPodName = "statefulset.kubernetes.io/pod-name"
 	LabelAppsPodIndex       = "apps.kubernetes.io/pod-index"
 
+	LabelLWSSize     = "leaderworkerset.sigs.k8s.io/size"
+	LabelLWSName     = "leaderworkerset.sigs.k8s.io/name"
+	LabelRayNodeType = "ray.io/node-type"
+
 	LabelKueueQueueName          = "kueue.x-k8s.io/queue-name"
 	LabelKueuePrebuiltWorkload   = "kueue.x-k8s.io/prebuilt-workload-name"
 	LabelKueueMultiKueueOrigin   = "kueue.x-k8s.io/multikueue-origin"
@@ -108,6 +112,9 @@ const (
 	KindPyTorchJob  = "PyTorchJob"
 	KindStatefulSet = "StatefulSet"
 	KindPod         = "Pod"
+	KindRayCluster  = "RayCluster"
+	KindRayJob      = "RayJob"
+	KindRayService  = "RayService"
 
 	FallbackColdRestart = "ColdRestart"
 	FallbackFail        = "Fail"
@@ -143,6 +150,459 @@ func PodRequestsGPUs(pod *corev1.Pod) bool {
 		}
 	}
 	return false
+}
+
+// PodRequestsTPUs reports whether any container in pod requests google.com/tpu or pins
+// a GKE TPU accelerator via nodeSelector.
+func PodRequestsTPUs(pod *corev1.Pod) bool {
+	if pod == nil {
+		return false
+	}
+	const tpuResource = corev1.ResourceName("google.com/tpu")
+	checkContainer := func(res corev1.ResourceRequirements) bool {
+		if q, ok := res.Limits[tpuResource]; ok && !q.IsZero() && q.Value() > 0 {
+			return true
+		}
+		if q, ok := res.Requests[tpuResource]; ok && !q.IsZero() && q.Value() > 0 {
+			return true
+		}
+		return false
+	}
+	for i := range pod.Spec.Containers {
+		if checkContainer(pod.Spec.Containers[i].Resources) {
+			return true
+		}
+	}
+	for i := range pod.Spec.InitContainers {
+		if checkContainer(pod.Spec.InitContainers[i].Resources) {
+			return true
+		}
+	}
+	for i := range pod.Spec.EphemeralContainers {
+		if checkContainer(pod.Spec.EphemeralContainers[i].Resources) {
+			return true
+		}
+	}
+	if pod.Spec.NodeSelector != nil && strings.TrimSpace(pod.Spec.NodeSelector["cloud.google.com/gke-tpu-accelerator"]) != "" {
+		return true
+	}
+	return false
+}
+
+// IsMultiWorkerLWSPod reports whether pod belongs to a multi-worker LeaderWorkerSet gang
+// (leaderworkerset.sigs.k8s.io/size > 1 annotation or label, or LWS_GROUP_SIZE > 1 env var).
+func IsMultiWorkerLWSPod(pod *corev1.Pod) (bool, string) {
+	if pod == nil {
+		return false, ""
+	}
+	for _, metaMap := range []map[string]string{pod.Annotations, pod.Labels} {
+		if metaMap == nil {
+			continue
+		}
+		if raw := strings.TrimSpace(metaMap[LabelLWSSize]); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 1 {
+				return true, fmt.Sprintf("LeaderWorkerSet pod has %s=%d (>1 worker per group); multi-worker LWS gangs are unsupported", LabelLWSSize, n)
+			}
+		}
+	}
+	checkContainer := func(c corev1.Container) (bool, string) {
+		for _, e := range c.Env {
+			if e.Name == "LWS_GROUP_SIZE" {
+				if n, err := strconv.Atoi(strings.TrimSpace(e.Value)); err == nil && n > 1 {
+					return true, fmt.Sprintf("container %s specifies multi-worker LWS_GROUP_SIZE=%d (>1 worker per group); multi-worker LWS gangs are unsupported", c.Name, n)
+				}
+			}
+		}
+		return false, ""
+	}
+	for _, c := range pod.Spec.Containers {
+		if ok, reason := checkContainer(c); ok {
+			return true, reason
+		}
+	}
+	for _, ic := range pod.Spec.InitContainers {
+		if ic.RestartPolicy != nil && *ic.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			if ok, reason := checkContainer(ic); ok {
+				return true, reason
+			}
+		}
+	}
+	return false, ""
+}
+
+func parseNNodesArgValue(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, `"'`)
+	s = strings.TrimRight(s, ";,&|)")
+	s = strings.Trim(s, `"'`)
+	if s == "" {
+		return 0, false
+	}
+	// Handle torchrun elastic syntax min:max (for example "1:4" or "2:4").
+	if loStr, hiStr, hasRange := strings.Cut(s, ":"); hasRange {
+		lo, err1 := strconv.Atoi(strings.TrimSpace(loStr))
+		hi, err2 := strconv.Atoi(strings.TrimSpace(hiStr))
+		if err1 == nil && err2 == nil && lo >= 0 && hi >= 0 {
+			if hi > lo {
+				return hi, true
+			}
+			return lo, true
+		}
+		return 0, false
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func literalContainerEnvMap(envs []corev1.EnvVar) map[string]string {
+	if len(envs) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for _, e := range envs {
+		if e.ValueFrom != nil {
+			continue
+		}
+		name := strings.TrimSpace(e.Name)
+		if name == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, len(envs))
+		}
+		out[name] = e.Value
+	}
+	return out
+}
+
+func isEnvIdentStart(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+}
+
+func isEnvIdentChar(ch byte) bool {
+	return isEnvIdentStart(ch) || (ch >= '0' && ch <= '9')
+}
+
+// expandLiteralContainerEnv substitutes Kubernetes $(VAR) and shell ${VAR} / $VAR references
+// when VAR is defined as a literal string in envMap, leaving unresolved references untouched.
+func expandLiteralContainerEnv(raw string, envMap map[string]string) string {
+	if len(envMap) == 0 || !strings.ContainsRune(raw, '$') {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		if raw[i] != '$' || i+1 >= len(raw) {
+			b.WriteByte(raw[i])
+			i++
+			continue
+		}
+		next := raw[i+1]
+		if next == '(' || next == '{' {
+			closeCh := byte(')')
+			if next == '{' {
+				closeCh = '}'
+			}
+			end := strings.IndexByte(raw[i+2:], closeCh)
+			if end > 0 {
+				varName := raw[i+2 : i+2+end]
+				if val, ok := envMap[varName]; ok {
+					b.WriteString(val)
+					i += 2 + end + 1
+					continue
+				}
+			}
+			b.WriteByte(raw[i])
+			i++
+			continue
+		}
+		if isEnvIdentStart(next) {
+			j := i + 2
+			for j < len(raw) && isEnvIdentChar(raw[j]) {
+				j++
+			}
+			varName := raw[i+1 : j]
+			if val, ok := envMap[varName]; ok {
+				b.WriteString(val)
+				i = j
+				continue
+			}
+			b.WriteString(raw[i:j])
+			i = j
+			continue
+		}
+		b.WriteByte(raw[i])
+		i++
+	}
+	return b.String()
+}
+
+func scanTokensForMultiNNodes(tokens []string, envMap map[string]string) (int, string, bool) {
+	for i := 0; i < len(tokens); i++ {
+		tok := strings.TrimSpace(tokens[i])
+		if tok == "" {
+			continue
+		}
+		if tok == "--nnodes" && i+1 < len(tokens) {
+			val := expandLiteralContainerEnv(tokens[i+1], envMap)
+			if n, ok := parseNNodesArgValue(val); ok && n > 1 {
+				return n, strings.TrimSpace(val), true
+			}
+			continue
+		}
+		if strings.HasPrefix(tok, "--nnodes=") {
+			val := expandLiteralContainerEnv(strings.TrimPrefix(tok, "--nnodes="), envMap)
+			if n, ok := parseNNodesArgValue(val); ok && n > 1 {
+				return n, val, true
+			}
+			continue
+		}
+		// Scan inline shell command strings (for example sh -c "torchrun --nnodes=2 ...").
+		if strings.Contains(tok, "--nnodes") && strings.ContainsAny(tok, " \t\r\n") {
+			for _, line := range strings.Split(tok, "\n") {
+				trimmedLine := strings.TrimSpace(line)
+				if trimmedLine == "" || strings.HasPrefix(trimmedLine, "#") {
+					continue
+				}
+				fields := strings.Fields(trimmedLine)
+				for j := 0; j < len(fields); j++ {
+					f := strings.Trim(fields[j], `"'`)
+					if f == "--nnodes" && j+1 < len(fields) {
+						val := expandLiteralContainerEnv(fields[j+1], envMap)
+						if n, ok := parseNNodesArgValue(val); ok && n > 1 {
+							return n, strings.Trim(val, `"'`), true
+						}
+					} else if strings.HasPrefix(f, "--nnodes=") {
+						val := expandLiteralContainerEnv(strings.TrimPrefix(f, "--nnodes="), envMap)
+						if n, ok := parseNNodesArgValue(val); ok && n > 1 {
+							return n, val, true
+						}
+					}
+				}
+			}
+		}
+	}
+	return 0, "", false
+}
+
+// PodHasMultiNodeArgs inspects container command and args across workload containers and
+// native sidecars for --nnodes > 1 (including --nnodes=2, --nnodes 2, elastic min:max ranges,
+// literal $(VAR)/${VAR}/$VAR env references, and inline shell strings).
+func PodHasMultiNodeArgs(pod *corev1.Pod) (bool, string) {
+	if pod == nil {
+		return false, ""
+	}
+	checkContainer := func(c corev1.Container) (bool, string) {
+		argv := make([]string, 0, len(c.Command)+len(c.Args))
+		argv = append(argv, c.Command...)
+		argv = append(argv, c.Args...)
+		envMap := literalContainerEnvMap(c.Env)
+		if n, raw, ok := scanTokensForMultiNNodes(argv, envMap); ok {
+			return true, fmt.Sprintf("container %s specifies multi-node --nnodes=%s (parsed=%d > 1)", c.Name, raw, n)
+		}
+		return false, ""
+	}
+	for _, c := range pod.Spec.Containers {
+		if ok, reason := checkContainer(c); ok {
+			return true, reason
+		}
+	}
+	for _, ic := range pod.Spec.InitContainers {
+		if ic.RestartPolicy != nil && *ic.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			if ok, reason := checkContainer(ic); ok {
+				return true, reason
+			}
+		}
+	}
+	return false, ""
+}
+
+func isInfinibandPath(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	clean := filepath.Clean("/" + trimmed)
+	return clean == "/dev/infiniband" || strings.HasPrefix(clean, "/dev/infiniband/")
+}
+
+func containsRDMAToken(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return false
+	}
+	for _, needle := range []string{"rdma", "roce", "infiniband"} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	// Match InfiniBand interface/network tokens such as "ib0", "ib-0", "ib_0", or "gke-ib-1"
+	// without false-matching unrelated substrings like "lib" or "public".
+	parts := strings.FieldsFunc(lower, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	})
+	for _, part := range parts {
+		if part == "ib" {
+			return true
+		}
+		if strings.HasPrefix(part, "ib") && len(part) > 2 {
+			allDigits := true
+			for i := 2; i < len(part); i++ {
+				if part[i] < '0' || part[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// PodUsesRDMA reports whether pod explicitly requests RDMA / InfiniBand devices or GKE RDMA
+// networks (per-Pod check only; non-RDMA Pods scheduled onto RDMA-capable nodes return false).
+func PodUsesRDMA(pod *corev1.Pod) (bool, string) {
+	if pod == nil {
+		return false, ""
+	}
+	checkResourceList := func(ctrName string, rl corev1.ResourceList) (bool, string) {
+		for resName, qty := range rl {
+			if qty.IsZero() || qty.Value() <= 0 {
+				continue
+			}
+			lower := strings.ToLower(strings.TrimSpace(string(resName)))
+			if strings.HasPrefix(lower, "rdma/") {
+				return true, fmt.Sprintf("container %s requests RDMA resource %s=%s", ctrName, resName, qty.String())
+			}
+			if suffix, ok := strings.CutPrefix(lower, "networking.gke.io.networks/"); ok && containsRDMAToken(suffix) {
+				return true, fmt.Sprintf("container %s requests GKE RDMA network resource %s=%s", ctrName, resName, qty.String())
+			}
+		}
+		return false, ""
+	}
+	checkMounts := func(ctrName string, mounts []corev1.VolumeMount) (bool, string) {
+		for _, m := range mounts {
+			if isInfinibandPath(m.MountPath) {
+				return true, fmt.Sprintf("container %s mounts InfiniBand device path %q", ctrName, m.MountPath)
+			}
+		}
+		return false, ""
+	}
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if ok, reason := checkResourceList(c.Name, c.Resources.Limits); ok {
+			return true, reason
+		}
+		if ok, reason := checkResourceList(c.Name, c.Resources.Requests); ok {
+			return true, reason
+		}
+		if ok, reason := checkMounts(c.Name, c.VolumeMounts); ok {
+			return true, reason
+		}
+	}
+	for i := range pod.Spec.InitContainers {
+		c := &pod.Spec.InitContainers[i]
+		if ok, reason := checkResourceList(c.Name, c.Resources.Limits); ok {
+			return true, reason
+		}
+		if ok, reason := checkResourceList(c.Name, c.Resources.Requests); ok {
+			return true, reason
+		}
+		if ok, reason := checkMounts(c.Name, c.VolumeMounts); ok {
+			return true, reason
+		}
+	}
+	for i := range pod.Spec.EphemeralContainers {
+		c := &pod.Spec.EphemeralContainers[i]
+		if ok, reason := checkResourceList(c.Name, c.Resources.Limits); ok {
+			return true, reason
+		}
+		if ok, reason := checkResourceList(c.Name, c.Resources.Requests); ok {
+			return true, reason
+		}
+		if ok, reason := checkMounts(c.Name, c.VolumeMounts); ok {
+			return true, reason
+		}
+	}
+	for _, v := range pod.Spec.Volumes {
+		if v.HostPath != nil && isInfinibandPath(v.HostPath.Path) {
+			return true, fmt.Sprintf("volume %q mounts InfiniBand hostPath %q", v.Name, v.HostPath.Path)
+		}
+	}
+	for k, v := range pod.Annotations {
+		kl := strings.ToLower(strings.TrimSpace(k))
+		vl := strings.TrimSpace(v)
+		if vl == "" {
+			continue
+		}
+		if strings.Contains(kl, "rdma") &&
+			(strings.HasPrefix(kl, "networking.gke.io/") || strings.HasPrefix(kl, "cloud.google.com/") || strings.HasPrefix(kl, "gke.io/")) {
+			if !strings.EqualFold(vl, "false") && vl != "0" && !strings.EqualFold(vl, "none") {
+				return true, fmt.Sprintf("pod carries GKE RDMA annotation %s=%q", k, vl)
+			}
+		}
+		if kl == "networking.gke.io/interfaces" {
+			var ifaces []map[string]interface{}
+			if err := json.Unmarshal([]byte(vl), &ifaces); err == nil {
+				for _, iface := range ifaces {
+					netName, _ := iface["network"].(string)
+					ifName, _ := iface["interfaceName"].(string)
+					ifType, _ := iface["type"].(string)
+					if containsRDMAToken(netName) || containsRDMAToken(ifName) || containsRDMAToken(ifType) {
+						return true, fmt.Sprintf("pod annotation %s attaches RDMA network interface (network=%q interfaceName=%q)", k, netName, ifName)
+					}
+				}
+			} else if containsRDMAToken(vl) {
+				return true, fmt.Sprintf("pod annotation %s references an RDMA network", k)
+			}
+		}
+		if kl == "networking.gke.io/default-interface" && containsRDMAToken(vl) {
+			return true, fmt.Sprintf("pod annotation %s=%q selects an RDMA interface", k, vl)
+		}
+		if kl == "k8s.v1.cni.cncf.io/networks" && containsRDMAToken(vl) {
+			return true, fmt.Sprintf("pod annotation %s references an RDMA network", k)
+		}
+	}
+	return false, ""
+}
+
+func isRayAPIGroup(apiVersion string) bool {
+	group, _, hasSlash := strings.Cut(strings.ToLower(strings.TrimSpace(apiVersion)), "/")
+	if !hasSlash || group == "" {
+		return false
+	}
+	return group == "ray.io" || strings.HasSuffix(group, ".ray.io")
+}
+
+// HasRayOwnerOrLabel reports whether an object's labels or ownerReferences indicate KubeRay
+// ownership (ray.io/node-type label or RayCluster / RayJob / RayService / ray.io/* owner).
+func HasRayOwnerOrLabel(ownerRefs []metav1.OwnerReference, labels map[string]string) (bool, string) {
+	if labels != nil {
+		if nodeType := strings.TrimSpace(labels[LabelRayNodeType]); nodeType != "" {
+			return true, fmt.Sprintf("label %s=%q", LabelRayNodeType, nodeType)
+		}
+	}
+	for _, ref := range ownerRefs {
+		kind := strings.TrimSpace(ref.Kind)
+		apiVer := strings.TrimSpace(ref.APIVersion)
+		if kind == KindRayCluster || kind == KindRayJob || kind == KindRayService || isRayAPIGroup(apiVer) {
+			return true, fmt.Sprintf("owner %s %q (%s)", kind, strings.TrimSpace(ref.Name), apiVer)
+		}
+	}
+	return false, ""
+}
+
+// IsRayPod reports whether pod is directly labeled or owned by KubeRay (RayCluster / RayJob).
+func IsRayPod(pod *corev1.Pod) (bool, string) {
+	if pod == nil {
+		return false, ""
+	}
+	return HasRayOwnerOrLabel(pod.OwnerReferences, pod.Labels)
 }
 
 // ContainerGPUCount returns the number of nvidia.com/gpu devices requested by c.
@@ -1174,6 +1634,12 @@ func ResolvePodTarget(pod *corev1.Pod) (Target, bool) {
 		}, true
 	}
 
+	// 3b. Multi-worker LeaderWorkerSet gangs (LWS Pods are owned by StatefulSet, so evaluate
+	// LWS_GROUP_SIZE > 1 and leaderworkerset.sigs.k8s.io/size > 1 BEFORE the StatefulSet branch).
+	if isMultiLWS, _ := IsMultiWorkerLWSPod(pod); isMultiLWS {
+		return Target{}, false
+	}
+
 	// 4. Explicit opt-in apps/v1 StatefulSet Pod (requires hibernaut.gke.io/allow-statefulset: "true").
 	if stsOwner, hasSTSOwner := findControllerOwnerRef(pod, KindStatefulSet); hasSTSOwner {
 		stsName := strings.TrimSpace(stsOwner.Name)
@@ -1381,14 +1847,14 @@ func hasBlockedOwnerForCustomPod(pod *corev1.Pod, explicitKey string) bool {
 		kind := strings.TrimSpace(ref.Kind)
 		apiVer := strings.TrimSpace(ref.APIVersion)
 		switch kind {
-		case "ReplicaSet", "Deployment", "DaemonSet", "ReplicationController", KindStatefulSet, KindJob, KindJobSet, KindPyTorchJob, "NodeSet":
+		case "ReplicaSet", "Deployment", "DaemonSet", "ReplicationController", KindStatefulSet, KindJob, KindJobSet, KindPyTorchJob, "NodeSet", KindRayCluster, KindRayJob, KindRayService:
 			return true
 		case "LeaderWorkerSet":
 			if explicitKey == "" || ExplicitReplicaIndex(pod.Labels, pod.Annotations) == "" {
 				return true
 			}
 		}
-		if strings.Contains(apiVer, "slinky.slurm.net") {
+		if strings.Contains(apiVer, "slinky.slurm.net") || isRayAPIGroup(apiVer) {
 			return true
 		}
 		if strings.Contains(apiVer, "leaderworkerset.x-k8s.io") && (explicitKey == "" || ExplicitReplicaIndex(pod.Labels, pod.Annotations) == "") {
@@ -1442,6 +1908,13 @@ func DetectUnsupportedPodOwner(pod *corev1.Pod) (unsupported bool, ownerKind, ow
 	}
 	if _, ok := ResolvePodTarget(pod); ok {
 		return false, "", "", ""
+	}
+	if isMultiLWS, lwsReason := IsMultiWorkerLWSPod(pod); isMultiLWS {
+		lwsName := strings.TrimSpace(pod.Labels[LabelLWSName])
+		if lwsName == "" {
+			lwsName = strings.TrimSpace(pod.Name)
+		}
+		return true, "LeaderWorkerSet", lwsName, lwsReason
 	}
 	ns := pod.Namespace
 	if ns == "" {

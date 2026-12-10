@@ -1,6 +1,6 @@
-# Third-Party Notices (`v0.1.5`)
+# Third-Party Notices (`v0.2.0`)
 
-GKE Hibernaut (`v0.1.5`) incorporates or interoperates with the following open-source and third-party components:
+GKE Hibernaut (`v0.2.0`) incorporates or interoperates with the following open-source and third-party components:
 
 ---
 
@@ -75,8 +75,7 @@ The `runtime` container image stage starts from official Canonical `ubuntu:24.04
 | **`ca-certificates`** | `/etc/ssl/certs/ca-certificates.crt` | `MPL-2.0 AND GPL-2.0-or-later` | Standard root CA bundle for HTTPS connections to Google Cloud Storage, STS, and `kube-apiserver`. |
 | **`tar`** (GNU `tar`) | `/bin/tar` | `GPL-3.0-or-later` | Invoked strictly at arm's length as a separate CLI subprocess (`exec.Command`) in `hibernaut-agent` during **capture** for writable container OverlayFS `upperdir` / Pod-local `emptyDir` diff archiving (`rootfs-diff.tar`) and `/dev/shm` `tmpfs` archiving. Bulk RAM (`pages-*.img`) and GPU VRAM (`carriers/*.bin`) stream directly with zero `tar` involvement; `/snapshot-binaries/tar` is omitted from the runtime bundle, and all restore-path tar streams (`rootfs-diff.tar` and CRIU `tmpfs` images via `nsrestore --extract-criu-tmpfs-fd`) extract in pure Go via `archive/tar` + `os.OpenRoot`. |
 | **`gzip`** (GNU `gzip`) | `/usr/bin/gzip` | `GPL-3.0-or-later` | Pre-installed standard Ubuntu `24.04` OS utility invoked strictly at arm's length by `/bin/tar --gzip` inside CRIU during **capture** of `/dev/shm` `tmpfs` archives (`tmpfs-*.tar.gz`). Never invoked during warm restore (`nsrestore --extract-criu-tmpfs-fd` decompresses `gzip` streams in pure Go via `compress/gzip`). |
-| **`procps`** | `/usr/bin/pkill`, `/usr/bin/ps` | `GPL-2.0-or-later AND LGPL-2.1-or-later` | Separate OS CLI utilities used by `hibernaut-agent` (`pkill -HUP systemd-logind` via `nsenter`). |
-| **`util-linux`** & **`uuid-runtime`** | `/usr/bin/nsenter`, `/usr/bin/mount`, `/usr/bin/umount`, `/usr/bin/mountpoint`, `/usr/bin/uuidgen`, `libuuid.so.1` | `GPL-2.0-or-later AND LGPL-2.1-or-later AND BSD-3-Clause` (`libuuid1`: `BSD-3-Clause`) | Separate OS CLI utilities used by `hibernaut-agent-entrypoint.sh` and `hibernaut-agent` host mount setup. |
+| **`util-linux`** (and transitive `libuuid1`) | `/usr/bin/nsenter`, `/usr/bin/mount`, `/usr/bin/umount`, `/usr/bin/mountpoint`, `libuuid.so.1` | `GPL-2.0-or-later AND LGPL-2.1-or-later AND BSD-3-Clause` (`libuuid1`: `BSD-3-Clause`) | Separate OS CLI utilities used by `hibernaut-agent-entrypoint.sh` and `hibernaut-agent` host mount setup. |
 
 ### 4.2 Ephemeral Build-Stage-Only Tooling (Excluded from `runtime` Image)
 
@@ -85,9 +84,9 @@ The `runtime` container image stage starts from official Canonical `ubuntu:24.04
 - **Rust Toolchain (`rust:1.100.0-slim-bookworm` - `Apache-2.0 OR MIT`)**: Used strictly in the ephemeral `cuinterpose-builder` stage (`rustc 1.100.0`, `cargo`, `rustfmt`, `clippy`, and standard libraries for `x86_64-unknown-linux-gnu` / `x86_64-unknown-linux-musl`) to compile `libcuinterpose_core.so`, `cuinterpose-coordinator`, and `cuinterpose-launch`. Excluded from the final `runtime` image.
 - **`musl-tools` (`musl libc` - `MIT`)**: Statically linked into `cuinterpose-coordinator` and `cuinterpose-launch` during the `cuinterpose-builder` stage (`x86_64-unknown-linux-musl`) so both binaries contain zero `PT_INTERP` dynamic loader dependency.
 
-### 4.3 Ubuntu `24.04` (`noble`, `sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254`) Base Image System Packages Statement
+### 4.3 Ubuntu `24.04` (`noble`, `sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391`) Base Image System Packages Statement
 
-In addition to the packages explicitly installed by [`Dockerfile`](./Dockerfile) and listed in Section 4.1 above, the `runtime` container image inherits the standard, unmodified Canonical Ubuntu `24.04` LTS (`noble`, pinned to `ubuntu:24.04@sha256:224a1869083a311ef3f13648a154ba79832fbef6364d31493642ca03082da254`) minimal base OS userland (such as `bash`, `coreutils`, `dash`, `findutils`, `grep`, `gzip`, `sed`, `libgcc-s1`, `libstdc++6`, `libsystemd0`, `libudev1`, `libzstd1`, `zlib1g`, and related base system packages). None of these Canonical Ubuntu base image packages are modified by Google or linked into first-party Go or Rust binaries, and each package remains governed by its respective upstream open-source license and copyright file bundled inside the container image at `/usr/share/doc/<package>/copyright` (with corresponding source packages available from standard Canonical Ubuntu `24.04` `noble` archives).
+In addition to the packages explicitly installed by [`Dockerfile`](./Dockerfile) and listed in Section 4.1 above, the `runtime` container image inherits the standard, unmodified Canonical Ubuntu `24.04` LTS (`noble`, pinned to `ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391`) minimal base OS userland (such as `bash`, `coreutils`, `dash`, `findutils`, `grep`, `gzip`, `sed`, `libgcc-s1`, `libstdc++6`, `libsystemd0`, `libudev1`, `libzstd1`, `zlib1g`, and related base system packages). None of these Canonical Ubuntu base image packages are modified by Google or linked into first-party Go or Rust binaries, and each package remains governed by its respective upstream open-source license and copyright file bundled inside the container image at `/usr/share/doc/<package>/copyright` (with corresponding source packages available from standard Canonical Ubuntu `24.04` `noble` archives).
 
 ---
 
@@ -164,9 +163,9 @@ All Go binaries (`hibernaut-controller`, `hibernaut-agent`, `nsrestore`, `snapsh
 | 65 | `go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc` | `v0.71.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc |
 | 66 | `go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp` | `v0.71.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp |
 | 67 | `go.opentelemetry.io/otel` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel |
-| 68 | `go.opentelemetry.io/otel/log` | `v1.47.0` | `Apache-2.0` | Copyright The OpenTelemetry Authors | `root, agent` | https://go.opentelemetry.io/otel/log |
+| 68 | `go.opentelemetry.io/otel/log` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel/log |
 | 69 | `go.opentelemetry.io/otel/metric` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel/metric |
-| 70 | `go.opentelemetry.io/otel/sdk` | `v1.47.0` | `Apache-2.0` | Copyright The OpenTelemetry Authors | `root, agent` | https://go.opentelemetry.io/otel/sdk |
+| 70 | `go.opentelemetry.io/otel/sdk` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel/sdk |
 | 71 | `go.opentelemetry.io/otel/trace` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel/trace |
 | 72 | `go.uber.org/multierr` | `v1.11.0` | `MIT` | Copyright (c) 2017-2021 Uber Technologies, Inc. | `root, agent` | https://github.com/uber-go/multierr |
 | 73 | `go.uber.org/zap` | `v1.28.0` | `MIT` | Copyright (c) 2016-2024 Uber Technologies, Inc. | `root, agent` | https://github.com/uber-go/zap |

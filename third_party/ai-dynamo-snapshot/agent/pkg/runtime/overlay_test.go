@@ -1836,7 +1836,7 @@ func TestOverlayRejectsDeviceNodesAndStripsPrivilegeBits(t *testing.T) {
 }
 
 func TestApplyRootfsDiffBlocksCrossMountIntraArchiveSymlink(t *testing.T) {
-	if os.Geteuid() != 0 && os.Getenv("HIBERNAUT_TEST_OVERLAY_XDEV_USERNS") != "1" {
+	if os.Getenv("HIBERNAUT_TEST_OVERLAY_XDEV_USERNS") != "1" {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestApplyRootfsDiffBlocksCrossMountIntraArchiveSymlink$")
 		cmd.Env = append(os.Environ(), "HIBERNAUT_TEST_OVERLAY_XDEV_USERNS=1")
 		cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -1933,7 +1933,7 @@ func TestApplyRootfsDiffBlocksCrossMountIntraArchiveSymlink(t *testing.T) {
 }
 
 func TestApplyRootfsDiffAllowsWritableEmptyDirBindMountWhileBlockingSymlinkEscape(t *testing.T) {
-	if os.Geteuid() != 0 && os.Getenv("HIBERNAUT_TEST_OVERLAY_EMPTYDIR_XDEV_USERNS") != "1" {
+	if os.Getenv("HIBERNAUT_TEST_OVERLAY_EMPTYDIR_XDEV_USERNS") != "1" {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestApplyRootfsDiffAllowsWritableEmptyDirBindMountWhileBlockingSymlinkEscape$")
 		cmd.Env = append(os.Environ(), "HIBERNAUT_TEST_OVERLAY_EMPTYDIR_XDEV_USERNS=1")
 		cmd.SysProcAttr = &syscall.SysProcAttr{

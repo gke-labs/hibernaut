@@ -97,6 +97,7 @@ type Registry struct {
 	gcsRequestsTotal           map[labelPair]uint64
 	gcsRetriesTotal            map[labelPair]uint64
 	k8sClientRequestsTotal     map[labelPair]uint64
+	agentActionForbiddenTotal  map[labelPair]uint64
 	checkpointBytesTotal       uint64
 	lastCheckpointBytes        uint64
 	lastCheckpointMBps         float64
@@ -134,6 +135,7 @@ func NewRegistry(includeControllerGauges bool) *Registry {
 		gcsRequestsTotal:           make(map[labelPair]uint64),
 		gcsRetriesTotal:            make(map[labelPair]uint64),
 		k8sClientRequestsTotal:     make(map[labelPair]uint64),
+		agentActionForbiddenTotal:  make(map[labelPair]uint64),
 		preemptionsByReason:        make(map[string]uint64),
 		coldRestartsByStage:        make(map[string]uint64),
 		tokenRefreshFailures:       make(map[string]uint64),
@@ -380,6 +382,21 @@ func IncK8sClientRequest(component, statusClass string) {
 	Default().IncK8sClientRequest(component, statusClass)
 }
 
+func (r *Registry) RecordAgentActionForbidden(action, reason string) {
+	key := labelPair{
+		first:  sanitizeLabelValue(action),
+		second: sanitizeLabelValue(reason),
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.agentActionForbiddenTotal[key]++
+}
+
+// RecordAgentActionForbidden increments hibernaut_agent_action_forbidden_total on the default registry.
+func RecordAgentActionForbidden(action, reason string) {
+	Default().RecordAgentActionForbidden(action, reason)
+}
+
 type k8sMetricsRoundTripper struct {
 	reg       *Registry
 	component string
@@ -615,6 +632,14 @@ func (r *Registry) RenderText() string {
 		"component",
 		"status_class",
 		r.k8sClientRequestsTotal,
+	)
+
+	writeLabeledCounterPairs(&buf,
+		"hibernaut_agent_action_forbidden_total",
+		"Total HTTP 403 Forbidden responses returned by /internal/agent-action by action and bounded reason.",
+		"action",
+		"reason",
+		r.agentActionForbiddenTotal,
 	)
 
 	fmt.Fprintln(&buf, "# HELP hibernaut_preemptions_total Total Spot VM and Kueue preemption or eviction events handled.")

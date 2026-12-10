@@ -46,11 +46,17 @@ func (a *HibernautAgent) computeCaptureTimeout(pod *corev1.Pod, intent captureIn
 		minFloor := 15 * time.Second
 		if nonCrit, ok := readHostKubeletNonCriticalGrace(); ok && nonCrit > 0 {
 			if a.recordKubeletGraceGauge(nonCrit) && a != nil && pod != nil {
-				refs := a.eventRefsForPod(context.Background(), pod, nil)
-				if nodeRef := events.RefFromNode(a.effectiveNodeName()); nodeRef.Name != "" {
-					refs = append(refs, nodeRef)
+				if a.isCPUNodeClass() {
+					if nodeRef := events.RefFromNode(a.effectiveNodeName()); nodeRef.Name != "" {
+						a.emitCPUKubeletGraceWarningOnce(context.Background(), nonCrit, nodeRef)
+					}
+				} else {
+					refs := a.eventRefsForPod(context.Background(), pod, nil)
+					if nodeRef := events.RefFromNode(a.effectiveNodeName()); nodeRef.Name != "" {
+						refs = append(refs, nodeRef)
+					}
+					a.emitKubeletGraceWarning(context.Background(), fmt.Sprintf("pod/%s/%s", pod.Namespace, pod.Name), nonCrit, refs...)
 				}
-				a.emitKubeletGraceWarning(context.Background(), fmt.Sprintf("pod/%s/%s", pod.Namespace, pod.Name), nonCrit, refs...)
 			}
 			safetyMargin := 8 * time.Second
 			if nonCrit <= 30*time.Second {

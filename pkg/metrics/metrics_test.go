@@ -50,6 +50,9 @@ func TestRegistryRenderAndHandler(t *testing.T) {
 	reg.IncWorkloadStateSyncFailure("hydrate")
 	reg.IncK8sClientRequest("controller", "2xx")
 	reg.IncK8sClientRequest("webhook", "429")
+	reg.RecordAgentActionForbidden("disown-pod", "node_scope_denied")
+	reg.RecordAgentActionForbidden("disown-pod", "node_scope_denied")
+	reg.RecordAgentActionForbidden("unknown", "auth_failed")
 	reg.IncEventsDropped()
 	reg.IncCapacityAdvisorError()
 	reg.SetActiveMigrationsByPhase(map[string]int64{
@@ -101,6 +104,8 @@ func TestRegistryRenderAndHandler(t *testing.T) {
 	require.Contains(t, body, `hibernaut_capacity_advisor_errors_total 1`)
 	require.Contains(t, body, `hibernaut_k8s_client_requests_total{component="controller",status_class="2xx"} 1`)
 	require.Contains(t, body, `hibernaut_k8s_client_requests_total{component="webhook",status_class="429"} 1`)
+	require.Contains(t, body, `hibernaut_agent_action_forbidden_total{action="disown-pod",reason="node_scope_denied"} 2`)
+	require.Contains(t, body, `hibernaut_agent_action_forbidden_total{action="unknown",reason="auth_failed"} 1`)
 	require.Contains(t, body, `hibernaut_workload_state_sync_failures_total{component="controller"} 1`)
 	require.Contains(t, body, `hibernaut_workload_state_sync_failures_total{component="hydrate"} 1`)
 	require.Contains(t, body, `hibernaut_active_workloads{phase="Running"} 2`)

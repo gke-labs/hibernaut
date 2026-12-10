@@ -27,6 +27,7 @@ import (
 	"github.com/go-logr/logr"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -780,7 +781,11 @@ func TestStaleHibernautCRDSchemaDetectionAndThrottledWarningEvent(t *testing.T) 
 		Spec: batchv1.JobSpec{
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{workload.LabelEnabled: "true"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}}},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name:      "trainer",
+					Image:     "pytorch:2.5",
+					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}},
+				}}},
 			},
 		},
 	}
@@ -1069,7 +1074,11 @@ func TestHibernautSpecGuardVAPAndAnnotationFallbackRemoval(t *testing.T) {
 		Spec: batchv1.JobSpec{
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{workload.LabelEnabled: "true"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}}},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name:      "trainer",
+					Image:     "pytorch:2.5",
+					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}},
+				}}},
 			},
 		},
 	}
@@ -1086,7 +1095,11 @@ func TestHibernautSpecGuardVAPAndAnnotationFallbackRemoval(t *testing.T) {
 		Spec: batchv1.JobSpec{
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{workload.LabelEnabled: "true"}},
-				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}}},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{
+					Name:      "trainer",
+					Image:     "pytorch:2.5",
+					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")}},
+				}}},
 			},
 		},
 	}

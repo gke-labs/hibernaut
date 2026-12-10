@@ -18,7 +18,14 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from .common import ClusterClient, DriverConfig, execute_smoke_gate, wait_until
+from .common import (
+    ClusterClient,
+    DriverConfig,
+    GPU_SPOT_TOLERATIONS,
+    build_gpu_spot_node_selector,
+    execute_smoke_gate,
+    wait_until,
+)
 
 GATE_KEY = "gate4"
 GATE_NAME = "gate4-csi-unfsynced-gcsfuse-statefulset"
@@ -57,40 +64,42 @@ LEG_SPECS: list[dict[str, Any]] = [
 ]
 
 
-def _verify_statefulset_leg(client: ClusterClient, cfg: DriverConfig) -> dict[str, Any]:
-    ns = client.create_isolated_namespace("gate4d")
-    sts_name = "gate4d-trainer"
-    manifest = {
+def build_gate4d_statefulset_manifest(
+    name: str,
+    namespace: str,
+    image: str,
+    accelerator: str = "nvidia-l4",
+    compute_class: str = "",
+) -> dict[str, Any]:
+    return {
         "apiVersion": "apps/v1",
         "kind": "StatefulSet",
         "metadata": {
-            "name": sts_name,
-            "namespace": ns,
+            "name": name,
+            "namespace": namespace,
             "annotations": {"hibernaut.gke.io/allow-statefulset": "true"},
         },
         "spec": {
-            "serviceName": sts_name,
+            "serviceName": name,
             "replicas": 1,
-            "selector": {"matchLabels": {"app": sts_name}},
+            "selector": {"matchLabels": {"app": name}},
             "template": {
                 "metadata": {
-                    "labels": {"app": sts_name, "hibernaut.gke.io/enabled": "true"},
+                    "labels": {"app": name, "hibernaut.gke.io/enabled": "true"},
                     "annotations": {"hibernaut.gke.io/allow-statefulset": "true"},
                 },
                 "spec": {
                     "terminationGracePeriodSeconds": 180,
-                    "nodeSelector": {
-                        "cloud.google.com/gke-accelerator": "nvidia-l4",
-                        "cloud.google.com/gke-spot": "true",
-                    },
-                    "tolerations": [
-                        {"key": "nvidia.com/gpu", "operator": "Exists", "effect": "NoSchedule"},
-                        {"key": "cloud.google.com/gke-spot", "operator": "Exists", "effect": "NoSchedule"},
-                    ],
+                    "nodeSelector": build_gpu_spot_node_selector(
+                        accelerator=accelerator,
+                        compute_class=compute_class,
+                        gpu_count=1,
+                    ),
+                    "tolerations": GPU_SPOT_TOLERATIONS,
                     "containers": [
                         {
                             "name": "trainer",
-                            "image": cfg.bench_image,
+                            "image": image,
                             "command": [
                                 "python3",
                                 "-u",
@@ -116,6 +125,17 @@ def _verify_statefulset_leg(client: ClusterClient, cfg: DriverConfig) -> dict[st
             },
         },
     }
+
+
+def _verify_statefulset_leg(client: ClusterClient, cfg: DriverConfig) -> dict[str, Any]:
+    ns = client.create_isolated_namespace("gate4d")
+    sts_name = "gate4d-trainer"
+    manifest = build_gate4d_statefulset_manifest(
+        name=sts_name,
+        namespace=ns,
+        image=cfg.bench_image,
+        compute_class=cfg.resolve_compute_class("nvidia-l4", gpu_count=1),
+    )
     client.kubectl(["apply", "-f", "-"], input_str=json.dumps(manifest))
     pod_name = f"{sts_name}-0"
 

@@ -89,7 +89,11 @@ func TestInformerListersByMigrationIndexAndSteadyStateZeroList(t *testing.T) {
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelEnabled: "true"}},
 				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}},
+					Containers: []corev1.Container{{
+						Name:      "trainer",
+						Image:     "pytorch:2.5",
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+					}},
 				},
 			},
 		},
@@ -114,7 +118,11 @@ func TestInformerListersByMigrationIndexAndSteadyStateZeroList(t *testing.T) {
 					},
 				},
 				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}},
+					Containers: []corev1.Container{{
+						Name:      "trainer",
+						Image:     "pytorch:2.5",
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+					}},
 				},
 			},
 		},
@@ -182,7 +190,11 @@ func TestInformerListersByMigrationIndexAndSteadyStateZeroList(t *testing.T) {
 									},
 									"spec": map[string]interface{}{
 										"containers": []interface{}{
-											map[string]interface{}{"name": "trainer", "image": "pytorch:2.5"},
+											map[string]interface{}{
+												"name":      "trainer",
+												"image":     "pytorch:2.5",
+												"resources": map[string]interface{}{"limits": map[string]interface{}{"nvidia.com/gpu": "1"}},
+											},
 										},
 									},
 								},
@@ -356,7 +368,11 @@ func TestLiveGetConfirmationBeforeDestructiveGC(t *testing.T) {
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelEnabled: "true"}},
 				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}},
+					Containers: []corev1.Container{{
+						Name:      "trainer",
+						Image:     "pytorch:2.5",
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+					}},
 				},
 			},
 		},
@@ -770,7 +786,7 @@ func TestSnapshotIndexLRUSingleflightInvalidationAndProbeOrder(t *testing.T) {
 		t.Fatalf("expected ManifestHMACKey rotation to miss previous cache key and re-verify (1 GET), got ok=%v gets=%d", rotOK, indexGets.Load())
 	}
 
-	// 5. Bounded LRU capacity never exceeds defaultSnapshotIndexCacheMaxEntries (2048).
+	// 5. Bounded LRU capacity never exceeds defaultSnapshotIndexCacheMaxEntries.
 	var bounded committedSnapshotLRU
 	k0 := snapshotIndexCacheKey{bucket: "b", namespace: "ns", contentUID: "snap-0", preferredContainer: "trainer", hmacKeyID: "h"}
 	k1 := snapshotIndexCacheKey{bucket: "b", namespace: "ns", contentUID: "snap-1", preferredContainer: "trainer", hmacKeyID: "h"}
@@ -792,7 +808,7 @@ func TestSnapshotIndexLRUSingleflightInvalidationAndProbeOrder(t *testing.T) {
 		t.Fatalf("expected bounded LRU length == %d, got %d", defaultSnapshotIndexCacheMaxEntries, gotLen)
 	}
 	if _, _, stillHasK1 := bounded.Get(k1, curNow); stillHasK1 {
-		t.Fatal("expected least-recently-used entry k1 to be evicted past maxEntries=2048")
+		t.Fatalf("expected least-recently-used entry k1 to be evicted past maxEntries=%d", defaultSnapshotIndexCacheMaxEntries)
 	}
 }
 
@@ -847,7 +863,12 @@ func TestWebhookHydrationBounded(t *testing.T) {
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{labelEnabled: "true"}},
 				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5", Command: []string{"python3", "train.py"}}},
+					Containers: []corev1.Container{{
+						Name:      "trainer",
+						Image:     "pytorch:2.5",
+						Command:   []string{"python3", "train.py"},
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+					}},
 				},
 			},
 		},
@@ -885,7 +906,12 @@ func TestWebhookHydrationBounded(t *testing.T) {
 			}},
 		},
 		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5", Command: []string{"python3", "train.py"}}},
+			Containers: []corev1.Container{{
+				Name:      "trainer",
+				Image:     "pytorch:2.5",
+				Command:   []string{"python3", "train.py"},
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+			}},
 		},
 	}
 	rawPod, err := json.Marshal(pod)
@@ -1154,23 +1180,29 @@ func TestInformerSetTransformAnd30mResync(t *testing.T) {
 		t.Fatalf("expected Node Labels, Annotations, Conditions, Allocatable, Capacity preserved, got %+v", cachedNode)
 	}
 
-	// 2. Verify unrelated Pod transform: bulky fields stripped.
-	cachedUnrelated := ctrl.getCachedPodReadOnly("web-prod", "unrelated-web-pod")
-	if cachedUnrelated == nil {
-		t.Fatal("expected unrelated-web-pod in podLister")
+	// 2. Verify unopted-in Pod churn is excluded by hibernaut.gke.io/enabled=true label selector,
+	// and direct transform still strips bulky fields from any non-managed Pod.
+	if cachedUnrelated := ctrl.getCachedPodReadOnly("web-prod", "unrelated-web-pod"); cachedUnrelated != nil {
+		t.Fatalf("expected unrelated-web-pod to be excluded from label-scoped podLister, got %+v", cachedUnrelated)
 	}
-	if len(cachedUnrelated.ManagedFields) != 0 || cachedUnrelated.Annotations[lastAppliedConfigAnnotation] != "" || cachedUnrelated.Annotations["app-ann"] != "keep" {
-		t.Fatalf("unexpected metadata on transformed unrelated pod: mf=%d anns=%+v", len(cachedUnrelated.ManagedFields), cachedUnrelated.Annotations)
+	tf := ctrl.informerTransformFunc()
+	transformedUnrelatedObj, tfErr := tf(unrelatedPod.DeepCopy())
+	if tfErr != nil {
+		t.Fatalf("informerTransformFunc(unrelatedPod) failed: %v", tfErr)
 	}
-	if cachedUnrelated.Spec.Volumes != nil ||
-		cachedUnrelated.Spec.InitContainers != nil ||
-		cachedUnrelated.Spec.Tolerations != nil ||
-		cachedUnrelated.Status.ContainerStatuses != nil ||
-		cachedUnrelated.Status.InitContainerStatuses != nil {
-		t.Fatalf("expected bulky fields stripped on unrelated pod, got spec=%+v status=%+v", cachedUnrelated.Spec, cachedUnrelated.Status)
+	transformedUnrelated := transformedUnrelatedObj.(*corev1.Pod)
+	if len(transformedUnrelated.ManagedFields) != 0 || transformedUnrelated.Annotations[lastAppliedConfigAnnotation] != "" || transformedUnrelated.Annotations["app-ann"] != "keep" {
+		t.Fatalf("unexpected metadata on transformed unrelated pod: mf=%d anns=%+v", len(transformedUnrelated.ManagedFields), transformedUnrelated.Annotations)
+	}
+	if transformedUnrelated.Spec.Volumes != nil ||
+		transformedUnrelated.Spec.InitContainers != nil ||
+		transformedUnrelated.Spec.Tolerations != nil ||
+		transformedUnrelated.Status.ContainerStatuses != nil ||
+		transformedUnrelated.Status.InitContainerStatuses != nil {
+		t.Fatalf("expected bulky fields stripped on unrelated pod, got spec=%+v status=%+v", transformedUnrelated.Spec, transformedUnrelated.Status)
 	}
 
-	// 3. Verify Hibernaut-managed Pod and hibernaut-system Pod keep full Spec & Status and exact fingerprint!
+	// 3. Verify Hibernaut-managed Pod keeps required Spec & Status and exact fingerprint!
 	cachedManaged := ctrl.getCachedPodReadOnly("default", "managed-train-pod")
 	if cachedManaged == nil {
 		t.Fatal("expected managed-train-pod in podLister")
@@ -1183,15 +1215,24 @@ func TestInformerSetTransformAnd30mResync(t *testing.T) {
 		len(cachedManaged.Spec.Tolerations) != 1 ||
 		len(cachedManaged.Status.ContainerStatuses) != 1 ||
 		len(cachedManaged.Status.InitContainerStatuses) != 1 {
-		t.Fatalf("expected Hibernaut-managed pod to retain full Spec and Status, got spec=%+v status=%+v", cachedManaged.Spec, cachedManaged.Status)
+		t.Fatalf("expected Hibernaut-managed pod to retain required Spec and Status, got spec=%+v status=%+v", cachedManaged.Spec, cachedManaged.Status)
 	}
 	if gotFP := workload.ComputePodSpecFingerprint(workload.KindJob, &cachedManaged.Spec); gotFP != wantManagedFP {
 		t.Fatalf("ComputePodSpecFingerprint changed on cached managed pod: got %q, want %q", gotFP, wantManagedFP)
 	}
 
-	cachedSys := ctrl.getCachedPodReadOnly("hibernaut-system", "hibernaut-controller-peer")
-	if cachedSys == nil || len(cachedSys.Spec.Volumes) != 1 || len(cachedSys.Status.ContainerStatuses) != 1 {
-		t.Fatalf("expected hibernaut-system pod to retain full Spec and Status, got %+v", cachedSys)
+	// hibernaut-system Pods without hibernaut.gke.io/enabled=true do not enter podLister (leader endpoint
+	// forwarding falls back to a 10s-cached direct Get), and transform still preserves their fields if passed.
+	if cachedSys := ctrl.getCachedPodReadOnly("hibernaut-system", "hibernaut-controller-peer"); cachedSys != nil {
+		t.Fatalf("expected unopted-in hibernaut-system pod to be excluded from label-scoped podLister, got %+v", cachedSys)
+	}
+	transformedSysObj, sysErr := tf(systemPod.DeepCopy())
+	if sysErr != nil {
+		t.Fatalf("informerTransformFunc(systemPod) failed: %v", sysErr)
+	}
+	transformedSys := transformedSysObj.(*corev1.Pod)
+	if len(transformedSys.Spec.Volumes) != 1 || len(transformedSys.Status.ContainerStatuses) != 1 {
+		t.Fatalf("expected hibernaut-system pod transform to retain Volumes and ContainerStatuses, got %+v", transformedSys)
 	}
 
 	// 4. Verify Job, StatefulSet, Hibernaut, JobSet, PyTorchJob, ComputeClass have ManagedFields + last-applied stripped.

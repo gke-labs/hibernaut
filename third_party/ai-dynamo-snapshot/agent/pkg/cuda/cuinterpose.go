@@ -366,40 +366,46 @@ const (
 	QuiesceRetryMinEnv    = "HIBERNAUT_QUIESCE_RETRY_MIN_MS"
 	QuiesceRetryJitterEnv = "HIBERNAUT_QUIESCE_RETRY_JITTER_MS"
 
-	defaultQuiesceTimeout                = 10 * time.Second
-	quiesceFirstAttemptLockTimeoutMs     = 500
-	quiesceSecondAttemptLockTimeoutMs    = 1500
-	quiesceThirdAttemptLockTimeoutMs     = 3000
-	defaultQuiesceAttemptLockTimeoutMs   = 4000
-	splitCollectiveSubRoundLockCapMs     = 1000
-	splitCollectiveInitialProbeTimeoutMs = 100
-	splitCollectiveProbeLockTimeoutMs    = 200
-	quiesceDeadlineSafetyReserveMs       = 200
-	taintedTracerDetachWaitTimeout       = 500 * time.Millisecond
-	quiesceDefaultCatchupR1              = 60 * time.Millisecond
-	quiesceDefaultCatchupR2              = 120 * time.Millisecond
-	quiesceDefaultCatchupR3              = 180 * time.Millisecond
-	quiesceDefaultCatchupR4              = 240 * time.Millisecond
-	quiesceDefaultCatchupR5              = 300 * time.Millisecond
-	quiesceDefaultCatchupR6              = 650 * time.Millisecond
-	quiesceMaxScaledCatchup              = 800 * time.Millisecond
-	quiesceRetryBackoffMin               = 80 * time.Millisecond
-	quiesceRetryBackoffJitterMax         = 120 * time.Millisecond
-	quiesceCleanupTimeout                = 5 * time.Second
-	maxQuiesceRescanPasses               = 8
-	maxCriticalDrainRounds               = 20
-	maxAdvisoryStackDrainRounds          = 4
-	maxSplitCollectiveSubRounds          = 6
-	criticalStackScanBytes               = 8192
+	defaultQuiesceTimeout                  = 10 * time.Second
+	minBudgetScaledQuiesceTimeout          = 5 * time.Second
+	maxBudgetScaledQuiesceTimeout          = 30 * time.Second
+	quiesceCaptureBudgetDivisor            = 5
+	quiesceDefaultAmbiguousStateProbeLimit = 500 * time.Millisecond
+	quiesceUnlockMaxConcurrency            = 16
+	quiesceFirstAttemptLockTimeoutMs       = 500
+	quiesceSecondAttemptLockTimeoutMs      = 1500
+	quiesceThirdAttemptLockTimeoutMs       = 3000
+	defaultQuiesceAttemptLockTimeoutMs     = 4000
+	splitCollectiveSubRoundLockCapMs       = 1000
+	splitCollectiveInitialProbeTimeoutMs   = 100
+	splitCollectiveProbeLockTimeoutMs      = 200
+	quiesceDeadlineSafetyReserveMs         = 200
+	taintedTracerDetachWaitTimeout         = 500 * time.Millisecond
+	quiesceDefaultCatchupR1                = 60 * time.Millisecond
+	quiesceDefaultCatchupR2                = 120 * time.Millisecond
+	quiesceDefaultCatchupR3                = 180 * time.Millisecond
+	quiesceDefaultCatchupR4                = 240 * time.Millisecond
+	quiesceDefaultCatchupR5                = 300 * time.Millisecond
+	quiesceDefaultCatchupR6                = 650 * time.Millisecond
+	quiesceMaxScaledCatchup                = 800 * time.Millisecond
+	quiesceRetryBackoffMin                 = 80 * time.Millisecond
+	quiesceRetryBackoffJitterMax           = 120 * time.Millisecond
+	maxQuiesceRescanPasses                 = 8
+	maxCriticalDrainRounds                 = 20
+	maxAdvisoryStackDrainRounds            = 4
+	maxSplitCollectiveSubRounds            = 6
+	criticalStackScanBytes                 = 8192
 )
 
 var (
-	quiesceProcRoot                  = "/proc"
-	quiesceStopWaitTimeout           = 2 * time.Second
-	cuInterposeCoordinatorBinaryPath = DefaultCoordinatorBinaryPath
-	quiesceAfterScanPassHook         func(pass int)
-	quiesceForceStopTimeoutHook      func(pid, tid int) bool
-	quiesceForceDetachFailHook       func(pid, tid int) bool
+	quiesceProcRoot                   = "/proc"
+	quiesceStopWaitTimeout            = 2 * time.Second
+	quiesceCleanupTimeout             = 5 * time.Second
+	quiesceAmbiguousStateProbeTimeout = quiesceDefaultAmbiguousStateProbeLimit
+	cuInterposeCoordinatorBinaryPath  = DefaultCoordinatorBinaryPath
+	quiesceAfterScanPassHook          func(pass int)
+	quiesceForceStopTimeoutHook       func(pid, tid int) bool
+	quiesceForceDetachFailHook        func(pid, tid int) bool
 )
 
 type quiesceHookTargetContextKey struct{}
@@ -654,12 +660,43 @@ func normalizeQuiescePIDs(pids []int) []int {
 }
 
 func quiesceTimeout() time.Duration {
+	return quiesceTimeoutForContext(nil)
+}
+
+func quiesceTimeoutForContext(ctx context.Context) time.Duration {
 	if raw := strings.TrimSpace(os.Getenv(QuiesceTimeoutEnv)); raw != "" {
 		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
 			return time.Duration(ms) * time.Millisecond
 		}
 	}
+	if ctx != nil {
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+			return scaleQuiesceTimeoutFromRemaining(time.Until(deadline))
+		}
+	}
 	return defaultQuiesceTimeout
+}
+
+// scaleQuiesceTimeoutFromRemaining scales the quiesce timeout budget from the
+// remaining capture or restore context deadline (20% of remaining budget,
+// clamped to [5s, 30s] and never exceeding remaining). Fast captures still
+// complete in <100ms on attempt 1 while contended multi-rank captures get room
+// for multiple outer quiesce retries without starving downstream dump/upload.
+func scaleQuiesceTimeoutFromRemaining(remaining time.Duration) time.Duration {
+	if remaining <= 0 {
+		return 0
+	}
+	scaled := remaining / quiesceCaptureBudgetDivisor
+	if scaled < minBudgetScaledQuiesceTimeout {
+		scaled = minBudgetScaledQuiesceTimeout
+	}
+	if scaled > maxBudgetScaledQuiesceTimeout {
+		scaled = maxBudgetScaledQuiesceTimeout
+	}
+	if scaled > remaining {
+		return remaining
+	}
+	return scaled
 }
 
 func collectRestoreTIDs(ctx context.Context, pids []int, jobFile, helperBinaryPath string) (map[int]bool, error) {
@@ -1967,12 +2004,28 @@ func (p *ptraceWorkerPool) release() {
 	wg.Wait()
 }
 
+func effectiveQuiesceAmbiguousStateProbeTimeout() time.Duration {
+	if quiesceAmbiguousStateProbeTimeout <= 0 {
+		return quiesceDefaultAmbiguousStateProbeLimit
+	}
+	return quiesceAmbiguousStateProbeTimeout
+}
+
 func unlockOneQuiescePID(ctx context.Context, pid int, jobFile, helperBinaryPath string, log logr.Logger) error {
 	err := unlockWithJobFile(ctx, pid, jobFile, helperBinaryPath, log)
 	if err == nil {
 		return nil
 	}
-	stateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), quiesceCleanupTimeout)
+	confirmTimeout := quiesceCleanupTimeout
+	if dl, ok := ctx.Deadline(); ok {
+		rem := time.Until(dl)
+		if rem > 0 {
+			confirmTimeout = min(rem, quiesceCleanupTimeout)
+		} else {
+			confirmTimeout = min(quiesceCleanupTimeout, effectiveQuiesceAmbiguousStateProbeTimeout())
+		}
+	}
+	stateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), confirmTimeout)
 	defer cancel()
 	if state, sErr := getStateWithJobFile(stateCtx, pid, jobFile, helperBinaryPath); sErr == nil && state == "running" {
 		log.Info("cuda-checkpoint-helper unlock returned error during quiesce but process is already running", "pid", pid)
@@ -1994,39 +2047,152 @@ func (e *partialQuiesceUnlockError) Unwrap() error {
 	return e.cause
 }
 
-func unlockLockedQuiescePIDs(pids []int, locked, ambiguous []bool, jobFile, helperBinaryPath string, log logr.Logger) error {
+type quiescePIDUnlockOutcome struct {
+	pid                int
+	stuck              bool
+	uncertainAmbiguous bool
+	verifiedUnlocked   bool
+	err                error
+}
+
+func unlockSingleQuiescePID(pid int, isLocked, isAmbiguous bool, jobFile, helperBinaryPath string, log logr.Logger) quiescePIDUnlockOutcome {
+	if pid <= 0 {
+		return quiescePIDUnlockOutcome{}
+	}
+	shouldUnlock := isLocked
+	if !shouldUnlock && isAmbiguous {
+		probeTimeout := effectiveQuiesceAmbiguousStateProbeTimeout()
+		probeCtx, cancelProbe := context.WithTimeout(context.Background(), probeTimeout)
+		state, sErr := getStateWithJobFile(probeCtx, pid, jobFile, helperBinaryPath)
+		cancelProbe()
+		if sErr != nil {
+			log.Info("Bounded ambiguous CUDA state probe failed or timed out during quiesce cleanup",
+				"pid", pid,
+				"probe_timeout_ms", probeTimeout.Milliseconds(),
+				"err", sErr.Error(),
+			)
+			return quiescePIDUnlockOutcome{
+				pid:                pid,
+				uncertainAmbiguous: true,
+			}
+		}
+		if state == "locked" {
+			shouldUnlock = true
+		} else if state == "running" {
+			return quiescePIDUnlockOutcome{
+				pid:              pid,
+				verifiedUnlocked: true,
+			}
+		} else {
+			log.Info("Bounded ambiguous CUDA state probe returned non-running state during quiesce cleanup",
+				"pid", pid,
+				"state", state,
+			)
+			return quiescePIDUnlockOutcome{
+				pid:                pid,
+				uncertainAmbiguous: true,
+			}
+		}
+	}
+	if !shouldUnlock {
+		return quiescePIDUnlockOutcome{}
+	}
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), quiesceCleanupTimeout)
-	defer cancel()
+	err := unlockOneQuiescePID(cleanupCtx, pid, jobFile, helperBinaryPath, log)
+	cancel()
+	if err == nil {
+		return quiescePIDUnlockOutcome{
+			pid:              pid,
+			verifiedUnlocked: true,
+		}
+	}
+	retryCtx, cancelRetry := context.WithTimeout(context.Background(), quiesceCleanupTimeout)
+	retryErr := unlockOneQuiescePID(retryCtx, pid, jobFile, helperBinaryPath, log)
+	cancelRetry()
+	if retryErr != nil {
+		return quiescePIDUnlockOutcome{
+			pid:   pid,
+			stuck: true,
+			err:   fmt.Errorf("unlock pid %d: %w", pid, retryErr),
+		}
+	}
+	return quiescePIDUnlockOutcome{
+		pid:              pid,
+		verifiedUnlocked: true,
+	}
+}
+
+func unlockLockedQuiescePIDsDetailed(pids []int, locked, ambiguous []bool, jobFile, helperBinaryPath string, log logr.Logger) (uncertainPIDs, verifiedUnlockedPIDs []int, err error) {
+	if len(pids) == 0 {
+		return nil, nil, nil
+	}
+	outcomes := make([]quiescePIDUnlockOutcome, len(pids))
+	isLockedAt := func(i int) bool { return i < len(locked) && locked[i] }
+	isAmbiguousAt := func(i int) bool { return i < len(ambiguous) && ambiguous[i] }
+
+	if jobFile == "" && len(pids) > 1 {
+		sem := make(chan struct{}, min(len(pids), quiesceUnlockMaxConcurrency))
+		var wg sync.WaitGroup
+		for i, pid := range pids {
+			lk := isLockedAt(i)
+			amb := isAmbiguousAt(i)
+			if !lk && !amb {
+				continue
+			}
+			i, pid := i, pid
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				outcomes[i] = unlockSingleQuiescePID(pid, lk, amb, jobFile, helperBinaryPath, log)
+			}()
+		}
+		wg.Wait()
+	} else {
+		for i, pid := range pids {
+			lk := isLockedAt(i)
+			amb := isAmbiguousAt(i)
+			if !lk && !amb {
+				continue
+			}
+			outcomes[i] = unlockSingleQuiescePID(pid, lk, amb, jobFile, helperBinaryPath, log)
+		}
+	}
 
 	var errs error
 	var stuckPIDs []int
-	for i, pid := range pids {
-		shouldUnlock := locked[i]
-		if !shouldUnlock && ambiguous[i] {
-			if state, sErr := getStateWithJobFile(cleanupCtx, pid, jobFile, helperBinaryPath); sErr == nil && state == "locked" {
-				shouldUnlock = true
-			}
+	for _, out := range outcomes {
+		if out.uncertainAmbiguous && out.pid > 0 {
+			uncertainPIDs = append(uncertainPIDs, out.pid)
 		}
-		if !shouldUnlock {
-			continue
+		if out.verifiedUnlocked && out.pid > 0 {
+			verifiedUnlockedPIDs = append(verifiedUnlockedPIDs, out.pid)
 		}
-		if err := unlockOneQuiescePID(cleanupCtx, pid, jobFile, helperBinaryPath, log); err != nil {
-			retryCtx, cancelRetry := context.WithTimeout(context.Background(), quiesceCleanupTimeout)
-			retryErr := unlockOneQuiescePID(retryCtx, pid, jobFile, helperBinaryPath, log)
-			cancelRetry()
-			if retryErr != nil {
-				stuckPIDs = append(stuckPIDs, pid)
-				errs = errors.Join(errs, fmt.Errorf("unlock pid %d: %w", pid, retryErr))
-			}
+		if out.stuck {
+			stuckPIDs = append(stuckPIDs, out.pid)
+		}
+		if out.err != nil {
+			errs = errors.Join(errs, out.err)
 		}
 	}
 	if errs != nil {
-		return &partialQuiesceUnlockError{pids: stuckPIDs, cause: errs}
+		return uncertainPIDs, verifiedUnlockedPIDs, &partialQuiesceUnlockError{pids: stuckPIDs, cause: errs}
 	}
-	return nil
+	return uncertainPIDs, verifiedUnlockedPIDs, nil
+}
+
+func unlockLockedQuiescePIDs(pids []int, locked, ambiguous []bool, jobFile, helperBinaryPath string, log logr.Logger) error {
+	_, _, err := unlockLockedQuiescePIDsDetailed(pids, locked, ambiguous, jobFile, helperBinaryPath, log)
+	return err
 }
 
 func lockAllForQuiesceDetailed(parentCtx context.Context, attemptTimeoutMs int, pids []int, jobFile string, log logr.Logger) ([]bool, []bool, int, error) {
+	locked, ambiguous, _, _, lockedCount, err := lockAllForQuiesceWithUncertain(parentCtx, attemptTimeoutMs, pids, jobFile, log)
+	return locked, ambiguous, lockedCount, err
+}
+
+func lockAllForQuiesceWithUncertain(parentCtx context.Context, attemptTimeoutMs int, pids []int, jobFile string, log logr.Logger) ([]bool, []bool, []int, []int, int, error) {
 	cmdBudget := time.Duration(attemptTimeoutMs)*time.Millisecond + 2*time.Second
 	attemptCtx, cancel := context.WithTimeout(withLockTimeoutMs(parentCtx, attemptTimeoutMs), cmdBudget)
 	defer cancel()
@@ -2064,12 +2230,13 @@ func lockAllForQuiesceDetailed(parentCtx context.Context, attemptTimeoutMs int, 
 			}
 		}
 		if firstErr != nil {
-			if unlockErr := unlockLockedQuiescePIDs(pids, locked, ambiguous, jobFile, cudaCheckpointHelperBinary, log); unlockErr != nil {
-				return locked, ambiguous, 0, errors.Join(firstErr, unlockErr)
+			uncertainPIDs, verifiedPIDs, unlockErr := unlockLockedQuiescePIDsDetailed(pids, locked, ambiguous, jobFile, cudaCheckpointHelperBinary, log)
+			if unlockErr != nil {
+				return locked, ambiguous, uncertainPIDs, verifiedPIDs, 0, errors.Join(firstErr, unlockErr)
 			}
-			return locked, ambiguous, lockedCount, firstErr
+			return locked, ambiguous, uncertainPIDs, verifiedPIDs, lockedCount, firstErr
 		}
-		return locked, ambiguous, lockedCount, nil
+		return locked, ambiguous, nil, nil, lockedCount, nil
 	}
 
 	lockedCount := 0
@@ -2079,15 +2246,16 @@ func lockAllForQuiesceDetailed(parentCtx context.Context, attemptTimeoutMs int, 
 			if attemptCtx.Err() != nil {
 				ambiguous[i] = true
 			}
-			if unlockErr := unlockLockedQuiescePIDs(pids, locked, ambiguous, jobFile, cudaCheckpointHelperBinary, log); unlockErr != nil {
-				return locked, ambiguous, 0, errors.Join(err, unlockErr)
+			uncertainPIDs, verifiedPIDs, unlockErr := unlockLockedQuiescePIDsDetailed(pids, locked, ambiguous, jobFile, cudaCheckpointHelperBinary, log)
+			if unlockErr != nil {
+				return locked, ambiguous, uncertainPIDs, verifiedPIDs, 0, errors.Join(err, unlockErr)
 			}
-			return locked, ambiguous, lockedCount, err
+			return locked, ambiguous, uncertainPIDs, verifiedPIDs, lockedCount, err
 		}
 		locked[i] = true
 		lockedCount++
 	}
-	return locked, ambiguous, lockedCount, nil
+	return locked, ambiguous, nil, nil, lockedCount, nil
 }
 
 func lockAllForQuiesce(parentCtx context.Context, attemptTimeoutMs int, pids []int, jobFile string, log logr.Logger) error {
@@ -2106,22 +2274,21 @@ func unlockAllForQuiesce(ctx context.Context, pids []int, jobFile, helperBinaryP
 
 	if jobFile == "" && len(pids) > 1 {
 		var wg sync.WaitGroup
-		errCh := make(chan error, len(pids))
-		for _, pid := range pids {
-			pid := pid
+		errs := make([]error, len(pids))
+		for i, pid := range pids {
+			i, pid := i, pid
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if err := unlockOneQuiescePID(unlockCtx, pid, jobFile, helperBinaryPath, log); err != nil {
-					errCh <- err
-				}
+				errs[i] = unlockOneQuiescePID(unlockCtx, pid, jobFile, helperBinaryPath, log)
 			}()
 		}
 		wg.Wait()
-		close(errCh)
 		var joined error
-		for err := range errCh {
-			joined = errors.Join(joined, err)
+		for _, err := range errs {
+			if err != nil {
+				joined = errors.Join(joined, err)
+			}
 		}
 		return joined
 	}
@@ -2374,14 +2541,14 @@ func quiesceRetryBackoffDuration(quiesceCtx context.Context) time.Duration {
 //
 // On any error or timeout, all locked PIDs are unlocked, all seized threads are
 // detached on their owning OS thread, and a non-nil error is returned.
-func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile string, log logr.Logger) (func(), error) {
+func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile string, log logr.Logger) (release func(), retErr error) {
 	validPIDs := normalizeQuiescePIDs(pids)
 	if len(validPIDs) == 0 {
 		return func() {}, nil
 	}
 
 	start := time.Now()
-	quiesceCtx, cancel := context.WithTimeout(ctx, quiesceTimeout())
+	quiesceCtx, cancel := context.WithTimeout(ctx, quiesceTimeoutForContext(ctx))
 	defer cancel()
 
 	restoreTIDs, err := collectRestoreTIDs(quiesceCtx, validPIDs, jobFile, cudaCheckpointHelperBinary)
@@ -2404,9 +2571,37 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 	}
 
 	pool := newPtraceWorkerPool(validPIDs)
+	uncertainAmbiguousPIDs := make(map[int]bool)
+	updateUncertainPIDs := func(uncertain, verified []int) {
+		for _, pid := range verified {
+			delete(uncertainAmbiguousPIDs, pid)
+		}
+		for _, pid := range uncertain {
+			if pid > 0 {
+				uncertainAmbiguousPIDs[pid] = true
+			}
+		}
+	}
 	succeeded := false
 	defer func() {
 		if !succeeded {
+			if len(uncertainAmbiguousPIDs) > 0 {
+				sweepPIDs := make([]int, 0, len(uncertainAmbiguousPIDs))
+				for pid := range uncertainAmbiguousPIDs {
+					sweepPIDs = append(sweepPIDs, pid)
+				}
+				slices.Sort(sweepPIDs)
+				allLocked := make([]bool, len(sweepPIDs))
+				for i := range allLocked {
+					allLocked[i] = true
+				}
+				log.Info("Running terminal best-effort unlock sweep over uncertain ambiguous CUDA PIDs before aborting quiesce",
+					"pids", sweepPIDs,
+				)
+				if sweepErr := unlockLockedQuiescePIDs(sweepPIDs, allLocked, nil, jobFile, cudaCheckpointHelperBinary, log); sweepErr != nil {
+					retErr = errors.Join(retErr, sweepErr)
+				}
+			}
 			pool.release()
 			resumePausedHooks()
 		}
@@ -2512,17 +2707,20 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 			}
 			var locked []bool
 			var lockedCount int
-			locked, _, lockedCount, lockErr = lockAllForQuiesceDetailed(quiesceCtx, roundLockMs, validPIDs, jobFile, log)
+			var uncertainPIDs, verifiedPIDs []int
+			locked, _, uncertainPIDs, verifiedPIDs, lockedCount, lockErr = lockAllForQuiesceWithUncertain(quiesceCtx, roundLockMs, validPIDs, jobFile, log)
+			updateUncertainPIDs(uncertainPIDs, verifiedPIDs)
 			if lockErr != nil && usedFastMultiRankInitProbe && lockedCount == 0 {
 				var initUnlockErr *partialQuiesceUnlockError
-				if !errors.As(lockErr, &initUnlockErr) && !IsUnsupportedCUDADriverOutput(lockErr.Error()) && ctx.Err() == nil && quiesceCtx.Err() == nil {
+				if !errors.As(lockErr, &initUnlockErr) && !errors.Is(lockErr, context.DeadlineExceeded) && !IsUnsupportedCUDADriverOutput(lockErr.Error()) && ctx.Err() == nil && quiesceCtx.Err() == nil {
 					remInitMs := 0
 					if hasRoundDl {
 						remInitMs = int(time.Until(roundDl).Milliseconds())
 					}
 					fullRemMs := max(minExplicitLockTimeoutMs, attemptMs-roundLockMs)
 					if followMs, followOK := clampSplitRoundLockTimeoutMs(fullRemMs, 0, remInitMs, hasRoundDl); followOK {
-						locked, _, lockedCount, lockErr = lockAllForQuiesceDetailed(quiesceCtx, followMs, validPIDs, jobFile, log)
+						locked, _, uncertainPIDs, verifiedPIDs, lockedCount, lockErr = lockAllForQuiesceWithUncertain(quiesceCtx, followMs, validPIDs, jobFile, log)
+						updateUncertainPIDs(uncertainPIDs, verifiedPIDs)
 					}
 				}
 			}
@@ -2614,12 +2812,13 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 			// Freeze laggingIndices via direct ptrace syscalls immediately upon collective drain
 			// (before subprocess fork/exec) concurrently with unlocking busyPID while busyPID is TASK_TRACED.
 			var busyUnlockErr error
+			var busyUncertainPIDs, busyVerifiedPIDs []int
 			var busyUnlockWG sync.WaitGroup
 			if bRes.locked || bRes.ambiguous {
 				busyUnlockWG.Add(1)
 				go func(watchPID int, wasLocked, wasAmb bool) {
 					defer busyUnlockWG.Done()
-					busyUnlockErr = unlockLockedQuiescePIDs(
+					busyUncertainPIDs, busyVerifiedPIDs, busyUnlockErr = unlockLockedQuiescePIDsDetailed(
 						[]int{watchPID},
 						[]bool{wasLocked},
 						[]bool{wasAmb},
@@ -2632,6 +2831,7 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 
 			if ctx.Err() != nil || quiesceCtx.Err() != nil {
 				busyUnlockWG.Wait()
+				updateUncertainPIDs(busyUncertainPIDs, busyVerifiedPIDs)
 				if busyUnlockErr != nil {
 					lockErr = errors.Join(lockErr, busyUnlockErr)
 				}
@@ -2641,6 +2841,7 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 			var reseizeErr error
 			seizedTIDs, reseizeErr = pool.seizeSubset(seizeCtx, quiesceProcRoot, laggingIndices, restoreTIDs, true)
 			busyUnlockWG.Wait()
+			updateUncertainPIDs(busyUncertainPIDs, busyVerifiedPIDs)
 			if busyUnlockErr != nil {
 				lockErr = busyUnlockErr
 				break
@@ -2692,8 +2893,6 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 		}
 
 		if fatalReseizeErr != nil {
-			pool.detachAll()
-			resumePausedHooks()
 			return nil, fmt.Errorf("seize application threads for %v: %w", validPIDs, fatalReseizeErr)
 		}
 
@@ -2703,17 +2902,26 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 				// Retry unlocking any potentially still-LOCKED ranks while all threads remain
 				// TASK_TRACED, and fail closed without continuing outer retry attempts.
 				_ = unlockAllForQuiesce(context.Background(), stuckUnlockErr.pids, jobFile, cudaCheckpointHelperBinary, log)
-				pool.detachAll()
-				resumePausedHooks()
+				for _, pid := range stuckUnlockErr.pids {
+					delete(uncertainAmbiguousPIDs, pid)
+				}
 				return nil, fmt.Errorf("quiesce CUDA process tree %v aborted fail-closed after partial unlock error on attempt %d: %w", validPIDs, attempts, lockErr)
+			}
+			if IsUnsupportedCUDADriverOutput(lockErr.Error()) || ctx.Err() != nil || quiesceCtx.Err() != nil {
+				return nil, fmt.Errorf("quiesce CUDA process tree %v failed after %d attempt(s): %w", validPIDs, attempts, lockErr)
+			}
+			nextDl, hasNextDl := quiesceCtx.Deadline()
+			remNextMs := 0
+			if hasNextDl {
+				remNextMs = int(time.Until(nextDl).Milliseconds())
+			}
+			if _, hasNextAttemptBudget := clampAttemptLockTimeoutMs(attempts+1, remNextMs, hasNextDl); !hasNextAttemptBudget {
+				return nil, fmt.Errorf("timed out quiescing CUDA process tree %v after %d attempt(s): %w", validPIDs, attempts, lockErr)
 			}
 			prevAttemptSplitCollective = sawSplitCollective
 			pool.detachAll()
 			resumePausedHooks()
 			lastErr = lockErr
-			if IsUnsupportedCUDADriverOutput(lockErr.Error()) || ctx.Err() != nil || quiesceCtx.Err() != nil {
-				return nil, fmt.Errorf("quiesce CUDA process tree %v failed after %d attempt(s): %w", validPIDs, attempts, lockErr)
-			}
 			log.Info("CUDA lock verification after thread seize timed out or busy; detached threads and retrying",
 				"pids", validPIDs,
 				"attempt", attempts,
@@ -2729,13 +2937,10 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 		}
 
 		if err := unlockAllForQuiesce(ctx, validPIDs, jobFile, cudaCheckpointHelperBinary, log); err != nil {
-			pool.detachAll()
-			resumePausedHooks()
 			return nil, fmt.Errorf("unlock CUDA process tree %v after thread seize: %w", validPIDs, err)
 		}
+		clear(uncertainAmbiguousPIDs)
 		if err := ctx.Err(); err != nil {
-			pool.detachAll()
-			resumePausedHooks()
 			return nil, err
 		}
 
@@ -2812,7 +3017,7 @@ func QuiesceRestoredProcessTreeForCuInterpose(ctx context.Context, pids []int, w
 	}
 
 	start := time.Now()
-	quiesceCtx, cancel := context.WithTimeout(ctx, quiesceTimeout())
+	quiesceCtx, cancel := context.WithTimeout(ctx, quiesceTimeoutForContext(ctx))
 	defer cancel()
 
 	pool := newPtraceWorkerPool(validPIDs)

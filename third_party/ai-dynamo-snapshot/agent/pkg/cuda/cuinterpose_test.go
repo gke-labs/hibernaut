@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2331,6 +2332,23 @@ func TestCommandConfinedInNamespacesDropsCapsAndSetsNoNewPrivs(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(containerRoot, "container-marker"), []byte("ok\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
+		// Mount /proc and create /dev/fd -> /proc/self/fd inside the synthetic
+		// container rootfs (matching OCI runtimes) so execveat(AT_EMPTY_PATH),
+		// which synthesizes /dev/fd/<fd> as bprm->filename, passes TOMOYO
+		// pathname checks on kernels prior to Linux commit ada1986d0797.
+		if err := os.MkdirAll(filepath.Join(containerRoot, "proc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Mount("proc", filepath.Join(containerRoot, "proc"), "proc", 0, ""); err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Unmount(filepath.Join(containerRoot, "proc"), unix.MNT_DETACH)
+		if err := os.MkdirAll(filepath.Join(containerRoot, "dev"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/proc/self/fd", filepath.Join(containerRoot, "dev", "fd")); err != nil {
+			t.Fatal(err)
+		}
 
 		origHelper := snapshotruntime.ConfinedNsenterHelperPath
 		snapshotruntime.ConfinedNsenterHelperPath = nsenterBin
@@ -2483,6 +2501,15 @@ func TestCoordinatorGuardCapAcrossExecAndPostPrctlDrop(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer unix.Unmount(filepath.Join(containerRoot, "proc"), unix.MNT_DETACH)
+		// Create /dev/fd -> /proc/self/fd inside the synthetic container rootfs
+		// (matching OCI runtimes) so execveat(AT_EMPTY_PATH) passes TOMOYO
+		// pathname checks on kernels prior to Linux commit ada1986d0797.
+		if err := os.MkdirAll(filepath.Join(containerRoot, "dev"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/proc/self/fd", filepath.Join(containerRoot, "dev", "fd")); err != nil {
+			t.Fatal(err)
+		}
 
 		origHelper := snapshotruntime.ConfinedNsenterHelperPath
 		snapshotruntime.ConfinedNsenterHelperPath = nsenterBin
@@ -3221,5 +3248,498 @@ exit 1
 		backoff := quiesceRetryBackoffDuration(context.Background())
 		require.GreaterOrEqual(t, backoff, time.Millisecond)
 		require.LessOrEqual(t, backoff, time.Millisecond+quiesceRetryBackoffJitterMax)
+	})
+}
+
+func TestQuiesceTimeoutScalingFromCaptureBudget(t *testing.T) {
+	t.Setenv(QuiesceTimeoutEnv, "")
+
+	t.Run("no deadline preserves default 10s quiesce timeout", func(t *testing.T) {
+		require.Equal(t, defaultQuiesceTimeout, quiesceTimeoutForContext(nil))
+		require.Equal(t, defaultQuiesceTimeout, quiesceTimeoutForContext(context.Background()))
+	})
+
+	t.Run("explicit env override takes precedence over context deadline", func(t *testing.T) {
+		t.Setenv(QuiesceTimeoutEnv, "4321")
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Second)
+		defer cancel()
+		require.Equal(t, 4321*time.Millisecond, quiesceTimeoutForContext(ctx))
+	})
+
+	t.Run("scales cleanly from remaining captureBudget with safe floor and ceiling", func(t *testing.T) {
+		require.Equal(t, time.Duration(0), scaleQuiesceTimeoutFromRemaining(0))
+		require.Equal(t, time.Duration(0), scaleQuiesceTimeoutFromRemaining(-1*time.Second))
+		require.Equal(t, 2*time.Second, scaleQuiesceTimeoutFromRemaining(2*time.Second), "sub-floor remaining must never exceed remaining")
+		require.Equal(t, minBudgetScaledQuiesceTimeout, scaleQuiesceTimeoutFromRemaining(13*time.Second), "tight 30s Spot captureBudget must hold safe floor")
+		require.Equal(t, minBudgetScaledQuiesceTimeout, scaleQuiesceTimeoutFromRemaining(25*time.Second))
+		require.Equal(t, 10*time.Second, scaleQuiesceTimeoutFromRemaining(50*time.Second))
+		require.Equal(t, 21400*time.Millisecond, scaleQuiesceTimeoutFromRemaining(107*time.Second), "120s Spot GPU captureBudget must allow multi-attempt retries")
+		require.Equal(t, maxBudgetScaledQuiesceTimeout, scaleQuiesceTimeoutFromRemaining(150*time.Second))
+		require.Equal(t, maxBudgetScaledQuiesceTimeout, scaleQuiesceTimeoutFromRemaining(300*time.Second), "large Kueue captureBudget must clamp at ceiling")
+
+		ctxSpot, cancelSpot := context.WithTimeout(context.Background(), 107*time.Second)
+		defer cancelSpot()
+		gotSpot := quiesceTimeoutForContext(ctxSpot)
+		require.Greater(t, gotSpot, 18*time.Second)
+		require.LessOrEqual(t, gotSpot, 22*time.Second)
+
+		ctxKueue, cancelKueue := context.WithTimeout(context.Background(), 300*time.Second)
+		defer cancelKueue()
+		require.Equal(t, maxBudgetScaledQuiesceTimeout, quiesceTimeoutForContext(ctxKueue))
+
+		ctxTight, cancelTight := context.WithTimeout(context.Background(), 13*time.Second)
+		defer cancelTight()
+		require.Equal(t, minBudgetScaledQuiesceTimeout, quiesceTimeoutForContext(ctxTight))
+	})
+}
+
+func TestUnlockLockedQuiescePIDsParallelBoundedProbesAndFailClosed(t *testing.T) {
+	require.Greater(t, quiesceDefaultAmbiguousStateProbeLimit, time.Duration(0))
+	require.LessOrEqual(t, quiesceDefaultAmbiguousStateProbeLimit, 1*time.Second, "default ambiguous getState probe timeout must stay <= 1s")
+
+	t.Run("parallel unlock and bounded ambiguous getState probes avoid serial 5s burn", func(t *testing.T) {
+		dir := t.TempDir()
+		unlockedLog := filepath.Join(dir, "unlocked.log")
+		probedLog := filepath.Join(dir, "probed.log")
+		installFakeCUDAHelper(t, fmt.Sprintf(`
+pid=""
+action=""
+get_state=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pid) pid="$2"; shift 2 ;;
+    --action) action="$2"; shift 2 ;;
+    --get-state) get_state=1; shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$get_state" -eq 1 ]; then
+  printf '%%s\n' "$pid" >> %q
+  # Simulate two wedged ambiguous PIDs whose --get-state would burn 5s+ each serially.
+  sleep 5
+  echo running
+  exit 0
+fi
+if [ "$action" = "unlock" ]; then
+  sleep 0.15
+  printf '%%s\n' "$pid" >> %q
+  exit 0
+fi
+exit 1
+`, probedLog, unlockedLog))
+
+		pids := []int{1001, 1002, 1003, 1004}
+		locked := []bool{true, false, true, false}
+		ambiguous := []bool{false, true, false, true}
+
+		start := time.Now()
+		err := unlockLockedQuiescePIDs(pids, locked, ambiguous, "", cudaCheckpointHelperBinary, logr.Discard())
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		// Serial execution would take 0.15 + 5.0 + 0.15 + 5.0 = 10.3s.
+		// Parallel execution with 500ms bounded probe must complete well under 2s.
+		require.Less(t, elapsed, 2*time.Second, "parallel unlock + bounded ambiguous getState probes took %s", elapsed)
+
+		rawUnlocked, rErr := os.ReadFile(unlockedLog)
+		require.NoError(t, rErr)
+		unlockedLines := strings.Fields(string(rawUnlocked))
+		slices.Sort(unlockedLines)
+		require.Equal(t, []string{"1001", "1003"}, unlockedLines, "all locked PIDs must still be unlocked while ambiguous probes time out")
+
+		rawProbed, pErr := os.ReadFile(probedLog)
+		require.NoError(t, pErr)
+		probedLines := strings.Fields(string(rawProbed))
+		slices.Sort(probedLines)
+		require.Equal(t, []string{"1002", "1004"}, probedLines, "both ambiguous PIDs must be probed in parallel")
+	})
+
+	t.Run("parallel fail-closed partial unlock aggregates stuck PIDs deterministically without races", func(t *testing.T) {
+		dir := t.TempDir()
+		unlockedLog := filepath.Join(dir, "partial-unlocked.log")
+		installFakeCUDAHelper(t, fmt.Sprintf(`
+pid=""
+action=""
+get_state=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pid) pid="$2"; shift 2 ;;
+    --action) action="$2"; shift 2 ;;
+    --get-state) get_state=1; shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$get_state" -eq 1 ]; then
+  case "$pid" in
+    2002|2003|2006) echo locked; exit 0 ;;
+    *) echo running; exit 0 ;;
+  esac
+fi
+if [ "$action" = "unlock" ]; then
+  case "$pid" in
+    2002|2003|2006)
+      echo "simulated unlock error for pid $pid" >&2
+      exit 1
+      ;;
+    *)
+      printf '%%s\n' "$pid" >> %q
+      exit 0
+      ;;
+  esac
+fi
+exit 1
+`, unlockedLog))
+
+		pids := []int{2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008}
+		// 2001, 2005, 2007: locked -> unlock succeeds
+		// 2002: locked -> unlock fails (stuck)
+		// 2003: ambiguous -> getState="locked" -> unlock fails (stuck)
+		// 2004: ambiguous -> getState="running" -> skipped cleanly
+		// 2006: ambiguous -> getState="locked" -> unlock fails (stuck)
+		// 2008: neither locked nor ambiguous -> skipped
+		locked := []bool{true, true, false, false, true, false, true, false}
+		ambiguous := []bool{false, false, true, true, false, true, false, false}
+
+		err := unlockLockedQuiescePIDs(pids, locked, ambiguous, "", cudaCheckpointHelperBinary, logr.Discard())
+		require.Error(t, err)
+		var partialErr *partialQuiesceUnlockError
+		require.ErrorAs(t, err, &partialErr)
+		require.Equal(t, []int{2002, 2003, 2006}, partialErr.pids, "stuck PIDs must be aggregated in deterministic input order")
+		require.Contains(t, err.Error(), "unlock pid 2002")
+		require.Contains(t, err.Error(), "unlock pid 2003")
+		require.Contains(t, err.Error(), "unlock pid 2006")
+		require.NotContains(t, err.Error(), "unlock pid 2001")
+		require.NotContains(t, err.Error(), "unlock pid 2004")
+
+		rawUnlocked, rErr := os.ReadFile(unlockedLog)
+		require.NoError(t, rErr)
+		unlockedLines := strings.Fields(string(rawUnlocked))
+		slices.Sort(unlockedLines)
+		require.Equal(t, []string{"2001", "2005", "2007"}, unlockedLines, "healthy locked siblings must still complete unlock when peers fail")
+	})
+
+	t.Run("hung lock with slow ambiguous getState probe recovers on outer quiesce retry", func(t *testing.T) {
+		child1 := startQuiesceTargetChild(t, false)
+		child2 := startQuiesceTargetChild(t, false)
+		pid1 := child1.cmd.Process.Pid
+		pid2 := child2.cmd.Process.Pid
+		tid1 := child1.pidsByRole["pt_autograd_0"]
+		tid2 := child2.pidsByRole["pt_autograd_0"]
+
+		dir := t.TempDir()
+		hungOnceFile := filepath.Join(dir, "pid2-hung-once")
+		eventsLog := filepath.Join(dir, "hung-retry-events.log")
+		installFakeCUDAHelper(t, fmt.Sprintf(`
+pid=""
+action=""
+get_tid=0
+get_state=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pid) pid="$2"; shift 2 ;;
+    --action) action="$2"; shift 2 ;;
+    --get-restore-tid) get_tid=1; shift ;;
+    --get-state) get_state=1; shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$get_tid" -eq 1 ]; then
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  exit 1
+fi
+if [ "$get_state" -eq 1 ]; then
+  printf 'get-state:%%s\n' "$pid" >> %q
+  # Simulate wedged driver get-state that would block 5s without bounded probe timeout.
+  sleep 5
+  echo running
+  exit 0
+fi
+if [ "$action" = "lock" ]; then
+  if [ "$pid" = "%d" ] && [ ! -f %q ]; then
+    touch %q
+    printf 'lock-hang:%%s\n' "$pid" >> %q
+    # Hang past attemptCtx cmdBudget so pid2 is marked ambiguous.
+    sleep 10
+    exit 1
+  fi
+  printf 'lock-ok:%%s\n' "$pid" >> %q
+  exit 0
+fi
+if [ "$action" = "unlock" ]; then
+  printf 'unlock-ok:%%s\n' "$pid" >> %q
+  exit 0
+fi
+exit 1
+`, pid1, child1.pidsByRole["restore-tid"], pid2, child2.pidsByRole["restore-tid"],
+			eventsLog, pid2, hungOnceFile, hungOnceFile, eventsLog, eventsLog, eventsLog))
+
+		t.Setenv(QuiesceTimeoutEnv, "")
+		t.Setenv(QuiesceRetryMinEnv, "10")
+		t.Setenv(QuiesceRetryJitterEnv, "10")
+		t.Setenv(QuiesceCatchupR1Env, "10")
+
+		// Use a 107s Spot captureBudget context; quiesce scales to ~21.4s while
+		// hung attempt 1 + bounded 500ms getState probe recovers cleanly on retry.
+		ctx, cancel := context.WithTimeout(context.Background(), 107*time.Second)
+		defer cancel()
+
+		start := time.Now()
+		release, err := QuiesceProcessTreeForCuInterpose(ctx, []int{pid1, pid2}, "", logr.Discard())
+		elapsed := time.Since(start)
+		require.NoError(t, err)
+		require.NotNil(t, release)
+		defer release()
+
+		// Attempt 1 hang (~2.1s) + bounded getState probe (~0.5s) + retry (~0.05s) must finish far below 5s+ serial probe burn.
+		require.Less(t, elapsed, 6*time.Second, "hung lock + bounded ambiguous probe must recover quickly on retry, took %s", elapsed)
+		require.Equal(t, byte('t'), readTaskKernelState(t, pid1, tid1))
+		require.Equal(t, byte('t'), readTaskKernelState(t, pid2, tid2))
+
+		rawLog, rErr := os.ReadFile(eventsLog)
+		require.NoError(t, rErr)
+		logStr := string(rawLog)
+		require.Contains(t, logStr, fmt.Sprintf("lock-hang:%d", pid2))
+		require.Contains(t, logStr, fmt.Sprintf("get-state:%d", pid2))
+		require.Contains(t, logStr, fmt.Sprintf("unlock-ok:%d", pid1))
+		require.Contains(t, logStr, fmt.Sprintf("lock-ok:%d", pid2))
+	})
+
+	t.Run("ambiguous locked PID is unlocked in parallel while all-rank hung lock retries cleanly", func(t *testing.T) {
+		dir := t.TempDir()
+		unlockedLog := filepath.Join(dir, "ambig-unlocked.log")
+		installFakeCUDAHelper(t, fmt.Sprintf(`
+pid=""
+action=""
+get_state=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pid) pid="$2"; shift 2 ;;
+    --action) action="$2"; shift 2 ;;
+    --get-state) get_state=1; shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$get_state" -eq 1 ]; then
+  if [ "$pid" = "3002" ] || [ "$pid" = "3004" ]; then
+    echo locked
+    exit 0
+  fi
+  echo running
+  exit 0
+fi
+if [ "$action" = "unlock" ]; then
+  printf '%%s\n' "$pid" >> %q
+  exit 0
+fi
+exit 1
+`, unlockedLog))
+
+		err := unlockLockedQuiescePIDs(
+			[]int{3001, 3002, 3003, 3004},
+			[]bool{true, false, false, false},
+			[]bool{false, true, true, true},
+			"",
+			cudaCheckpointHelperBinary,
+			logr.Discard(),
+		)
+		require.NoError(t, err)
+		rawUnlocked, rErr := os.ReadFile(unlockedLog)
+		require.NoError(t, rErr)
+		got := strings.Fields(string(rawUnlocked))
+		slices.Sort(got)
+		require.Equal(t, []string{"3001", "3002", "3004"}, got, "locked and ambiguous-locked PIDs must be unlocked while ambiguous-running 3003 is skipped")
+	})
+
+	t.Run("post-unlock confirm getState probe uses remaining quiesceCleanupTimeout instead of 500ms ambiguous limit", func(t *testing.T) {
+		origProbeTimeout := quiesceAmbiguousStateProbeTimeout
+		origCleanupTimeout := quiesceCleanupTimeout
+		t.Cleanup(func() {
+			quiesceAmbiguousStateProbeTimeout = origProbeTimeout
+			quiesceCleanupTimeout = origCleanupTimeout
+		})
+		quiesceAmbiguousStateProbeTimeout = 100 * time.Millisecond
+		quiesceCleanupTimeout = 2 * time.Second
+
+		installFakeCUDAHelper(t, `
+action=""
+get_state=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --action) action="$2"; shift 2 ;;
+    --get-state) get_state=1; shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$action" = "unlock" ]; then
+  echo "CUDA_ERROR_INVALID_VALUE: process is already running" >&2
+  exit 1
+fi
+if [ "$get_state" -eq 1 ]; then
+  # Exceeds the 100ms pre-unlock ambiguous probe limit, but stays well within
+  # the remaining 2s quiesceCleanupTimeout confirm budget.
+  sleep 0.35
+  echo running
+  exit 0
+fi
+exit 1
+`)
+
+		ctx, cancel := context.WithTimeout(context.Background(), quiesceCleanupTimeout)
+		defer cancel()
+		err := unlockOneQuiescePID(ctx, 4001, "", cudaCheckpointHelperBinary, logr.Discard())
+		require.NoError(t, err, "post-unlock confirm probe must use remaining quiesceCleanupTimeout rather than the 500ms ambiguous probe limit")
+	})
+
+	t.Run("terminal abort sweeps uncertain ambiguous PIDs before ptrace release and unlocks cleanly", func(t *testing.T) {
+		origProbeTimeout := quiesceAmbiguousStateProbeTimeout
+		origCleanupTimeout := quiesceCleanupTimeout
+		t.Cleanup(func() {
+			quiesceAmbiguousStateProbeTimeout = origProbeTimeout
+			quiesceCleanupTimeout = origCleanupTimeout
+		})
+		quiesceAmbiguousStateProbeTimeout = 150 * time.Millisecond
+		quiesceCleanupTimeout = 2 * time.Second
+
+		child1 := startQuiesceTargetChild(t, false)
+		child2 := startQuiesceTargetChild(t, false)
+		pid1 := child1.cmd.Process.Pid
+		pid2 := child2.cmd.Process.Pid
+		tid2 := child2.pidsByRole["pt_autograd_0"]
+
+		dir := t.TempDir()
+		eventsLog := filepath.Join(dir, "terminal-sweep-clean.log")
+		installFakeCUDAHelper(t, fmt.Sprintf(`
+pid=""
+action=""
+get_tid=0
+get_state=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pid) pid="$2"; shift 2 ;;
+    --action) action="$2"; shift 2 ;;
+    --get-restore-tid) get_tid=1; shift ;;
+    --get-state) get_state=1; shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$get_tid" -eq 1 ]; then
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  exit 1
+fi
+if [ "$get_state" -eq 1 ]; then
+  printf 'get-state:%%s\n' "$pid" >> %q
+  # Time out the pre-unlock ambiguous probe so pid2 becomes uncertain.
+  sleep 2
+  echo running
+  exit 0
+fi
+if [ "$action" = "lock" ]; then
+  if [ "$pid" = "%d" ]; then
+    # Hang past attemptCtx so pid2 is marked ambiguous while pid1 locks.
+    sleep 10
+    exit 1
+  fi
+  exit 0
+fi
+if [ "$action" = "unlock" ]; then
+  if [ "$pid" = "%d" ]; then
+    stat_state=$(awk '{sub(/^.*\) /, ""); print $1}' "/proc/%d/task/%d/stat" 2>/dev/null || echo missing)
+    printf 'unlock-sweep:%%s:state=%%s\n' "$pid" "$stat_state" >> %q
+  fi
+  exit 0
+fi
+exit 1
+`, pid1, child1.pidsByRole["restore-tid"], pid2, child2.pidsByRole["restore-tid"],
+			eventsLog, pid2, pid2, pid2, tid2, eventsLog))
+
+		// Tight quiesce budget (2.3s) so attempt 1 hits lock hang (~2.1s), marks pid2
+		// uncertain after 150ms probe timeout, and aborts terminally into the defer sweep.
+		t.Setenv(QuiesceTimeoutEnv, "2300")
+		t.Setenv(QuiesceRetryMinEnv, "10")
+		t.Setenv(QuiesceRetryJitterEnv, "0")
+
+		release, err := QuiesceProcessTreeForCuInterpose(context.Background(), []int{pid1, pid2}, "", logr.Discard())
+		require.Error(t, err)
+		require.Nil(t, release)
+
+		var partialUnlockErr *partialQuiesceUnlockError
+		require.False(t, errors.As(err, &partialUnlockErr), "clean terminal unlock sweep must not join partialQuiesceUnlockError, got %v", err)
+
+		rawLog, rErr := os.ReadFile(eventsLog)
+		require.NoError(t, rErr)
+		logStr := string(rawLog)
+		require.Contains(t, logStr, fmt.Sprintf("get-state:%d", pid2))
+		require.Contains(t, logStr, fmt.Sprintf("unlock-sweep:%d:state=t", pid2),
+			"terminal unlock sweep must run on uncertain PID %d while threads are still TASK_TRACED before pool.release(); log:\n%s", pid2, logStr)
+	})
+
+	t.Run("terminal abort sweep joins partialQuiesceUnlockError when uncertain ambiguous PID remains unverified", func(t *testing.T) {
+		origProbeTimeout := quiesceAmbiguousStateProbeTimeout
+		origCleanupTimeout := quiesceCleanupTimeout
+		t.Cleanup(func() {
+			quiesceAmbiguousStateProbeTimeout = origProbeTimeout
+			quiesceCleanupTimeout = origCleanupTimeout
+		})
+		quiesceAmbiguousStateProbeTimeout = 150 * time.Millisecond
+		quiesceCleanupTimeout = 300 * time.Millisecond
+
+		child1 := startQuiesceTargetChild(t, false)
+		child2 := startQuiesceTargetChild(t, false)
+		pid1 := child1.cmd.Process.Pid
+		pid2 := child2.cmd.Process.Pid
+
+		installFakeCUDAHelper(t, fmt.Sprintf(`
+pid=""
+action=""
+get_tid=0
+get_state=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --pid) pid="$2"; shift 2 ;;
+    --action) action="$2"; shift 2 ;;
+    --get-restore-tid) get_tid=1; shift ;;
+    --get-state) get_state=1; shift ;;
+    *) shift ;;
+  esac
+done
+if [ "$get_tid" -eq 1 ]; then
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  if [ "$pid" = "%d" ]; then echo %d; exit 0; fi
+  exit 1
+fi
+if [ "$get_state" -eq 1 ]; then
+  # Always fail/timeout so pid2 becomes uncertain and cannot be confirmed running.
+  sleep 2
+  exit 1
+fi
+if [ "$action" = "lock" ]; then
+  if [ "$pid" = "%d" ]; then
+    sleep 10
+    exit 1
+  fi
+  exit 0
+fi
+if [ "$action" = "unlock" ]; then
+  if [ "$pid" = "%d" ]; then
+    echo "CUDA_ERROR_UNKNOWN: stuck during terminal sweep" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exit 1
+`, pid1, child1.pidsByRole["restore-tid"], pid2, child2.pidsByRole["restore-tid"], pid2, pid2))
+
+		t.Setenv(QuiesceTimeoutEnv, "2300")
+		t.Setenv(QuiesceRetryMinEnv, "10")
+		t.Setenv(QuiesceRetryJitterEnv, "0")
+
+		release, err := QuiesceProcessTreeForCuInterpose(context.Background(), []int{pid1, pid2}, "", logr.Discard())
+		require.Error(t, err)
+		require.Nil(t, release)
+
+		var partialUnlockErr *partialQuiesceUnlockError
+		require.ErrorAs(t, err, &partialUnlockErr, "unverified uncertain PID on terminal abort must join partialQuiesceUnlockError")
+		require.Equal(t, []int{pid2}, partialUnlockErr.pids)
 	})
 }

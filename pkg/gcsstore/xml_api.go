@@ -91,6 +91,30 @@ func (c *Client) shouldUseGCSXML() bool {
 	}
 }
 
+func defaultXMLModeTransitionLog(bucket, endpoint string) {
+	_, _ = fmt.Fprintf(os.Stdout,
+		"INFO gcsstore: bucket transitioned to GCS XML API mode bucket=%s endpoint=%s\n",
+		bucket, endpoint)
+}
+
+var (
+	xmlModeTransitionLogMu sync.RWMutex
+	xmlModeTransitionLogFn = defaultXMLModeTransitionLog
+)
+
+// SetXMLTransitionLogger registers a logger callback invoked once per process
+// and bucket/endpoint when a bucket transitions to GCS XML API mode. Passing
+// nil restores the default stdout logger.
+func SetXMLTransitionLogger(fn func(bucket, endpoint string)) {
+	xmlModeTransitionLogMu.Lock()
+	if fn == nil {
+		xmlModeTransitionLogFn = defaultXMLModeTransitionLog
+	} else {
+		xmlModeTransitionLogFn = fn
+	}
+	xmlModeTransitionLogMu.Unlock()
+}
+
 func (c *Client) markBucketUsesGCSXML() {
 	if c == nil || c.IsS3() || strings.TrimSpace(c.Bucket) == "" {
 		return
@@ -99,7 +123,14 @@ func (c *Client) markBucketUsesGCSXML() {
 	if c.xmlBuckets != nil {
 		c.xmlBuckets.Store(key, true)
 	}
-	globalXMLBucketCache.Store(key, true)
+	if _, already := globalXMLBucketCache.LoadOrStore(key, true); !already {
+		xmlModeTransitionLogMu.RLock()
+		logFn := xmlModeTransitionLogFn
+		xmlModeTransitionLogMu.RUnlock()
+		if logFn != nil {
+			logFn(strings.TrimSpace(c.Bucket), c.baseURL())
+		}
+	}
 }
 
 // isZonalOrRapidStorageJSONRejection detects HTTP 400/501 responses from GCS JSON API

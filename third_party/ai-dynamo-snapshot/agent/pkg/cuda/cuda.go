@@ -252,6 +252,71 @@ func GetPodGPUUUIDs(ctx context.Context, podName, podNamespace, containerName st
 	return sortGPUUUIDsByPCIBusOrder(uuids), nil
 }
 
+// PodGPUAllocation holds the GPU UUIDs allocated to a single Pod in kubelet
+// PodResources, grouped by container name and aggregated across the Pod.
+type PodGPUAllocation struct {
+	ByContainer map[string][]string
+	AllUUIDs    []string
+}
+
+// ListAllPodGPUUUIDs queries kubelet PodResources in a single List RPC and
+// returns GPU UUID allocations keyed by "<namespace>/<podName>".
+func ListAllPodGPUUUIDs(ctx context.Context) (map[string]PodGPUAllocation, error) {
+	conn, err := grpc.NewClient(
+		"unix://"+podResourcesSocketPath,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	client := podresourcesv1.NewPodResourcesListerClient(conn)
+	resp, err := client.List(ctx, &podresourcesv1.ListPodResourcesRequest{})
+	if err != nil {
+		return nil, err
+	}
+
+	out := make(map[string]PodGPUAllocation, len(resp.GetPodResources()))
+	for _, pod := range resp.GetPodResources() {
+		if pod == nil || pod.GetName() == "" || pod.GetNamespace() == "" {
+			continue
+		}
+		var byContainer map[string][]string
+		var allUUIDs []string
+		for _, container := range pod.GetContainers() {
+			if container == nil {
+				continue
+			}
+			var ctrUUIDs []string
+			for _, device := range container.GetDevices() {
+				if device.GetResourceName() == nvidiaGPUResource {
+					for _, rawID := range device.GetDeviceIds() {
+						if resolved := resolvePodResourceDeviceID(rawID); resolved != "" {
+							ctrUUIDs = append(ctrUUIDs, resolved)
+						}
+					}
+				}
+			}
+			if len(ctrUUIDs) > 0 {
+				sortedCtr := sortGPUUUIDsByPCIBusOrder(ctrUUIDs)
+				if byContainer == nil {
+					byContainer = make(map[string][]string)
+				}
+				byContainer[container.GetName()] = sortedCtr
+				allUUIDs = append(allUUIDs, sortedCtr...)
+			}
+		}
+		if len(allUUIDs) > 0 {
+			out[pod.GetNamespace()+"/"+pod.GetName()] = PodGPUAllocation{
+				ByContainer: byContainer,
+				AllUUIDs:    sortGPUUUIDsByPCIBusOrder(allUUIDs),
+			}
+		}
+	}
+	return out, nil
+}
+
 type gpuPCILocation struct {
 	domain   uint64
 	bus      uint64

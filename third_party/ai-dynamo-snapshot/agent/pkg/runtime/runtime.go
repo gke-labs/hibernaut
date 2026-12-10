@@ -58,6 +58,14 @@ type PodUIDRuntime interface {
 	ResolveContainerByPodUID(ctx context.Context, pod, ns, podUID, ctr string) (int, *specs.Spec, error)
 }
 
+// ContainerExitStatusRuntime reports whether a container has exited and its
+// exit code as recorded by CRI ContainerStatus. Implemented by container
+// runtimes as an optional extension interface so existing Runtime mocks remain
+// source-compatible.
+type ContainerExitStatusRuntime interface {
+	ResolveContainerExitStatus(ctx context.Context, id string) (exited bool, exitCode int32, err error)
+}
+
 // criSchemes are the ContainerStatus.ContainerID prefixes kubelet emits across
 // runtimes. Prefixes don't overlap, so stripping is order-independent.
 var criSchemes = []string{"containerd://", "cri-o://", "crio://"}

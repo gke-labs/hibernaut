@@ -904,8 +904,12 @@ func TestRWOPVCWarningSidecarSeccompAndAdvisoryEvents(t *testing.T) {
 		Spec: batchv1.JobSpec{
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
-					Volumes:    []corev1.Volume{{Name: "ckpt", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ckpt-rwo-pvc"}}}},
-					Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}},
+					Volumes: []corev1.Volume{{Name: "ckpt", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "ckpt-rwo-pvc"}}}},
+					Containers: []corev1.Container{{
+						Name:      "trainer",
+						Image:     "pytorch:2.5",
+						Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+					}},
 				},
 			},
 		},
@@ -955,8 +959,9 @@ func TestRWOPVCWarningSidecarSeccompAndAdvisoryEvents(t *testing.T) {
 				},
 			}},
 			Containers: []corev1.Container{{
-				Name:  "trainer",
-				Image: "pytorch:2.5",
+				Name:      "trainer",
+				Image:     "pytorch:2.5",
+				Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
 				Lifecycle: &corev1.Lifecycle{
 					PreStop: &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"/bin/sh", "-c", "echo bye"}}},
 				},
@@ -1061,7 +1066,13 @@ func TestRWOPVCWarningSidecarSeccompAndAdvisoryEvents(t *testing.T) {
 		Spec: corev1.PodSpec{
 			NodeName:     "cc-node-1",
 			NodeSelector: map[string]string{"cloud.google.com/compute-class": "hibernaut-spot-l4"},
-			Containers:   []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}},
+			Containers: []corev1.Container{{
+				Name:  "trainer",
+				Image: "pytorch:2.5",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+				},
+			}},
 		},
 	}
 	ccCtrl := &Controller{

@@ -52,6 +52,7 @@ const (
 	defaultNVMLCheckpointWindowMargin = 55 * time.Second // 40s expected pause + 15s safety margin
 	defaultNVMLRestoreWindowMargin    = 36 * time.Second // 21s expected pause + 15s safety margin
 	nvmlNodeCacheTTL                  = 2 * time.Minute
+	prePauseVRAMSnapshotBudget        = 1500 * time.Millisecond
 )
 
 // Strict allowlist of NVML telemetry collector binaries that may be paused during
@@ -63,7 +64,15 @@ var allowedNVMLCollectorBinaries = []string{
 	"gke-metrics-collector",
 }
 
-var globalNVMLPauseActiveCount atomic.Int32
+var (
+	globalNVMLPauseActiveCount atomic.Int32
+	globalNVMLPauseGenSeq      atomic.Uint64
+	globalNVMLActivePauseGen   atomic.Uint64
+	// nvmlSamplerGateMu coordinates live elevation-time nvidia-smi sampling (RLock)
+	// with NVML collector pause activation (Lock) so PauseForPhase always drains any
+	// in-flight nvidia-smi call before setting pauseActive=true and issuing SIGSTOP.
+	nvmlSamplerGateMu sync.RWMutex
+)
 
 func init() {
 	cuda.SetNvidiaSMIGuard(IsAnyNVMLCollectorPauseActive)
@@ -73,6 +82,13 @@ func init() {
 // is currently active in this agent process.
 func IsAnyNVMLCollectorPauseActive() bool {
 	return globalNVMLPauseActiveCount.Load() > 0
+}
+
+func activeNVMLPauseSessionGen() uint64 {
+	if !IsAnyNVMLCollectorPauseActive() {
+		return 0
+	}
+	return globalNVMLActivePauseGen.Load()
 }
 
 func parseNVMLCollectorPauseMode(raw string, log logr.Logger) nvmlPauseMode {
@@ -139,6 +155,9 @@ func newNVMLCollectorPauseManagerFromAgent(a *HibernautAgent) *nvmlCollectorPaus
 		reg = a.metrics
 	}
 	mode := parseNVMLCollectorPauseMode(os.Getenv("HIBERNAUT_PAUSE_NVML_COLLECTORS"), log)
+	if (a != nil && a.isCPUNodeClass()) || (a == nil && isCPUNodeClassEnv()) {
+		mode = nvmlPauseModeOff
+	}
 	m := &nvmlCollectorPauseManager{
 		mode:             mode,
 		procRoot:         agentProcRootPath,
@@ -184,7 +203,9 @@ func (m *nvmlCollectorPauseManager) setPauseActiveLocked(active bool) {
 	if active && !wasActive {
 		globalNVMLPauseActiveCount.Add(1)
 	} else if !active && wasActive {
-		globalNVMLPauseActiveCount.Add(-1)
+		if globalNVMLPauseActiveCount.Add(-1) <= 0 {
+			globalNVMLActivePauseGen.Store(0)
+		}
 	}
 }
 
@@ -711,7 +732,28 @@ func (m *nvmlCollectorPauseManager) PauseForPhase(ctx context.Context, phase str
 		return func() {}
 	}
 
+	// Acquire the exclusive NVML sampler gate so any in-flight elevation-time
+	// nvidia-smi exits before we capture one bounded pre-pause VRAM snapshot,
+	// flip pauseActive=true, and SIGSTOP NVML collectors.
+	nvmlSamplerGateMu.Lock()
+	if !IsAnyNVMLCollectorPauseActive() {
+		nextGlobalGen := globalNVMLPauseGenSeq.Add(1)
+		var localPods []*corev1.Pod
+		if m.podListerFn != nil {
+			localPods, _ = m.podListerFn()
+		}
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		prePauseCtx, prePauseCancel := context.WithTimeout(baseCtx, prePauseVRAMSnapshotBudget)
+		cachePodsVRAMBeforeNVMLPauseLocked(prePauseCtx, pod, localPods, nextGlobalGen)
+		prePauseCancel()
+		globalNVMLActivePauseGen.Store(nextGlobalGen)
+	}
 	m.setPauseActiveLocked(true)
+	nvmlSamplerGateMu.Unlock()
+
 	killFn := m.killFn
 	if killFn == nil {
 		killFn = syscall.Kill
@@ -1003,7 +1045,7 @@ func (m *nvmlCollectorPauseManager) Shutdown(ctx context.Context) int {
 }
 
 func (a *HibernautAgent) shutdownNVMLPauseManager(ctx context.Context) int {
-	if a == nil {
+	if a == nil || a.isCPUNodeClass() {
 		return 0
 	}
 	if mgr := a.ensureNVMLPauseManager(); mgr != nil {
@@ -1013,7 +1055,7 @@ func (a *HibernautAgent) shutdownNVMLPauseManager(ctx context.Context) int {
 }
 
 func (a *HibernautAgent) recoverStrandedNVMLCollectorsIfIdle(ctx context.Context) {
-	if a == nil {
+	if a == nil || a.isCPUNodeClass() {
 		return
 	}
 	a.mu.Lock()

@@ -1,0 +1,159 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Indexed JobSet hyperparameter sweep: two independent 1-GPU trials running in
+# parallel on GKE Spot L4 nodes (see docs/workloads.md). Requires the JobSet
+# controller (`jobset.x-k8s.io/v1alpha2`) and Spot quota for 2 NVIDIA L4 GPUs.
+#
+# - Setting `hibernaut.gke.io/independent-tasks: "true"` alongside
+#   `completionMode: Indexed` gives each trial index its own Hibernaut resource
+#   so trials checkpoint, warm-restore, and fail independently. Without
+#   `completionMode: Indexed`, Hibernaut bypasses multi-Pod replicatedJobs
+#   with `MultiNodeUnsupported`.
+# - Hibernaut resource names for this manifest:
+#     * `jobset-sweep-trial-0`   (completion index 0)
+#     * `jobset-sweep-trial-0-1` (completion index 1)
+# - If you also scale `replicatedJobs[].replicas` above 1, each child Job index
+#   gets its own prefix `<jobset>-<replicatedJob>-<jobIndex>` (plus
+#   `-<completionIndex>` for completion indexes > 0).
+# - Do not set multi-node environment variables (such as NNODES > 1 or
+#   WORLD_SIZE above the Pod GPU count) or `--nnodes > 1` args.
+#
+# Usage:
+#   kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/jobset-sweep.yaml
+#   kubectl get hibernauts,jobsets,pods -n "${WORKLOAD_NS}" -w
+apiVersion: jobset.x-k8s.io/v1alpha2
+kind: JobSet
+metadata:
+  name: jobset-sweep
+  labels:
+    hibernaut.gke.io/enabled: "true"
+  annotations:
+    hibernaut.gke.io/independent-tasks: "true"
+spec:
+  ttlSecondsAfterFinished: 600
+  replicatedJobs:
+  - name: trial
+    replicas: 1
+    template:
+      spec:
+        completionMode: Indexed
+        completions: 2
+        parallelism: 2
+        podReplacementPolicy: Failed
+        backoffLimit: 6
+        activeDeadlineSeconds: 3600
+        template:
+          metadata:
+            labels:
+              hibernaut.gke.io/enabled: "true"
+            annotations:
+              hibernaut.gke.io/independent-tasks: "true"
+              hibernaut.gke.io/fallback-policy: "ColdRestart"
+          spec:
+            restartPolicy: Never
+            terminationGracePeriodSeconds: 180
+            nodeSelector:
+              cloud.google.com/compute-class: hibernaut-spot-l4
+            containers:
+            - name: trainer
+              image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+              command:
+              - /bin/bash
+              - -c
+              - |
+                set -euo pipefail
+                cat << 'EOF' > /tmp/sweep_jobset.py
+                import os
+                import time
+                import torch
+                import torch.nn as nn
+
+                def host_boot_id() -> str:
+                    try:
+                        with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as f:
+                            return f.read().strip()[:12]
+                    except OSError:
+                        return "unknown"
+
+                def main():
+                    if not torch.cuda.is_available():
+                        raise RuntimeError("CUDA GPU device is required")
+                    idx = int(os.environ.get("JOB_COMPLETION_INDEX", "0"))
+                    learning_rates = [1e-4, 3e-4]
+                    lr = learning_rates[idx % len(learning_rates)]
+
+                    device = torch.device("cuda:0")
+                    torch.cuda.set_device(device)
+                    torch.manual_seed(100 + idx)
+
+                    model = nn.Sequential(
+                        nn.Linear(4096, 4096),
+                        nn.GELU(),
+                        nn.Linear(4096, 4096),
+                        nn.GELU(),
+                        nn.Linear(4096, 1024),
+                    ).to(device)
+                    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+                    criterion = nn.MSELoss()
+
+                    # Synthetic tensors only; never use customer data or PII.
+                    anchor = torch.randn(32 * 1024 * 1024, dtype=torch.float32, device=device)
+                    init_csum = int(anchor[::4096].view(torch.int32).to(torch.int64).sum().item()) & 0xFFFFFFFF
+
+                    x = torch.randn(128, 4096, device=device)
+                    target = torch.zeros(128, 1024, device=device)
+
+                    print(
+                        f"[Init JobSet Sweep idx={idx} lr={lr:g}] device={torch.cuda.get_device_name(0)} | "
+                        f"anchor_csum=0x{init_csum:08x} | host_boot={host_boot_id()}",
+                        flush=True,
+                    )
+
+                    total_steps = 120
+                    for step in range(1, total_steps + 1):
+                        optimizer.zero_grad()
+                        out = model(x)
+                        loss = criterion(out, target)
+                        loss.backward()
+                        optimizer.step()
+                        torch.cuda.synchronize(device)
+
+                        with torch.no_grad():
+                            cur_csum = int(anchor[::4096].view(torch.int32).to(torch.int64).sum().item()) & 0xFFFFFFFF
+                        if cur_csum != init_csum:
+                            raise RuntimeError(
+                                f"VRAM checksum mismatch on trial {idx} at step {step}: got=0x{cur_csum:08x} want=0x{init_csum:08x}"
+                            )
+                        print(
+                            f"[Trial {idx} lr={lr:g} Step {step:03d}/{total_steps}] "
+                            f"loss={loss.item():.6f} | checksum=0x{cur_csum:08x} | host_boot={host_boot_id()}",
+                            flush=True,
+                        )
+                        time.sleep(2.0)
+
+                    print(f"[Complete] JobSet sweep trial {idx} finished all {total_steps} steps!", flush=True)
+
+                if __name__ == "__main__":
+                    main()
+                EOF
+                exec python3 -u /tmp/sweep_jobset.py
+              resources:
+                requests:
+                  cpu: "4"
+                  memory: "8Gi"
+                  nvidia.com/gpu: "1"
+                limits:
+                  memory: "32Gi"
+                  nvidia.com/gpu: "1"

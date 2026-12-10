@@ -74,14 +74,19 @@ func TestCPUFeaturesCheck(t *testing.T) {
 			target: features("sse4_2", "avx", "avx2", "fma", "avx512f", "amx_bf16"),
 		},
 		{
-			name:   "target misses AVX-512 and AMX extensions from source",
+			name:   "target misses AVX-512 extensions from source while AMX is ignored",
 			source: features("avx2", "avx512f", "avx512bw", "amx_bf16"),
 			target: features("avx2"),
 			want: []Mismatch{{
 				Check:  CheckCPUFeatureSet,
-				Source: "amx_bf16,avx512bw,avx512f",
+				Source: "avx512bw,avx512f",
 				Target: "missing",
 			}},
+		},
+		{
+			name:   "AMX flags alone are ignored because injected seccomp blocks AMX on every mutated Pod",
+			source: features("sse4_2", "avx", "avx2", "fma", "amx_tile", "amx_bf16", "amx_int8", "amx_fp16"),
+			target: features("sse4_2", "avx", "avx2", "fma"),
 		},
 		{
 			name:   "volatile hypervisor power and mitigation flags are ignored",
@@ -94,12 +99,12 @@ func TestCPUFeaturesCheck(t *testing.T) {
 			target: features("avx2"),
 		},
 		{
-			name:   "missing real ISA extensions alongside ignored CET/ospke flags still fails",
+			name:   "missing real ISA extensions alongside ignored CET/ospke and AMX flags still fails",
 			source: features("avx2", "cet_ibt", "cet_ss", "ospke", "pku", "avx512vnni", "amx_tile"),
 			target: features("avx2"),
 			want: []Mismatch{{
 				Check:  CheckCPUFeatureSet,
-				Source: "amx_tile,avx512vnni",
+				Source: "avx512vnni",
 				Target: "missing",
 			}},
 		},

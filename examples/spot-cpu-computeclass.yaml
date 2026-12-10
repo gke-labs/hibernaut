@@ -1,0 +1,81 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Homogeneous Spot CPU ComputeClass (cloud.google.com/v1) for Experimental
+# CPU-only workload checkpoint and warm restore on GKE Standard.
+#
+# Key requirements:
+# - Uses the GKE Warden-safe node label `hibernaut-enabled: "true"` in
+#   `spec.nodePoolConfig.nodeLabels` (never `gke.io`, `kubernetes.io`, `k8s.io`,
+#   or `cloud.google.com` substrings). If you set custom keys in Helm
+#   `agent.nodeSelector` (for example `team: ml`), add those exact same
+#   key/value pairs to `spec.nodePoolConfig.nodeLabels` as well so every
+#   auto-created node matches `HIBERNAUT_CPU_AGENT_NODE_SELECTOR`.
+# - Keeps `spec.nodePoolAutoCreation.enabled: true` and strictly CPU-only
+#   priorities (zero GPU/TPU blocks or accelerator machine families) so
+#   Hibernaut's webhook admits 0-GPU Pods targeting this ComputeClass even when
+#   the pool is scaled to zero (0 -> 1 scale-up).
+# - Sets `shutdownGracePeriodSeconds: 120` and
+#   `shutdownGracePeriodCriticalPodsSeconds: 5` to use the 120 s Spot
+#   preemption notice (ComputeClass graceful-shutdown fields require
+#   GKE 1.36.0-gke.3204000 or later), giving `hibernaut-agent-cpu` an
+#   approximately 107 s capture budget (a 64 GiB workload committed in
+#   23.43 s in testing). On default 30 s Spot CPU pools without this kubelet
+#   config, `hibernaut-agent-cpu` clamps the capture budget to 13 s (verified
+#   with a 4 GiB workload; a 32 GiB workload exceeded it and cold-restarted).
+# - Targets a homogeneous x86_64 CPU family (`n2d` pinned to `AMD Milan`) so
+#   CRIU CPU feature checks match reliably across hops. Supported Experimental
+#   x86_64 families are `n2d`, `n4` (Intel Emerald Rapids, `hyperdisk-balanced`),
+#   `n2` (Intel Ice/Cascade Lake), `c4d` (AMD Turin, `hyperdisk-balanced`), and
+#   `e2` (mixed Intel/AMD; on CPU feature mismatch, Hibernaut records the
+#   incompatible node hostname in `status.incompatibleRestoreNodes` and
+#   excludes it on subsequent restore retries). ARM64 (`c4a`/`n4a`/`t2a`) is
+#   not supported.
+#
+# Usage:
+#   1. Apply this ComputeClass once per cluster:
+#        kubectl apply -f ./examples/spot-cpu-computeclass.yaml
+#   2. Schedule an opted-in 0-GPU Pod onto it:
+#        metadata:
+#          labels:
+#            hibernaut.gke.io/enabled: "true"
+#        spec:
+#          nodeSelector:
+#            cloud.google.com/compute-class: hibernaut-spot-cpu-n2d
+apiVersion: cloud.google.com/v1
+kind: ComputeClass
+metadata:
+  name: hibernaut-spot-cpu-n2d
+spec:
+  nodePoolAutoCreation:
+    enabled: true
+  nodePoolConfig:
+    imageType: cos_containerd
+    nodeLabels:
+      hibernaut-enabled: "true"
+    gvnic:
+      enabled: true
+  priorityDefaults:
+    nodeSystemConfig:
+      kubeletConfig:
+        shutdownGracePeriodSeconds: 120
+        shutdownGracePeriodCriticalPodsSeconds: 5
+  priorities:
+  - machineFamily: n2d
+    minCpuPlatform: "AMD Milan"
+    spot: true
+    storage:
+      bootDiskType: pd-balanced
+      bootDiskSize: 200
+  whenUnsatisfiable: DoNotScaleUp

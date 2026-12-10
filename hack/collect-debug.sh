@@ -122,7 +122,7 @@ if [[ "${DRY_RUN}" == "true" ]]; then
   workload_filter:   ${WORKLOAD:-<all>}
   system_ns:         ${SYSTEM_NS}
   controller_selector: app=hibernaut-controller
-  agent_selector:      app=hibernaut-agent
+  agent_selector:      app in (hibernaut-agent,hibernaut-agent-cpu)
   log_tail_lines:    ${TAIL_LINES}
   output_target:     ${OUTPUT} (${OUTPUT_MODE})
 
@@ -135,7 +135,7 @@ if [[ "${DRY_RUN}" == "true" ]]; then
   6. cluster/nodes-wide.txt, nodes-gpu-summary.txt <- kubectl get nodes, computeclasses, mutatingwebhookconfigurations, VAPs
   7. logs/pod-*-hibernaut-*.log                    <- hibernaut-{cuinterpose,control,restore}-init logs in ${EFFECTIVE_NS}
   8. logs/<ctrl>.log, metrics/<ctrl>-metrics.txt   <- pods -n ${SYSTEM_NS} -l app=hibernaut-controller (--tail=${TAIL_LINES}) & :2112/metrics
-  9. logs/<agent>.log, metrics/<agent>-metrics.txt <- pods -n ${SYSTEM_NS} -l app=hibernaut-agent (--tail=${TAIL_LINES}) & :2113/metrics (proxy/port-forward/exec loopback fallback)
+  9. logs/<agent>.log, metrics/<agent>-metrics.txt <- pods -n ${SYSTEM_NS} -l 'app in (hibernaut-agent,hibernaut-agent-cpu)' (--tail=${TAIL_LINES}) & :2113/metrics (proxy/port-forward/exec loopback fallback)
 
 [dry-run] Mandatory redaction filters & owner-only file permissions (umask 077) applied before archiving:
   - Authorization: Bearer / AWS4-HMAC-SHA256           -> Authorization: <scheme> [REDACTED]
@@ -175,6 +175,7 @@ EXACT_SAFE_ENV_NAMES = {
     "HIBERNAUT_AGENT_PORT",
     "HIBERNAUT_AGENT_NAME",
     "HIBERNAUT_NODE_NAME",
+    "HIBERNAUT_NODE_CLASS",
     "HIBERNAUT_POD_NAMESPACE",
     "HIBERNAUT_DEFER_SOURCE_KILL",
     "HIBERNAUT_PAUSE_NVML_COLLECTORS",
@@ -958,7 +959,7 @@ for cpod in ${CTRL_PODS}; do
     kubectl get --raw "/api/v1/namespaces/${SYSTEM_NS}/pods/${cpod}:2112/proxy/metrics"
 done
 
-AGENT_PODS_INFO="$(kubectl get pods -n "${SYSTEM_NS}" -l app=hibernaut-agent --no-headers -o custom-columns=':metadata.name,:spec.nodeName' 2>/dev/null || true)"
+AGENT_PODS_INFO="$(kubectl get pods -n "${SYSTEM_NS}" -l 'app in (hibernaut-agent,hibernaut-agent-cpu)' --no-headers -o custom-columns=':metadata.name,:spec.nodeName' 2>/dev/null || true)"
 if [[ -z "${AGENT_PODS_INFO}" ]]; then
   AGENT_PODS_INFO="$(kubectl get pods -n "${SYSTEM_NS}" --no-headers -o custom-columns=':metadata.name,:spec.nodeName' 2>/dev/null | grep '^hibernaut-agent' || true)"
 fi

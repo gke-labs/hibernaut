@@ -101,76 +101,24 @@ func (c *Controller) listKueueWorkloadsReadOnly(ctx context.Context, ns string) 
 }
 
 func (c *Controller) listKueueEvictions(ctx context.Context) map[string]kueueEvictionInfo {
+	if c != nil && c.listersReady() && c.kueueEvictionIdxReady.Load() {
+		c.informersMu.RLock()
+		synced := c.kueueWorkloadInformerSynced
+		evIdx := c.kueueEvictionIdx
+		c.informersMu.RUnlock()
+		if evIdx != nil && synced != nil && synced() {
+			return evIdx.Snapshot()
+		}
+	}
 	res := make(map[string]kueueEvictionInfo)
 	items := c.listKueueWorkloadsReadOnly(ctx, "")
 	for _, wl := range items {
-		ns := wl.GetNamespace()
-		evicted := false
-		reason := ""
-		conds, _, _ := unstructured.NestedSlice(wl.Object, "status", "conditions")
-		for _, raw := range conds {
-			cm, ok := raw.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			cType, _ := cm["type"].(string)
-			cStatus, _ := cm["status"].(string)
-			if cType == "Evicted" && cStatus == "True" {
-				evicted = true
-				reason, _ = cm["reason"].(string)
-				break
-			}
-		}
+		evicted, info, keys := extractKueueWorkloadEviction(wl)
 		if !evicted {
 			continue
 		}
-		info := kueueEvictionInfo{evicted: true, reason: reason}
-		wlName := wl.GetName()
-		res[ns+"/workload/"+wlName] = info
-		wlJobUID := ""
-		if wlLabels := wl.GetLabels(); wlLabels != nil {
-			if jobUID := strings.TrimSpace(wlLabels["kueue.x-k8s.io/job-uid"]); jobUID != "" {
-				wlJobUID = jobUID
-				if jobUID != "unknown" {
-					res[ns+"/uid/"+jobUID] = info
-				}
-			}
-		}
-		hasPodOwnerRef := false
-		hasForeignNonPodOwner := false
-		for _, ref := range wl.GetOwnerReferences() {
-			if ref.Kind == workload.KindPod {
-				hasPodOwnerRef = true
-			} else {
-				hasForeignNonPodOwner = true
-			}
-			res[fmt.Sprintf("%s/%s/%s", ns, ref.Kind, ref.Name)] = info
-			if ref.UID != "" {
-				res[fmt.Sprintf("%s/uid/%s", ns, string(ref.UID))] = info
-			}
-		}
-		if !hasForeignNonPodOwner {
-			if wlLabels := wl.GetLabels(); wlLabels != nil {
-				if pgName := strings.TrimSpace(wlLabels[workload.LabelKueuePodGroupName]); pgName != "" {
-					res[ns+"/pod-group/"+pgName] = info
-				}
-			}
-			if wlAnns := wl.GetAnnotations(); wlAnns != nil {
-				if pgName := strings.TrimSpace(wlAnns[workload.LabelKueuePodGroupName]); pgName != "" {
-					res[ns+"/pod-group/"+pgName] = info
-				}
-			}
-		}
-		// Upstream Kueue PodGroup Workloads carry job-uid="unknown" (or omit job-uid when
-		// unowned) and are named "pod-<podGroupName>-<5hex>" (or "<podGroupName>") without a
-		// foreign controller owner. Single-Pod Workloads (bound to a real Pod UID or owned by
-		// a Pod without job-uid="unknown") and non-Pod Workloads are never indexed as PodGroups.
-		isPodGroupWorkload := !hasForeignNonPodOwner && (wlJobUID == "unknown" || (wlJobUID == "" && !hasPodOwnerRef))
-		if isPodGroupWorkload {
-			res[ns+"/pod-group/"+wlName] = info
-			if pgName, ok := podGroupNameFromKueueWorkloadName(wlName); ok {
-				res[ns+"/pod-group/"+pgName] = info
-			}
+		for _, k := range keys {
+			res[k] = info
 		}
 	}
 	return res
@@ -668,36 +616,49 @@ func (c *Controller) ownedBucketList() []string {
 }
 
 func (c *Controller) ownedBuckets() map[string]bool {
-	out := make(map[string]bool)
-	for _, b := range c.ownedBucketList() {
+	list := c.ownedBucketList()
+	out := make(map[string]bool, len(list))
+	for _, b := range list {
 		out[b] = true
 	}
 	return out
 }
 
+func (c *Controller) isOwnedBucket(bucket string) bool {
+	bucket = strings.TrimSpace(bucket)
+	if bucket == "" {
+		return false
+	}
+	return c.ownedBuckets()[bucket]
+}
+
+// peerAllowedBucketList returns deduplicated read-only peer restore buckets configured via
+// GCS_ALLOWED_BUCKETS / S3_ALLOWED_BUCKETS excluding buckets already owned by this cluster.
+func (c *Controller) peerAllowedBucketList() []string {
+	owned := c.ownedBuckets()
+	var out []string
+	seen := make(map[string]bool)
+	addPeer := func(raw string) {
+		for _, item := range strings.Split(raw, ",") {
+			b := strings.TrimSpace(item)
+			if b != "" && !owned[b] && !seen[b] {
+				seen[b] = true
+				out = append(out, b)
+			}
+		}
+	}
+	addPeer(os.Getenv("GCS_ALLOWED_BUCKETS"))
+	addPeer(os.Getenv("S3_ALLOWED_BUCKETS"))
+	return out
+}
+
+// allowedBuckets returns the full read-allowed restore bucket set (owned buckets union
+// read-only peer buckets from GCS_ALLOWED_BUCKETS / S3_ALLOWED_BUCKETS), preserving the
+// owned <= allowed subset invariant by construction.
 func (c *Controller) allowedBuckets() map[string]bool {
-	out := make(map[string]bool)
-	add := func(b string) {
-		b = strings.TrimSpace(b)
-		if b != "" {
-			out[b] = true
-		}
-	}
-	if c != nil {
-		if gcs := c.currentGCSClient(); gcs != nil {
-			add(gcs.Bucket)
-		}
-		add(parseBucketFromStorageURI(c.storageURI))
-		add(c.localBucket)
-	}
-	add(os.Getenv("GCS_BUCKET"))
-	add(os.Getenv("GCS_LOCAL_BUCKET"))
-	add(os.Getenv("S3_BUCKET"))
-	for _, item := range strings.Split(os.Getenv("GCS_ALLOWED_BUCKETS"), ",") {
-		add(item)
-	}
-	for _, item := range strings.Split(os.Getenv("S3_ALLOWED_BUCKETS"), ",") {
-		add(item)
+	out := c.ownedBuckets()
+	for _, peer := range c.peerAllowedBucketList() {
+		out[peer] = true
 	}
 	return out
 }
@@ -710,6 +671,13 @@ func (c *Controller) isAllowedBucket(bucket string) bool {
 	return c.allowedBuckets()[bucket]
 }
 
+func (c *Controller) effectiveHostFaultNodeAvoidTTL() time.Duration {
+	if c != nil && c.hostFaultNodeAvoidTTL > 0 {
+		return workload.ClampHostFaultNodeAvoidTTL(c.hostFaultNodeAvoidTTL)
+	}
+	return workload.DefaultHostFaultNodeAvoidTTL
+}
+
 func (c *Controller) sanitizeTrackingAnnotations(anns map[string]string) map[string]string {
 	if len(anns) == 0 {
 		return anns
@@ -718,8 +686,9 @@ func (c *Controller) sanitizeTrackingAnnotations(anns map[string]string) map[str
 	delete(anns, annRecordedGCSnapshots)
 	delete(anns, annOwnerUID)
 	delete(anns, annExpiredSnapshotID)
-	if bkt, exists := anns[annSnapshotBucket]; exists && !c.isAllowedBucket(bkt) {
-		c.log.Info("Stripping unallowlisted hibernaut.gke.io/snapshot-bucket from workload tracking metadata", "bucket", bkt)
+	delete(anns, workload.AnnotationSourceMachineFamily)
+	if bkt, exists := anns[annSnapshotBucket]; exists {
+		c.log.Info("Stripping user-supplied hibernaut.gke.io/snapshot-bucket from workload tracking metadata", "bucket", bkt)
 		delete(anns, annSnapshotBucket)
 	}
 	return anns
@@ -727,7 +696,10 @@ func (c *Controller) sanitizeTrackingAnnotations(anns map[string]string) map[str
 
 // sanitizeIncomingPodAnnotationsOnCreate strips all hibernaut.gke.io/* and privileged
 // nvidia.com/snapshot-* / nvidia.com/restore-* annotations on Pod CREATE except the
-// explicit allowlist of safe user-configurable policy knobs and allowlisted buckets.
+// explicit allowlist of safe user-configurable policy knobs. User-supplied
+// hibernaut.gke.io/snapshot-bucket is always stripped on Pod CREATE so unowned third-bucket
+// writes cannot bypass orphan garbage collection; replacement Pods receive controller-stamped
+// restore bucket routing directly from verified Hibernaut status.
 func (c *Controller) sanitizeIncomingPodAnnotationsOnCreate(in map[string]string) map[string]string {
 	if len(in) == 0 {
 		return nil
@@ -762,11 +734,7 @@ func (c *Controller) sanitizeIncomingPodAnnotationsOnCreate(in map[string]string
 			annCuInterposeCarriersForAll:
 			out[k] = v
 		case annSnapshotBucket:
-			if c.isAllowedBucket(v) {
-				out[k] = strings.TrimSpace(v)
-			} else {
-				c.log.Info("Stripping unallowlisted hibernaut.gke.io/snapshot-bucket on Pod CREATE", "bucket", v)
-			}
+			c.log.Info("Stripping user-supplied hibernaut.gke.io/snapshot-bucket on Pod CREATE", "bucket", strings.TrimSpace(v))
 		default:
 			c.log.Info("Stripping privileged or internal hibernaut.gke.io annotation on Pod CREATE", "annotation", k)
 		}
@@ -778,92 +746,258 @@ func (c *Controller) sanitizeIncomingPodAnnotationsOnCreate(in map[string]string
 }
 
 func (c *Controller) startAsyncDeleteWorkers(ctx context.Context, workers int) {
+	c.startAsyncDeleteWorkersWithQueue(ctx, workers, defaultAsyncDeleteQueueSize)
+}
+
+func (c *Controller) startAsyncDeleteWorkersWithQueue(ctx context.Context, workers, queueSize int) {
 	if c == nil || workers <= 0 {
 		return
+	}
+	if queueSize <= 0 {
+		queueSize = defaultAsyncDeleteQueueSize
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	c.asyncDeleteMu.Lock()
 	if c.asyncDeleteCh != nil {
 		c.asyncDeleteMu.Unlock()
 		return
 	}
-	ch := make(chan asyncDeleteTask, 256)
+	ch := make(chan asyncDeleteTask, queueSize)
 	c.asyncDeleteCh = ch
+	c.asyncDeleteCtx = ctx
+	c.asyncDeleteClosed = false
 	if c.asyncDeletePending == nil {
 		c.asyncDeletePending = make(map[string]bool)
 	}
+	c.asyncDeleteWorkerWG.Add(workers)
 	c.asyncDeleteMu.Unlock()
+
+	go func() {
+		<-ctx.Done()
+		c.asyncDeleteMu.Lock()
+		if !c.asyncDeleteClosed {
+			c.asyncDeleteClosed = true
+			close(ch)
+		}
+		c.asyncDeleteMu.Unlock()
+	}()
 
 	for i := 0; i < workers; i++ {
 		go func() {
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case task, ok := <-ch:
-					if !ok {
-						return
-					}
-					delCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-					_, _ = c.deleteSnapshotAcrossBucketsWithNS(delCtx, task.ns, task.snapID, task.extraBuckets...)
-					cancel()
-					c.asyncDeleteMu.Lock()
-					delete(c.asyncDeletePending, task.ns+"/"+task.snapID)
-					c.asyncDeleteMu.Unlock()
-					c.asyncDeleteWG.Done()
+			defer c.asyncDeleteWorkerWG.Done()
+			for task := range ch {
+				if ctx.Err() != nil {
+					c.finishAsyncDeleteTask(task.dedupKey)
+					continue
 				}
+				c.runAsyncDeleteTask(ctx, task)
 			}
 		}()
 	}
 }
 
-func (c *Controller) enqueueAsyncSnapshotDelete(ctx context.Context, ns, snapID string, extraBuckets ...string) {
-	snapID = strings.TrimSpace(snapID)
-	if c == nil || snapID == "" {
-		return
-	}
-	c.invalidateCommittedSnapshotCache(snapID)
-	if c.currentGCSClient() == nil {
-		return
+func (c *Controller) finishAsyncDeleteTask(dedupKey string) {
+	c.asyncDeleteMu.Lock()
+	delete(c.asyncDeletePending, dedupKey)
+	c.asyncDeleteMu.Unlock()
+	c.asyncDeleteWG.Done()
+}
+
+const asyncDeleteExplicitWaitBudget = 150 * time.Millisecond
+
+func (c *Controller) asyncDeleteQueueCap() int {
+	if c == nil {
+		return 0
 	}
 	c.asyncDeleteMu.Lock()
-	ch := c.asyncDeleteCh
-	if ch == nil {
-		c.asyncDeleteMu.Unlock()
-		_, _ = c.deleteSnapshotAcrossBucketsWithNS(ctx, ns, snapID, extraBuckets...)
-		return
+	defer c.asyncDeleteMu.Unlock()
+	if c.asyncDeleteCh == nil {
+		return 0
 	}
-	dedupKey := ns + "/" + snapID
-	if c.asyncDeletePending[dedupKey] {
-		c.asyncDeleteMu.Unlock()
-		return
-	}
-	c.asyncDeletePending[dedupKey] = true
-	c.asyncDeleteWG.Add(1)
-	c.asyncDeleteMu.Unlock()
+	return cap(c.asyncDeleteCh)
+}
 
+func (c *Controller) runAsyncDeleteTask(parentCtx context.Context, task asyncDeleteTask) {
+	defer c.finishAsyncDeleteTask(task.dedupKey)
+	delCtx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
+	defer cancel()
+	if task.orphanSweep {
+		if c.isProtectedFailedSnapshot(task.snapID, c.now()) || c.isSnapshotReferencedLiveInAPIServer(delCtx, task.ns, task.snapID) {
+			c.log.Info("Aborted queued orphan snapshot deletion after live re-verification found active reference",
+				"bucket", task.bucket,
+				"namespace", task.ns,
+				"snapshotID", task.snapID,
+			)
+			return
+		}
+	}
+	if task.bucket != "" {
+		if gcs := c.currentGCSClient(); gcs != nil {
+			_, _ = gcs.WithBucket(task.bucket).DeleteSnapshotInNamespace(delCtx, task.ns, task.snapID, c.log)
+		}
+		return
+	}
+	_, _ = c.deleteSnapshotAcrossBucketsWithNS(delCtx, task.ns, task.snapID, task.extraBuckets...)
+}
+
+func (c *Controller) asyncDeleteDedupKey(bucket, ns, snapID string) string {
+	prefix := ""
+	if gcs := c.currentGCSClient(); gcs != nil {
+		prefix = strings.TrimSpace(gcs.Prefix)
+	}
+	bucket = strings.TrimSpace(bucket)
+	ns = strings.TrimSpace(ns)
+	snapID = strings.TrimSpace(snapID)
+	if bucket != "" {
+		return "bkt|" + bucket + "|" + prefix + "|" + ns + "|" + snapID
+	}
+	return "all|" + prefix + "|" + ns + "|" + snapID
+}
+
+func (c *Controller) enqueueAsyncDeleteTaskWithStatus(ctx context.Context, bucket, ns, snapID string, orphanSweep bool, extraBuckets ...string) (enqueued bool, queueFull bool) {
+	snapID = strings.TrimSpace(snapID)
+	bucket = strings.TrimSpace(bucket)
+	if c == nil || snapID == "" {
+		return false, false
+	}
+	c.invalidateCommittedSnapshotCache(snapID)
+	gcs := c.currentGCSClient()
+	if gcs == nil {
+		return false, false
+	}
+	dedupKey := c.asyncDeleteDedupKey(bucket, ns, snapID)
 	task := asyncDeleteTask{
+		dedupKey:     dedupKey,
+		bucket:       bucket,
 		ns:           ns,
 		snapID:       snapID,
 		extraBuckets: slices.Clone(extraBuckets),
+		orphanSweep:  orphanSweep,
 	}
-	select {
-	case ch <- task:
-	default:
-		// Queue full: execute synchronously in caller to maintain bounded memory without dropping GC work.
-		_, _ = c.deleteSnapshotAcrossBucketsWithNS(ctx, ns, snapID, extraBuckets...)
+
+	tryEnqueue := func() (sent bool, stop bool, qCap int) {
 		c.asyncDeleteMu.Lock()
-		delete(c.asyncDeletePending, dedupKey)
-		c.asyncDeleteMu.Unlock()
-		c.asyncDeleteWG.Done()
+		ch := c.asyncDeleteCh
+		if ch == nil {
+			c.asyncDeleteMu.Unlock()
+			if bucket != "" {
+				_, _ = gcs.WithBucket(bucket).DeleteSnapshotInNamespace(ctx, ns, snapID, c.log)
+			} else {
+				_, _ = c.deleteSnapshotAcrossBucketsWithNS(ctx, ns, snapID, extraBuckets...)
+			}
+			return true, true, 0
+		}
+		if c.asyncDeleteClosed || (c.asyncDeleteCtx != nil && c.asyncDeleteCtx.Err() != nil) {
+			c.asyncDeleteMu.Unlock()
+			return false, true, cap(ch)
+		}
+		if c.asyncDeletePending[dedupKey] {
+			c.asyncDeleteMu.Unlock()
+			return false, true, cap(ch)
+		}
+		select {
+		case ch <- task:
+			c.asyncDeletePending[dedupKey] = true
+			c.asyncDeleteWG.Add(1)
+			c.asyncDeleteMu.Unlock()
+			return true, true, cap(ch)
+		default:
+			qCap = cap(ch)
+			c.asyncDeleteMu.Unlock()
+			return false, false, qCap
+		}
+	}
+
+	sent, stop, qCap := tryEnqueue()
+	if stop {
+		return sent, false
+	}
+
+	// Only orphan-sweep ("bkt|") tasks apply non-blocking drop-on-full backpressure.
+	// Explicit retention/expiry ("all|") deletes perform a brief bounded wait and then
+	// fall back synchronously so caller-cleared references are never silently leaked.
+	if orphanSweep {
+		if c.allowRateLimitedWarning("async-delete-queue-full", time.Minute) {
+			c.log.Info("Async GCS snapshot delete queue full; deferring orphan deletion to next sweep",
+				"bucket", bucket,
+				"namespace", ns,
+				"snapshotID", snapID,
+				"queueCapacity", qCap,
+			)
+		}
+		return false, true
+	}
+
+	deadline := time.NewTimer(asyncDeleteExplicitWaitBudget)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false, true
+		case <-deadline.C:
+			// Queue stayed full past the bounded wait: claim dedupKey and execute synchronously
+			// outside asyncDeleteMu so explicit retention/expiry deletes are never dropped.
+			c.asyncDeleteMu.Lock()
+			if c.asyncDeleteClosed || (c.asyncDeleteCtx != nil && c.asyncDeleteCtx.Err() != nil) || c.asyncDeletePending[dedupKey] {
+				c.asyncDeleteMu.Unlock()
+				return false, false
+			}
+			c.asyncDeletePending[dedupKey] = true
+			c.asyncDeleteMu.Unlock()
+			defer func() {
+				c.asyncDeleteMu.Lock()
+				delete(c.asyncDeletePending, dedupKey)
+				c.asyncDeleteMu.Unlock()
+			}()
+			if c.allowRateLimitedWarning("async-delete-explicit-sync-fallback", time.Minute) {
+				c.log.Info("Async GCS snapshot delete queue full; executing explicit snapshot deletion synchronously",
+					"namespace", ns,
+					"snapshotID", snapID,
+					"queueCapacity", qCap,
+				)
+			}
+			syncCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			_, _ = c.deleteSnapshotAcrossBucketsWithNS(syncCtx, ns, snapID, extraBuckets...)
+			return true, false
+		case <-ticker.C:
+			if sent, stop, _ := tryEnqueue(); stop {
+				return sent, false
+			}
+		}
 	}
 }
 
-// WaitAsyncDeletes blocks until all currently queued background snapshot deletions complete.
+func (c *Controller) enqueueAsyncSnapshotDelete(ctx context.Context, ns, snapID string, extraBuckets ...string) {
+	_, _ = c.enqueueAsyncDeleteTaskWithStatus(ctx, "", ns, snapID, false, extraBuckets...)
+}
+
+func (c *Controller) enqueueAsyncBucketSnapshotDelete(ctx context.Context, bucket, ns, snapID string) bool {
+	enqueued, _ := c.enqueueAsyncDeleteTaskWithStatus(ctx, bucket, ns, snapID, true)
+	return enqueued
+}
+
+func (c *Controller) enqueueAsyncBucketSnapshotDeleteWithStatus(ctx context.Context, bucket, ns, snapID string) (bool, bool) {
+	return c.enqueueAsyncDeleteTaskWithStatus(ctx, bucket, ns, snapID, true)
+}
+
+// WaitAsyncDeletes blocks until all currently queued background snapshot deletions complete
+// (and, after shutdown context cancellation, until all async delete workers have exited).
 func (c *Controller) WaitAsyncDeletes() {
 	if c == nil {
 		return
 	}
 	c.asyncDeleteWG.Wait()
+	c.asyncDeleteMu.Lock()
+	workerCtx := c.asyncDeleteCtx
+	c.asyncDeleteMu.Unlock()
+	if workerCtx != nil && workerCtx.Err() != nil {
+		c.asyncDeleteWorkerWG.Wait()
+	}
 }
 
 func isSnapshotActivelyRestoring(sm *unstructured.Unstructured, snapID string, now time.Time) bool {
@@ -1211,7 +1345,6 @@ func inspectTightMemoryLimitAdvisory(pod *corev1.Pod) (bool, string) {
 
 func perfFeatureAnnotationKeys() []string {
 	return []string{
-		annSnapshotBucket,
 		annUseLocalBucket,
 		annPrestageOnSchedule,
 		annLiveChunkTailing,

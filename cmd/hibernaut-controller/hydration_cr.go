@@ -847,6 +847,44 @@ func (c *Controller) ensureOrCreateHibernautWithClientAndTimeout(
 	return c.createHibernautWithClientAndTimeout(ctx, dynClient, dm, pod, hydrationTimeout, false, false)
 }
 
+type cpuOnlyAdmissionBypassError struct {
+	reason string
+}
+
+func (e *cpuOnlyAdmissionBypassError) Error() string {
+	return e.reason
+}
+
+// checkZeroGPUNewCRGate enforces the hydration-preserving creation gate for brand-new
+// 0-GPU Hibernaut CRs (A2): static bypasses (including a fetched, non-nil ineligible
+// ComputeClass) always return *cpuOnlyAdmissionBypassError; dynamic cache misses or
+// transient nil ComputeClass lookups skip CR creation ONLY when the hydrated status
+// carries no lastSnapshotID and no inProgressSnapshotID, preserving committed GCS
+// checkpoints (for example MultiKueue continuations or CR-loss recovery during a
+// scale-to-zero window).
+func (c *Controller) checkZeroGPUNewCRGate(ctx context.Context, dm desiredMigration, pod *corev1.Pod, status map[string]interface{}) error {
+	templatePod := pod
+	if templatePod == nil {
+		templatePod = dm.TemplatePod
+	}
+	if templatePod == nil || len(templatePod.Spec.Containers) == 0 || workload.PodRequestsGPUs(templatePod) {
+		return nil
+	}
+	allowed, _, isStaticBypass, _, bypassReason := c.evaluateCPUOnlyPodAdmissionDetailed(ctx, templatePod)
+	if allowed {
+		return nil
+	}
+	if isStaticBypass {
+		return &cpuOnlyAdmissionBypassError{reason: bypassReason}
+	}
+	lastSnap, _ := status["lastSnapshotID"].(string)
+	inProgSnap, _ := status["inProgressSnapshotID"].(string)
+	if strings.TrimSpace(lastSnap) != "" || strings.TrimSpace(inProgSnap) != "" {
+		return nil
+	}
+	return &cpuOnlyAdmissionBypassError{reason: bypassReason}
+}
+
 func (c *Controller) createHibernautWithClientAndTimeout(
 	ctx context.Context,
 	dynClient dynamic.Interface,
@@ -905,6 +943,12 @@ func (c *Controller) createHibernautWithClientAndTimeout(
 		}
 		c.recordHydrationFailure(ctx, dm, pod, false, hydErr)
 		return nil, hydErr
+	}
+	if bypassErr := c.checkZeroGPUNewCRGate(ctx, dm, pod, status); bypassErr != nil {
+		if pod == nil {
+			c.recordReconcileHydrationBackoff(migKey, dm.OwnerUID, c.now())
+		}
+		return nil, bypassErr
 	}
 	c.clearHydrationBackoff(migKey)
 

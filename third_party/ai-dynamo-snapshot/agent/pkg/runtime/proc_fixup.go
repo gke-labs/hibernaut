@@ -13,10 +13,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -29,6 +31,326 @@ import (
 // freezing container cgroups so a crashed hibernaut-agent can thaw stranded
 // frozen pod slices on restart.
 const DefaultFrozenPodSlicesMarkerDir = "/run/hibernaut/frozen-pod-slices"
+
+// ExitCodeRestoredProcGone is returned by nsrestore --fixup-restored-proc when
+// /proc/<pid> or /proc/<pid>/ns/* disappears with ENOENT or ESRCH during
+// post-CRIU /proc alignment, signaling the host agent to verify whether the
+// restored workload exited cleanly with exit code 0 before deciding whether to
+// treat the race as clean completion or fail closed and kill the cgroup.
+const ExitCodeRestoredProcGone = 75
+
+// ErrRestoredProcGone indicates that /proc/<pid> or /proc/<pid>/ns/* returned
+// ENOENT or ESRCH because the restored workload exited during post-CRIU /proc
+// alignment.
+var ErrRestoredProcGone = errors.New("restored workload process exited during /proc alignment")
+
+// DefaultProcExitThreadDrainTimeout bounds how long clean exit-0 verification
+// waits for sibling threads of a multi-threaded process (such as PyTorch/CUDA
+// threads unwinding /dev/nvidia* during kernel do_exit after exit_group(0))
+// to finish teardown so num_threads drops to 1.
+const DefaultProcExitThreadDrainTimeout = 2 * time.Second
+
+// DefaultProcExitThreadDrainPollInterval is the polling interval while waiting
+// for sibling threads of a zombie exit-0 leader to finish kernel teardown.
+const DefaultProcExitThreadDrainPollInterval = 20 * time.Millisecond
+
+var (
+	// ProcExitThreadDrainTimeout is the bounded timeout used by
+	// WaitProcCleanExitZero (when maxWait <= 0) and VerifyRestoredProcCleanExitZero.
+	// Configurable in unit tests.
+	ProcExitThreadDrainTimeout = DefaultProcExitThreadDrainTimeout
+	// ProcExitThreadDrainPollInterval is the polling cadence used by
+	// WaitProcCleanExitZero. Configurable in unit tests.
+	ProcExitThreadDrainPollInterval = DefaultProcExitThreadDrainPollInterval
+)
+
+// ProcExitStatus describes the termination status decoded from /proc/<pid>/stat.
+type ProcExitStatus struct {
+	Known      bool
+	Exited     bool
+	ExitCode   int
+	Signaled   bool
+	Signal     syscall.Signal
+	State      string
+	NumThreads int
+}
+
+// ExitedCleanlyZero reports true only when the process has terminated normally
+// with exit code 0 (never signaled, never non-zero, never still running).
+func (s ProcExitStatus) ExitedCleanlyZero() bool {
+	return s.Known && s.Exited && !s.Signaled && s.ExitCode == 0
+}
+
+type procStatExitProbe struct {
+	status                   ProcExitStatus
+	multiThreadCleanExitZero bool
+}
+
+func isZombieProcState(state string) bool {
+	return state == "Z" || state == "X" || state == "x"
+}
+
+func probeProcExitStatus(procRoot string, pid int, expectedPPID int) (procStatExitProbe, error) {
+	if pid <= 0 {
+		return procStatExitProbe{}, fmt.Errorf("invalid PID %d", pid)
+	}
+	statPath := filepath.Join(procRoot, strconv.Itoa(pid), "stat")
+	raw, err := os.ReadFile(statPath)
+	if err != nil {
+		return procStatExitProbe{}, err
+	}
+	statLine := strings.TrimSpace(string(raw))
+	paren := strings.LastIndex(statLine, ")")
+	if paren < 0 || paren+2 > len(statLine) {
+		return procStatExitProbe{}, fmt.Errorf("malformed stat line in %s", statPath)
+	}
+	fields := strings.Fields(statLine[paren+2:])
+	// Linux proc(5) /proc/<pid>/stat defines pid, (comm), plus 50 fields after ')'
+	// ending with field 52 (exit_code) at fields[49], with field 20 (num_threads)
+	// at fields[17]. Read fields[49] explicitly rather than fields[len(fields)-1]
+	// so future kernels appending fields >= 53 never corrupt exit_code decoding.
+	if len(fields) < 50 {
+		return procStatExitProbe{}, fmt.Errorf("stat line in %s has %d post-comm fields, want >= 50", statPath, len(fields))
+	}
+	state := fields[0]
+	numThreads, ntErr := strconv.Atoi(fields[17])
+	if ntErr != nil {
+		return procStatExitProbe{}, fmt.Errorf("parse num_threads field in %s: %w", statPath, ntErr)
+	}
+	if !isZombieProcState(state) {
+		return procStatExitProbe{
+			status: ProcExitStatus{Known: false, State: state, NumThreads: numThreads},
+		}, nil
+	}
+	if expectedPPID > 0 {
+		ppid, pErr := strconv.Atoi(fields[1])
+		if pErr != nil || ppid != expectedPPID {
+			return procStatExitProbe{
+				status: ProcExitStatus{Known: false, State: state, NumThreads: numThreads},
+			}, nil
+		}
+	}
+	rawExit, err := strconv.Atoi(fields[49])
+	if err != nil {
+		return procStatExitProbe{}, fmt.Errorf("parse exit_code field in %s: %w", statPath, err)
+	}
+	ws := syscall.WaitStatus(rawExit)
+	// Require num_threads == 1 for Known=true so a single-read caller never
+	// misclassifies a thread group leader that called pthread_exit(0) while
+	// sibling threads remain alive as a clean process exit.
+	if numThreads != 1 {
+		isCleanZeroCandidate := numThreads > 1 && ws.Exited() && !ws.Signaled() && !ws.CoreDump() && ws.ExitStatus() == 0
+		return procStatExitProbe{
+			status: ProcExitStatus{
+				Known:      false,
+				State:      state,
+				NumThreads: numThreads,
+			},
+			multiThreadCleanExitZero: isCleanZeroCandidate,
+		}, nil
+	}
+	return procStatExitProbe{
+		status: ProcExitStatus{
+			Known:      true,
+			Exited:     ws.Exited(),
+			ExitCode:   ws.ExitStatus(),
+			Signaled:   ws.Signaled(),
+			Signal:     ws.Signal(),
+			State:      state,
+			NumThreads: numThreads,
+		},
+	}, nil
+}
+
+// InspectProcExitStatus reads <procRoot>/<pid>/stat to determine whether pid
+// has terminated (state Z or X/x) as a single-threaded zombie (num_threads == 1)
+// and decodes its WaitStatus from field 52 (exit_code, post-comm index 49).
+// When expectedPPID > 0, PPid must match expectedPPID to guard against PID
+// reuse. Live processes or multi-threaded zombies (such as a leader after
+// pthread_exit while sibling threads remain alive) return Known=false.
+func InspectProcExitStatus(procRoot string, pid int, expectedPPID int) (ProcExitStatus, error) {
+	probe, err := probeProcExitStatus(procRoot, pid, expectedPPID)
+	if err != nil {
+		return ProcExitStatus{}, err
+	}
+	return probe.status, nil
+}
+
+// WaitProcCleanExitZero reads <procRoot>/<pid>/stat like InspectProcExitStatus
+// and, when it observes a zombie/dead process (state Z/X/x) with matching
+// expectedPPID, normal exit code 0 (not signaled), and num_threads > 1, polls
+// briefly up to maxWait (defaulting to ProcExitThreadDrainTimeout when <= 0)
+// for sibling threads unwinding exit_group(0) to finish kernel teardown so
+// num_threads reaches 1. It aborts immediately and fails closed on non-zero exit
+// codes, signals, PPID mismatch, non-zombie state, read errors, context
+// cancellation, or timeout with num_threads > 1 (preserving fail-closed
+// protection against pthread_exit(0) leaders with live sibling threads). If
+// /proc/<pid>/stat disappears during polling (ENOENT/ESRCH), it returns that
+// error so callers can fall through to CRI verification.
+func WaitProcCleanExitZero(
+	ctx context.Context,
+	procRoot string,
+	pid int,
+	expectedPPID int,
+	maxWait time.Duration,
+) (ProcExitStatus, error) {
+	probe, err := probeProcExitStatus(procRoot, pid, expectedPPID)
+	if err != nil || !probe.multiThreadCleanExitZero {
+		return probe.status, err
+	}
+	if maxWait <= 0 {
+		maxWait = ProcExitThreadDrainTimeout
+	}
+	if maxWait <= 0 {
+		return probe.status, nil
+	}
+	pollInterval := ProcExitThreadDrainPollInterval
+	if pollInterval <= 0 {
+		pollInterval = DefaultProcExitThreadDrainPollInterval
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	deadline := time.Now().Add(maxWait)
+	lastStatus := probe.status
+	for {
+		if ctx.Err() != nil {
+			return lastStatus, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return lastStatus, nil
+		}
+		sleep := pollInterval
+		if remaining < sleep {
+			sleep = remaining
+		}
+		timer := time.NewTimer(sleep)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return lastStatus, nil
+		case <-timer.C:
+		}
+		probe, err = probeProcExitStatus(procRoot, pid, expectedPPID)
+		if err != nil {
+			return ProcExitStatus{}, err
+		}
+		if !probe.multiThreadCleanExitZero {
+			return probe.status, nil
+		}
+		lastStatus = probe.status
+	}
+}
+
+func isProcNotFoundErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, unix.ENOENT) ||
+		errors.Is(err, unix.ESRCH) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ESRCH) ||
+		errors.Is(err, ErrRestoredProcGone)
+}
+
+func isProcEntryNotFoundErr(err error, procRoot string, workloadHostPID int) bool {
+	if !isProcNotFoundErr(err) {
+		return false
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Path != "" {
+		pidPrefix := filepath.Clean(filepath.Join(procRoot, strconv.Itoa(workloadHostPID)))
+		cleanPath := filepath.Clean(pathErr.Path)
+		if cleanPath != pidPrefix && !strings.HasPrefix(cleanPath, pidPrefix+string(filepath.Separator)) {
+			return false
+		}
+	}
+	return true
+}
+
+func isNSRestoreFixupProcNotFound(runErr error, output string, workloadHostPID int) bool {
+	if runErr == nil {
+		return false
+	}
+	if isProcNotFoundErr(runErr) {
+		return true
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) {
+		if exitErr.ExitCode() == ExitCodeRestoredProcGone {
+			return true
+		}
+		if exitErr.ProcessState != nil {
+			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+				// When PID 1 of the nested PID namespace exits cleanly, Linux
+				// zap_pid_ns_processes() terminates nsrestore inside that namespace
+				// with SIGKILL. Allow tryCleanExitZero to check strict PPID,
+				// single-thread, and exit-0 verification only for SIGKILL; all other
+				// signals remain fail-closed.
+				return ws.Signal() == syscall.SIGKILL
+			}
+		}
+		if exitErr.ExitCode() <= 0 {
+			return false
+		}
+	}
+	lower := strings.ToLower(output)
+	pidProcPath := fmt.Sprintf("/proc/%d", workloadHostPID)
+	hasTargetProc := (workloadHostPID > 0 && strings.Contains(lower, pidProcPath)) ||
+		strings.Contains(lower, "/ns/") ||
+		strings.Contains(lower, "'ns/")
+	hasNotFound := strings.Contains(lower, "no such file or directory") ||
+		strings.Contains(lower, "no such process") ||
+		strings.Contains(lower, "enoent") ||
+		strings.Contains(lower, "esrch")
+	return hasTargetProc && hasNotFound
+}
+
+// VerifyRestoredProcCleanExitZero reports true ONLY when the restored workload
+// process (via /proc/<pid>/stat zombie exit_code) or container (via the
+// optional CRI fallback when /proc/<pid>/stat has already been reaped) is
+// confirmed to have exited cleanly with exit code 0. Any non-zero exit, signal
+// kill, live process, PPID mismatch, or unknown/unconfirmed exit status fails
+// closed and returns false.
+func VerifyRestoredProcCleanExitZero(
+	ctx context.Context,
+	procRoot string,
+	pid int,
+	expectedPPID int,
+	verifyContainerCleanExitZero func(context.Context) (bool, error),
+) (bool, string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if pid > 0 && strings.TrimSpace(procRoot) != "" {
+		st, err := WaitProcCleanExitZero(ctx, procRoot, pid, expectedPPID, 0)
+		if err == nil {
+			if st.Known {
+				if st.ExitedCleanlyZero() {
+					return true, "proc_stat_zombie_exit_0"
+				}
+				return false, fmt.Sprintf("proc_stat_non_zero(exit=%d,signaled=%t,signal=%d)", st.ExitCode, st.Signaled, st.Signal)
+			}
+			return false, fmt.Sprintf("proc_stat_unconfirmed(state=%s,threads=%d)", st.State, st.NumThreads)
+		}
+		if !isProcNotFoundErr(err) {
+			return false, fmt.Sprintf("proc_stat_read_error(%v)", err)
+		}
+	}
+	if verifyContainerCleanExitZero == nil {
+		return false, "exit_status_unknown"
+	}
+	ok, err := verifyContainerCleanExitZero(ctx)
+	if err != nil {
+		return false, fmt.Sprintf("container_status_error(%v)", err)
+	}
+	if !ok {
+		return false, "container_status_not_exit_0"
+	}
+	return true, "container_status_exit_0"
+}
 
 var (
 	hostCgroupRootForProcFixup       = HostCgroupPath
@@ -400,11 +722,35 @@ func IsRestoredProcAligned(procRoot string, workloadHostPID int) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("stat workload pid namespace: %w", err)
 	}
+	if _, rootErr := os.Stat(filepath.Join(pidDir, "root")); rootErr != nil {
+		return false, fmt.Errorf("stat workload root: %w", rootErr)
+	}
 	mountedProcPidNS, err := os.Stat(filepath.Join(pidDir, "root", "proc", "1", "ns", "pid"))
 	if err != nil {
+		if isProcNotFoundErr(err) {
+			if _, rootErr := os.Stat(filepath.Join(pidDir, "root")); rootErr != nil {
+				return false, fmt.Errorf("stat workload root: %w", rootErr)
+			}
+		}
 		return false, nil
 	}
 	return os.SameFile(targetPidNS, mountedProcPidNS), nil
+}
+
+// EnsureRestoredProcAlignedOptions configures host-side post-CRIU /proc alignment.
+type EnsureRestoredProcAlignedOptions struct {
+	// AllowCleanExitZero allows ENOENT/ESRCH on /proc/<pid> or /proc/<pid>/ns/*
+	// during post-CRIU alignment to be treated as clean completion ONLY when
+	// the restored workload or container is verified to have exited cleanly with
+	// exit code 0. Callers on the checkpoint path leave this false (fail closed).
+	AllowCleanExitZero bool
+	// ExpectedParentPID, when > 0, is checked against /proc/<workloadHostPID>/stat
+	// PPid when verifying zombie exit-0 status to guard against PID reuse.
+	ExpectedParentPID int
+	// VerifyContainerCleanExitZero is an optional CRI fallback consulted only
+	// when /proc/<workloadHostPID>/stat has already been reaped (ENOENT/ESRCH).
+	// It must return (true, nil) only when the container exited cleanly with 0.
+	VerifyContainerCleanExitZero func(ctx context.Context) (bool, error)
 }
 
 // EnsureRestoredProcAligned checks whether the restored workload's /proc mount
@@ -422,9 +768,60 @@ func EnsureRestoredProcAligned(
 	workloadHostPID int,
 	nsrestoreBinaryPath string,
 	log logr.Logger,
+) error {
+	return EnsureRestoredProcAlignedWithOptions(
+		ctx,
+		procRoot,
+		workloadHostPID,
+		nsrestoreBinaryPath,
+		EnsureRestoredProcAlignedOptions{},
+		log,
+	)
+}
+
+// EnsureRestoredProcAlignedWithOptions performs EnsureRestoredProcAligned with
+// optional post-CRIU clean exit-0 race handling.
+func EnsureRestoredProcAlignedWithOptions(
+	ctx context.Context,
+	procRoot string,
+	workloadHostPID int,
+	nsrestoreBinaryPath string,
+	opts EnsureRestoredProcAlignedOptions,
+	log logr.Logger,
 ) (retErr error) {
+	tryCleanExitZero := func(phase string, err error) bool {
+		if !opts.AllowCleanExitZero {
+			return false
+		}
+		ok, source := VerifyRestoredProcCleanExitZero(
+			ctx,
+			procRoot,
+			workloadHostPID,
+			opts.ExpectedParentPID,
+			opts.VerifyContainerCleanExitZero,
+		)
+		if !ok {
+			log.V(1).Info("Post-CRIU /proc alignment hit ENOENT/ESRCH but clean exit-0 was not confirmed; failing closed",
+				"phase", phase,
+				"workload_host_pid", workloadHostPID,
+				"reason", source,
+				"err", err.Error(),
+			)
+			return false
+		}
+		log.Info("Restored workload exited cleanly with exit code 0 during post-CRIU /proc alignment; treating as clean completion",
+			"phase", phase,
+			"workload_host_pid", workloadHostPID,
+			"verification", source,
+		)
+		return true
+	}
+
 	aligned, err := IsRestoredProcAligned(procRoot, workloadHostPID)
 	if err != nil {
+		if isProcEntryNotFoundErr(err, procRoot, workloadHostPID) && tryCleanExitZero("pre_check", err) {
+			return nil
+		}
 		return err
 	}
 	if aligned {
@@ -435,6 +832,9 @@ func EnsureRestoredProcAligned(
 	pidDir := filepath.Join(procRoot, strconv.Itoa(workloadHostPID))
 	cgroupData, cgReadErr := os.ReadFile(filepath.Join(pidDir, "cgroup"))
 	if cgReadErr != nil {
+		if isProcEntryNotFoundErr(cgReadErr, procRoot, workloadHostPID) && tryCleanExitZero("read_cgroup", cgReadErr) {
+			return nil
+		}
 		return fmt.Errorf("read workload cgroup for /proc alignment: %w", cgReadErr)
 	}
 	cgroupRoot, cgParseErr := parseUnifiedCgroupData(cgroupData, filepath.Join(pidDir, "cgroup"))
@@ -470,6 +870,9 @@ func EnsureRestoredProcAligned(
 		if freezeMarkerPath != "" {
 			_ = os.Remove(freezeMarkerPath)
 		}
+		if isProcEntryNotFoundErr(err, procRoot, workloadHostPID) && tryCleanExitZero("open_mnt_ns", err) {
+			return nil
+		}
 		return fmt.Errorf("open workload mount namespace for /proc alignment: %w", err)
 	}
 	defer mountNS.Close()
@@ -484,6 +887,9 @@ func EnsureRestoredProcAligned(
 	if err != nil {
 		if freezeMarkerPath != "" {
 			_ = os.Remove(freezeMarkerPath)
+		}
+		if isProcEntryNotFoundErr(err, procRoot, workloadHostPID) && tryCleanExitZero("prepare_ns_cmd", err) {
+			return nil
 		}
 		return fmt.Errorf("prepare /proc alignment namespace command: %w", err)
 	}
@@ -517,12 +923,18 @@ func EnsureRestoredProcAligned(
 
 	out, runErr := cmd.CombinedOutput()
 	if runErr != nil {
+		if isNSRestoreFixupProcNotFound(runErr, string(out), workloadHostPID) && tryCleanExitZero("run_nsrestore", runErr) {
+			return nil
+		}
 		return fmt.Errorf("nsrestore --fixup-restored-proc failed for host PID %d: %w (output: %s)",
 			workloadHostPID, runErr, strings.TrimSpace(string(out)))
 	}
 
 	afterAligned, checkErr := IsRestoredProcAligned(procRoot, workloadHostPID)
 	if checkErr != nil {
+		if isProcEntryNotFoundErr(checkErr, procRoot, workloadHostPID) && tryCleanExitZero("post_check", checkErr) {
+			return nil
+		}
 		return fmt.Errorf("verify /proc alignment after fixup: %w", checkErr)
 	}
 	if !afterAligned {
@@ -540,6 +952,11 @@ type FixupRestoredProcOptions struct {
 	HostCgroup    *os.File
 	HostCgroupDir string
 	FreezeTimeout time.Duration
+	// ProcRoot is a test-only seam that overrides "/proc" for PID namespace
+	// alignment, mountinfo, and post-remount verification reads when non-empty.
+	// It does not sandbox real /proc mount or unmount operations; production
+	// callers leave this empty.
+	ProcRoot string
 }
 
 // ExpectedProcSubmount pairs a required /proc submount or mask with whether the
@@ -615,15 +1032,19 @@ type procFixupHooks struct {
 	verifyPIDNamespaceMatch func() error
 }
 
+func isProcAlignedAt(procRoot string) bool {
+	selfNS, err := os.Stat(filepath.Join(procRoot, "self", "ns", "pid"))
+	if err != nil {
+		return false
+	}
+	pid1NS, err1 := os.Stat(filepath.Join(procRoot, "1", "ns", "pid"))
+	return err1 == nil && os.SameFile(selfNS, pid1NS)
+}
+
 func defaultProcFixupHooks() procFixupHooks {
 	return procFixupHooks{
 		isAlreadyAligned: func() bool {
-			selfNS, err := os.Stat("/proc/self/ns/pid")
-			if err != nil {
-				return false
-			}
-			pid1NS, err1 := os.Stat("/proc/1/ns/pid")
-			return err1 == nil && os.SameFile(selfNS, pid1NS)
+			return isProcAlignedAt("/proc")
 		},
 		openMountInfo: func() (io.ReadCloser, error) {
 			return os.Open("/proc/self/mountinfo")
@@ -663,6 +1084,9 @@ func defaultProcFixupHooks() procFixupHooks {
 			}
 			afterPID1, err := os.Stat("/proc/1/ns/pid")
 			if err != nil {
+				if isProcNotFoundErr(err) {
+					return fmt.Errorf("%w: stat /proc/1/ns/pid after remount: %w", ErrRestoredProcGone, err)
+				}
 				return fmt.Errorf("stat /proc/1/ns/pid after remount: %w", err)
 			}
 			if !os.SameFile(afterSelf, afterPID1) {
@@ -851,6 +1275,31 @@ func FixupRestoredProcInNamespace(log logr.Logger) error {
 // before unfreezing, triggering container-scoped cgroup.kill on any failure.
 func FixupRestoredProcWithOptions(ctx context.Context, opts FixupRestoredProcOptions, log logr.Logger) (retErr error) {
 	hooks := activeProcFixupHooks
+	if procRoot := strings.TrimSpace(opts.ProcRoot); procRoot != "" {
+		hooks.isAlreadyAligned = func() bool {
+			return isProcAlignedAt(procRoot)
+		}
+		hooks.openMountInfo = func() (io.ReadCloser, error) {
+			return os.Open(filepath.Join(procRoot, "self", "mountinfo"))
+		}
+		hooks.verifyPIDNamespaceMatch = func() error {
+			afterSelf, err := os.Stat(filepath.Join(procRoot, "self", "ns", "pid"))
+			if err != nil {
+				return fmt.Errorf("stat %s/self/ns/pid after remount: %w", procRoot, err)
+			}
+			afterPID1, err := os.Stat(filepath.Join(procRoot, "1", "ns", "pid"))
+			if err != nil {
+				if isProcNotFoundErr(err) {
+					return fmt.Errorf("%w: stat %s/1/ns/pid after remount: %w", ErrRestoredProcGone, procRoot, err)
+				}
+				return fmt.Errorf("stat %s/1/ns/pid after remount: %w", procRoot, err)
+			}
+			if !os.SameFile(afterSelf, afterPID1) {
+				return fmt.Errorf("%s/1/ns/pid does not match %s/self/ns/pid after procfs remount", procRoot, procRoot)
+			}
+			return nil
+		}
+	}
 	if hooks.isAlreadyAligned() {
 		log.V(1).Info("/proc already aligned with active PID namespace")
 		return nil
@@ -918,17 +1367,24 @@ func FixupRestoredProcWithOptions(ctx context.Context, opts FixupRestoredProcOpt
 		if !frozenActive {
 			return
 		}
-		if retErr != nil {
+		procGone := errors.Is(retErr, ErrRestoredProcGone)
+		if retErr != nil && !procGone {
 			if kErr := killTargetCgroup(); kErr != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("kill container cgroup after /proc alignment failure: %w", kErr))
 			}
 		}
 		if unfreezeSiblings != nil {
-			if sErr := unfreezeSiblings(); sErr != nil && retErr == nil {
-				retErr = fmt.Errorf("unfreeze sibling pod leaf cgroups after /proc alignment: %w", sErr)
+			if sErr := unfreezeSiblings(); sErr != nil {
+				if retErr == nil || procGone {
+					if procGone {
+						_ = killTargetCgroup()
+					}
+					retErr = fmt.Errorf("unfreeze sibling pod leaf cgroups after /proc alignment: %w", sErr)
+					procGone = false
+				}
 			}
 		}
-		if uErr := unfreeze(); uErr != nil && retErr == nil {
+		if uErr := unfreeze(); uErr != nil && (retErr == nil || procGone) {
 			_ = killTargetCgroup()
 			retErr = uErr
 		}

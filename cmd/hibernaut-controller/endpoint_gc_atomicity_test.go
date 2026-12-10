@@ -920,7 +920,14 @@ func TestPostCompletedKindPodAtomicityAndHydration(t *testing.T) {
 					"hibernaut.gke.io/injected":    "true",
 				},
 			},
-			Spec:   corev1.PodSpec{NodeName: "node-2", Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:v2"}}},
+			Spec: corev1.PodSpec{
+				NodeName: "node-2",
+				Containers: []corev1.Container{{
+					Name:      "trainer",
+					Image:     "pytorch:v2",
+					Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")}},
+				}},
+			},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning},
 		}
 	}
@@ -1270,7 +1277,13 @@ func TestPostCompletedKindPodAtomicityAndHydration(t *testing.T) {
 					APIVersion: "batch/v1", Kind: "Job", Name: "b4-job", UID: "uid-b4-run2", Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
 				}},
 			},
-			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:v2"}}},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{
+				Name:  "trainer",
+				Image: "pytorch:v2",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")},
+				},
+			}}},
 		}
 		target, _ := workload.ResolvePodTarget(pod)
 		staleCompletedSM := &unstructured.Unstructured{

@@ -35,6 +35,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -90,6 +91,31 @@ var ErrPreconditionFailed = errors.New("gcs precondition failed")
 
 // ErrManifestNotFound indicates manifest.yaml has not been uploaded to GCS yet.
 var ErrManifestNotFound = errors.New("checkpoint manifest not found in GCS")
+
+// ErrSnapshotQuotaExhausted indicates object storage rejected a transfer because a
+// bucket or project storage quota (such as Zonal Rapid storage class bytes) is exhausted.
+var ErrSnapshotQuotaExhausted = errors.New("gcs snapshot storage quota exhausted")
+
+// IsQuotaExhausted reports whether err indicates a non-retryable storage quota exhaustion
+// error such as Zonal Rapid storage class byte quota exhaustion.
+func IsQuotaExhausted(err error) bool {
+	return errors.Is(err, ErrSnapshotQuotaExhausted)
+}
+
+func isRapidZonalQuotaExhausted(statusCode int, body string) bool {
+	if statusCode != http.StatusTooManyRequests {
+		return false
+	}
+	lower := strings.ToLower(body)
+	if strings.Contains(lower, "rapid_zonal_bytes") ||
+		strings.Contains(lower, "rapid storage class byte") {
+		return true
+	}
+	return strings.Contains(lower, "rapid") &&
+		strings.Contains(lower, "byte") &&
+		strings.Contains(lower, "quota") &&
+		(strings.Contains(lower, "exceeded") || strings.Contains(lower, "exhausted"))
+}
 
 var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 
@@ -1332,8 +1358,14 @@ func (e *gcsHTTPStatusError) Error() string {
 }
 
 func (e *gcsHTTPStatusError) Unwrap() error {
-	if e != nil && e.StatusCode == http.StatusPreconditionFailed {
+	if e == nil {
+		return nil
+	}
+	if e.StatusCode == http.StatusPreconditionFailed {
 		return ErrPreconditionFailed
+	}
+	if isRapidZonalQuotaExhausted(e.StatusCode, e.Body) {
+		return ErrSnapshotQuotaExhausted
 	}
 	return nil
 }
@@ -1651,6 +1683,9 @@ func classifyGCSRetry(ctx context.Context, err error, defaultBackoff time.Durati
 	if errors.As(err, &conflictErr) {
 		return false, "", 0
 	}
+	if errors.Is(err, ErrSnapshotQuotaExhausted) {
+		return false, "", 0
+	}
 	if isStallTimeoutError(err) {
 		return true, "stall_timeout", capWaitToDeadline(ctx, defaultBackoff)
 	}
@@ -1674,6 +1709,9 @@ func classifyGCSRetry(ctx context.Context, err error, defaultBackoff time.Durati
 				strings.Contains(statusErr.Body, "<Code>OperationAborted</Code>")):
 			return true, "s3_conditional_conflict", w
 		case statusErr.StatusCode == http.StatusTooManyRequests:
+			if isRapidZonalQuotaExhausted(statusErr.StatusCode, statusErr.Body) {
+				return false, "", 0
+			}
 			return true, "rate_limited", w
 		case statusErr.StatusCode == http.StatusNotImplemented:
 			// 501 is permanent (for example a Zonal bucket rejecting a JSON API call), so
@@ -1806,5 +1844,94 @@ var (
 	sharedDefaultCompLimit   int64
 	sharedDefaultCompPoolPtr *compressedByteLimiter
 
+	sharedUploadWorkerMu        sync.Mutex
+	sharedNodeUploadWorkerSemCh chan struct{}
+
 	bootNodefsPath = "/host/proc/1/root/var/lib/kubelet"
 )
+
+const defaultPostTransferFreeOSMemoryMinBytes = 64 * 1024 * 1024 // 64 MiB
+
+var (
+	activeLargeTransfers       atomic.Int64
+	pendingFreeOSMemoryBytes   atomic.Int64
+	freeOSMemoryRunning        atomic.Bool
+	postTransferFreeOSMemoryMu sync.RWMutex
+	postTransferFreeOSMinBytes int64 = defaultPostTransferFreeOSMemoryMinBytes
+	postTransferFreeOSMemoryFn       = func() {
+		debug.FreeOSMemory()
+	}
+)
+
+func beginLargeTransfer() {
+	activeLargeTransfers.Add(1)
+}
+
+func endLargeTransfer(transferredBytes int64) {
+	if transferredBytes > 0 {
+		pendingFreeOSMemoryBytes.Add(transferredBytes)
+	}
+	rem := activeLargeTransfers.Add(-1)
+	if rem < 0 {
+		activeLargeTransfers.Store(0)
+		rem = 0
+	}
+	if rem > 0 {
+		return
+	}
+	maybeTriggerPostTransferFreeOSMemory()
+}
+
+func maybeTriggerPostTransferFreeOSMemory() {
+	if activeLargeTransfers.Load() > 0 {
+		return
+	}
+	postTransferFreeOSMemoryMu.RLock()
+	minBytes := postTransferFreeOSMinBytes
+	fn := postTransferFreeOSMemoryFn
+	postTransferFreeOSMemoryMu.RUnlock()
+	if minBytes <= 0 {
+		minBytes = defaultPostTransferFreeOSMemoryMinBytes
+	}
+	if fn == nil || pendingFreeOSMemoryBytes.Load() < minBytes {
+		return
+	}
+	if !freeOSMemoryRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		for {
+			for {
+				if activeLargeTransfers.Load() > 0 {
+					break
+				}
+				postTransferFreeOSMemoryMu.RLock()
+				curMin := postTransferFreeOSMinBytes
+				curFn := postTransferFreeOSMemoryFn
+				postTransferFreeOSMemoryMu.RUnlock()
+				if curMin <= 0 {
+					curMin = defaultPostTransferFreeOSMemoryMinBytes
+				}
+				if curFn == nil || pendingFreeOSMemoryBytes.Load() < curMin {
+					break
+				}
+				pendingFreeOSMemoryBytes.Store(0)
+				curFn()
+			}
+			freeOSMemoryRunning.Store(false)
+			postTransferFreeOSMemoryMu.RLock()
+			curMin := postTransferFreeOSMinBytes
+			curFn := postTransferFreeOSMemoryFn
+			postTransferFreeOSMemoryMu.RUnlock()
+			if curMin <= 0 {
+				curMin = defaultPostTransferFreeOSMemoryMinBytes
+			}
+			if curFn == nil || activeLargeTransfers.Load() > 0 || pendingFreeOSMemoryBytes.Load() < curMin {
+				return
+			}
+			if !freeOSMemoryRunning.CompareAndSwap(false, true) {
+				return
+			}
+		}
+	}()
+}

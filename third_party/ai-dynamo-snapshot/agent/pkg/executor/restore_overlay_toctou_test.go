@@ -319,7 +319,7 @@ func TestRestoreAlignRestoredProcFailureAndCuInterposePreLockOrder(t *testing.T)
 		execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
 			return &RestoreInNamespaceResult{RestoredPID: 909}, nil
 		}
-		validateRestoredProcessFunc = func(string, int, logr.Logger) error { return nil }
+		validateRestoredProcessFunc = func(context.Context, string, int, logr.Logger) error { return nil }
 		restorePodSliceCgroupsFunc = func(int, string, []string, []types.ProcessCgroupManifest, logr.Logger) error { return nil }
 		alignRestoredProcFunc = func(context.Context, int, string, int, logr.Logger) error {
 			return errors.New("injected post-restore /proc alignment failure")
@@ -355,12 +355,23 @@ func TestRestoreAlignRestoredProcFailureAndCuInterposePreLockOrder(t *testing.T)
 }
 
 const (
-	rc11Sec1RoleEnv       = "HIBERNAUT_TEST_OVL_SEC_ROLE"
-	rc11Sec1HelperBinEnv  = "HIBERNAUT_TEST_OVL_SEC_NS_BIND_MOUNT"
-	rc11Sec1MergedDirEnv  = "HIBERNAUT_TEST_OVL_SEC_MERGED_DIR"
-	rc11Sec1BindHostsEnv  = "HIBERNAUT_TEST_OVL_SEC_BIND_HOSTS_SRC"
-	rc11Sec1RanMarkerLine = "OVL_SEC_TEST_ALL_OVERLAYFS_CASES_EXECUTED"
+	rc11Sec1RoleEnv                = "HIBERNAUT_TEST_OVL_SEC_ROLE"
+	rc11Sec1HelperBinEnv           = "HIBERNAUT_TEST_OVL_SEC_NS_BIND_MOUNT"
+	rc11Sec1MergedDirEnv           = "HIBERNAUT_TEST_OVL_SEC_MERGED_DIR"
+	rc11Sec1BindHostsEnv           = "HIBERNAUT_TEST_OVL_SEC_BIND_HOSTS_SRC"
+	rc11Sec1RanMarkerLine          = "OVL_SEC_TEST_ALL_OVERLAYFS_CASES_EXECUTED"
+	rc11Sec1OverlayEPERMMarkerLine = "OVL_SEC_TEST_OVERLAYFS_USERNS_EPERM"
+	rc11Sec1CaseFRanMarkerLine     = "OVL_SEC_TEST_CASEF_EXECUTED"
 )
+
+func isOverlayUsernsMountPermErr(userxattrErr, plainErr error) bool {
+	isPerm := func(err error) bool {
+		return errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES)
+	}
+	return isPerm(plainErr) && (isPerm(userxattrErr) || errors.Is(userxattrErr, unix.EINVAL))
+}
+
+var overlayPermDeniedCount int
 
 // Linux overlayfs + ns-bind-mount + nsrestore Exploit Regression Suite.
 func TestOverlayFSContainerNamespaceTOCTOUSuite(t *testing.T) {
@@ -400,6 +411,12 @@ func TestOverlayFSContainerNamespaceTOCTOUSuite(t *testing.T) {
 	}
 	if runErr != nil {
 		t.Fatalf(" overlayfs sandbox failed: %v\n%s", runErr, outStr)
+	}
+	if strings.Contains(outStr, rc11Sec1OverlayEPERMMarkerLine) && !strings.Contains(outStr, rc11Sec1RanMarkerLine) {
+		if !strings.Contains(outStr, rc11Sec1CaseFRanMarkerLine) {
+			t.Fatalf("overlayfs sandbox skipped overlay cases without verifying CaseF:\n%s", outStr)
+		}
+		t.Skipf("unprivileged userns overlayfs mount unavailable; CaseF verified")
 	}
 	if !strings.Contains(outStr, rc11Sec1RanMarkerLine) {
 		t.Fatalf(" overlayfs sandbox did not run all cases:\n%s", outStr)
@@ -560,6 +577,12 @@ func startOverlayContainer(
 	if err := unix.Mount("overlay", mergedDir, "overlay", 0, optsUserxattr); err != nil {
 		optsPlain := fmt.Sprintf("lowerdir=%s,upperdir=%s,workdir=%s", lowerDir, upperDir, workDir)
 		if err2 := unix.Mount("overlay", mergedDir, "overlay", 0, optsPlain); err2 != nil {
+			_ = unix.Unmount(base, unix.MNT_DETACH)
+			_ = os.RemoveAll(base)
+			if isOverlayUsernsMountPermErr(err, err2) {
+				overlayPermDeniedCount++
+				t.Skipf("unprivileged userns overlayfs mount unavailable: %v / %v", err, err2)
+			}
 			t.Fatalf("mount overlayfs (%v / %v)", err, err2)
 		}
 	}
@@ -799,6 +822,9 @@ func runOverlayTOCTOUAgentSandbox(t *testing.T) {
 	inRootHelper := setupAgentRootPivot(t, compiledHelper)
 	ctx := context.Background()
 	nsm := nsmount.NewWithBinaryPath(inRootHelper, testr.New(t))
+	overlayPermDeniedCount = 0
+	overlayCasesCompleted := 0
+	caseFCompleted := false
 
 	// Case A: Standard image with lowerdir /tmp + /etc and opaque recreated /tmp on overlayfs.
 	t.Run("CaseA_OpaqueRecreatedTmpBlocksRenameAndPreservesCuInterpose", func(t *testing.T) {
@@ -897,6 +923,7 @@ func runOverlayTOCTOUAgentSandbox(t *testing.T) {
 		if got := ctrFail.do("lstat-exists /tmp/snapshot-cuda"); got != "ENOENT" {
 			t.Fatalf("expected /tmp/snapshot-cuda dir removed after failure cleanup, got %s", got)
 		}
+		overlayCasesCompleted++
 	})
 
 	// Case B: Upper-only /etc and /tmp image (lowerdir has neither /etc nor /tmp) + /etc/hosts bind mount.
@@ -945,6 +972,7 @@ func runOverlayTOCTOUAgentSandbox(t *testing.T) {
 		if got := ctr.do("read /etc/hosts"); got != "DATA:127.0.0.1 kubelet-hosts-preserved" {
 			t.Fatalf("/etc/hosts after unmask = %s, want kubelet bind mount intact", got)
 		}
+		overlayCasesCompleted++
 	})
 
 	// Case C: ENOENT /etc image (merged has NO /etc directory at all).
@@ -988,6 +1016,7 @@ func runOverlayTOCTOUAgentSandbox(t *testing.T) {
 		if got := ctr.do("lstat-exists /etc"); got != "ENOENT" {
 			t.Fatalf("after unmask on ENOENT image, /etc = %s, want ENOENT", got)
 		}
+		overlayCasesCompleted++
 	})
 
 	// Case D: Symlink /tmp and /etc attacks fail closed with ELOOP.
@@ -1032,6 +1061,7 @@ func runOverlayTOCTOUAgentSandbox(t *testing.T) {
 		if got := ctrEtcSym.do("verify-loader"); got != "ELOOP" {
 			t.Fatalf("verify-loader on symlinked /etc = %s, want ELOOP", got)
 		}
+		overlayCasesCompleted++
 	})
 
 	// Case E: MountCuInterposePID mounts /tmp/snapshot-cuda read-only
@@ -1068,6 +1098,7 @@ func runOverlayTOCTOUAgentSandbox(t *testing.T) {
 		if got := ctr.do("lstat-exists /tmp/snapshot-cuda"); got != "ENOENT" {
 			t.Fatalf("expected /tmp/snapshot-cuda removed after Unmount, got %s", got)
 		}
+		overlayCasesCompleted++
 	})
 
 	// Case F: Restore() end-to-end with manifest.CuInterpose != nil mounts CuInterpose BEFORE Bundle
@@ -1127,7 +1158,7 @@ func runOverlayTOCTOUAgentSandbox(t *testing.T) {
 				}
 				return &RestoreInNamespaceResult{RestoredPID: 101}, nil
 			}
-			validateRestoredProcessFunc = func(string, int, logr.Logger) error { return nil }
+			validateRestoredProcessFunc = func(context.Context, string, int, logr.Logger) error { return nil }
 			restorePodSliceCgroupsFunc = func(int, string, []string, []types.ProcessCgroupManifest, logr.Logger) error { return nil }
 			alignRestoredProcFunc = func(context.Context, int, string, int, logr.Logger) error { return nil }
 
@@ -1170,9 +1201,17 @@ func runOverlayTOCTOUAgentSandbox(t *testing.T) {
 				t.Fatalf("failExec=%t events = %v, want %v", failExec, events, want)
 			}
 		}
+		caseFCompleted = true
 	})
 
 	// Also verify cuda.CommandWithLoaderInhibitCache is linked cleanly in executor tests.
 	_ = cuda.ValidatePinnedHelperFDPath
-	fmt.Println(rc11Sec1RanMarkerLine)
+	if caseFCompleted {
+		fmt.Println(rc11Sec1CaseFRanMarkerLine)
+	}
+	if overlayCasesCompleted == 5 && caseFCompleted {
+		fmt.Println(rc11Sec1RanMarkerLine)
+	} else if overlayCasesCompleted == 0 && overlayPermDeniedCount == 5 && caseFCompleted {
+		fmt.Println(rc11Sec1OverlayEPERMMarkerLine)
+	}
 }

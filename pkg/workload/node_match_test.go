@@ -189,6 +189,12 @@ func TestNodeMatchingAndEvaluateClusterWideKernelOrDriverSkew(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "train-0", Namespace: "default"},
 		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "trainer",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+				},
+			}},
 			NodeSelector: map[string]string{
 				"cloud.google.com/compute-class": "hibernaut-spot-l4",
 			},
@@ -218,7 +224,7 @@ func TestNodeMatchingAndEvaluateClusterWideKernelOrDriverSkew(t *testing.T) {
 		pod, ccObj,
 		"6.8.0-1021-gke", "570.124.06",
 		"node-upgraded", "6.8.0-1021-gke", "580.82.07",
-		nil,
+		nil, nil,
 	) {
 		t.Fatal("expected AllNodesMismatch=false when compatible peer node-old (570.124.06) is Ready")
 	}
@@ -231,7 +237,7 @@ func TestNodeMatchingAndEvaluateClusterWideKernelOrDriverSkew(t *testing.T) {
 		pod, ccObj,
 		"6.8.0-1021-gke", "570.124.06",
 		"node-upgraded", "6.8.0-1021-gke", "580.82.07",
-		nil,
+		nil, nil,
 	) {
 		t.Fatal("expected AllNodesMismatch=false when peer node carries only channel label 'default' without numeric driver")
 	}
@@ -246,8 +252,182 @@ func TestNodeMatchingAndEvaluateClusterWideKernelOrDriverSkew(t *testing.T) {
 		pod, ccObj,
 		"6.8.0-1021-gke", "570.124.06",
 		"node-upgraded", "6.8.0-1021-gke", "580.82.07",
-		map[string]string{"node-peer-2": "580.82.07"},
+		map[string]string{"node-peer-2": "580.82.07"}, nil,
 	) {
 		t.Fatal("expected AllNodesMismatch=true when all Ready matching L4 nodes report 580.82.07 vs checkpoint 570.124.06")
+	}
+}
+
+func TestEvaluateClusterWideKernelSkewZeroGPU(t *testing.T) {
+	cpuSel := map[string]string{"hibernaut-enabled": "true", "team": "ml"}
+	makeNode := func(name, kernel string, ready, unsched bool, lbls map[string]string, alloc corev1.ResourceList) *corev1.Node {
+		condStatus := corev1.ConditionFalse
+		if ready {
+			condStatus = corev1.ConditionTrue
+		}
+		return &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:   name,
+				Labels: lbls,
+			},
+			Spec: corev1.NodeSpec{Unschedulable: unsched},
+			Status: corev1.NodeStatus{
+				NodeInfo:    corev1.NodeSystemInfo{KernelVersion: kernel},
+				Conditions:  []corev1.NodeCondition{{Type: corev1.NodeReady, Status: condStatus}},
+				Allocatable: alloc,
+			},
+		}
+	}
+
+	cpuPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-job-0", Namespace: "default"},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "trainer",
+				Resources: corev1.ResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")},
+				},
+			}},
+		},
+	}
+
+	cpuMismatch1 := makeNode("cpu-1", "6.12.0-gke", true, false,
+		map[string]string{"hibernaut-enabled": "true", "team": "ml", "nvidia.com/gpu.present": "false"}, nil)
+	cpuMismatch2 := makeNode("cpu-2", "6.12.0-gke", true, false,
+		map[string]string{"hibernaut-enabled": "true", "team": "ml"}, nil)
+	cpuMatch := makeNode("cpu-match", "6.8.0-gke", true, false,
+		map[string]string{"hibernaut-enabled": "true", "team": "ml"}, nil)
+	unlabeledSystemMatch := makeNode("kube-sys-1", "6.8.0-gke", true, false,
+		map[string]string{"cloud.google.com/gke-nodepool": "default-pool"}, nil)
+	gpuNodeMatch := makeNode("gpu-1", "6.8.0-gke", true, false,
+		map[string]string{"hibernaut-enabled": "true", "team": "ml", "cloud.google.com/gke-accelerator": "nvidia-l4"},
+		corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")})
+	tpuNodeMatch := makeNode("tpu-1", "6.8.0-gke", true, false,
+		map[string]string{"hibernaut-enabled": "true", "team": "ml", "cloud.google.com/gke-tpu-accelerator": "tpu-v5-lite-podslice"},
+		corev1.ResourceList{"google.com/tpu": resource.MustParse("4")})
+	cordonedCPUMatch := makeNode("cpu-cordoned", "6.8.0-gke", true, true,
+		map[string]string{"hibernaut-enabled": "true", "team": "ml"}, nil)
+
+	// 1. All Ready labeled CPU nodes mismatch kernel, while unlabeled kube-system, GPU, TPU, and cordoned CPU nodes match kernel -> TRUE.
+	if !EvaluateClusterWideKernelOrDriverSkew(
+		[]*corev1.Node{cpuMismatch1, cpuMismatch2, unlabeledSystemMatch, gpuNodeMatch, tpuNodeMatch, cordonedCPUMatch},
+		cpuPod, nil,
+		"6.8.0-gke", "", "cpu-1", "6.12.0-gke", "", nil, cpuSel,
+	) {
+		t.Fatal("expected 0-GPU kernel skew=true when all Ready labeled CPU nodes mismatch kernel (ignoring unlabeled/GPU/TPU/cordoned nodes)")
+	}
+
+	// 2. One Ready labeled CPU node matches kernel -> FALSE even when GPU driver values differ.
+	if EvaluateClusterWideKernelOrDriverSkew(
+		[]*corev1.Node{cpuMismatch1, cpuMatch},
+		cpuPod, nil,
+		"6.8.0-gke", "570.124.06", "cpu-1", "6.12.0-gke", "580.82.07",
+		map[string]string{"cpu-match": "580.82.07"}, cpuSel,
+	) {
+		t.Fatal("expected 0-GPU kernel skew=false when a compatible Ready labeled CPU node exists")
+	}
+
+	// 3. Matching kernel + mismatched GPU driver on 0-GPU Pod -> FALSE (never fails on GPU driver skew).
+	if EvaluateClusterWideKernelOrDriverSkew(
+		[]*corev1.Node{cpuMatch},
+		cpuPod, nil,
+		"6.8.0-gke", "570.124.06", "cpu-match", "6.8.0-gke", "580.82.07",
+		map[string]string{"cpu-match": "580.82.07"}, cpuSel,
+	) {
+		t.Fatal("expected 0-GPU Pod to never fail on GPU driver skew when kernel matches")
+	}
+
+	// 4. Empty wantKernel with mismatched wantDriver on 0-GPU Pod -> FALSE.
+	if EvaluateClusterWideKernelOrDriverSkew(
+		[]*corev1.Node{cpuMismatch1},
+		cpuPod, nil,
+		"", "570.124.06", "cpu-1", "6.12.0-gke", "580.82.07",
+		nil, cpuSel,
+	) {
+		t.Fatal("expected 0-GPU Pod with empty wantKernel to return false regardless of wantDriver")
+	}
+
+	// 5. Empty cpuAgentNodeSelector -> FALSE (never matches unlabeled or kube-system nodes).
+	if EvaluateClusterWideKernelOrDriverSkew(
+		[]*corev1.Node{cpuMismatch1, unlabeledSystemMatch},
+		cpuPod, nil,
+		"6.8.0-gke", "", "cpu-1", "6.12.0-gke", "", nil, nil,
+	) {
+		t.Fatal("expected 0-GPU Pod with empty cpuAgentNodeSelector to fail closed (false)")
+	}
+
+	// 6. Zero Ready labeled CPU nodes (only GPU/TPU/unlabeled nodes exist) -> FALSE.
+	if EvaluateClusterWideKernelOrDriverSkew(
+		[]*corev1.Node{unlabeledSystemMatch, gpuNodeMatch, tpuNodeMatch},
+		cpuPod, nil,
+		"6.8.0-gke", "", "", "", "", nil, cpuSel,
+	) {
+		t.Fatal("expected 0-GPU Pod with zero Ready labeled CPU nodes to return false")
+	}
+}
+
+func TestExtractNodeMachineFamilyAndCPURestorePreference(t *testing.T) {
+	nodeLabel := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "n2d-node-1",
+			Labels: map[string]string{LabelMachineFamily: "N2D"},
+		},
+	}
+	if got := ExtractNodeMachineFamily(nodeLabel); got != "n2d" {
+		t.Fatalf("ExtractNodeMachineFamily(label) = %q, want n2d", got)
+	}
+
+	nodeInstType := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "e2-node-1",
+			Labels: map[string]string{"node.kubernetes.io/instance-type": "e2-standard-8"},
+		},
+	}
+	if got := ExtractNodeMachineFamily(nodeInstType); got != "e2" {
+		t.Fatalf("ExtractNodeMachineFamily(instance-type) = %q, want e2", got)
+	}
+
+	cpuPod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "trainer"}},
+		},
+	}
+	term, ok := BuildCPURestoreMachineFamilyPreference(cpuPod, "E2")
+	if !ok {
+		t.Fatal("expected BuildCPURestoreMachineFamilyPreference to return a soft term for 0-GPU Pod")
+	}
+	if term.Weight != PreferredSourceMachineFamilyWeight ||
+		len(term.Preference.MatchExpressions) != 1 ||
+		term.Preference.MatchExpressions[0].Key != LabelMachineFamily ||
+		term.Preference.MatchExpressions[0].Operator != corev1.NodeSelectorOpIn ||
+		!slices.Equal(term.Preference.MatchExpressions[0].Values, []string{"e2"}) {
+		t.Fatalf("unexpected preference term: %+v", term)
+	}
+
+	// Accelerator family must never be emitted as CPU restore preference.
+	if _, ok := BuildCPURestoreMachineFamilyPreference(cpuPod, "g2"); ok {
+		t.Fatal("expected accelerator machine family g2 to be skipped for CPU restore preference")
+	}
+
+	// GPU Pod must not get CPU machine-family preference.
+	gpuPod := &corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{
+				Name: "trainer",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{"nvidia.com/gpu": resource.MustParse("1")},
+				},
+			}},
+		},
+	}
+	if _, ok := BuildCPURestoreMachineFamilyPreference(gpuPod, "n2"); ok {
+		t.Fatal("expected GPU Pod to skip CPU machine-family preference")
+	}
+
+	// Pod already pinning machine-family or instance-type skips redundant preference.
+	pinnedPod := cpuPod.DeepCopy()
+	pinnedPod.Spec.NodeSelector = map[string]string{LabelMachineFamily: "n2"}
+	if _, ok := BuildCPURestoreMachineFamilyPreference(pinnedPod, "e2"); ok {
+		t.Fatal("expected Pod with explicit machine-family nodeSelector to skip preference injection")
 	}
 }

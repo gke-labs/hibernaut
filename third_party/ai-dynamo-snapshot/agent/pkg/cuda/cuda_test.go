@@ -698,6 +698,71 @@ func TestGetPodGPUUUIDs(t *testing.T) {
 	}
 }
 
+func TestListAllPodGPUUUIDs(t *testing.T) {
+	installTestPodResourcesServer(t, &podresourcesv1.ListPodResourcesResponse{
+		PodResources: []*podresourcesv1.PodResources{
+			{
+				Name:      "pod-a",
+				Namespace: "ns1",
+				Containers: []*podresourcesv1.ContainerResources{
+					{
+						Name: "trainer",
+						Devices: []*podresourcesv1.ContainerDevices{
+							{ResourceName: nvidiaGPUResource, DeviceIds: []string{"GPU-a"}},
+							{ResourceName: "example.com/fpga", DeviceIds: []string{"FPGA-0"}},
+						},
+					},
+				},
+			},
+			{
+				Name:      "pod-b",
+				Namespace: "ns2",
+				Containers: []*podresourcesv1.ContainerResources{
+					{
+						Name: "sidecar",
+						Devices: []*podresourcesv1.ContainerDevices{
+							{ResourceName: nvidiaGPUResource, DeviceIds: []string{"GPU-b1"}},
+						},
+					},
+					{
+						Name: "trainer",
+						Devices: []*podresourcesv1.ContainerDevices{
+							{ResourceName: nvidiaGPUResource, DeviceIds: []string{"GPU-b2", "GPU-b3"}},
+						},
+					},
+				},
+			},
+			{
+				Name:      "cpu-pod",
+				Namespace: "ns1",
+				Containers: []*podresourcesv1.ContainerResources{
+					{Name: "app"},
+				},
+			},
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	got, err := ListAllPodGPUUUIDs(ctx)
+	if err != nil {
+		t.Fatalf("ListAllPodGPUUUIDs: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 GPU pods in allocation map, got %d: %#v", len(got), got)
+	}
+	if !reflect.DeepEqual(got["ns1/pod-a"].ByContainer["trainer"], []string{"GPU-a"}) {
+		t.Fatalf("ns1/pod-a trainer = %v, want [GPU-a]", got["ns1/pod-a"].ByContainer["trainer"])
+	}
+	if !reflect.DeepEqual(got["ns2/pod-b"].ByContainer["trainer"], []string{"GPU-b2", "GPU-b3"}) {
+		t.Fatalf("ns2/pod-b trainer = %v, want [GPU-b2 GPU-b3]", got["ns2/pod-b"].ByContainer["trainer"])
+	}
+	if !reflect.DeepEqual(got["ns2/pod-b"].AllUUIDs, []string{"GPU-b1", "GPU-b2", "GPU-b3"}) {
+		t.Fatalf("ns2/pod-b AllUUIDs = %v, want [GPU-b1 GPU-b2 GPU-b3]", got["ns2/pod-b"].AllUUIDs)
+	}
+}
+
 func TestDiscoverGPUUUIDsUsesPodResourcesForClassicPod(t *testing.T) {
 	installTestPodResourcesServer(t, &podresourcesv1.ListPodResourcesResponse{
 		PodResources: []*podresourcesv1.PodResources{

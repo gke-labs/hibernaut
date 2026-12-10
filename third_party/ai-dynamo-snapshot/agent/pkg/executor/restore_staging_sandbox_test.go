@@ -206,7 +206,7 @@ func TestZeroSnapshotBinariesContainerMountsOnRestore(t *testing.T) {
 					gotMountPoint = mp
 					return &RestoreInNamespaceResult{RestoredPID: 88}, nil
 				}
-				validateRestoredProcessFunc = func(string, int, logr.Logger) error { return nil }
+				validateRestoredProcessFunc = func(context.Context, string, int, logr.Logger) error { return nil }
 				restorePodSliceCgroupsFunc = func(int, string, []string, []types.ProcessCgroupManifest, logr.Logger) error { return nil }
 				alignRestoredProcFunc = func(context.Context, int, string, int, logr.Logger) error { return nil }
 
@@ -305,7 +305,7 @@ func TestZeroSnapshotBinariesContainerMountsOnRestore(t *testing.T) {
 					}
 					return &RestoreInNamespaceResult{RestoredPID: 109}, nil
 				}
-				validateRestoredProcessFunc = func(string, int, logr.Logger) error { return nil }
+				validateRestoredProcessFunc = func(context.Context, string, int, logr.Logger) error { return nil }
 				restorePodSliceCgroupsFunc = func(int, string, []string, []types.ProcessCgroupManifest, logr.Logger) error { return nil }
 				alignRestoredProcFunc = func(context.Context, int, string, int, logr.Logger) error { return nil }
 
@@ -378,10 +378,11 @@ func TestHostCUDARestoreIPCProtocolAndKillBeforeUnquiesce(t *testing.T) {
 	) (client *HostCUDARestoreClient, closeClientPipe func(), finish func()) {
 		t.Helper()
 		cmd := &exec.Cmd{}
-		closeChildFDs, finishFn, err := attachHostCUDARestoreIPC(ctx, testr.New(t), cmd, req, snap, hostCheckpointPath)
+		hostIPC, err := attachHostCUDARestoreIPC(ctx, testr.New(t), cmd, req, snap, hostCheckpointPath)
 		if err != nil {
 			t.Fatalf("attachHostCUDARestoreIPC: %v", err)
 		}
+		finishFn := hostIPC.Finish
 		if len(cmd.ExtraFiles) != 2 {
 			finishFn()
 			t.Fatalf("ExtraFiles len = %d, want 2", len(cmd.ExtraFiles))
@@ -397,7 +398,7 @@ func TestHostCUDARestoreIPCProtocolAndKillBeforeUnquiesce(t *testing.T) {
 			finishFn()
 			t.Fatalf("dup ackRead: %v", err)
 		}
-		closeChildFDs()
+		hostIPC.CloseChildFDs()
 
 		notifyFile := os.NewFile(uintptr(notifyDupFD), "client-notify-write")
 		ackFile := os.NewFile(uintptr(ackDupFD), "client-ack-read")
@@ -1652,10 +1653,10 @@ func TestReleaseHostCUDARunsAfterCuInterposeRestore(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// Re-exec inside an unprivileged user+mount namespace when running as non-root
-			// so bind-mounted /tmp/snapshot-cuda satisfies verifyCuInterposeMountInRoot's
-			// STATX_MNT_ID mount-root check prior to CRIU restore.
-			if os.Geteuid() != 0 && os.Getenv("HIBERNAUT_TEST_CU_ORDER_USERNS") != "1" {
+			// Always re-exec inside a dedicated user+mount namespace so bind-mounted
+			// /tmp/snapshot-cuda works both as non-root and as unprivileged UID 0
+			// (without CAP_SYS_ADMIN) in container CI builds.
+			if os.Getenv("HIBERNAUT_TEST_CU_ORDER_USERNS") != "1" {
 				child := exec.Command(os.Args[0], "-test.run=^TestReleaseHostCUDARunsAfterCuInterposeRestore/"+caseName+"$")
 				child.Env = append(os.Environ(), "HIBERNAUT_TEST_CU_ORDER_USERNS=1")
 				child.SysProcAttr = &syscall.SysProcAttr{
@@ -1807,10 +1808,11 @@ func TestReleaseHostCUDARunsAfterCuInterposeRestore(t *testing.T) {
 			}
 
 			cmd := &exec.Cmd{}
-			closeChildFDs, finishIPC, err := attachHostCUDARestoreIPC(context.Background(), testr.New(t), cmd, req, snap, ckptDir)
+			hostIPC, err := attachHostCUDARestoreIPC(context.Background(), testr.New(t), cmd, req, snap, ckptDir)
 			if err != nil {
 				t.Fatalf("attachHostCUDARestoreIPC: %v", err)
 			}
+			finishIPC := hostIPC.Finish
 			notifyDup, err := unix.Dup(int(cmd.ExtraFiles[0].Fd()))
 			if err != nil {
 				finishIPC()
@@ -1822,7 +1824,7 @@ func TestReleaseHostCUDARunsAfterCuInterposeRestore(t *testing.T) {
 				finishIPC()
 				t.Fatal(err)
 			}
-			closeChildFDs()
+			hostIPC.CloseChildFDs()
 			notifyFile := os.NewFile(uintptr(notifyDup), "notify")
 			ackFile := os.NewFile(uintptr(ackDup), "ack")
 			ipcClient := NewHostCUDARestoreClient(notifyFile, ackFile)

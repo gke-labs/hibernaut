@@ -50,6 +50,10 @@ func (r *ContainerdRuntime) ResolveContainerPodUID(ctx context.Context, containe
 	return resolveContainerPodUID(ctx, r.cri, containerID)
 }
 
+func (r *ContainerdRuntime) ResolveContainerExitStatus(ctx context.Context, containerID string) (bool, int32, error) {
+	return resolveContainerExitStatus(ctx, r.cri, containerID)
+}
+
 func (r *ContainerdRuntime) TerminateContainer(ctx context.Context, containerID string) error {
 	id, err := containerIDForRuntime(containerID, "containerd://")
 	if err != nil {

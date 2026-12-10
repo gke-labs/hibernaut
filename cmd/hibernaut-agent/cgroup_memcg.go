@@ -30,12 +30,15 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/ai-dynamo/snapshot/agent/pkg/cuda"
 	"github.com/ai-dynamo/snapshot/agent/pkg/nsmount"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/pkg/runtime"
 	"github.com/gke-labs/hibernaut/pkg/gcsstore"
@@ -606,37 +609,160 @@ func readProcessVisibleDevicesEnv(hostPID int) string {
 	return ""
 }
 
-func defaultQueryPodVRAMUsedBytes(ctx context.Context, pod *corev1.Pod, hostPID int) (int64, bool) {
-	if IsAnyNVMLCollectorPauseActive() {
-		return 0, false
-	}
-	qCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-	defer cancel()
+const (
+	defaultPodVRAMCacheTTL    = 2 * time.Minute
+	maxPodVRAMCacheEntries    = 256
+	defaultSharedGPUSampleTTL = 1 * time.Second
+)
 
-	var cmd *exec.Cmd
-	if _, err := os.Stat("/usr/local/nvidia/bin/nvidia-smi"); err == nil {
-		cmd = exec.CommandContext(qCtx, "/usr/local/nvidia/bin/nvidia-smi", "--query-gpu=index,uuid,memory.used", "--format=csv,noheader,nounits")
-	} else if _, err := os.Stat("/host/proc/1/root/usr/local/nvidia/bin/nvidia-smi"); err == nil {
-		cmd = exec.CommandContext(qCtx, "nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--",
-			"/usr/local/nvidia/bin/nvidia-smi", "--query-gpu=index,uuid,memory.used", "--format=csv,noheader,nounits")
-	} else {
-		return 0, false
+type gpuMemorySample struct {
+	idx        string
+	uuid       string
+	usedBytes  int64
+	totalBytes int64
+}
+
+type cachedPodVRAMEntry struct {
+	usedBytes         int64
+	perGPUMemoryTotal int64
+	pauseSessionGen   uint64
+	cachedAt          time.Time
+}
+
+type sharedHostGPUSample struct {
+	samples       []gpuMemorySample
+	podGPUUUIDs   map[string]cuda.PodGPUAllocation
+	hasBatchUUIDs bool
+	ok            bool
+	sampledAt     time.Time
+}
+
+type sharedGPUSampleFlight struct {
+	done   chan struct{}
+	result sharedHostGPUSample
+}
+
+var (
+	podVRAMCacheMu          sync.Mutex
+	podVRAMCache            = make(map[string]cachedPodVRAMEntry)
+	nodeGPUMemoryTotalBytes atomic.Int64
+
+	sharedGPUSampleMu     sync.Mutex
+	sharedGPUSampleCached sharedHostGPUSample
+	sharedGPUSampleInProg *sharedGPUSampleFlight
+)
+
+func podVRAMCacheKey(pod *corev1.Pod) string {
+	if pod == nil {
+		return ""
 	}
-	cmd.Env = []string{
-		"PATH=/usr/local/nvidia/bin:/usr/bin:/bin",
-		"LD_LIBRARY_PATH=/usr/local/nvidia/lib64",
+	if uid := strings.TrimSpace(string(pod.UID)); uid != "" {
+		return "uid:" + uid
 	}
-	out, err := cmd.Output()
-	if err != nil {
-		return 0, false
+	name := strings.TrimSpace(pod.Name)
+	if name == "" {
+		return ""
 	}
-	type gpuUsed struct {
-		idx       string
-		uuid      string
-		usedBytes int64
+	return "nsname:" + strings.TrimSpace(pod.Namespace) + "/" + name
+}
+
+func effectivePodVRAMCacheTTL() time.Duration {
+	if podVRAMCacheTTL > 0 {
+		return podVRAMCacheTTL
 	}
-	var all []gpuUsed
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+	return defaultPodVRAMCacheTTL
+}
+
+func podVRAMNow() time.Time {
+	if podVRAMCacheNowFn != nil {
+		return podVRAMCacheNowFn()
+	}
+	return time.Now()
+}
+
+func storeCachedPodVRAMForPause(pod *corev1.Pod, usedBytes, perGPUMemoryTotal int64, pauseSessionGen uint64) {
+	key := podVRAMCacheKey(pod)
+	if key == "" || usedBytes <= 0 || pauseSessionGen == 0 {
+		return
+	}
+	now := podVRAMNow()
+	ttl := effectivePodVRAMCacheTTL()
+	podVRAMCacheMu.Lock()
+	if podVRAMCache == nil {
+		podVRAMCache = make(map[string]cachedPodVRAMEntry)
+	}
+	if len(podVRAMCache) >= maxPodVRAMCacheEntries {
+		for k, ent := range podVRAMCache {
+			if now.Sub(ent.cachedAt) > ttl {
+				delete(podVRAMCache, k)
+			}
+		}
+		if len(podVRAMCache) >= maxPodVRAMCacheEntries {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, ent := range podVRAMCache {
+				if oldestKey == "" || ent.cachedAt.Before(oldestAt) {
+					oldestKey = k
+					oldestAt = ent.cachedAt
+				}
+			}
+			if oldestKey != "" {
+				delete(podVRAMCache, oldestKey)
+			}
+		}
+	}
+	podVRAMCache[key] = cachedPodVRAMEntry{
+		usedBytes:         usedBytes,
+		perGPUMemoryTotal: perGPUMemoryTotal,
+		pauseSessionGen:   pauseSessionGen,
+		cachedAt:          now,
+	}
+	podVRAMCacheMu.Unlock()
+}
+
+func lookupCachedPodVRAMForPauseGen(pod *corev1.Pod, pauseSessionGen uint64) (int64, int64, bool) {
+	key := podVRAMCacheKey(pod)
+	if key == "" || pauseSessionGen == 0 {
+		return 0, 0, false
+	}
+	now := podVRAMNow()
+	ttl := effectivePodVRAMCacheTTL()
+	podVRAMCacheMu.Lock()
+	defer podVRAMCacheMu.Unlock()
+	ent, ok := podVRAMCache[key]
+	if !ok {
+		return 0, 0, false
+	}
+	if now.Sub(ent.cachedAt) > ttl {
+		delete(podVRAMCache, key)
+		return 0, 0, false
+	}
+	if ent.pauseSessionGen != pauseSessionGen {
+		return 0, 0, false
+	}
+	if ent.usedBytes <= 0 {
+		return 0, ent.perGPUMemoryTotal, false
+	}
+	return ent.usedBytes, ent.perGPUMemoryTotal, true
+}
+
+func resetPodVRAMCacheForTest() {
+	podVRAMCacheMu.Lock()
+	podVRAMCache = make(map[string]cachedPodVRAMEntry)
+	podVRAMCacheMu.Unlock()
+	sharedGPUSampleMu.Lock()
+	sharedGPUSampleCached = sharedHostGPUSample{}
+	sharedGPUSampleInProg = nil
+	sharedGPUSampleMu.Unlock()
+	nodeGPUMemoryTotalBytes.Store(0)
+}
+
+func parseNvidiaSMIGPUMemoryOutput(raw string) []gpuMemorySample {
+	var all []gpuMemorySample
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
 		parts := strings.Split(line, ",")
 		if len(parts) < 3 {
 			continue
@@ -645,53 +771,439 @@ func defaultQueryPodVRAMUsedBytes(ctx context.Context, pod *corev1.Pod, hostPID 
 		if pErr != nil || usedMiB < 0 {
 			continue
 		}
-		all = append(all, gpuUsed{
-			idx:       strings.TrimSpace(parts[0]),
-			uuid:      strings.TrimSpace(parts[1]),
-			usedBytes: usedMiB * 1024 * 1024,
+		var totalBytes int64
+		if len(parts) >= 4 {
+			if totalMiB, tErr := strconv.ParseInt(strings.TrimSpace(parts[3]), 10, 64); tErr == nil && totalMiB > 0 {
+				totalBytes = totalMiB * 1024 * 1024
+			}
+		}
+		all = append(all, gpuMemorySample{
+			idx:        strings.TrimSpace(parts[0]),
+			uuid:       strings.TrimSpace(parts[1]),
+			usedBytes:  usedMiB * 1024 * 1024,
+			totalBytes: totalBytes,
 		})
 	}
-	if len(all) == 0 {
-		return 0, false
+	return all
+}
+
+func recordNodeGPUMemoryTotalFromSamples(samples []gpuMemorySample) int64 {
+	var maxTotal int64
+	for _, g := range samples {
+		if g.totalBytes > maxTotal {
+			maxTotal = g.totalBytes
+		}
+	}
+	if maxTotal > 0 {
+		nodeGPUMemoryTotalBytes.Store(maxTotal)
+	}
+	return maxTotal
+}
+
+func defaultQueryHostGPUMemorySamples(ctx context.Context) ([]gpuMemorySample, bool) {
+	if isCPUNodeClassEnv() || IsAnyNVMLCollectorPauseActive() {
+		return nil, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if _, err := os.Stat("/usr/local/nvidia/bin/nvidia-smi"); err == nil {
+		cmd = exec.CommandContext(qCtx, "/usr/local/nvidia/bin/nvidia-smi", "--query-gpu=index,uuid,memory.used,memory.total", "--format=csv,noheader,nounits")
+	} else if _, err := os.Stat("/host/proc/1/root/usr/local/nvidia/bin/nvidia-smi"); err == nil {
+		cmd = exec.CommandContext(qCtx, "nsenter", "-t", "1", "-m", "-u", "-i", "-n", "-p", "--",
+			"/usr/local/nvidia/bin/nvidia-smi", "--query-gpu=index,uuid,memory.used,memory.total", "--format=csv,noheader,nounits")
+	} else {
+		return nil, false
+	}
+	cmd.Env = []string{
+		"PATH=/usr/local/nvidia/bin:/usr/bin:/bin",
+		"LD_LIBRARY_PATH=/usr/local/nvidia/lib64",
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, false
+	}
+	samples := parseNvidiaSMIGPUMemoryOutput(string(out))
+	if len(samples) == 0 {
+		return nil, false
+	}
+	recordNodeGPUMemoryTotalFromSamples(samples)
+	return samples, true
+}
+
+func defaultListAllPodGPUUUIDs(ctx context.Context) (map[string]cuda.PodGPUAllocation, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	qCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	return cuda.ListAllPodGPUUUIDs(qCtx)
+}
+
+func extractPodUUIDsFromBatch(pod *corev1.Pod, batch map[string]cuda.PodGPUAllocation) []string {
+	if pod == nil || len(batch) == 0 {
+		return nil
+	}
+	ns := strings.TrimSpace(pod.Namespace)
+	name := strings.TrimSpace(pod.Name)
+	if ns == "" || name == "" {
+		return nil
+	}
+	alloc, ok := batch[ns+"/"+name]
+	if !ok {
+		return nil
+	}
+	if len(pod.Spec.Containers) > 0 {
+		c0 := strings.TrimSpace(pod.Spec.Containers[0].Name)
+		if c0 != "" {
+			if uuids := alloc.ByContainer[c0]; len(uuids) > 0 {
+				return uuids
+			}
+		}
+	}
+	return alloc.AllUUIDs
+}
+
+func matchSamplesByUUIDList(uuids []string, samples []gpuMemorySample) (usedBytes, perGPUMemTotal int64, matchedCount int) {
+	if len(uuids) == 0 || len(samples) == 0 {
+		return 0, 0, 0
+	}
+	want := make(map[string]bool, len(uuids))
+	for _, u := range uuids {
+		if norm := strings.ToLower(strings.TrimSpace(u)); norm != "" {
+			want[norm] = true
+		}
+	}
+	if len(want) == 0 {
+		return 0, 0, 0
+	}
+	for _, g := range samples {
+		if want[strings.ToLower(strings.TrimSpace(g.uuid))] {
+			usedBytes += g.usedBytes
+			if g.totalBytes > perGPUMemTotal {
+				perGPUMemTotal = g.totalBytes
+			}
+			matchedCount++
+		}
+	}
+	return usedBytes, perGPUMemTotal, matchedCount
+}
+
+func resolvePodUUIDsForSample(ctx context.Context, pod *corev1.Pod, batch map[string]cuda.PodGPUAllocation, hasBatch bool) []string {
+	if getPodGPUUUIDsFn != nil {
+		if uuids, err := getPodGPUUUIDsFn(ctx, pod); err == nil && len(uuids) > 0 {
+			return uuids
+		}
+		return nil
+	}
+	if hasBatch {
+		return extractPodUUIDsFromBatch(pod, batch)
+	}
+	return nil
+}
+
+func acquireSharedHostGPUSample(ctx context.Context) (sharedHostGPUSample, bool) {
+	if IsAnyNVMLCollectorPauseActive() || queryHostGPUMemorySamplesFn == nil {
+		return sharedHostGPUSample{}, false
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return sharedHostGPUSample{}, false
+	}
+
+	sharedGPUSampleMu.Lock()
+	now := podVRAMNow()
+	if sharedGPUSampleCached.ok && !sharedGPUSampleCached.sampledAt.IsZero() && now.Sub(sharedGPUSampleCached.sampledAt) < defaultSharedGPUSampleTTL {
+		cached := sharedGPUSampleCached
+		sharedGPUSampleMu.Unlock()
+		if IsAnyNVMLCollectorPauseActive() {
+			return sharedHostGPUSample{}, false
+		}
+		return cached, true
+	}
+	if sharedGPUSampleInProg != nil {
+		flight := sharedGPUSampleInProg
+		sharedGPUSampleMu.Unlock()
+		var ctxDone <-chan struct{}
+		if ctx != nil {
+			ctxDone = ctx.Done()
+		}
+		select {
+		case <-flight.done:
+			if IsAnyNVMLCollectorPauseActive() {
+				return sharedHostGPUSample{}, false
+			}
+			return flight.result, flight.result.ok
+		case <-ctxDone:
+			return sharedHostGPUSample{}, false
+		}
+	}
+	flight := &sharedGPUSampleFlight{done: make(chan struct{})}
+	sharedGPUSampleInProg = flight
+	sharedGPUSampleMu.Unlock()
+
+	var result sharedHostGPUSample
+	defer func() {
+		sharedGPUSampleMu.Lock()
+		if result.ok {
+			sharedGPUSampleCached = result
+		}
+		if sharedGPUSampleInProg == flight {
+			sharedGPUSampleInProg = nil
+		}
+		flight.result = result
+		close(flight.done)
+		sharedGPUSampleMu.Unlock()
+	}()
+
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	sampleCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), prePauseVRAMSnapshotBudget)
+	defer cancel()
+
+	// Hold nvmlSamplerGateMu.RLock strictly around the live nvidia-smi sample so
+	// PauseForPhase (nvmlSamplerGateMu.Lock) always waits for any in-flight
+	// nvidia-smi to finish before setting pauseActive=true and issuing SIGSTOP.
+	nvmlSamplerGateMu.RLock()
+	var samples []gpuMemorySample
+	var ok bool
+	if !IsAnyNVMLCollectorPauseActive() && queryHostGPUMemorySamplesFn != nil {
+		samples, ok = queryHostGPUMemorySamplesFn(sampleCtx)
+	}
+	nvmlSamplerGateMu.RUnlock()
+
+	if !ok || len(samples) == 0 {
+		return sharedHostGPUSample{}, false
+	}
+	recordNodeGPUMemoryTotalFromSamples(samples)
+
+	var batch map[string]cuda.PodGPUAllocation
+	hasBatch := false
+	if getPodGPUUUIDsFn == nil && listAllPodGPUUUIDsFn != nil {
+		if listed, lErr := listAllPodGPUUUIDsFn(sampleCtx); lErr == nil && len(listed) > 0 {
+			batch = listed
+			hasBatch = true
+		}
+	}
+	result = sharedHostGPUSample{
+		samples:       samples,
+		podGPUUUIDs:   batch,
+		hasBatchUUIDs: hasBatch,
+		ok:            true,
+		sampledAt:     podVRAMNow(),
+	}
+	return result, true
+}
+
+func matchPodVRAMFromSharedSample(ctx context.Context, pod *corev1.Pod, hostPID int, snap sharedHostGPUSample) (int64, int64, bool) {
+	if pod == nil || len(snap.samples) == 0 {
+		return 0, 0, false
+	}
+	reqGPUs := int(workload.PodGPUCount(pod))
+	if reqGPUs <= 0 {
+		return 0, 0, false
+	}
+	nodePerGPUTotal := recordNodeGPUMemoryTotalFromSamples(snap.samples)
+
+	if uuids := resolvePodUUIDsForSample(ctx, pod, snap.podGPUUUIDs, snap.hasBatchUUIDs); len(uuids) > 0 {
+		matchedUsed, matchedPerGPUTotal, matchedCount := matchSamplesByUUIDList(uuids, snap.samples)
+		if matchedCount > 0 {
+			if matchedPerGPUTotal <= 0 {
+				matchedPerGPUTotal = nodePerGPUTotal
+			}
+			return matchedUsed, matchedPerGPUTotal, matchedUsed > 0
+		}
 	}
 
 	visible := readProcessVisibleDevicesEnv(hostPID)
 	if visible != "" && !strings.EqualFold(visible, "all") && !strings.EqualFold(visible, "none") && !strings.EqualFold(visible, "void") {
 		tokens := make(map[string]bool)
+		lowerTokens := make(map[string]bool)
 		for _, tok := range strings.Split(visible, ",") {
 			if t := strings.TrimSpace(tok); t != "" {
 				tokens[t] = true
+				lowerTokens[strings.ToLower(t)] = true
 			}
 		}
 		var matched int64
+		var matchedPerGPUTotal int64
 		var matchedCount int
-		for _, g := range all {
-			if tokens[g.uuid] || tokens[g.idx] {
+		for _, g := range snap.samples {
+			if tokens[g.uuid] || lowerTokens[strings.ToLower(g.uuid)] || tokens[g.idx] {
 				matched += g.usedBytes
+				if g.totalBytes > matchedPerGPUTotal {
+					matchedPerGPUTotal = g.totalBytes
+				}
 				matchedCount++
 			}
 		}
-		if matchedCount > 0 && matched > 0 {
-			return matched, true
+		if matchedCount > 0 {
+			if matchedPerGPUTotal <= 0 {
+				matchedPerGPUTotal = nodePerGPUTotal
+			}
+			return matched, matchedPerGPUTotal, matched > 0
 		}
 	}
 
-	reqGPUs := int(workload.PodGPUCount(pod))
-	if reqGPUs <= 0 || reqGPUs >= len(all) {
+	if reqGPUs >= len(snap.samples) {
 		var sum int64
-		for _, g := range all {
+		for _, g := range snap.samples {
 			sum += g.usedBytes
 		}
-		return sum, sum > 0
+		return sum, nodePerGPUTotal, sum > 0
 	}
-	slices.SortFunc(all, func(a, b gpuUsed) int {
+	sorted := slices.Clone(snap.samples)
+	slices.SortFunc(sorted, func(a, b gpuMemorySample) int {
 		return cmp.Compare(b.usedBytes, a.usedBytes)
 	})
 	var topSum int64
 	for i := 0; i < reqGPUs; i++ {
-		topSum += all[i].usedBytes
+		topSum += sorted[i].usedBytes
 	}
-	return topSum, topSum > 0
+	return topSum, nodePerGPUTotal, topSum > 0
+}
+
+// cachePodsVRAMBeforeNVMLPauseLocked captures a single host nvidia-smi GPU memory
+// snapshot and a single kubelet PodResources List BEFORE NVML collectors are
+// SIGSTOPped, stamping cached per-Pod entries with pauseSessionGen. Caller MUST
+// hold nvmlSamplerGateMu.Lock() while IsAnyNVMLCollectorPauseActive() is false.
+func cachePodsVRAMBeforeNVMLPauseLocked(ctx context.Context, triggerPod *corev1.Pod, localPods []*corev1.Pod, pauseSessionGen uint64) int {
+	if pauseSessionGen == 0 || IsAnyNVMLCollectorPauseActive() || queryHostGPUMemorySamplesFn == nil {
+		return 0
+	}
+	seenKeys := make(map[string]bool, len(localPods)+1)
+	var gpuPods []*corev1.Pod
+	addPod := func(p *corev1.Pod) {
+		if p == nil || workload.PodGPUCount(p) <= 0 {
+			return
+		}
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			return
+		}
+		key := podVRAMCacheKey(p)
+		if key == "" || seenKeys[key] {
+			return
+		}
+		seenKeys[key] = true
+		gpuPods = append(gpuPods, p)
+	}
+	addPod(triggerPod)
+	for _, p := range localPods {
+		addPod(p)
+	}
+	if len(gpuPods) == 0 {
+		return 0
+	}
+
+	samples, ok := queryHostGPUMemorySamplesFn(ctx)
+	if !ok || len(samples) == 0 {
+		return 0
+	}
+	nodePerGPUTotal := recordNodeGPUMemoryTotalFromSamples(samples)
+
+	var batch map[string]cuda.PodGPUAllocation
+	hasBatch := false
+	if getPodGPUUUIDsFn == nil && listAllPodGPUUUIDsFn != nil {
+		if listed, lErr := listAllPodGPUUUIDsFn(ctx); lErr == nil && len(listed) > 0 {
+			batch = listed
+			hasBatch = true
+		}
+	}
+
+	cached := 0
+	for _, p := range gpuPods {
+		if uuids := resolvePodUUIDsForSample(ctx, p, batch, hasBatch); len(uuids) > 0 {
+			used, perGPUTotal, matchedCount := matchSamplesByUUIDList(uuids, samples)
+			if matchedCount > 0 && used > 0 {
+				if perGPUTotal <= 0 {
+					perGPUTotal = nodePerGPUTotal
+				}
+				storeCachedPodVRAMForPause(p, used, perGPUTotal, pauseSessionGen)
+				cached++
+			}
+			continue
+		}
+		if int(workload.PodGPUCount(p)) >= len(samples) {
+			var sum int64
+			for _, g := range samples {
+				sum += g.usedBytes
+			}
+			if sum > 0 {
+				storeCachedPodVRAMForPause(p, sum, nodePerGPUTotal, pauseSessionGen)
+				cached++
+			}
+		}
+	}
+	return cached
+}
+
+func defaultQueryPerGPUMemoryTotalBytes(_ context.Context, pod *corev1.Pod) int64 {
+	if isCPUNodeClassEnv() || (pod != nil && workload.PodGPUCount(pod) <= 0) {
+		return 0
+	}
+	if activeGen := activeNVMLPauseSessionGen(); activeGen > 0 {
+		if _, perGPUTotal, ok := lookupCachedPodVRAMForPauseGen(pod, activeGen); ok && perGPUTotal > 0 {
+			return perGPUTotal
+		}
+	}
+	return nodeGPUMemoryTotalBytes.Load()
+}
+
+func resolveCaptureStaticFallbackMemcgBytes(ctx context.Context, pod *corev1.Pod, gpuCount, maxBound int64) int64 {
+	if gpuCount <= 0 {
+		return maxBound
+	}
+	perGPUCap := resolveMemcgPerGPUEvacuationBytes()
+	if queryPerGPUMemoryTotalBytesFn != nil {
+		if gpuMemTotal := queryPerGPUMemoryTotalBytesFn(ctx, pod); gpuMemTotal > 0 && gpuMemTotal < perGPUCap {
+			perGPUCap = gpuMemTotal
+		}
+	}
+	totalVRAM := gpuCount * perGPUCap
+	if maxBound > 0 && totalVRAM >= maxBound {
+		return maxBound
+	}
+	pad := max(max(int64(4*1024*1024*1024), requiredPodCgroupCaptureHeadroom(gpuCount)), totalVRAM/4)
+	padded := pageAlign4K(totalVRAM + pad)
+	if maxBound > 0 && maxBound < padded {
+		return maxBound
+	}
+	return padded
+}
+
+func defaultQueryPodVRAMUsedBytes(ctx context.Context, pod *corev1.Pod, hostPID int) (int64, bool) {
+	if isCPUNodeClassEnv() || pod == nil || workload.PodGPUCount(pod) <= 0 {
+		return 0, false
+	}
+	if IsAnyNVMLCollectorPauseActive() {
+		if activeGen := activeNVMLPauseSessionGen(); activeGen > 0 {
+			if used, _, ok := lookupCachedPodVRAMForPauseGen(pod, activeGen); ok && used > 0 {
+				return used, true
+			}
+		}
+		return 0, false
+	}
+	if snap, ok := acquireSharedHostGPUSample(ctx); ok && len(snap.samples) > 0 {
+		used, _, matched := matchPodVRAMFromSharedSample(ctx, pod, hostPID, snap)
+		if matched && used > 0 {
+			return used, true
+		}
+		return 0, false
+	}
+	// If NVML pause activated while waiting on the RW gate, read the newly
+	// populated cache entry stamped for that active pause session. Outside an
+	// active pause window, never fall back to a stale cached VRAM reading.
+	if activeGen := activeNVMLPauseSessionGen(); activeGen > 0 {
+		if used, _, ok := lookupCachedPodVRAMForPauseGen(pod, activeGen); ok && used > 0 {
+			return used, true
+		}
+	}
+	return 0, false
 }
 
 func resolveMemcgPerGPUEvacuationBytes() int64 {
@@ -1116,6 +1628,35 @@ func (a *HibernautAgent) elevateMemcgInternal(
 		return nil
 	}
 
+	rawGPUCount := workload.PodGPUCount(pod)
+	if rawGPUCount <= 0 && (pod == nil || pod.Annotations == nil || pod.Annotations[workload.AnnotationRelaxMemcgOnEvacuate] != "true") {
+		return nil
+	}
+	gpuCount := max(rawGPUCount, int64(1))
+	maxBound := gpuCount * resolveMemcgPerGPUEvacuationBytes()
+	neededBytes := maxBound
+	if phase == "restore" {
+		if restoreSnapshotBytes > 0 {
+			pad := max(max(int64(4*1024*1024*1024), requiredPodCgroupCaptureHeadroom(rawGPUCount)), restoreSnapshotBytes/4)
+			neededBytes = min(maxBound, pageAlign4K(restoreSnapshotBytes+pad))
+		} else {
+			fallbackPerGPU := int64(32 * 1024 * 1024 * 1024)
+			neededBytes = min(maxBound, gpuCount*fallbackPerGPU)
+		}
+	} else if rawGPUCount > 0 {
+		var usedVRAM int64
+		var vramOK bool
+		if queryPodVRAMUsedBytesFn != nil {
+			usedVRAM, vramOK = queryPodVRAMUsedBytesFn(ctx, pod, hostPID)
+		}
+		if vramOK && usedVRAM > 0 {
+			pad := max(max(int64(4*1024*1024*1024), requiredPodCgroupCaptureHeadroom(rawGPUCount)), usedVRAM/4)
+			neededBytes = min(maxBound, pageAlign4K(usedVRAM+pad))
+		} else {
+			neededBytes = resolveCaptureStaticFallbackMemcgBytes(ctx, pod, rawGPUCount, maxBound)
+		}
+	}
+
 	a.memcgMu.Lock()
 	defer a.memcgMu.Unlock()
 
@@ -1142,28 +1683,6 @@ func (a *HibernautAgent) elevateMemcgInternal(
 		parent := filepath.Dir(containerDir)
 		if parent != cgBase && parent != "." && parent != "/" {
 			podSliceDir = parent
-		}
-	}
-
-	rawGPUCount := workload.PodGPUCount(pod)
-	if rawGPUCount <= 0 && (pod == nil || pod.Annotations == nil || pod.Annotations[workload.AnnotationRelaxMemcgOnEvacuate] != "true") {
-		return nil
-	}
-	gpuCount := max(rawGPUCount, int64(1))
-	maxBound := gpuCount * resolveMemcgPerGPUEvacuationBytes()
-	neededBytes := maxBound
-	if phase == "restore" {
-		if restoreSnapshotBytes > 0 {
-			pad := max(max(int64(4*1024*1024*1024), requiredPodCgroupCaptureHeadroom(rawGPUCount)), restoreSnapshotBytes/4)
-			neededBytes = min(maxBound, pageAlign4K(restoreSnapshotBytes+pad))
-		} else {
-			fallbackPerGPU := int64(32 * 1024 * 1024 * 1024)
-			neededBytes = min(maxBound, gpuCount*fallbackPerGPU)
-		}
-	} else if queryPodVRAMUsedBytesFn != nil {
-		if usedVRAM, vramOK := queryPodVRAMUsedBytesFn(ctx, pod, hostPID); vramOK && usedVRAM > 0 {
-			pad := max(max(int64(4*1024*1024*1024), requiredPodCgroupCaptureHeadroom(rawGPUCount)), usedVRAM/4)
-			neededBytes = min(maxBound, pageAlign4K(usedVRAM+pad))
 		}
 	}
 	delta := min(neededBytes, availHeadroom)

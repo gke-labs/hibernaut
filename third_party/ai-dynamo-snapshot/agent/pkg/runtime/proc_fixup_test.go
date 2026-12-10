@@ -6,6 +6,7 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1123,6 +1125,1168 @@ ln "$PID_DIR/ns/pid" "$PID_DIR/root/proc/1/ns/pid"
 		}
 		if got := readTrim(t, filepath.Join(preFrozenDir, "cgroup.freeze")); got != "1" {
 			t.Fatalf("pre-frozen sibling cgroup.freeze on normal completion = %q, want 1 preserved", got)
+		}
+	})
+}
+
+func makeTestProcStatLine(pid int, comm, state string, ppid, exitCodeWaitStatus int) string {
+	return makeTestProcStatLineFull(pid, comm, state, ppid, 1, exitCodeWaitStatus)
+}
+
+func makeTestProcStatLineFull(pid int, comm, state string, ppid, numThreads, exitCodeWaitStatus int, extraTrailingFields ...string) string {
+	// Linux /proc/<pid>/stat has 50 space-separated fields after "(comm) ":
+	// fields[0]=state, fields[1]=ppid, fields[17]=num_threads (field 20),
+	// ..., fields[49]=exit_code (field 52).
+	fields := make([]string, 50, 50+len(extraTrailingFields))
+	fields[0] = state
+	fields[1] = strconv.Itoa(ppid)
+	for i := 2; i < 49; i++ {
+		fields[i] = "0"
+	}
+	fields[17] = strconv.Itoa(numThreads)
+	fields[49] = strconv.Itoa(exitCodeWaitStatus)
+	fields = append(fields, extraTrailingFields...)
+	return fmt.Sprintf("%d (%s) %s\n", pid, comm, strings.Join(fields, " "))
+}
+
+func TestInspectProcExitStatus(t *testing.T) {
+	procRoot := t.TempDir()
+	writeStat := func(pid int, content string) {
+		t.Helper()
+		dir := filepath.Join(procRoot, strconv.Itoa(pid))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "stat"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeStat(101, makeTestProcStatLine(101, "python3 (worker)", "Z", 500, 0))
+	writeStat(102, makeTestProcStatLine(102, "worker", "X", 500, 0))
+	writeStat(103, makeTestProcStatLine(103, "worker", "Z", 500, 4<<8))
+	writeStat(104, makeTestProcStatLine(104, "worker", "Z", 500, int(syscall.SIGKILL)))
+	writeStat(105, makeTestProcStatLine(105, "worker", "Z", 500, int(syscall.SIGSEGV)|0x80))
+	writeStat(106, makeTestProcStatLine(106, "worker", "S", 500, 0))
+	writeStat(107, "107 (short) Z 500 0 0 0\n")
+	writeStat(108, makeTestProcStatLineFull(108, "pthread_leader", "Z", 500, 2, 0))
+	writeStat(109, makeTestProcStatLineFull(109, "future_kernel_nonzero", "Z", 500, 1, 1<<8, "0"))
+	writeStat(110, makeTestProcStatLineFull(110, "future_kernel_zero", "Z", 500, 1, 0, "999"))
+
+	t.Run("zombie exit 0 with matching PPID is confirmed clean exit 0", func(t *testing.T) {
+		st, err := InspectProcExitStatus(procRoot, 101, 500)
+		if err != nil {
+			t.Fatalf("InspectProcExitStatus: %v", err)
+		}
+		if !st.ExitedCleanlyZero() || st.State != "Z" || st.NumThreads != 1 {
+			t.Fatalf("got %+v, want ExitedCleanlyZero=true state=Z numThreads=1", st)
+		}
+	})
+
+	t.Run("dead X exit 0 is confirmed clean exit 0", func(t *testing.T) {
+		st, err := InspectProcExitStatus(procRoot, 102, 500)
+		if err != nil {
+			t.Fatalf("InspectProcExitStatus: %v", err)
+		}
+		if !st.ExitedCleanlyZero() {
+			t.Fatalf("got %+v, want ExitedCleanlyZero=true", st)
+		}
+	})
+
+	t.Run("zombie non-zero exit code fails ExitedCleanlyZero", func(t *testing.T) {
+		st, err := InspectProcExitStatus(procRoot, 103, 500)
+		if err != nil {
+			t.Fatalf("InspectProcExitStatus: %v", err)
+		}
+		if !st.Known || !st.Exited || st.ExitCode != 4 || st.ExitedCleanlyZero() {
+			t.Fatalf("got %+v, want Known=true Exited=true ExitCode=4 ExitedCleanlyZero=false", st)
+		}
+	})
+
+	t.Run("zombie SIGKILL fails ExitedCleanlyZero", func(t *testing.T) {
+		st, err := InspectProcExitStatus(procRoot, 104, 500)
+		if err != nil {
+			t.Fatalf("InspectProcExitStatus: %v", err)
+		}
+		if !st.Known || !st.Signaled || st.Signal != syscall.SIGKILL || st.ExitedCleanlyZero() {
+			t.Fatalf("got %+v, want Signaled=true SIGKILL ExitedCleanlyZero=false", st)
+		}
+	})
+
+	t.Run("zombie SIGSEGV with core dump bit fails ExitedCleanlyZero", func(t *testing.T) {
+		st, err := InspectProcExitStatus(procRoot, 105, 500)
+		if err != nil {
+			t.Fatalf("InspectProcExitStatus: %v", err)
+		}
+		if !st.Known || !st.Signaled || st.Signal != syscall.SIGSEGV || st.ExitedCleanlyZero() {
+			t.Fatalf("got %+v, want Signaled=true SIGSEGV ExitedCleanlyZero=false", st)
+		}
+	})
+
+	t.Run("live sleeping process with exit_code 0 returns Known=false", func(t *testing.T) {
+		st, err := InspectProcExitStatus(procRoot, 106, 500)
+		if err != nil {
+			t.Fatalf("InspectProcExitStatus: %v", err)
+		}
+		if st.Known || st.ExitedCleanlyZero() {
+			t.Fatalf("got %+v, want Known=false ExitedCleanlyZero=false for live process", st)
+		}
+	})
+
+	t.Run("zombie exit 0 with mismatched PPID fails PID reuse guard", func(t *testing.T) {
+		st, err := InspectProcExitStatus(procRoot, 101, 999)
+		if err != nil {
+			t.Fatalf("InspectProcExitStatus: %v", err)
+		}
+		if st.Known || st.ExitedCleanlyZero() {
+			t.Fatalf("got %+v, want Known=false when PPID mismatches", st)
+		}
+	})
+
+	t.Run("truncated stat line returns error", func(t *testing.T) {
+		if _, err := InspectProcExitStatus(procRoot, 107, 500); err == nil {
+			t.Fatal("expected error for truncated stat line")
+		}
+	})
+
+	t.Run("zombie with num_threads > 1 (pthread_exit leader) returns Known=false", func(t *testing.T) {
+		st, err := InspectProcExitStatus(procRoot, 108, 500)
+		if err != nil {
+			t.Fatalf("InspectProcExitStatus: %v", err)
+		}
+		if st.Known || st.ExitedCleanlyZero() || st.NumThreads != 2 {
+			t.Fatalf("got %+v, want Known=false ExitedCleanlyZero=false NumThreads=2 when num_threads > 1", st)
+		}
+	})
+
+	t.Run("53-field stat line reads fields[49] rather than last field", func(t *testing.T) {
+		stNonZero, err := InspectProcExitStatus(procRoot, 109, 500)
+		if err != nil {
+			t.Fatalf("InspectProcExitStatus(109): %v", err)
+		}
+		if !stNonZero.Known || !stNonZero.Exited || stNonZero.ExitCode != 1 || stNonZero.ExitedCleanlyZero() {
+			t.Fatalf("53-field non-zero field 52: got %+v, want ExitCode=1 ExitedCleanlyZero=false", stNonZero)
+		}
+		stZero, err := InspectProcExitStatus(procRoot, 110, 500)
+		if err != nil {
+			t.Fatalf("InspectProcExitStatus(110): %v", err)
+		}
+		if !stZero.ExitedCleanlyZero() {
+			t.Fatalf("53-field zero field 52: got %+v, want ExitedCleanlyZero=true", stZero)
+		}
+	})
+}
+
+func TestEnsureRestoredProcAlignedCleanExitZeroMatrix(t *testing.T) {
+	readTrim := func(t *testing.T, path string) string {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		return strings.TrimSpace(string(b))
+	}
+
+	const (
+		workloadPID    = 4242
+		placeholderPID = 4200
+	)
+
+	setupFixture := func(t *testing.T) (procRoot, pidDir, cgBase, targetDir, markerDir string) {
+		t.Helper()
+		cgBase, targetLeaf := setupFakeProcFixupCgroup(t)
+		targetDir = filepath.Join(cgBase, targetLeaf)
+		if err := os.WriteFile(filepath.Join(targetDir, "cgroup.procs"), []byte("4242\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(targetDir, "cgroup.events"), []byte("populated 1\nfrozen 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		markerDir = filepath.Join(t.TempDir(), "frozen-markers")
+		origHostCg := hostCgroupRootForProcFixup
+		origMarkerDir := FrozenPodSlicesMarkerDir
+		origCmdFn := procFixupCommandInNamespacesFunc
+		t.Cleanup(func() {
+			hostCgroupRootForProcFixup = origHostCg
+			FrozenPodSlicesMarkerDir = origMarkerDir
+			procFixupCommandInNamespacesFunc = origCmdFn
+		})
+		hostCgroupRootForProcFixup = cgBase
+		FrozenPodSlicesMarkerDir = markerDir
+
+		procRoot = filepath.Join(t.TempDir(), "proc")
+		pidDir = filepath.Join(procRoot, strconv.Itoa(workloadPID))
+		if err := os.MkdirAll(filepath.Join(pidDir, "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(pidDir, "root", "proc", "1", "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "ns", "pid"), []byte("nested-pidns"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "ns", "mnt"), []byte("workload-mntns"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "root", "proc", "1", "ns", "pid"), []byte("outer-pidns"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "cgroup"), []byte("0::"+targetLeaf+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return procRoot, pidDir, cgBase, targetDir, markerDir
+	}
+
+	setShellCmd := func(script string) {
+		procFixupCommandInNamespacesFunc = func(cCtx context.Context, _ int, mountNS *os.File, _, _ string) (*exec.Cmd, func(), error) {
+			cmd := exec.CommandContext(cCtx, "sh", "-c", script)
+			SetProcessGroupCancellation(cmd, 500*time.Millisecond)
+			_ = InheritFile(cmd, mountNS)
+			return cmd, func() {}, nil
+		}
+	}
+
+	// Case 1: ENOENT/ESRCH + verified exit 0 -> PASS without killing cgroup.
+	t.Run("case1_ENOENT_and_exit_0_passes", func(t *testing.T) {
+		t.Run("pre_check_zombie_root_ENOENT", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			// Real Linux kernel behavior on zombie: ns/pid exists, root returns ENOENT.
+			if err := os.RemoveAll(filepath.Join(pidDir, "root")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err != nil {
+				t.Fatalf("expected clean exit-0 pass on pre_check zombie ENOENT, got %v", err)
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "0" {
+				t.Fatalf("cgroup.kill = %q, want 0", got)
+			}
+		})
+
+		t.Run("open_mnt_ns_ENOENT_zombie_exit_0", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, markerDir := setupFixture(t)
+			if err := os.Remove(filepath.Join(pidDir, "ns", "mnt")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err != nil {
+				t.Fatalf("expected clean exit-0 pass on open ns/mnt ENOENT, got %v", err)
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "0" {
+				t.Fatalf("cgroup.kill = %q, want 0", got)
+			}
+			if entries, _ := os.ReadDir(markerDir); len(entries) != 0 {
+				t.Fatalf("expected freeze marker cleaned up, found %d entries", len(entries))
+			}
+		})
+
+		t.Run("nsrestore_exit_75_proc_gone_with_zombie_exit_0", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setShellCmd(fmt.Sprintf("exit %d", ExitCodeRestoredProcGone))
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err != nil {
+				t.Fatalf("expected clean exit-0 pass on nsrestore exit %d, got %v", ExitCodeRestoredProcGone, err)
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "0" {
+				t.Fatalf("cgroup.kill = %q, want 0", got)
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.freeze")); got != "0" {
+				t.Fatalf("cgroup.freeze = %q, want 0", got)
+			}
+		})
+
+		t.Run("nsenter_stderr_ENOENT_on_proc_ns_mnt_with_zombie_exit_0", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setShellCmd(fmt.Sprintf("echo 'nsenter: cannot open /host/proc/%d/ns/mnt: No such file or directory' >&2; exit 1", workloadPID))
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err != nil {
+				t.Fatalf("expected clean exit-0 pass on nsenter ENOENT, got %v", err)
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "0" {
+				t.Fatalf("cgroup.kill = %q, want 0", got)
+			}
+		})
+
+		t.Run("nsenter_stderr_ESRCH_reaped_proc_verified_by_CRI_exit_0", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			// Simulate process being reaped during nsenter invocation.
+			setShellCmd(fmt.Sprintf("rm -rf %q; echo 'nsenter: cannot open /proc/%d/ns/pid: No such process' >&2; exit 1", pidDir, workloadPID))
+			var criCalled atomic.Bool
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+				VerifyContainerCleanExitZero: func(context.Context) (bool, error) {
+					criCalled.Store(true)
+					return true, nil
+				},
+			}, logr.Discard())
+			if err != nil {
+				t.Fatalf("expected clean exit-0 pass via CRI fallback on ESRCH, got %v", err)
+			}
+			if !criCalled.Load() {
+				t.Fatal("expected CRI exit-0 fallback to be consulted after /proc/<pid> disappeared")
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "0" {
+				t.Fatalf("cgroup.kill = %q, want 0", got)
+			}
+		})
+
+		t.Run("post_check_zombie_ENOENT_with_exit_0", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			// Simulate workload becoming zombie right as nsrestore finishes: root disappears.
+			setShellCmd(fmt.Sprintf("rm -rf %q; exit 0", filepath.Join(pidDir, "root")))
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err != nil {
+				t.Fatalf("expected clean exit-0 pass on post_check zombie ENOENT, got %v", err)
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "0" {
+				t.Fatalf("cgroup.kill = %q, want 0", got)
+			}
+		})
+
+		t.Run("nsrestore_SIGKILL_window_from_dying_pid_ns_with_verified_exit_0", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			// Simulate Linux zap_pid_ns_processes() sending SIGKILL to nsrestore
+			// after freezing the target cgroup while PID 1 exited cleanly with 0.
+			setShellCmd(fmt.Sprintf("printf '1\\n' > %q; kill -9 $$", filepath.Join(targetDir, "cgroup.freeze")))
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err != nil {
+				t.Fatalf("expected clean exit-0 pass on SIGKILL window with verified exit 0, got %v", err)
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "0" {
+				t.Fatalf("cgroup.kill = %q, want 0 on verified clean exit-0 SIGKILL window", got)
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.freeze")); got != "0" {
+				t.Fatalf("cgroup.freeze = %q, want 0 thawed by host recovery guard", got)
+			}
+		})
+	})
+
+	// Case 2: ENOENT/ESRCH + non-zero exit or signal kill -> FAIL CLOSED.
+	t.Run("case2_ENOENT_and_nonzero_exit_fails_closed", func(t *testing.T) {
+		t.Run("zombie_exit_code_1", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 1<<8)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setShellCmd(fmt.Sprintf("exit %d", ExitCodeRestoredProcGone))
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+				// Even if CRI fallback were misconfigured to return true, /proc/<pid>/stat
+				// authoritatively reports non-zero exit so CRI must NOT override it.
+				VerifyContainerCleanExitZero: func(context.Context) (bool, error) {
+					t.Fatal("CRI fallback must not be called when /proc/<pid>/stat is readable")
+					return true, nil
+				},
+			}, logr.Discard())
+			if err == nil {
+				t.Fatal("expected fail-closed error for non-zero exit code 1")
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+				t.Fatalf("cgroup.kill = %q, want 1 on fail-closed non-zero exit", got)
+			}
+		})
+
+		t.Run("zombie_killed_by_SIGKILL", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, int(syscall.SIGKILL))), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setShellCmd(fmt.Sprintf("exit %d", ExitCodeRestoredProcGone))
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err == nil {
+				t.Fatal("expected fail-closed error for SIGKILLed workload")
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+				t.Fatalf("cgroup.kill = %q, want 1", got)
+			}
+		})
+
+		t.Run("reaped_proc_CRI_reports_nonzero_exit", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			setShellCmd(fmt.Sprintf("rm -rf %q; exit %d", pidDir, ExitCodeRestoredProcGone))
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+				VerifyContainerCleanExitZero: func(context.Context) (bool, error) {
+					return false, nil
+				},
+			}, logr.Discard())
+			if err == nil {
+				t.Fatal("expected fail-closed error when CRI reports non-zero exit")
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+				t.Fatalf("cgroup.kill = %q, want 1", got)
+			}
+		})
+
+		t.Run("nsrestore_SIGKILL_with_nonzero_exit_fails_closed", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 2<<8)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setShellCmd("kill -9 $$")
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err == nil {
+				t.Fatal("expected fail-closed error when SIGKILLed nsrestore sees non-zero exit")
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+				t.Fatalf("cgroup.kill = %q, want 1", got)
+			}
+		})
+	})
+
+	// Case 3: ENOENT/ESRCH + unknown/unconfirmed exit status -> FAIL CLOSED.
+	t.Run("case3_ENOENT_and_unknown_exit_status_fails_closed", func(t *testing.T) {
+		t.Run("reaped_proc_without_CRI_verifier", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			setShellCmd(fmt.Sprintf("rm -rf %q; exit %d", pidDir, ExitCodeRestoredProcGone))
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err == nil {
+				t.Fatal("expected fail-closed error when exit status cannot be verified")
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+				t.Fatalf("cgroup.kill = %q, want 1", got)
+			}
+		})
+
+		t.Run("reaped_proc_CRI_verifier_errors", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			setShellCmd(fmt.Sprintf("rm -rf %q; exit %d", pidDir, ExitCodeRestoredProcGone))
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+				VerifyContainerCleanExitZero: func(context.Context) (bool, error) {
+					return false, errors.New("cri unavailable")
+				},
+			}, logr.Discard())
+			if err == nil {
+				t.Fatal("expected fail-closed error when CRI verifier fails")
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+				t.Fatalf("cgroup.kill = %q, want 1", got)
+			}
+		})
+
+		t.Run("live_process_state_S_never_treated_as_exit_0", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "S", placeholderPID, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setShellCmd(fmt.Sprintf("exit %d", ExitCodeRestoredProcGone))
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err == nil {
+				t.Fatal("expected fail-closed error when process is still live (state S)")
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+				t.Fatalf("cgroup.kill = %q, want 1", got)
+			}
+		})
+
+		t.Run("wrong_PPID_blocks_PID_reuse_false_positive", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "reused", "Z", 9999, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setShellCmd(fmt.Sprintf("exit %d", ExitCodeRestoredProcGone))
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err == nil {
+				t.Fatal("expected fail-closed error on PPID mismatch")
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+				t.Fatalf("cgroup.kill = %q, want 1", got)
+			}
+		})
+
+		t.Run("checkpoint_caller_with_AllowCleanExitZero_false_stays_fail_closed", func(t *testing.T) {
+			procRoot, pidDir, _, _, _ := setupFixture(t)
+			if err := os.Remove(filepath.Join(pidDir, "ns", "mnt")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := EnsureRestoredProcAligned(context.Background(), procRoot, workloadPID, "/bin/sh", logr.Discard()); err == nil {
+				t.Fatal("expected EnsureRestoredProcAligned (AllowCleanExitZero=false) to fail closed even on exit-0 zombie")
+			}
+		})
+
+		t.Run("zombie_pthread_exit_num_threads_gt_1_fails_closed", func(t *testing.T) {
+			origTimeout := ProcExitThreadDrainTimeout
+			origInterval := ProcExitThreadDrainPollInterval
+			t.Cleanup(func() {
+				ProcExitThreadDrainTimeout = origTimeout
+				ProcExitThreadDrainPollInterval = origInterval
+			})
+			ProcExitThreadDrainTimeout = 40 * time.Millisecond
+			ProcExitThreadDrainPollInterval = 5 * time.Millisecond
+
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLineFull(workloadPID, "worker", "Z", placeholderPID, 2, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setShellCmd("kill -9 $$")
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err == nil {
+				t.Fatal("expected fail-closed error when zombie leader has num_threads > 1")
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+				t.Fatalf("cgroup.kill = %q, want 1", got)
+			}
+		})
+
+		t.Run("nsrestore_SIGKILL_with_unknown_exit_status_fails_closed", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			setShellCmd(fmt.Sprintf("rm -rf %q; kill -9 $$", pidDir))
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err == nil {
+				t.Fatal("expected fail-closed error on SIGKILL when exit status is unknown")
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+				t.Fatalf("cgroup.kill = %q, want 1", got)
+			}
+		})
+	})
+
+	// Case 4: Non-ENOENT/ESRCH errors -> FAIL CLOSED even when process exited 0.
+	t.Run("case4_non_ENOENT_errors_fail_closed_even_with_exit_0", func(t *testing.T) {
+		t.Run("nsrestore_mask_verification_failure", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setShellCmd("echo 'post-attach /proc mask verification failed: /proc/kcore' >&2; exit 1")
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err == nil || !strings.Contains(err.Error(), "mask verification failed") {
+				t.Fatalf("expected fail-closed mask verification error, got %v", err)
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+				t.Fatalf("cgroup.kill = %q, want 1", got)
+			}
+		})
+
+		t.Run("permission_denied_EPERM_on_proc_ns", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setShellCmd(fmt.Sprintf("echo 'nsenter: cannot open /host/proc/%d/ns/mnt: Permission denied' >&2; exit 1", workloadPID))
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err == nil || !strings.Contains(err.Error(), "Permission denied") {
+				t.Fatalf("expected fail-closed permission denied error, got %v", err)
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+				t.Fatalf("cgroup.kill = %q, want 1", got)
+			}
+		})
+
+		t.Run("missing_binary_ENOENT_outside_target_proc_path", func(t *testing.T) {
+			procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			setShellCmd("echo 'nsenter: failed to execute /proc/self/fd/4: No such file or directory' >&2; exit 1")
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err == nil {
+				t.Fatal("expected fail-closed error when nsenter fails to execute /proc/self/fd/4")
+			}
+			if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+				t.Fatalf("cgroup.kill = %q, want 1", got)
+			}
+		})
+
+		t.Run("prepare_ns_cmd_missing_nsrestore_binary_fails_closed", func(t *testing.T) {
+			procRoot, pidDir, _, _, _ := setupFixture(t)
+			if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 0)), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			procFixupCommandInNamespacesFunc = func(context.Context, int, *os.File, string, string) (*exec.Cmd, func(), error) {
+				return nil, nil, &os.PathError{Op: "open", Path: "/usr/local/bin/nsrestore", Err: os.ErrNotExist}
+			}
+			err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/usr/local/bin/nsrestore", EnsureRestoredProcAlignedOptions{
+				AllowCleanExitZero: true,
+				ExpectedParentPID:  placeholderPID,
+			}, logr.Discard())
+			if err == nil {
+				t.Fatal("expected fail-closed error for missing nsrestore binary outside /proc/<pid>")
+			}
+		})
+
+		t.Run("child_non_SIGKILL_signal_fails_closed_even_with_exit_0_zombie", func(t *testing.T) {
+			for _, sigName := range []string{"TERM", "ABRT"} {
+				t.Run(sigName, func(t *testing.T) {
+					procRoot, pidDir, _, targetDir, _ := setupFixture(t)
+					if err := os.WriteFile(filepath.Join(pidDir, "stat"), []byte(makeTestProcStatLine(workloadPID, "worker", "Z", placeholderPID, 0)), 0o644); err != nil {
+						t.Fatal(err)
+					}
+					setShellCmd(fmt.Sprintf("kill -%s $$", sigName))
+					err := EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+						AllowCleanExitZero: true,
+						ExpectedParentPID:  placeholderPID,
+					}, logr.Discard())
+					if err == nil {
+						t.Fatalf("expected fail-closed error when nsrestore helper dies via SIG%s", sigName)
+					}
+					if got := readTrim(t, filepath.Join(targetDir, "cgroup.kill")); got != "1" {
+						t.Fatalf("cgroup.kill = %q, want 1", got)
+					}
+				})
+			}
+		})
+	})
+}
+
+func TestFixupRestoredProcWithOptionsProcGoneHandling(t *testing.T) {
+	const validMountInfo = "" +
+		"910 890 0:115 / / rw,relatime - overlay overlay rw\n" +
+		"920 910 0:130 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw\n" +
+		"921 920 0:131 / /proc/acpi ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs ro\n" +
+		"922 920 0:132 / /proc/bus ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs ro\n" +
+		"923 920 0:117 /null /proc/kcore ro,nosuid,noexec - tmpfs tmpfs rw\n" +
+		"924 920 0:117 /null /proc/keys ro,nosuid,noexec - tmpfs tmpfs rw\n" +
+		"925 920 0:117 /null /proc/sched_debug ro,nosuid,noexec - tmpfs tmpfs rw\n" +
+		"926 920 0:133 / /proc/scsi ro,nosuid,nodev,noexec,relatime - tmpfs tmpfs ro\n" +
+		"927 920 0:130 /sys /proc/sys ro,nosuid,nodev,noexec,relatime - proc proc rw\n" +
+		"928 920 0:117 /null /proc/sysrq-trigger ro,nosuid,noexec - tmpfs tmpfs rw\n" +
+		"929 920 0:117 /null /proc/timer_list ro,nosuid,noexec - tmpfs tmpfs rw\n"
+
+	t.Run("post-mask verifyPIDNamespaceMatch ENOENT returns ErrRestoredProcGone and unfreezes without killing cgroup", func(t *testing.T) {
+		origHooks := activeProcFixupHooks
+		t.Cleanup(func() { activeProcFixupHooks = origHooks })
+
+		cgBase, targetLeaf := setupFakeProcFixupCgroup(t)
+		targetDir := filepath.Join(cgBase, targetLeaf)
+		if err := os.WriteFile(filepath.Join(targetDir, "cgroup.events"), []byte("populated 1\nfrozen 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		activeProcFixupHooks = procFixupHooks{
+			isAlreadyAligned:       func() bool { return false },
+			openMountInfo:          func() (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(validMountInfo)), nil },
+			isolateProcPropagation: func() error { return nil },
+			tryOffTreeAssemble: func(sp []ProcSubmountSpec) (int, []ExpectedProcSubmount, error) {
+				var exp []ExpectedProcSubmount
+				for _, s := range sp {
+					isDir := s.MountPoint == "/proc/acpi" || s.MountPoint == "/proc/bus" || s.MountPoint == "/proc/scsi" || s.MountPoint == "/proc/sys"
+					exp = append(exp, ExpectedProcSubmount{Spec: s, IsDir: isDir})
+				}
+				return 99, exp, nil
+			},
+			detachOldProc:     func() error { return nil },
+			attachOffTreeProc: func(int) error { return nil },
+			verifyPIDNamespaceMatch: func() error {
+				return fmt.Errorf("%w: stat /proc/1/ns/pid after remount: %w", ErrRestoredProcGone, unix.ENOENT)
+			},
+		}
+
+		err := FixupRestoredProcWithOptions(context.Background(), FixupRestoredProcOptions{
+			CgroupRoot:    targetLeaf,
+			HostCgroupDir: cgBase,
+			FreezeTimeout: time.Second,
+		}, logr.Discard())
+		if !errors.Is(err, ErrRestoredProcGone) {
+			t.Fatalf("expected ErrRestoredProcGone, got %v", err)
+		}
+		gotKill, _ := os.ReadFile(filepath.Join(targetDir, "cgroup.kill"))
+		if strings.TrimSpace(string(gotKill)) != "0" {
+			t.Fatalf("cgroup.kill = %q, want 0 so host can verify exit code 0 before deciding to kill", string(gotKill))
+		}
+		gotFreeze, _ := os.ReadFile(filepath.Join(targetDir, "cgroup.freeze"))
+		if strings.TrimSpace(string(gotFreeze)) != "0" {
+			t.Fatalf("cgroup.freeze = %q, want 0 after thaw", string(gotFreeze))
+		}
+	})
+
+	t.Run("pre-freeze openMountInfo ENOENT on /proc/self stays a hard error", func(t *testing.T) {
+		origHooks := activeProcFixupHooks
+		t.Cleanup(func() { activeProcFixupHooks = origHooks })
+
+		activeProcFixupHooks = procFixupHooks{
+			isAlreadyAligned: func() bool { return false },
+			openMountInfo: func() (io.ReadCloser, error) {
+				return nil, &os.PathError{Op: "open", Path: "/proc/self/mountinfo", Err: unix.ENOENT}
+			},
+		}
+		err := FixupRestoredProcWithOptions(context.Background(), FixupRestoredProcOptions{
+			CgroupRoot: "/kubepods.slice/pod1/cri-containerd-app.scope",
+		}, logr.Discard())
+		if err == nil {
+			t.Fatal("expected hard error on /proc/self/mountinfo ENOENT")
+		}
+		if errors.Is(err, ErrRestoredProcGone) {
+			t.Fatalf("/proc/self/mountinfo ENOENT must not map to ErrRestoredProcGone, got %v", err)
+		}
+	})
+
+	t.Run("post-remount /proc/self/ns/pid ENOENT stays a hard error and kills cgroup while /proc/1/ns/pid ENOENT maps to ErrRestoredProcGone", func(t *testing.T) {
+		for _, removeRel := range []string{"self/ns/pid", "1/ns/pid"} {
+			t.Run(removeRel, func(t *testing.T) {
+				origHooks := activeProcFixupHooks
+				t.Cleanup(func() { activeProcFixupHooks = origHooks })
+
+				cgBase, targetLeaf := setupFakeProcFixupCgroup(t)
+				targetDir := filepath.Join(cgBase, targetLeaf)
+				if err := os.WriteFile(filepath.Join(targetDir, "cgroup.events"), []byte("populated 1\nfrozen 1\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				procRoot := t.TempDir()
+				for _, sub := range []string{"self/ns", "1/ns"} {
+					if err := os.MkdirAll(filepath.Join(procRoot, sub), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(procRoot, "self/ns/pid"), []byte("self"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(procRoot, "1/ns/pid"), []byte("init"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(procRoot, "self/mountinfo"), []byte(validMountInfo), 0o644); err != nil {
+					t.Fatal(err)
+				}
+
+				activeProcFixupHooks = procFixupHooks{
+					isolateProcPropagation: func() error { return nil },
+					tryOffTreeAssemble: func(sp []ProcSubmountSpec) (int, []ExpectedProcSubmount, error) {
+						var exp []ExpectedProcSubmount
+						for _, s := range sp {
+							isDir := s.MountPoint == "/proc/acpi" || s.MountPoint == "/proc/bus" || s.MountPoint == "/proc/scsi" || s.MountPoint == "/proc/sys"
+							exp = append(exp, ExpectedProcSubmount{Spec: s, IsDir: isDir})
+						}
+						return 99, exp, nil
+					},
+					detachOldProc: func() error { return nil },
+					attachOffTreeProc: func(int) error {
+						return os.Remove(filepath.Join(procRoot, removeRel))
+					},
+				}
+
+				err := FixupRestoredProcWithOptions(context.Background(), FixupRestoredProcOptions{
+					CgroupRoot:    targetLeaf,
+					HostCgroupDir: cgBase,
+					FreezeTimeout: time.Second,
+					ProcRoot:      procRoot,
+				}, logr.Discard())
+				if err == nil {
+					t.Fatalf("expected error when %s disappears", removeRel)
+				}
+				gotKill, _ := os.ReadFile(filepath.Join(targetDir, "cgroup.kill"))
+				if removeRel == "1/ns/pid" {
+					if !errors.Is(err, ErrRestoredProcGone) {
+						t.Fatalf("1/ns/pid ENOENT must wrap ErrRestoredProcGone, got %v", err)
+					}
+					if strings.TrimSpace(string(gotKill)) != "0" {
+						t.Fatalf("1/ns/pid ENOENT cgroup.kill = %q, want 0", string(gotKill))
+					}
+				} else {
+					if errors.Is(err, ErrRestoredProcGone) {
+						t.Fatalf("self/ns/pid ENOENT must NOT wrap ErrRestoredProcGone, got %v", err)
+					}
+					if strings.TrimSpace(string(gotKill)) != "1" {
+						t.Fatalf("self/ns/pid ENOENT cgroup.kill = %q, want 1", string(gotKill))
+					}
+				}
+			})
+		}
+	})
+}
+
+func writeStatAtomic(t *testing.T, pidDir, content string) {
+	t.Helper()
+	tmpPath := filepath.Join(pidDir, ".stat.tmp")
+	if err := os.WriteFile(tmpPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write temp stat: %v", err)
+	}
+	if err := os.Rename(tmpPath, filepath.Join(pidDir, "stat")); err != nil {
+		t.Fatalf("rename temp stat: %v", err)
+	}
+}
+
+func TestWaitProcCleanExitZeroAndMultiThreadDrain(t *testing.T) {
+	withFastDrain := func(t *testing.T, timeout, interval time.Duration) {
+		t.Helper()
+		origTimeout := ProcExitThreadDrainTimeout
+		origInterval := ProcExitThreadDrainPollInterval
+		t.Cleanup(func() {
+			ProcExitThreadDrainTimeout = origTimeout
+			ProcExitThreadDrainPollInterval = origInterval
+		})
+		ProcExitThreadDrainTimeout = timeout
+		ProcExitThreadDrainPollInterval = interval
+	}
+
+	const (
+		workloadPID    = 14954
+		placeholderPID = 14900
+	)
+
+	t.Run("multi-thread exit_group(0) drains to num_threads=1 and passes VerifyRestoredProcCleanExitZero and EnsureRestoredProcAlignedWithOptions", func(t *testing.T) {
+		withFastDrain(t, 500*time.Millisecond, 5*time.Millisecond)
+
+		procRoot := filepath.Join(t.TempDir(), "proc")
+		pidDir := filepath.Join(procRoot, strconv.Itoa(workloadPID))
+		if err := os.MkdirAll(filepath.Join(pidDir, "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pidDir, "ns", "pid"), []byte("nested-pidns"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Zombie leader releases /proc/<pid>/root (ENOENT) while sibling CUDA
+		// threads are still unwinding in kernel do_exit (num_threads=5 -> 2 -> 1).
+		writeStatAtomic(t, pidDir, makeTestProcStatLineFull(workloadPID, "python3", "Z", placeholderPID, 5, 0))
+
+		// Single-read InspectProcExitStatus MUST remain fail-closed while num_threads > 1.
+		stSingle, err := InspectProcExitStatus(procRoot, workloadPID, placeholderPID)
+		if err != nil {
+			t.Fatalf("InspectProcExitStatus: %v", err)
+		}
+		if stSingle.Known || stSingle.ExitedCleanlyZero() || stSingle.NumThreads != 5 {
+			t.Fatalf("single-read InspectProcExitStatus = %+v, want Known=false ExitedCleanlyZero=false NumThreads=5", stSingle)
+		}
+
+		// Checkpoint caller (AllowCleanExitZero=false) MUST stay fail-closed immediately.
+		startCkpt := time.Now()
+		if err := EnsureRestoredProcAligned(context.Background(), procRoot, workloadPID, "/bin/sh", logr.Discard()); err == nil {
+			t.Fatal("expected EnsureRestoredProcAligned (AllowCleanExitZero=false) to fail closed")
+		}
+		if elapsed := time.Since(startCkpt); elapsed > 200*time.Millisecond {
+			t.Fatalf("checkpoint path waited %v instead of failing closed immediately", elapsed)
+		}
+
+		// Simulate sibling threads finishing kernel teardown after ~2 polls.
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(12 * time.Millisecond)
+			tmp := filepath.Join(pidDir, ".stat.tmp")
+			if wErr := os.WriteFile(tmp, []byte(makeTestProcStatLineFull(workloadPID, "python3", "Z", placeholderPID, 2, 0)), 0o644); wErr == nil {
+				_ = os.Rename(tmp, filepath.Join(pidDir, "stat"))
+			}
+			time.Sleep(12 * time.Millisecond)
+			if wErr := os.WriteFile(tmp, []byte(makeTestProcStatLineFull(workloadPID, "python3", "Z", placeholderPID, 1, 0)), 0o644); wErr == nil {
+				_ = os.Rename(tmp, filepath.Join(pidDir, "stat"))
+			}
+		}()
+		defer wg.Wait()
+
+		ok, source := VerifyRestoredProcCleanExitZero(
+			context.Background(),
+			procRoot,
+			workloadPID,
+			placeholderPID,
+			func(context.Context) (bool, error) {
+				t.Fatal("CRI verifier must not be called when /proc/<pid>/stat drains to exit 0")
+				return false, nil
+			},
+		)
+		if !ok || source != "proc_stat_zombie_exit_0" {
+			t.Fatalf("VerifyRestoredProcCleanExitZero = (%t, %q), want (true, proc_stat_zombie_exit_0)", ok, source)
+		}
+		wg.Wait()
+
+		// Now test Attempt 1 end-to-end through EnsureRestoredProcAlignedWithOptions
+		// with /proc/<pid>/root ENOENT and num_threads 2 -> 1 during pre_check.
+		writeStatAtomic(t, pidDir, makeTestProcStatLineFull(workloadPID, "python3", "Z", placeholderPID, 2, 0))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(12 * time.Millisecond)
+			tmp := filepath.Join(pidDir, ".stat.tmp")
+			if wErr := os.WriteFile(tmp, []byte(makeTestProcStatLineFull(workloadPID, "python3", "Z", placeholderPID, 1, 0)), 0o644); wErr == nil {
+				_ = os.Rename(tmp, filepath.Join(pidDir, "stat"))
+			}
+		}()
+
+		err = EnsureRestoredProcAlignedWithOptions(context.Background(), procRoot, workloadPID, "/bin/sh", EnsureRestoredProcAlignedOptions{
+			AllowCleanExitZero: true,
+			ExpectedParentPID:  placeholderPID,
+		}, logr.Discard())
+		if err != nil {
+			t.Fatalf("EnsureRestoredProcAlignedWithOptions on draining exit_group(0) zombie failed: %v", err)
+		}
+	})
+
+	t.Run("pthread_exit(0) attack stays num_threads=2 for entire bounded wait and fails closed", func(t *testing.T) {
+		withFastDrain(t, 45*time.Millisecond, 5*time.Millisecond)
+
+		procRoot := filepath.Join(t.TempDir(), "proc")
+		pidDir := filepath.Join(procRoot, strconv.Itoa(workloadPID))
+		if err := os.MkdirAll(pidDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeStatAtomic(t, pidDir, makeTestProcStatLineFull(workloadPID, "pthread_leader", "Z", placeholderPID, 2, 0))
+
+		start := time.Now()
+		ok, source := VerifyRestoredProcCleanExitZero(
+			context.Background(),
+			procRoot,
+			workloadPID,
+			placeholderPID,
+			func(context.Context) (bool, error) {
+				t.Fatal("CRI verifier must not override persistent multi-threaded zombie")
+				return true, nil
+			},
+		)
+		elapsed := time.Since(start)
+		if ok {
+			t.Fatalf("expected fail-closed for pthread_exit(0) attack, got ok=true source=%q", source)
+		}
+		if !strings.Contains(source, "proc_stat_unconfirmed") || !strings.Contains(source, "threads=2") {
+			t.Fatalf("source = %q, want proc_stat_unconfirmed with threads=2", source)
+		}
+		if elapsed < 35*time.Millisecond {
+			t.Fatalf("returned too early (%v) before bounded drain timeout", elapsed)
+		}
+	})
+
+	t.Run("sibling crash during drain aborts polling immediately and fails closed", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			nextThreads int
+			nextExit    int
+		}{
+			{name: "exit_137_while_multithreaded", nextThreads: 2, nextExit: 137 << 8},
+			{name: "exit_137_at_single_thread", nextThreads: 1, nextExit: 137 << 8},
+			{name: "SIGSEGV_while_multithreaded", nextThreads: 2, nextExit: int(syscall.SIGSEGV) | 0x80},
+			{name: "SIGSEGV_at_single_thread", nextThreads: 1, nextExit: int(syscall.SIGSEGV)},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				// Long timeout (5s) proves polling aborts immediately on non-zero/signal.
+				withFastDrain(t, 5*time.Second, 5*time.Millisecond)
+
+				procRoot := filepath.Join(t.TempDir(), "proc")
+				pidDir := filepath.Join(procRoot, strconv.Itoa(workloadPID))
+				if err := os.MkdirAll(pidDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeStatAtomic(t, pidDir, makeTestProcStatLineFull(workloadPID, "python3", "Z", placeholderPID, 2, 0))
+
+				var wg sync.WaitGroup
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					time.Sleep(12 * time.Millisecond)
+					tmp := filepath.Join(pidDir, ".stat.tmp")
+					line := makeTestProcStatLineFull(workloadPID, "python3", "Z", placeholderPID, tc.nextThreads, tc.nextExit)
+					if wErr := os.WriteFile(tmp, []byte(line), 0o644); wErr == nil {
+						_ = os.Rename(tmp, filepath.Join(pidDir, "stat"))
+					}
+				}()
+				defer wg.Wait()
+
+				start := time.Now()
+				ok, source := VerifyRestoredProcCleanExitZero(
+					context.Background(),
+					procRoot,
+					workloadPID,
+					placeholderPID,
+					func(context.Context) (bool, error) {
+						t.Fatal("CRI verifier must not be called when /proc/<pid>/stat reports sibling crash")
+						return true, nil
+					},
+				)
+				elapsed := time.Since(start)
+				if ok {
+					t.Fatalf("expected fail-closed on sibling crash (%s), got ok=true source=%q", tc.name, source)
+				}
+				if elapsed >= time.Second {
+					t.Fatalf("sibling crash (%s) waited %v instead of aborting polling immediately", tc.name, elapsed)
+				}
+			})
+		}
+	})
+
+	t.Run("PPID mismatch, non-zombie state, or context cancellation during drain aborts immediately", func(t *testing.T) {
+		for _, mode := range []string{"ppid_mismatch", "live_state", "ctx_cancel"} {
+			t.Run(mode, func(t *testing.T) {
+				withFastDrain(t, 5*time.Second, 5*time.Millisecond)
+
+				procRoot := filepath.Join(t.TempDir(), "proc")
+				pidDir := filepath.Join(procRoot, strconv.Itoa(workloadPID))
+				if err := os.MkdirAll(pidDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeStatAtomic(t, pidDir, makeTestProcStatLineFull(workloadPID, "python3", "Z", placeholderPID, 2, 0))
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				var wg sync.WaitGroup
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					time.Sleep(12 * time.Millisecond)
+					switch mode {
+					case "ppid_mismatch":
+						tmp := filepath.Join(pidDir, ".stat.tmp")
+						if wErr := os.WriteFile(tmp, []byte(makeTestProcStatLineFull(workloadPID, "reused", "Z", 99999, 1, 0)), 0o644); wErr == nil {
+							_ = os.Rename(tmp, filepath.Join(pidDir, "stat"))
+						}
+					case "live_state":
+						tmp := filepath.Join(pidDir, ".stat.tmp")
+						if wErr := os.WriteFile(tmp, []byte(makeTestProcStatLineFull(workloadPID, "reused", "S", placeholderPID, 1, 0)), 0o644); wErr == nil {
+							_ = os.Rename(tmp, filepath.Join(pidDir, "stat"))
+						}
+					case "ctx_cancel":
+						cancel()
+					}
+				}()
+				defer wg.Wait()
+
+				start := time.Now()
+				ok, source := VerifyRestoredProcCleanExitZero(ctx, procRoot, workloadPID, placeholderPID, nil)
+				elapsed := time.Since(start)
+				if ok {
+					t.Fatalf("%s: expected fail-closed, got ok=true source=%q", mode, source)
+				}
+				if elapsed >= time.Second {
+					t.Fatalf("%s: waited %v instead of aborting immediately", mode, elapsed)
+				}
+			})
+		}
+	})
+
+	t.Run("reaped during drain (ENOENT) falls through to CRI verifier cleanly", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			cri        func(context.Context) (bool, error)
+			wantOK     bool
+			wantSource string
+		}{
+			{
+				name:       "cri_confirms_exit_0",
+				cri:        func(context.Context) (bool, error) { return true, nil },
+				wantOK:     true,
+				wantSource: "container_status_exit_0",
+			},
+			{
+				name:       "cri_reports_nonzero_or_running",
+				cri:        func(context.Context) (bool, error) { return false, nil },
+				wantOK:     false,
+				wantSource: "container_status_not_exit_0",
+			},
+			{
+				name:       "cri_returns_error",
+				cri:        func(context.Context) (bool, error) { return false, errors.New("cri unavailable") },
+				wantOK:     false,
+				wantSource: "container_status_error(cri unavailable)",
+			},
+			{
+				name:       "cri_verifier_nil",
+				cri:        nil,
+				wantOK:     false,
+				wantSource: "exit_status_unknown",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				withFastDrain(t, 500*time.Millisecond, 5*time.Millisecond)
+
+				procRoot := filepath.Join(t.TempDir(), "proc")
+				pidDir := filepath.Join(procRoot, strconv.Itoa(workloadPID))
+				if err := os.MkdirAll(pidDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeStatAtomic(t, pidDir, makeTestProcStatLineFull(workloadPID, "python3", "Z", placeholderPID, 2, 0))
+
+				var wg sync.WaitGroup
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					time.Sleep(12 * time.Millisecond)
+					_ = os.RemoveAll(pidDir)
+				}()
+				defer wg.Wait()
+
+				var criCalled atomic.Bool
+				var verifier func(context.Context) (bool, error)
+				if tc.cri != nil {
+					verifier = func(ctx context.Context) (bool, error) {
+						criCalled.Store(true)
+						return tc.cri(ctx)
+					}
+				}
+				ok, source := VerifyRestoredProcCleanExitZero(context.Background(), procRoot, workloadPID, placeholderPID, verifier)
+				if ok != tc.wantOK || source != tc.wantSource {
+					t.Fatalf("got (%t, %q), want (%t, %q)", ok, source, tc.wantOK, tc.wantSource)
+				}
+				if tc.cri != nil && !criCalled.Load() {
+					t.Fatal("expected CRI fallback to be consulted after /proc/<pid>/stat disappeared during drain")
+				}
+			})
 		}
 	})
 }

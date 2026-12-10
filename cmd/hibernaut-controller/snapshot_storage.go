@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -37,11 +39,14 @@ import (
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
-func (c *Controller) candidateBuckets(extra ...string) []string {
-	var out []string
+const maxSnapshotVerifyBucketConcurrency = 12
+
+func (c *Controller) splitCandidateBuckets(extra ...string) ([]string, []string) {
+	var priority []string
+	var peers []string
 	seen := make(map[string]bool)
 	allowed := c.allowedBuckets()
-	add := func(b string, checkAllowlist bool) {
+	add := func(dst *[]string, b string, checkAllowlist bool) {
 		b = strings.TrimSpace(b)
 		if b == "" || seen[b] {
 			return
@@ -50,28 +55,33 @@ func (c *Controller) candidateBuckets(extra ...string) []string {
 			return
 		}
 		seen[b] = true
-		out = append(out, b)
+		*dst = append(*dst, b)
 	}
 	for _, b := range extra {
-		add(b, true)
+		add(&priority, b, true)
 	}
 	if c != nil {
-		add(c.localBucket, false)
+		add(&priority, c.localBucket, false)
 		if gcs := c.currentGCSClient(); gcs != nil {
-			add(gcs.Bucket, false)
+			add(&priority, gcs.Bucket, false)
 		}
-		add(parseBucketFromStorageURI(c.storageURI), false)
+		add(&priority, parseBucketFromStorageURI(c.storageURI), false)
 	}
-	add(os.Getenv("GCS_LOCAL_BUCKET"), false)
-	add(os.Getenv("GCS_BUCKET"), false)
-	add(os.Getenv("S3_BUCKET"), false)
+	add(&priority, os.Getenv("GCS_LOCAL_BUCKET"), false)
+	add(&priority, os.Getenv("GCS_BUCKET"), false)
+	add(&priority, os.Getenv("S3_BUCKET"), false)
 	for _, item := range strings.Split(os.Getenv("GCS_ALLOWED_BUCKETS"), ",") {
-		add(item, false)
+		add(&peers, item, false)
 	}
 	for _, item := range strings.Split(os.Getenv("S3_ALLOWED_BUCKETS"), ",") {
-		add(item, false)
+		add(&peers, item, false)
 	}
-	return out
+	return priority, peers
+}
+
+func (c *Controller) candidateBuckets(extra ...string) []string {
+	priority, peers := c.splitCandidateBuckets(extra...)
+	return append(priority, peers...)
 }
 
 func (c *Controller) deleteSnapshotAcrossBucketsWithNS(ctx context.Context, ns, snapID string, extraBuckets ...string) (gcsstore.DeleteStats, error) {
@@ -395,29 +405,34 @@ func (c *Controller) resolveCommittedSnapshotContainerAndBucketWithNSChecked(ctx
 	}
 	hmacKeyID := snapshotManifestHMACKeyID(gcs)
 	allExtra := append(append([]string{}, extraBuckets...), smBuckets...)
-	buckets := c.candidateBuckets(allExtra...)
+	priorityBuckets, peerBuckets := c.splitCandidateBuckets(allExtra...)
 	now := c.now()
 
-	for _, bkt := range buckets {
-		key := snapshotIndexCacheKey{
-			bucket:             bkt,
-			namespace:          ns,
-			contentUID:         contentUID,
-			preferredContainer: prefKey,
-			hmacKeyID:          hmacKeyID,
+	checkCache := func(buckets []string) (string, string, bool) {
+		for _, bkt := range buckets {
+			key := snapshotIndexCacheKey{
+				bucket:             bkt,
+				namespace:          ns,
+				contentUID:         contentUID,
+				preferredContainer: prefKey,
+				hmacKeyID:          hmacKeyID,
+			}
+			if cand, cachedBkt, hit := c.snapshotIndexCache.Get(key, now); hit {
+				return cand, cachedBkt, true
+			}
 		}
-		if cand, cachedBkt, hit := c.snapshotIndexCache.Get(key, now); hit {
-			return cand, cachedBkt, true, nil
-		}
+		return "", "", false
+	}
+	if cand, cachedBkt, hit := checkCache(priorityBuckets); hit {
+		return cand, cachedBkt, true, nil
+	}
+	if cand, cachedBkt, hit := checkCache(peerBuckets); hit {
+		return cand, cachedBkt, true, nil
 	}
 
-	var firstTransientErr error
-	for _, bkt := range buckets {
-		if err := ctx.Err(); err != nil {
-			if firstTransientErr == nil {
-				firstTransientErr = err
-			}
-			break
+	probeBucket := func(probeCtx context.Context, bkt string) (verifiedSnapshotResult, error) {
+		if err := probeCtx.Err(); err != nil {
+			return verifiedSnapshotResult{}, err
 		}
 		key := snapshotIndexCacheKey{
 			bucket:             bkt,
@@ -427,14 +442,14 @@ func (c *Controller) resolveCommittedSnapshotContainerAndBucketWithNSChecked(ctx
 			hmacKeyID:          hmacKeyID,
 		}
 		sfKey := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s", bkt, ns, contentUID, prefKey, hmacKeyID)
-		val, sfErr := c.snapshotVerifySF.Do(ctx, sfKey, func(sfCtx context.Context) (interface{}, error) {
+		val, sfErr := c.snapshotVerifySF.Do(probeCtx, sfKey, func(sfCtx context.Context) (interface{}, error) {
 			if cand, cachedBkt, hit := c.snapshotIndexCache.Get(key, c.now()); hit {
 				return verifiedSnapshotResult{container: cand, bucket: cachedBkt, ok: true}, nil
 			}
 			client := gcs.WithBucket(bkt).WithNamespace(ns)
-			var localTransient error
-			for _, cand := range candidates {
-				if idx, err := client.VerifySnapshotCommitted(sfCtx, contentUID, cand); err == nil {
+			checkCandidate := func(cCtx context.Context, cand string) (int64, bool, error) {
+				idx, err := client.VerifySnapshotCommitted(cCtx, contentUID, cand)
+				if err == nil {
 					if ns != "" && idx != nil {
 						if idxNS := strings.TrimSpace(idx.Namespace); idxNS != "" && idxNS != ns {
 							c.log.Info("Rejecting cross-namespace committed snapshot index",
@@ -444,33 +459,186 @@ func (c *Controller) resolveCommittedSnapshotContainerAndBucketWithNSChecked(ctx
 								"container", cand,
 								"bucket", bkt,
 							)
-							continue
+							return 0, false, nil
 						}
 					}
-					c.snapshotIndexCache.Put(key, cand, bkt, c.now())
-					return verifiedSnapshotResult{container: cand, bucket: bkt, ok: true}, nil
-				} else if gcsstore.IsTransientVerificationError(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-					if localTransient == nil {
-						localTransient = err
+					var totalBytes int64
+					if idx != nil {
+						totalBytes = idx.TotalBytes
 					}
-					break
+					return totalBytes, true, nil
+				}
+				if gcsstore.IsTransientVerificationError(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+					return 0, false, err
+				}
+				return 0, false, nil
+			}
+
+			// Probe highest-priority container candidate first so the common case
+			// (preferredContainer or status.containerName) succeeds in 1 GET.
+			if len(candidates) == 0 {
+				return verifiedSnapshotResult{}, nil
+			}
+			if totalBytes, ok, tErr := checkCandidate(sfCtx, candidates[0]); ok {
+				c.snapshotIndexCache.PutWithBytes(key, candidates[0], bkt, totalBytes, c.now())
+				return verifiedSnapshotResult{container: candidates[0], bucket: bkt, ok: true}, nil
+			} else if tErr != nil {
+				return verifiedSnapshotResult{transientErr: tErr}, nil
+			}
+
+			rest := candidates[1:]
+			if len(rest) == 0 {
+				return verifiedSnapshotResult{}, nil
+			}
+
+			// Fan out remaining fallback container candidates in parallel and cancel
+			// sibling probes on first verified match so missing snapshots do not
+			// multiply RTT linearly across candidate names.
+			type candOutcome struct {
+				cand         string
+				totalBytes   int64
+				ok           bool
+				transientErr error
+			}
+			outcomes := make([]candOutcome, len(rest))
+			candCtx, cancelCand := context.WithCancel(sfCtx)
+			var wg sync.WaitGroup
+			for i, cand := range rest {
+				wg.Add(1)
+				go func(idx int, candName string) {
+					defer wg.Done()
+					tb, ok, tErr := checkCandidate(candCtx, candName)
+					outcomes[idx] = candOutcome{
+						cand:         candName,
+						totalBytes:   tb,
+						ok:           ok,
+						transientErr: tErr,
+					}
+					if ok {
+						cancelCand()
+					}
+				}(i, cand)
+			}
+			wg.Wait()
+			cancelCand()
+
+			var localTransient error
+			for _, o := range outcomes {
+				if o.ok {
+					c.snapshotIndexCache.PutWithBytes(key, o.cand, bkt, o.totalBytes, c.now())
+					return verifiedSnapshotResult{container: o.cand, bucket: bkt, ok: true}, nil
+				}
+				if localTransient == nil && o.transientErr != nil {
+					localTransient = o.transientErr
 				}
 			}
 			return verifiedSnapshotResult{transientErr: localTransient}, nil
 		})
 		if sfErr != nil {
-			if firstTransientErr == nil {
-				firstTransientErr = sfErr
-			}
-			break
+			return verifiedSnapshotResult{}, sfErr
 		}
 		res, _ := val.(verifiedSnapshotResult)
-		if res.ok {
+		return res, nil
+	}
+
+	probeBatch := func(batch []string) (string, string, bool, error) {
+		if len(batch) == 0 {
+			return "", "", false, nil
+		}
+		if len(batch) == 1 {
+			res, sfErr := probeBucket(ctx, batch[0])
+			if sfErr != nil {
+				return "", "", false, sfErr
+			}
+			if res.ok {
+				return res.container, res.bucket, true, nil
+			}
+			return "", "", false, res.transientErr
+		}
+		type bucketOutcome struct {
+			res   verifiedSnapshotResult
+			sfErr error
+		}
+		outcomes := make([]bucketOutcome, len(batch))
+		fanoutCtx, cancelFanout := context.WithCancel(ctx)
+		defer cancelFanout()
+		sem := make(chan struct{}, min(len(batch), maxSnapshotVerifyBucketConcurrency))
+		var wg sync.WaitGroup
+	launchLoop:
+		for i, bkt := range batch {
+			select {
+			case sem <- struct{}{}:
+			case <-fanoutCtx.Done():
+				break launchLoop
+			}
+			if fanoutCtx.Err() != nil {
+				<-sem
+				break launchLoop
+			}
+			wg.Add(1)
+			go func(idx int, bucketName string) {
+				defer func() {
+					<-sem
+					wg.Done()
+				}()
+				res, sfErr := probeBucket(fanoutCtx, bucketName)
+				outcomes[idx] = bucketOutcome{res: res, sfErr: sfErr}
+				if sfErr == nil && res.ok {
+					cancelFanout()
+				}
+			}(i, bkt)
+		}
+		wg.Wait()
+
+		var batchTransient error
+		for _, o := range outcomes {
+			if o.sfErr == nil && o.res.ok {
+				return o.res.container, o.res.bucket, true, nil
+			}
+			if batchTransient == nil {
+				if o.sfErr != nil {
+					batchTransient = o.sfErr
+				} else if o.res.transientErr != nil {
+					batchTransient = o.res.transientErr
+				}
+			}
+		}
+		return "", "", false, batchTransient
+	}
+
+	var firstTransientErr error
+	// Phase 1: Probe priority (recorded/primary) buckets sequentially in exact priority
+	// order so a higher-priority bucket always wins over lower-priority buckets and
+	// normal single-bucket hits never fan out to peers.
+	for _, bkt := range priorityBuckets {
+		if ctx.Err() != nil {
+			break
+		}
+		res, sfErr := probeBucket(ctx, bkt)
+		if sfErr == nil && res.ok {
 			return res.container, res.bucket, true, nil
 		}
-		if firstTransientErr == nil && res.transientErr != nil {
-			firstTransientErr = res.transientErr
+		if firstTransientErr == nil {
+			if sfErr != nil {
+				firstTransientErr = sfErr
+			} else if res.transientErr != nil {
+				firstTransientErr = res.transientErr
+			}
 		}
+	}
+
+	// Phase 2: Bounded-parallel fan-out across remaining allowed peer buckets with
+	// immediate cancellation on first verified hit.
+	if len(peerBuckets) > 0 && ctx.Err() == nil {
+		if cand, bkt, ok, tErr := probeBatch(peerBuckets); ok {
+			return cand, bkt, true, nil
+		} else if firstTransientErr == nil && tErr != nil {
+			firstTransientErr = tErr
+		}
+	}
+
+	if firstTransientErr == nil && ctx.Err() != nil {
+		firstTransientErr = ctx.Err()
 	}
 	return "", "", false, firstTransientErr
 }
@@ -994,16 +1162,92 @@ func (c *Controller) reconcileInterruptedOrSupersededSnapshots(ctx context.Conte
 				p = fetched
 			}
 		}
-		if p != nil {
+		if p != nil &&
+			!(p.Status.Phase == corev1.PodPending && strings.TrimSpace(p.Spec.NodeName) == "") &&
+			!isPodCreatedAfterMigratingSnapshot(p, sm, lastSnapshotID) {
 			rf := strings.TrimSpace(p.Annotations[annRestoreFrom])
-			if podRecreatableByController(p) &&
-				rf != lastSnapshotID &&
-				(previousSnapshotID == "" || rf != previousSnapshotID) &&
-				(strings.TrimSpace(restoreTargetSnapshotID) == "" || rf != strings.TrimSpace(restoreTargetSnapshotID)) &&
-				!strings.HasPrefix(rf, pendingRestorePrefix) {
-				c.disownAndDeletePod(ctx, ns, activePod)
+			exhaustedID, _, _ := unstructured.NestedString(sm.Object, "status", "exhaustedSnapshotID")
+			exhaustedID = strings.TrimSpace(exhaustedID)
+			trimmedLast := strings.TrimSpace(lastSnapshotID)
+			trimmedPrev := strings.TrimSpace(previousSnapshotID)
+			trimmedRT := strings.TrimSpace(restoreTargetSnapshotID)
+			matchesExpectedRestore := rf == trimmedLast ||
+				(trimmedPrev != "" && rf == trimmedPrev) ||
+				(trimmedRT != "" && rf == trimmedRT) ||
+				strings.HasPrefix(rf, pendingRestorePrefix)
+			targetingLiveNMinus1 := trimmedRT != "" && trimmedPrev != "" && trimmedRT == trimmedPrev && trimmedRT != exhaustedID
+			exhaustedColdRestart := !targetingLiveNMinus1 && exhaustedID != "" &&
+				(exhaustedID == trimmedLast || (trimmedRT != "" && exhaustedID == trimmedRT))
+			if podRecreatableByController(p) && !matchesExpectedRestore && !exhaustedColdRestart {
+				// Re-verify live Hibernaut status before disowning so a concurrent ColdRestart
+				// admission transition (clearing lastSnapshotID or leaving Migrating) cannot race
+				// with a stale cached CR and disown the newly admitted replacement Pod.
+				canDisown := true
+				if c.dynClient != nil {
+					liveSM, lErr := c.dynClient.Resource(hibernautGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+					if lErr != nil || liveSM == nil {
+						canDisown = false
+					} else {
+						sm = liveSM
+						livePhase, _, _ := unstructured.NestedString(liveSM.Object, "status", "phase")
+						liveActivePod, _, _ := unstructured.NestedString(liveSM.Object, "status", "activePod")
+						liveLast, _, _ := unstructured.NestedString(liveSM.Object, "status", "lastSnapshotID")
+						livePrev, _, _ := unstructured.NestedString(liveSM.Object, "status", "previousSnapshotID")
+						liveRT, _, _ := unstructured.NestedString(liveSM.Object, "status", "restoreTargetSnapshotID")
+						liveExh, _, _ := unstructured.NestedString(liveSM.Object, "status", "exhaustedSnapshotID")
+						liveLast = strings.TrimSpace(liveLast)
+						livePrev = strings.TrimSpace(livePrev)
+						liveRT = strings.TrimSpace(liveRT)
+						liveExh = strings.TrimSpace(liveExh)
+						liveTargetingNMinus1 := liveRT != "" && livePrev != "" && liveRT == livePrev && liveRT != liveExh
+						liveExhaustedColdRestart := !liveTargetingNMinus1 && liveExh != "" &&
+							(liveExh == liveLast || (liveRT != "" && liveExh == liveRT))
+						if livePhase != "Migrating" ||
+							strings.TrimSpace(liveActivePod) != activePod ||
+							liveLast == "" ||
+							rf == liveLast ||
+							(livePrev != "" && rf == livePrev) ||
+							(liveRT != "" && rf == liveRT) ||
+							liveExhaustedColdRestart ||
+							isPodCreatedAfterMigratingSnapshot(p, liveSM, liveLast) {
+							canDisown = false
+						}
+					}
+				}
+				if canDisown {
+					c.disownAndDeletePod(ctx, ns, activePod)
+				}
 			}
 		}
 	}
 	return sm
+}
+
+func isPodCreatedAfterMigratingSnapshot(p *corev1.Pod, sm *unstructured.Unstructured, lastSnapshotID string) bool {
+	if p == nil || p.CreationTimestamp.IsZero() {
+		return false
+	}
+	podCreated := p.CreationTimestamp.Time.UTC()
+	if sm != nil {
+		if raw, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotCreatedAt"); raw != "" {
+			if ts, ok := parseRFC3339StatusTime(raw); ok && podCreated.After(ts) {
+				return true
+			}
+		}
+		if raw, _, _ := unstructured.NestedString(sm.Object, "status", "lastTransitionTime"); raw != "" {
+			if ts, ok := parseRFC3339StatusTime(raw); ok && podCreated.After(ts) {
+				return true
+			}
+		}
+	}
+	if snapID := strings.TrimSpace(lastSnapshotID); snapID != "" {
+		if idx := strings.LastIndex(snapID, "-"); idx >= 0 && idx+1 < len(snapID) {
+			if epochSec, err := strconv.ParseInt(snapID[idx+1:], 10, 64); err == nil && epochSec >= 1700000000 && epochSec <= 4102444800 {
+				if podCreated.After(time.Unix(epochSec, 0).UTC()) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
