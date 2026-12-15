@@ -238,6 +238,7 @@ spec:
               "hibernaut.gke.io/prestop-nonce",
               "hibernaut.gke.io/prestop-auth",
               "hibernaut.gke.io/snapshot-bucket",
+              "hibernaut.gke.io/upload-bucket",
               "hibernaut.gke.io/independent-tasks",
               "hibernaut.gke.io/fallback-policy",
               "hibernaut.gke.io/workload-key",
@@ -254,7 +255,8 @@ spec:
               "hibernaut.gke.io/max-fallback-snapshots",
               "hibernaut.gke.io/max-snapshot-age",
               "hibernaut.gke.io/replica-index",
-              "hibernaut.gke.io/orphan-grace-period"
+              "hibernaut.gke.io/orphan-grace-period",
+              "hibernaut.gke.io/hibernate-on-scale-zero"
             ]
           )
         )
@@ -313,7 +315,8 @@ spec:
                 "hibernaut.gke.io/max-fallback-snapshots",
                 "hibernaut.gke.io/max-snapshot-age",
                 "hibernaut.gke.io/replica-index",
-                "hibernaut.gke.io/orphan-grace-period"
+                "hibernaut.gke.io/orphan-grace-period",
+                "hibernaut.gke.io/hibernate-on-scale-zero"
               ]
             )
           )

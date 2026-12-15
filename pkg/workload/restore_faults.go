@@ -15,6 +15,7 @@
 package workload
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -47,6 +48,11 @@ const (
 	// annotation on first-launch Pod admission is stripped so owned-bucket GC remains sound.
 	EventReasonSnapshotBucketIgnored = "SnapshotBucketIgnored"
 
+	// EventReasonSnapshotBucketNotWritable is emitted when a user-supplied snapshot-bucket
+	// annotation on first-launch Pod admission names a bucket outside the controller's
+	// configured writable set W and is stripped.
+	EventReasonSnapshotBucketNotWritable = "SnapshotBucketNotWritable"
+
 	// FailureReasonHostGPURestoreFault marks a restore failure caused by a host-level GPU/CUDA
 	// runtime fault on an uncordoned node (for example CUDA_ERROR_NOT_SUPPORTED or Xid 79).
 	FailureReasonHostGPURestoreFault = "HostGPURestoreFault"
@@ -55,6 +61,18 @@ const (
 	// the same migration and was promoted to TTL-bounded hard avoidance.
 	FailureReasonRepeatSameNodeRestoreFailure = "RepeatSameNodeRestoreFailure"
 
+	// ColdRestartCauseClusterWideABISkew records that a ColdRestart was triggered because all
+	// matching Ready nodes had an incompatible kernel or GPU driver ABI for the snapshot.
+	ColdRestartCauseClusterWideABISkew = "ClusterWideABISkew"
+
+	// FlexStartPlannedHandoffReason identifies a proactive Flex-Start planned node recycling
+	// capture that cordons the source node without marking it as preempting.
+	FlexStartPlannedHandoffReason = "FlexStartPlannedHandoff"
+
+	// PlannedFlexStartHandoffSnapshottingPrefix is the leading status.message prefix written
+	// by hibernaut-agent when starting a FlexStartPlannedHandoff capture.
+	PlannedFlexStartHandoffSnapshottingPrefix = "Eviction/preemption detected (" + FlexStartPlannedHandoffReason + ");"
+
 	// DefaultHostFaultNodeAvoidTTL bounds how long a node promoted via hostFaultRestoreNodes
 	// stays in hard requiredAvoidNodes before becoming eligible again.
 	DefaultHostFaultNodeAvoidTTL = 15 * time.Minute
@@ -62,6 +80,12 @@ const (
 	MaxHostFaultNodeAvoidTTL     = 2 * time.Hour
 	MaxHostFaultRestoreNodes     = 16
 )
+
+// FormatCaptureDetectedMessage formats the capture-start status.message shared between
+// hibernaut-agent and hibernaut-controller's FlexStartPlannedHandoff prefix check.
+func FormatCaptureDetectedMessage(reasonLabel, stateLabel, contentUID string) string {
+	return fmt.Sprintf("Eviction/preemption detected (%s); snapshotting %s to %s", reasonLabel, stateLabel, contentUID)
+}
 
 // HostFaultRestoreNode represents one TTL-bounded hard-avoid entry stored in
 // Hibernaut.status.hostFaultRestoreNodes.

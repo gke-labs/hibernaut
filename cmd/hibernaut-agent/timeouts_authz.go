@@ -19,9 +19,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,23 +42,75 @@ import (
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
+func (a *HibernautAgent) resolveFlexACPICaptureTimeout() time.Duration {
+	const envKey = "HIBERNAUT_FLEX_ACPI_CAPTURE_TIMEOUT_SECONDS"
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw == "" {
+		return defaultFlexACPICaptureTimeoutSeconds * time.Second
+	}
+	warnOnce := func(msg string, clamped int) {
+		if a == nil {
+			return
+		}
+		a.flexACPIWarnMu.Lock()
+		shouldWarn := a.flexACPIWarnedRaw != raw
+		if shouldWarn {
+			a.flexACPIWarnedRaw = raw
+		}
+		a.flexACPIWarnMu.Unlock()
+		if shouldWarn {
+			a.log.Info("WARNING: "+msg, "env", envKey, "value", raw, "effectiveSeconds", clamped)
+		}
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed <= 0 {
+		warnOnce("Malformed or non-positive Flex-Start ACPI capture timeout; using default", defaultFlexACPICaptureTimeoutSeconds)
+		return defaultFlexACPICaptureTimeoutSeconds * time.Second
+	}
+	if parsed < minFlexACPICaptureTimeoutSeconds {
+		warnOnce("Flex-Start ACPI capture timeout below minimum; clamping", minFlexACPICaptureTimeoutSeconds)
+		return minFlexACPICaptureTimeoutSeconds * time.Second
+	}
+	if parsed > maxFlexACPICaptureTimeoutSeconds {
+		warnOnce("Flex-Start ACPI capture timeout above safe ACPI window; clamping", maxFlexACPICaptureTimeoutSeconds)
+		return maxFlexACPICaptureTimeoutSeconds * time.Second
+	}
+	return time.Duration(parsed) * time.Second
+}
+
 func (a *HibernautAgent) computeCaptureTimeout(pod *corev1.Pod, intent captureIntent, reason string) time.Duration {
-	if strings.TrimSpace(intent.preemptedNode) != "" || reason == "GCESpotPreemption" {
+	if reason != reasonFlexStartPlannedHandoff && (strings.TrimSpace(intent.preemptedNode) != "" || reason == "GCESpotPreemption") {
+		if pendingBudget, ok := a.activePendingStopCaptureBudget(); ok && reason != "GracefulNodeShutdown" {
+			return pendingBudget
+		}
 		sec := parsePositiveIntEnv("HIBERNAUT_SPOT_CAPTURE_TIMEOUT_SECONDS", 110)
 		budget := time.Duration(sec) * time.Second
 		minFloor := 15 * time.Second
+		isFlexACPI := false
 		if nonCrit, ok := readHostKubeletNonCriticalGrace(); ok && nonCrit > 0 {
 			if a.recordKubeletGraceGauge(nonCrit) && a != nil && pod != nil {
-				if a.isCPUNodeClass() {
-					if nodeRef := events.RefFromNode(a.effectiveNodeName()); nodeRef.Name != "" {
-						a.emitCPUKubeletGraceWarningOnce(context.Background(), nonCrit, nodeRef)
+				lookupCtx, cancelLookup := a.nodeLookupContext(context.Background())
+				isFlex := a.isFlexStartHost(lookupCtx)
+				cancelLookup()
+				if !isFlex {
+					if a.isCPUNodeClass() {
+						if nodeRef := events.RefFromNode(a.effectiveNodeName()); nodeRef.Name != "" {
+							evCtx, cancelEv := context.WithTimeout(context.Background(), time.Second)
+							a.emitCPUKubeletGraceWarningOnce(evCtx, nonCrit, nodeRef)
+							cancelEv()
+						}
+					} else {
+						evKey := fmt.Sprintf("pod/%s/%s", pod.Namespace, pod.Name)
+						if a.canEmitKubeletGraceWarning(evKey) {
+							evCtx, cancelEv := context.WithTimeout(context.Background(), time.Second)
+							refs := a.eventRefsForPod(evCtx, pod, nil)
+							if nodeRef := events.RefFromNode(a.effectiveNodeName()); nodeRef.Name != "" {
+								refs = append(refs, nodeRef)
+							}
+							a.emitKubeletGraceWarning(evCtx, evKey, nonCrit, refs...)
+							cancelEv()
+						}
 					}
-				} else {
-					refs := a.eventRefsForPod(context.Background(), pod, nil)
-					if nodeRef := events.RefFromNode(a.effectiveNodeName()); nodeRef.Name != "" {
-						refs = append(refs, nodeRef)
-					}
-					a.emitKubeletGraceWarning(context.Background(), fmt.Sprintf("pod/%s/%s", pod.Namespace, pod.Name), nonCrit, refs...)
 				}
 			}
 			safetyMargin := 8 * time.Second
@@ -69,6 +124,19 @@ func (a *HibernautAgent) computeCaptureTimeout(pod *corev1.Pod, intent captureIn
 			if kubeletBudget < minFloor {
 				minFloor = kubeletBudget
 			}
+		} else if func() bool {
+			lookupCtx, cancel := a.nodeLookupContext(context.Background())
+			defer cancel()
+			return a.isFlexStartHost(lookupCtx)
+		}() {
+			flexCap := a.resolveFlexACPICaptureTimeout()
+			isFlexACPI = true
+			if flexCap < budget {
+				budget = flexCap
+			}
+			if flexCap < minFloor {
+				minFloor = flexCap
+			}
 		}
 		grace := budget
 		if a != nil {
@@ -77,7 +145,7 @@ func (a *HibernautAgent) computeCaptureTimeout(pod *corev1.Pod, intent captureIn
 			a.mu.Unlock()
 			if !detectedAt.IsZero() {
 				if elapsed := time.Since(detectedAt); elapsed > 0 {
-					if elapsed >= 90*time.Second {
+					if elapsed >= 90*time.Second || (isFlexACPI && elapsed >= grace-minFloor) {
 						return max(5*time.Second, grace-elapsed)
 					}
 					budget = grace - elapsed
@@ -93,16 +161,25 @@ func (a *HibernautAgent) computeCaptureTimeout(pod *corev1.Pod, intent captureIn
 	if a != nil && a.cfg != nil && a.cfg.Checkpoint.CheckpointTimeoutSeconds != nil && *a.cfg.Checkpoint.CheckpointTimeoutSeconds > 0 {
 		cfgTimeout = time.Duration(*a.cfg.Checkpoint.CheckpointTimeoutSeconds) * time.Second
 	}
+	limit := cfgTimeout
 	if pod != nil && pod.Spec.TerminationGracePeriodSeconds != nil && *pod.Spec.TerminationGracePeriodSeconds > 0 {
 		grace := time.Duration(*pod.Spec.TerminationGracePeriodSeconds)*time.Second - 10*time.Second
 		if grace < 5*time.Second {
 			grace = 5 * time.Second
 		}
-		if grace < cfgTimeout {
-			return grace
+		if grace < limit {
+			limit = grace
 		}
 	}
-	return cfgTimeout
+	if reason == reasonFlexStartPlannedHandoff {
+		if termTime, ok := a.nodeMachineTerminationTime(context.Background()); ok {
+			untilCap := max(5*time.Second, termTime.Sub(a.flexNow())-10*time.Second)
+			if untilCap < limit {
+				limit = untilCap
+			}
+		}
+	}
+	return limit
 }
 
 func (a *HibernautAgent) resolveRestoreTimeout() time.Duration {
@@ -269,13 +346,44 @@ func (a *HibernautAgent) computeRestoreDownloadTimeout(ctx context.Context, pod 
 	return timeout
 }
 
-func (a *HibernautAgent) allowedBuckets() map[string]bool {
+func (a *HibernautAgent) effectiveBucketsByZone() map[string]string {
+	if a != nil && len(a.bucketsByZone) > 0 {
+		return a.bucketsByZone
+	}
+	raw := strings.TrimSpace(os.Getenv("GCS_BUCKETS_BY_ZONE"))
+	if raw == "" {
+		return nil
+	}
+	parsed, err := gcsstore.ParseBucketsByZone(raw)
+	if err != nil {
+		return nil
+	}
+	return parsed
+}
+
+func (a *HibernautAgent) effectiveRetiredBuckets() []string {
+	if a != nil && len(a.retiredBuckets) > 0 {
+		return a.retiredBuckets
+	}
+	raw := strings.TrimSpace(os.Getenv("GCS_RETIRED_BUCKETS"))
+	if raw == "" {
+		return nil
+	}
+	parsed, err := gcsstore.ParseBucketList(raw)
+	if err != nil {
+		return nil
+	}
+	return parsed
+}
+
+// writableBuckets returns the strict writable upload bucket set W:
+// {primary bucket, localBucket} U values(gcs.bucketsByZone).
+// Retired buckets and peer allowedBuckets are never writable upload targets.
+func (a *HibernautAgent) writableBuckets() map[string]bool {
 	out := make(map[string]bool, 4)
-	add := func(raw string) {
-		for _, part := range strings.Split(raw, ",") {
-			if b := strings.TrimSpace(part); b != "" {
-				out[b] = true
-			}
+	add := func(b string) {
+		if b = strings.TrimSpace(b); b != "" {
+			out[b] = true
 		}
 	}
 	if a != nil {
@@ -287,9 +395,234 @@ func (a *HibernautAgent) allowedBuckets() map[string]bool {
 	add(os.Getenv("GCS_BUCKET"))
 	add(os.Getenv("S3_BUCKET"))
 	add(os.Getenv("GCS_LOCAL_BUCKET"))
+	for _, b := range gcsstore.SortedBucketsByZoneValues(a.effectiveBucketsByZone()) {
+		add(b)
+	}
+	return out
+}
+
+func (a *HibernautAgent) isWritableBucket(bucket string) bool {
+	b := strings.TrimSpace(bucket)
+	if b == "" {
+		return false
+	}
+	writable := a.writableBuckets()
+	if len(writable) == 0 {
+		return false
+	}
+	return writable[b]
+}
+
+// sanitizeWritableBucket confines upload/write bucket selection strictly to W.
+// Any peer restore bucket (A \ O), retired draining bucket (O \ W), or unknown bucket
+// is rejected and falls back to the agent's primary writable bucket.
+func (a *HibernautAgent) sanitizeWritableBucket(bucket string) string {
+	b := strings.TrimSpace(bucket)
+	if b == "" {
+		return ""
+	}
+	if a.isWritableBucket(b) {
+		return b
+	}
+	fallback := ""
+	if a != nil && a.gcsClient != nil {
+		fallback = strings.TrimSpace(a.gcsClient.Bucket)
+	}
+	if fallback == "" && a != nil {
+		fallback = strings.TrimSpace(a.localBucket)
+	}
+	if a != nil {
+		a.log.Info("WARNING: Rejecting non-writable snapshot upload bucket; falling back to default writable bucket",
+			"requestedBucket", b,
+			"fallbackBucket", fallback,
+		)
+	}
+	return fallback
+}
+
+// ownedBuckets returns O = W U gcs.retiredBuckets (the strict deletion/GC target set).
+func (a *HibernautAgent) ownedBuckets() map[string]bool {
+	out := a.writableBuckets()
+	for _, raw := range a.effectiveRetiredBuckets() {
+		if b := strings.TrimSpace(raw); b != "" {
+			out[b] = true
+		}
+	}
+	return out
+}
+
+func (a *HibernautAgent) isOwnedBucket(bucket string) bool {
+	b := strings.TrimSpace(bucket)
+	if b == "" {
+		return false
+	}
+	owned := a.ownedBuckets()
+	if len(owned) == 0 {
+		return false
+	}
+	return owned[b]
+}
+
+// allowedBuckets returns A = O U (GCS_ALLOWED_BUCKETS U S3_ALLOWED_BUCKETS), used
+// strictly for read/restore operations.
+func (a *HibernautAgent) allowedBuckets() map[string]bool {
+	out := a.ownedBuckets()
+	add := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			if b := strings.TrimSpace(part); b != "" {
+				out[b] = true
+			}
+		}
+	}
 	add(os.Getenv("GCS_ALLOWED_BUCKETS"))
 	add(os.Getenv("S3_ALLOWED_BUCKETS"))
 	return out
+}
+
+const (
+	defaultZoneResolveRetryCooldown = 30 * time.Second
+	zoneUnresolvedWarnInterval      = 5 * time.Minute
+)
+
+func (a *HibernautAgent) zoneNow() time.Time {
+	if a != nil && a.zoneNowFn != nil {
+		return a.zoneNowFn()
+	}
+	return time.Now()
+}
+
+func (a *HibernautAgent) effectiveZoneRetryCooldown() time.Duration {
+	if a != nil && a.zoneRetryCooldown > 0 {
+		return a.zoneRetryCooldown
+	}
+	return defaultZoneResolveRetryCooldown
+}
+
+// cachedNodeZone returns the cached GCE zone without issuing synchronous Node API or
+// metadata requests so capture-path upload bucket selection never blocks on network IO.
+func (a *HibernautAgent) cachedNodeZone() string {
+	if a == nil {
+		return ""
+	}
+	a.zoneMu.Lock()
+	z := strings.TrimSpace(a.cachedZone)
+	a.zoneMu.Unlock()
+	return z
+}
+
+// resolveNodeZone returns the GCE zone of this agent's node, latching permanently once a
+// valid zone is resolved. Failed/empty lookups are only cached for a bounded retry cooldown
+// (30s default) so transient boot-time API or metadata errors recover automatically.
+// It prefers the Kubernetes Node topology.kubernetes.io/zone label (read-only nodes:get RBAC)
+// and falls back to the GCE metadata server instance/zone endpoint in GCS mode.
+func (a *HibernautAgent) resolveNodeZone(ctx context.Context) string {
+	if a == nil {
+		return ""
+	}
+	now := a.zoneNow()
+	a.zoneMu.Lock()
+	if a.zoneResolved && a.cachedZone != "" {
+		z := a.cachedZone
+		a.zoneMu.Unlock()
+		return z
+	}
+	if a.cachedZone != "" {
+		a.zoneResolved = true
+		z := a.cachedZone
+		a.zoneMu.Unlock()
+		return z
+	}
+	if !a.zoneNextRetryAt.IsZero() && now.Before(a.zoneNextRetryAt) {
+		a.zoneMu.Unlock()
+		return ""
+	}
+	a.zoneMu.Unlock()
+
+	var resolved string
+	if a.clientset != nil && a.effectiveNodeName() != "" {
+		lookupCtx := ctx
+		if lookupCtx == nil {
+			lookupCtx = context.Background()
+		}
+		getCtx, cancel := context.WithTimeout(lookupCtx, 2*time.Second)
+		node, err := a.clientset.CoreV1().Nodes().Get(getCtx, a.effectiveNodeName(), metav1.GetOptions{})
+		cancel()
+		if err == nil && node != nil && node.Labels != nil {
+			a.observeNodeFlexStart(node)
+			cand := cmp.Or(
+				strings.TrimSpace(node.Labels["topology.kubernetes.io/zone"]),
+				strings.TrimSpace(node.Labels["failure-domain.beta.kubernetes.io/zone"]),
+			)
+			if gcsstore.ValidateGCEZone(cand) == nil {
+				resolved = cand
+			}
+		}
+	}
+	if resolved == "" && (a.gcsClient == nil || !a.gcsClient.IsS3()) {
+		resolved = queryGCEMetadataZone(ctx)
+	}
+
+	shouldWarn := false
+	cooldown := a.effectiveZoneRetryCooldown()
+	a.zoneMu.Lock()
+	if resolved != "" {
+		a.cachedZone = resolved
+		a.zoneResolved = true
+		a.zoneNextRetryAt = time.Time{}
+	} else {
+		a.zoneNextRetryAt = a.zoneNow().Add(cooldown)
+		if len(a.effectiveBucketsByZone()) > 0 && (a.zoneLastWarnAt.IsZero() || a.zoneNow().Sub(a.zoneLastWarnAt) >= zoneUnresolvedWarnInterval) {
+			a.zoneLastWarnAt = a.zoneNow()
+			shouldWarn = true
+		}
+	}
+	out := a.cachedZone
+	a.zoneMu.Unlock()
+	if shouldWarn {
+		a.log.Info("WARNING: Unable to resolve GCE node zone for gcs.bucketsByZone routing; falling back to localBucket/primary bucket until next retry",
+			"node", a.effectiveNodeName(),
+			"retryAfter", cooldown.String(),
+		)
+	}
+	return out
+}
+
+func queryGCEMetadataZone(ctx context.Context) string {
+	base := strings.TrimRight(strings.TrimSpace(gceMetadataBaseURL), "/")
+	if base == "" {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, base+"/computeMetadata/v1/instance/zone", nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Metadata-Flavor", "Google")
+	hc := &http.Client{Timeout: 2 * time.Second}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512))
+	if err != nil {
+		return ""
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
+		trimmed = strings.TrimSpace(trimmed[idx+1:])
+	}
+	if gcsstore.ValidateGCEZone(trimmed) != nil {
+		return ""
+	}
+	return trimmed
 }
 
 func (a *HibernautAgent) isAllowedBucket(bucket string) bool {
@@ -579,6 +912,18 @@ func (a *HibernautAgent) lookupLiveDirectRestoreOwner(ctx context.Context, targe
 			return "", false, true, "", err
 		}
 		return sts.UID, true, true, "", nil
+	case workload.KindDeployment:
+		if a.clientset == nil {
+			return "", false, false, "", nil
+		}
+		dep, err := a.clientset.AppsV1().Deployments(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return "", false, true, "", nil
+			}
+			return "", false, true, "", err
+		}
+		return dep.UID, true, true, "", nil
 	}
 	return "", false, false, "", nil
 }
@@ -708,6 +1053,87 @@ func (a *HibernautAgent) verifyRestorePodOwnerChain(ctx context.Context, pod *co
 		}
 		return nil
 
+	case workload.KindDeployment:
+		podRSRef, ok := workload.FindControllerOwnerRef(pod, workload.KindReplicaSet)
+		if !ok {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: Pod %s/%s lacks controller OwnerReference to ReplicaSet for Deployment %q",
+					snap, pod.Namespace, pod.Name, target.WorkloadName),
+			}
+		}
+		if a.clientset == nil {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: clientset unavailable to verify Deployment %s/%s",
+					snap, target.Namespace, target.WorkloadName),
+			}
+		}
+		liveRS, rsErr := a.clientset.AppsV1().ReplicaSets(target.Namespace).Get(ctx, podRSRef.Name, metav1.GetOptions{})
+		if rsErr != nil {
+			if apierrors.IsNotFound(rsErr) {
+				return &unauthorizedRestoreSnapshotError{
+					err: fmt.Errorf("unauthorized restore-from snapshot %q: ReplicaSet %s/%s not found for Deployment %q",
+						snap, target.Namespace, podRSRef.Name, target.WorkloadName),
+				}
+			}
+			return fmt.Errorf("lookup ReplicaSet %s/%s for restore authorization: %w", target.Namespace, podRSRef.Name, rsErr)
+		}
+		if liveRS.UID != "" && podRSRef.UID != "" && liveRS.UID != podRSRef.UID {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: Pod %s/%s controller ReplicaSet %s UID %q does not match live UID %q",
+					snap, pod.Namespace, pod.Name, podRSRef.Name, podRSRef.UID, liveRS.UID),
+			}
+		}
+		depRef, hasDep := findControllerOwnerRefInList(liveRS.OwnerReferences, workload.KindDeployment)
+		if !hasDep || depRef.Name != target.WorkloadName {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: ReplicaSet %s/%s lacks controller OwnerReference to Deployment %q",
+					snap, target.Namespace, podRSRef.Name, target.WorkloadName),
+			}
+		}
+		liveDep, depErr := a.clientset.AppsV1().Deployments(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
+		if depErr != nil {
+			if apierrors.IsNotFound(depErr) {
+				return &unauthorizedRestoreSnapshotError{
+					err: fmt.Errorf("unauthorized restore-from snapshot %q: Deployment %s/%s not found for ReplicaSet %q",
+						snap, target.Namespace, target.WorkloadName, podRSRef.Name),
+				}
+			}
+			return fmt.Errorf("lookup Deployment %s/%s for restore authorization: %w", target.Namespace, target.WorkloadName, depErr)
+		}
+		if liveDep.UID != "" && depRef.UID != "" && liveDep.UID != depRef.UID {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: ReplicaSet %s/%s controller Deployment %s UID %q does not match live UID %q",
+					snap, target.Namespace, podRSRef.Name, target.WorkloadName, depRef.UID, liveDep.UID),
+			}
+		}
+		if eligible, reason := workload.IsEligibleHibernateDeployment(liveDep); !eligible {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: %s", snap, reason),
+			}
+		}
+		effectiveDepUID := cmp.Or(liveDep.UID, depRef.UID)
+		for _, ref := range smOwnerRefs {
+			if ref.UID != "" && effectiveDepUID != "" && ref.UID != effectiveDepUID {
+				return &unauthorizedRestoreSnapshotError{
+					err: fmt.Errorf("unauthorized restore-from snapshot %q: Deployment %s/%s UID %q does not match Hibernaut owner UID %q",
+						snap, target.Namespace, target.WorkloadName, effectiveDepUID, ref.UID),
+				}
+			}
+		}
+		storedHash := ""
+		if sm != nil && sm.Object != nil {
+			storedHash, _, _ = unstructured.NestedString(sm.Object, "status", "templateHash")
+			storedHash = strings.TrimSpace(storedHash)
+		}
+		podHash := strings.TrimSpace(pod.Labels[workload.LabelPodTemplateHash])
+		if storedHash == "" || podHash == "" || storedHash != podHash {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: Pod %s/%s pod-template-hash %q does not match Hibernaut status.templateHash %q",
+					snap, pod.Namespace, pod.Name, podHash, storedHash),
+			}
+		}
+		return nil
+
 	case workload.KindPyTorchJob, workload.KindJob, workload.KindStatefulSet:
 		podRef, ok := workload.FindControllerOwnerRef(pod, target.WorkloadKind)
 		if !ok || strings.TrimSpace(podRef.Name) != target.WorkloadName {
@@ -817,7 +1243,10 @@ func (a *HibernautAgent) verifyAuthorizedRestoreSnapshot(ctx context.Context, po
 	}
 	// Require controller OwnerReference-backed workload resolution (never fall back to
 	// untrusted hibernaut.gke.io/migration-name annotations on bare pods).
-	target, ok := workload.ResolvePodTarget(pod)
+	target, ok, _, _, resolveErr := a.resolvePodTargetWithDeployment(ctx, pod)
+	if resolveErr != nil {
+		return fmt.Errorf("resolve workload owner for restore authorization on pod %s/%s: %w", pod.Namespace, pod.Name, resolveErr)
+	}
 	if !ok || target.HibernautName == "" {
 		return &unauthorizedRestoreSnapshotError{
 			err: fmt.Errorf("unauthorized restore-from snapshot %q on pod %s/%s without verified workload owner", snap, pod.Namespace, pod.Name),

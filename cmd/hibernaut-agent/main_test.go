@@ -945,7 +945,7 @@ func TestKubeletSkipRestartPrestopHMACAndControllerProxy(t *testing.T) {
 			log:                        logr.Discard(),
 		}
 
-		agent.cordonNodeOnPreemption(ctx)
+		agent.cordonNodeOnPreemption(ctx, true)
 		agent.disownAndDeletePod(ctx, pod)
 		agent.markPodRestoreDone(ctx, pod, "snap-123")
 		agent.markPodColdRestarted(ctx, pod, "compat-mismatch")
@@ -8697,8 +8697,8 @@ func TestDeleteSnapshotBucketConfinementAndPeerTolerance(t *testing.T) {
 	if evilHits.Load() != 0 {
 		t.Fatalf("deleteSnapshotFromBuckets issued %d HTTP requests to unallowlisted bucket evil-bkt, want 0", evilHits.Load())
 	}
-	if peerHits.Load() == 0 {
-		t.Fatalf("expected allowlisted peer-ro-bkt cleanup attempt, got 0 hits")
+	if peerHits.Load() != 0 {
+		t.Fatalf("expected 0 HTTP requests against read-only peer bucket peer-ro-bkt, got %d hits", peerHits.Load())
 	}
 	if ownedDeletes.Load() != 1 || stats.DeletedObjects != 1 || stats.ReclaimedBytes != 1024 {
 		t.Fatalf("expected owned-bkt object deleted (1 obj, 1024B), got ownedDeletes=%d stats=%+v", ownedDeletes.Load(), stats)

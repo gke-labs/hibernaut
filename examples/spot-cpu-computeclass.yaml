@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Homogeneous Spot CPU ComputeClass (cloud.google.com/v1) for Experimental
+# Homogeneous Spot CPU ComputeClass (cloud.google.com/v1) for x86_64
 # CPU-only workload checkpoint and warm restore on GKE Standard.
 #
 # Key requirements:
@@ -26,6 +26,10 @@
 #   priorities (zero GPU/TPU blocks or accelerator machine families) so
 #   Hibernaut's webhook admits 0-GPU Pods targeting this ComputeClass even when
 #   the pool is scaled to zero (0 -> 1 scale-up).
+# - For an opt-in startup taint variant that holds Pods on new CPU nodes until
+#   `hibernaut-agent-cpu` installs the host seccomp profile and becomes Ready
+#   (verified on GKE 1.37.3+), see
+#   `examples/spot-cpu-computeclass-startup-taint.yaml`.
 # - Sets `shutdownGracePeriodSeconds: 120` and
 #   `shutdownGracePeriodCriticalPodsSeconds: 5` to use the 120 s Spot
 #   preemption notice (ComputeClass graceful-shutdown fields require
@@ -35,13 +39,15 @@
 #   config, `hibernaut-agent-cpu` clamps the capture budget to 13 s (verified
 #   with a 4 GiB workload; a 32 GiB workload exceeded it and cold-restarted).
 # - Targets a homogeneous x86_64 CPU family (`n2d` pinned to `AMD Milan`) so
-#   CRIU CPU feature checks match reliably across hops. Supported Experimental
-#   x86_64 families are `n2d`, `n4` (Intel Emerald Rapids, `hyperdisk-balanced`),
-#   `n2` (Intel Ice/Cascade Lake), `c4d` (AMD Turin, `hyperdisk-balanced`), and
-#   `e2` (mixed Intel/AMD; on CPU feature mismatch, Hibernaut records the
-#   incompatible node hostname in `status.incompatibleRestoreNodes` and
-#   excludes it on subsequent restore retries). ARM64 (`c4a`/`n4a`/`t2a`) is
-#   not supported.
+#   CRIU CPU feature checks match reliably across hops. Supported x86_64
+#   families are `n2d` and `n4` (Intel Emerald Rapids, `hyperdisk-balanced`).
+#   Experimental x86_64 families are `c4d` (AMD Turin, `hyperdisk-balanced`),
+#   `n2` (Intel Ice/Cascade Lake), `c3d` (AMD Genoa), `c4` (Intel Emerald
+#   Rapids, `hyperdisk-balanced`), `c3` (Intel Sapphire Rapids), and `e2`
+#   (mixed Intel/AMD, 128 GiB VM ceiling; on CPU feature mismatch, Hibernaut
+#   records the incompatible node hostname in
+#   `status.incompatibleRestoreNodes` and excludes it on subsequent restore
+#   retries). ARM64 (`c4a`/`n4a`/`t2a`) is not supported.
 #
 # Usage:
 #   1. Apply this ComputeClass once per cluster:

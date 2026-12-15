@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/gke-labs/hibernaut/pkg/metrics"
 )
@@ -534,8 +536,8 @@ func (c *Client) workloadStateSnapshotMissing(ctx context.Context, ws *WorkloadS
 // by active WorkloadState files in GCS (updated within maxAge when maxAge > 0) so
 // orphan garbage collection on one worker cluster never deletes a snapshot that is
 // awaiting MultiKueue restoration on another cluster. Objects whose GCS metadata
-// timestamp already exceeds max(maxAge, 7d) are skipped before download ((1),
-// while active corrupt or tampered state.json files fail closed.
+// timestamp already exceeds max(maxAge, 7d) are skipped before download, while active
+// corrupt or tampered state.json files fail closed.
 func (c *Client) ReferencedWorkloadSnapshots(ctx context.Context, maxAge time.Duration) (map[string]bool, error) {
 	return c.ReferencedWorkloadSnapshotsAt(ctx, time.Now(), maxAge)
 }
@@ -543,11 +545,31 @@ func (c *Client) ReferencedWorkloadSnapshots(ctx context.Context, maxAge time.Du
 // ReferencedWorkloadSnapshotsAt evaluates active WorkloadState references relative
 // to caller-supplied reference clock now (falling back to time.Now() when now is zero).
 func (c *Client) ReferencedWorkloadSnapshotsAt(ctx context.Context, now time.Time, maxAge time.Duration) (map[string]bool, error) {
+	refs, _, err := c.ReferencedWorkloadSnapshotsWithBucketsAt(ctx, now, maxAge)
+	return refs, err
+}
+
+// IsHTTPStatusCode reports whether err wraps a GCS/S3 HTTP error with the given status code.
+func IsHTTPStatusCode(err error, statusCode int) bool {
+	if err == nil {
+		return false
+	}
+	var statusErr *gcsHTTPStatusError
+	return errors.As(err, &statusErr) && statusErr.StatusCode == statusCode
+}
+
+const workloadStateDownloadConcurrency = 16
+
+// ReferencedWorkloadSnapshotsWithBucketsAt evaluates active WorkloadState references
+// relative to now and returns both the referenced snapshot IDs and the set of bucket
+// names explicitly referenced by active SnapshotBucket or PreviousSnapshotBucket fields.
+func (c *Client) ReferencedWorkloadSnapshotsWithBucketsAt(ctx context.Context, now time.Time, maxAge time.Duration) (map[string]bool, map[string]bool, error) {
 	items, err := c.listObjectsWithPrefix(ctx, c.workloadsBasePrefix())
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	refs := make(map[string]bool)
+	refBuckets := make(map[string]bool)
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -569,6 +591,7 @@ func (c *Client) ReferencedWorkloadSnapshotsAt(ctx context.Context, now time.Tim
 		metaTS, pErr := time.Parse(time.RFC3339Nano, metaTimeRaw)
 		return pErr == nil && !metaTS.IsZero() && now.Sub(metaTS) > maxObjectAge
 	}
+	candidates := make([]gcsListItem, 0, len(items))
 	for _, item := range items {
 		if !strings.HasSuffix(item.Name, "/state.json") {
 			continue
@@ -576,39 +599,73 @@ func (c *Client) ReferencedWorkloadSnapshotsAt(ctx context.Context, now time.Tim
 		if isExpiredObjectMeta(item) {
 			continue
 		}
-		data, notFound, dErr := c.downloadOptionalBytesWithRetry(ctx, item.Name)
-		if dErr != nil {
-			return nil, fmt.Errorf("read workload state %s: %w", item.Name, dErr)
-		}
-		if notFound {
-			continue
-		}
-		var st WorkloadState
-		if err := json.Unmarshal(data, &st); err != nil {
-			return nil, fmt.Errorf("parse workload state %s: %w", item.Name, err)
-		}
-		if err := c.verifyWorkloadStateSignature(st, !c.RequireSignedManifests); err != nil {
-			return nil, fmt.Errorf("verify workload state %s: %w", item.Name, err)
-		}
-		effectiveMaxAge := maxAge
-		phase := strings.TrimSpace(st.Phase)
-		if (strings.EqualFold(phase, "Suspended") || strings.EqualFold(phase, "Migrating")) && effectiveMaxAge > 0 && effectiveMaxAge < 7*24*time.Hour {
-			effectiveMaxAge = 7 * 24 * time.Hour
-		}
-		if effectiveMaxAge > 0 && !st.UpdatedAt.IsZero() && now.Sub(st.UpdatedAt) > effectiveMaxAge {
-			continue
-		}
-		if s := strings.TrimSpace(st.LastSnapshotID); s != "" {
-			refs[s] = true
-		}
-		if s := strings.TrimSpace(st.PreviousSnapshotID); s != "" {
-			refs[s] = true
-		}
-		if s := strings.TrimSpace(st.ActiveRestoreSnapshotID); s != "" {
-			refs[s] = true
-		}
+		candidates = append(candidates, item)
 	}
-	return refs, nil
+	if len(candidates) == 0 {
+		return refs, refBuckets, nil
+	}
+
+	var mu sync.Mutex
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.SetLimit(workloadStateDownloadConcurrency)
+	for _, item := range candidates {
+		itemName := item.Name
+		eg.Go(func() error {
+			data, notFound, dErr := c.downloadOptionalBytesWithRetry(egCtx, itemName)
+			if dErr != nil {
+				return fmt.Errorf("read workload state %s: %w", itemName, dErr)
+			}
+			if notFound {
+				return nil
+			}
+			var st WorkloadState
+			if err := json.Unmarshal(data, &st); err != nil {
+				return fmt.Errorf("parse workload state %s: %w", itemName, err)
+			}
+			if err := c.verifyWorkloadStateSignature(st, !c.RequireSignedManifests); err != nil {
+				return fmt.Errorf("verify workload state %s: %w", itemName, err)
+			}
+			effectiveMaxAge := maxAge
+			phase := strings.TrimSpace(st.Phase)
+			if (strings.EqualFold(phase, "Suspended") || strings.EqualFold(phase, "Migrating")) && effectiveMaxAge > 0 && effectiveMaxAge < 7*24*time.Hour {
+				effectiveMaxAge = 7 * 24 * time.Hour
+			}
+			if effectiveMaxAge > 0 && !st.UpdatedAt.IsZero() && now.Sub(st.UpdatedAt) > effectiveMaxAge {
+				return nil
+			}
+			lastID := strings.TrimSpace(st.LastSnapshotID)
+			prevID := strings.TrimSpace(st.PreviousSnapshotID)
+			activeRestoreID := strings.TrimSpace(st.ActiveRestoreSnapshotID)
+			snapBkt := strings.TrimSpace(st.SnapshotBucket)
+			prevBkt := strings.TrimSpace(st.PreviousSnapshotBucket)
+
+			mu.Lock()
+			if lastID != "" {
+				refs[lastID] = true
+				if snapBkt != "" {
+					refBuckets[snapBkt] = true
+				}
+			}
+			if prevID != "" {
+				refs[prevID] = true
+				if prevBkt != "" {
+					refBuckets[prevBkt] = true
+				}
+			}
+			if activeRestoreID != "" {
+				refs[activeRestoreID] = true
+				if snapBkt != "" {
+					refBuckets[snapBkt] = true
+				}
+			}
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return nil, nil, err
+	}
+	return refs, refBuckets, nil
 }
 
 type DeleteStats struct {
@@ -1224,59 +1281,72 @@ func (c *Client) DeleteSnapshotInNamespace(ctx context.Context, expectedNamespac
 	return stats, nil
 }
 
+const defaultListSnapshotRefsPageSize = 1000
+
+func (c *Client) listDelimitedPrefixesPage(ctx context.Context, basePrefix string, pageSize int, pageToken string) ([]string, string, error) {
+	if pageSize <= 0 {
+		pageSize = defaultListSnapshotRefsPageSize
+	}
+	var page gcsListResponse
+	var err error
+	if c.IsS3() {
+		err = c.doWithGCSRetry(ctx, "list", basePrefix, func(_ int) error {
+			p, lErr := c.listObjectsV2S3Once(ctx, basePrefix, "/", pageSize, pageToken)
+			if lErr != nil {
+				return lErr
+			}
+			page = p
+			return nil
+		})
+	} else if c.shouldUseGCSXML() {
+		err = c.doWithGCSRetry(ctx, "list", basePrefix, func(_ int) error {
+			p, lErr := c.listObjectsV2GCSXMLOnce(ctx, basePrefix, "/", pageSize, pageToken)
+			if lErr != nil {
+				return lErr
+			}
+			page = p
+			return nil
+		})
+	} else {
+		u := fmt.Sprintf("%s/storage/v1/b/%s/o?prefix=%s&delimiter=/&maxResults=%d&fields=nextPageToken,prefixes",
+			c.baseURL(), url.PathEscape(c.Bucket), url.QueryEscape(basePrefix), pageSize)
+		if pageToken != "" {
+			u += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		page, err = c.listPageWithRetry(ctx, u, basePrefix)
+		var statusErr *gcsHTTPStatusError
+		if err != nil && c.effectiveGCSProtocol() == GCSProtocolAuto &&
+			errors.As(err, &statusErr) && isZonalOrRapidStorageJSONRejection(statusErr.StatusCode, statusErr.Body) {
+			c.markBucketUsesGCSXML()
+			err = c.doWithGCSRetry(ctx, "list", basePrefix, func(_ int) error {
+				p, lErr := c.listObjectsV2GCSXMLOnce(ctx, basePrefix, "/", pageSize, pageToken)
+				if lErr != nil {
+					return lErr
+				}
+				page = p
+				return nil
+			})
+		}
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	return page.Prefixes, page.NextPageToken, nil
+}
+
 func (c *Client) listDelimitedPrefixes(ctx context.Context, basePrefix string) ([]string, error) {
 	var prefixes []string
 	pageToken := ""
 	for {
-		var page gcsListResponse
-		var err error
-		if c.IsS3() {
-			err = c.doWithGCSRetry(ctx, "list", basePrefix, func(_ int) error {
-				p, lErr := c.listObjectsV2S3Once(ctx, basePrefix, "/", 1000, pageToken)
-				if lErr != nil {
-					return lErr
-				}
-				page = p
-				return nil
-			})
-		} else if c.shouldUseGCSXML() {
-			err = c.doWithGCSRetry(ctx, "list", basePrefix, func(_ int) error {
-				p, lErr := c.listObjectsV2GCSXMLOnce(ctx, basePrefix, "/", 1000, pageToken)
-				if lErr != nil {
-					return lErr
-				}
-				page = p
-				return nil
-			})
-		} else {
-			u := fmt.Sprintf("%s/storage/v1/b/%s/o?prefix=%s&delimiter=/&maxResults=1000&fields=nextPageToken,prefixes",
-				c.baseURL(), url.PathEscape(c.Bucket), url.QueryEscape(basePrefix))
-			if pageToken != "" {
-				u += "&pageToken=" + url.QueryEscape(pageToken)
-			}
-			page, err = c.listPageWithRetry(ctx, u, basePrefix)
-			var statusErr *gcsHTTPStatusError
-			if err != nil && c.effectiveGCSProtocol() == GCSProtocolAuto &&
-				errors.As(err, &statusErr) && isZonalOrRapidStorageJSONRejection(statusErr.StatusCode, statusErr.Body) {
-				c.markBucketUsesGCSXML()
-				err = c.doWithGCSRetry(ctx, "list", basePrefix, func(_ int) error {
-					p, lErr := c.listObjectsV2GCSXMLOnce(ctx, basePrefix, "/", 1000, pageToken)
-					if lErr != nil {
-						return lErr
-					}
-					page = p
-					return nil
-				})
-			}
-		}
+		pagePrefixes, nextToken, err := c.listDelimitedPrefixesPage(ctx, basePrefix, defaultListSnapshotRefsPageSize, pageToken)
 		if err != nil {
 			return nil, err
 		}
-		prefixes = append(prefixes, page.Prefixes...)
-		if page.NextPageToken == "" {
+		prefixes = append(prefixes, pagePrefixes...)
+		if nextToken == "" {
 			break
 		}
-		pageToken = page.NextPageToken
+		pageToken = nextToken
 	}
 	return prefixes, nil
 }
@@ -1286,6 +1356,203 @@ func (c *Client) listDelimitedPrefixes(ctx context.Context, basePrefix string) (
 type SnapshotRef struct {
 	Namespace  string
 	SnapshotID string
+}
+
+const snapshotRefCursorVersionPrefix = "v1:"
+
+type snapshotRefPageCursor struct {
+	Stage        string   `json:"s"`
+	BackendToken string   `json:"t,omitempty"`
+	NSListToken  string   `json:"nt,omitempty"`
+	PendingNS    []string `json:"p,omitempty"`
+	CurrentNS    string   `json:"c,omitempty"`
+}
+
+func encodeSnapshotRefPageCursor(cur snapshotRefPageCursor) string {
+	raw, err := json.Marshal(cur)
+	if err != nil {
+		return ""
+	}
+	return snapshotRefCursorVersionPrefix + base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func decodeSnapshotRefPageCursor(token string) (snapshotRefPageCursor, error) {
+	if token == "" {
+		return snapshotRefPageCursor{Stage: "root"}, nil
+	}
+	if !strings.HasPrefix(token, snapshotRefCursorVersionPrefix) {
+		return snapshotRefPageCursor{}, fmt.Errorf("invalid snapshot pageToken: unsupported cursor format")
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(token, snapshotRefCursorVersionPrefix))
+	if err != nil {
+		return snapshotRefPageCursor{}, fmt.Errorf("invalid snapshot pageToken: %w", err)
+	}
+	var cur snapshotRefPageCursor
+	if err := json.Unmarshal(decoded, &cur); err != nil {
+		return snapshotRefPageCursor{}, fmt.Errorf("invalid snapshot pageToken payload: %w", err)
+	}
+	switch cur.Stage {
+	case "root", "ns_list", "ns_items":
+		return cur, nil
+	default:
+		return snapshotRefPageCursor{}, fmt.Errorf("invalid snapshot pageToken stage %q", cur.Stage)
+	}
+}
+
+// ListSnapshotRefsPage returns a single bounded page of top-level snapshot directories
+// under <Prefix>/ (and <Prefix>/ns/<namespace>/ when NamespaceIsolation is enabled with
+// an unscoped client) together with an opaque resumption cursor. An empty nextPageToken
+// indicates that a full listing pass over the bucket has completed.
+func (c *Client) ListSnapshotRefsPage(ctx context.Context, pageToken string, pageSize int) ([]SnapshotRef, string, error) {
+	if c == nil {
+		return nil, "", fmt.Errorf("nil gcsstore Client")
+	}
+	if pageSize <= 0 {
+		pageSize = defaultListSnapshotRefsPageSize
+	}
+	cur, err := decodeSnapshotRefPageCursor(strings.TrimSpace(pageToken))
+	if err != nil {
+		return nil, "", err
+	}
+
+	scopedNS := ""
+	if c.NamespaceIsolation {
+		scopedNS = sanitizeNamespaceSegment(c.Namespace)
+	}
+	scanIsolatedNamespaces := c.NamespaceIsolation && c.Namespace == ""
+
+	root := c.snapshotRootPrefix()
+	rootPrefix := ""
+	if root != "" {
+		rootPrefix = root + "/"
+	}
+	nsRoot := "ns/"
+	if strings.TrimSpace(c.Prefix) != "" {
+		nsRoot = strings.Trim(c.Prefix, "/") + "/ns/"
+	}
+
+	var refs []SnapshotRef
+	seen := make(map[SnapshotRef]bool)
+	const maxEmptyHops = 16
+	emptyHops := 0
+
+	for {
+		switch cur.Stage {
+		case "root":
+			prefixes, nextTok, lErr := c.listDelimitedPrefixesPage(ctx, rootPrefix, pageSize, cur.BackendToken)
+			if lErr != nil {
+				return nil, "", lErr
+			}
+			for _, p := range prefixes {
+				trimmed := strings.TrimSuffix(p, "/")
+				if rootPrefix != "" {
+					trimmed = strings.TrimPrefix(trimmed, rootPrefix)
+				}
+				ref := SnapshotRef{Namespace: scopedNS, SnapshotID: trimmed}
+				if IsValidSnapshotID(trimmed) && !seen[ref] {
+					seen[ref] = true
+					refs = append(refs, ref)
+				}
+			}
+			if nextTok != "" {
+				cur.BackendToken = nextTok
+				return refs, encodeSnapshotRefPageCursor(cur), nil
+			}
+			if !scanIsolatedNamespaces {
+				return refs, "", nil
+			}
+			cur.Stage = "ns_list"
+			cur.BackendToken = ""
+			if len(refs) > 0 {
+				return refs, encodeSnapshotRefPageCursor(cur), nil
+			}
+			emptyHops++
+			if emptyHops >= maxEmptyHops {
+				return refs, encodeSnapshotRefPageCursor(cur), nil
+			}
+
+		case "ns_list":
+			nsPrefixes, nextNSTok, nsErr := c.listDelimitedPrefixesPage(ctx, nsRoot, pageSize, cur.NSListToken)
+			if nsErr != nil {
+				return nil, "", nsErr
+			}
+			cur.PendingNS = append(cur.PendingNS, nsPrefixes...)
+			cur.NSListToken = nextNSTok
+			if len(cur.PendingNS) > 0 {
+				cur.CurrentNS = cur.PendingNS[0]
+				cur.PendingNS = cur.PendingNS[1:]
+				cur.Stage = "ns_items"
+				cur.BackendToken = ""
+				emptyHops++
+				if emptyHops >= maxEmptyHops {
+					return refs, encodeSnapshotRefPageCursor(cur), nil
+				}
+				continue
+			}
+			if cur.NSListToken != "" {
+				return refs, encodeSnapshotRefPageCursor(cur), nil
+			}
+			return refs, "", nil
+
+		case "ns_items":
+			if cur.CurrentNS == "" {
+				if len(cur.PendingNS) > 0 {
+					cur.CurrentNS = cur.PendingNS[0]
+					cur.PendingNS = cur.PendingNS[1:]
+					cur.BackendToken = ""
+					continue
+				}
+				if cur.NSListToken != "" {
+					cur.Stage = "ns_list"
+					continue
+				}
+				return refs, "", nil
+			}
+			snapPrefixes, nextSnapTok, sErr := c.listDelimitedPrefixesPage(ctx, cur.CurrentNS, pageSize, cur.BackendToken)
+			if sErr != nil {
+				return nil, "", sErr
+			}
+			ns := strings.TrimSuffix(strings.TrimPrefix(cur.CurrentNS, nsRoot), "/")
+			for _, sp := range snapPrefixes {
+				trimmed := strings.TrimPrefix(strings.TrimSuffix(sp, "/"), cur.CurrentNS)
+				ref := SnapshotRef{Namespace: ns, SnapshotID: trimmed}
+				if IsValidSnapshotID(trimmed) && !seen[ref] {
+					seen[ref] = true
+					refs = append(refs, ref)
+				}
+			}
+			if nextSnapTok != "" {
+				cur.BackendToken = nextSnapTok
+				return refs, encodeSnapshotRefPageCursor(cur), nil
+			}
+			cur.CurrentNS = ""
+			cur.BackendToken = ""
+			if len(cur.PendingNS) > 0 {
+				cur.CurrentNS = cur.PendingNS[0]
+				cur.PendingNS = cur.PendingNS[1:]
+				if len(refs) > 0 {
+					return refs, encodeSnapshotRefPageCursor(cur), nil
+				}
+				emptyHops++
+				if emptyHops >= maxEmptyHops {
+					return refs, encodeSnapshotRefPageCursor(cur), nil
+				}
+				continue
+			}
+			if cur.NSListToken != "" {
+				cur.Stage = "ns_list"
+				if len(refs) > 0 {
+					return refs, encodeSnapshotRefPageCursor(cur), nil
+				}
+				emptyHops++
+				if emptyHops >= maxEmptyHops {
+					return refs, encodeSnapshotRefPageCursor(cur), nil
+				}
+				continue
+			}
+			return refs, "", nil
+		}
+	}
 }
 
 // ListSnapshotRefs lists top-level snapshot directories (both sharded <4hex>-snap-* and

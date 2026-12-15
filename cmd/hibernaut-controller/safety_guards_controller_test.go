@@ -256,13 +256,13 @@ func TestOwnedAndAllowedBucketConsolidationAndFirstLaunchStrip(t *testing.T) {
 	evs, _ := k8sClient.CoreV1().Events("default").List(ctx, metav1.ListOptions{})
 	foundEv := false
 	for _, ev := range evs.Items {
-		if ev.Reason == workload.EventReasonSnapshotBucketIgnored && ev.Type == corev1.EventTypeWarning {
+		if ev.Reason == workload.EventReasonSnapshotBucketNotWritable && ev.Type == corev1.EventTypeWarning {
 			foundEv = true
 			break
 		}
 	}
 	if !foundEv {
-		t.Fatalf("expected Warning Event %s, got %+v", workload.EventReasonSnapshotBucketIgnored, evs.Items)
+		t.Fatalf("expected Warning Event %s, got %+v", workload.EventReasonSnapshotBucketNotWritable, evs.Items)
 	}
 
 	// Pass-2 reinvocation with controller-stamped Pass-1 annotations (including valid HMAC marker)
@@ -839,7 +839,7 @@ func TestAgentActionForbiddenMetricsStructuredLogAndRedaction(t *testing.T) {
 		t.Fatalf("expected 403 on auth failure, got %d body=%s", recAuth.Code, recAuth.Body.String())
 	}
 
-	// (b) Authenticated caller attempting disownPod on pod owned by another node -> 403 node_scope_denied.
+	// (b) Authenticated caller attempting disownPod on pod owned by another node -> 403 node_scope.
 	allowAuth.Store("valid-agent-tok", true)
 	recScope := postAction("valid-agent-tok", internalauth.AgentActionRequest{
 		Action:         internalauth.ActionDisownPod,
@@ -850,6 +850,9 @@ func TestAgentActionForbiddenMetricsStructuredLogAndRedaction(t *testing.T) {
 	})
 	if recScope.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 on cross-node disownPod, got %d body=%s", recScope.Code, recScope.Body.String())
+	}
+	if gotHdr := recScope.Header().Get(agentActionDenyHeader); gotHdr != agentActionDenyNodeScope {
+		t.Fatalf("expected %s=%q on cross-node disownPod, got %q", agentActionDenyHeader, agentActionDenyNodeScope, gotHdr)
 	}
 
 	// (c) Authenticated caller attempting mintWIToken with disallowed audience embedding secret -> 403 invalid_request + redacted.
@@ -876,10 +879,14 @@ func TestAgentActionForbiddenMetricsStructuredLogAndRedaction(t *testing.T) {
 		t.Fatalf("expected 403 on oversized unauthenticated request, got %d", recOversized.Code)
 	}
 
-	// (e) Leader-forwarded 403 on standby logs the denial without incrementing Prometheus counter on standby.
+	// (e) Leader-forwarded 403 on standby logs the leader's typed reason without incrementing Prometheus counter on standby.
+	beforeFwdFenced := parsePrometheusMetricValue(
+		metrics.Default().RenderText(),
+		fmt.Sprintf(`hibernaut_agent_action_forbidden_total{action=%q,reason=%q}`, workload.ActionAcquireRestoreSlot, agentActionDenyFenced),
+	)
 	ctrl.recordAndLogAgentActionForbidden(
 		workload.ActionAcquireRestoreSlot,
-		classifyAgentActionForbiddenReason(false, true, "forbidden: leader denied slot"),
+		classifyAgentActionForbiddenReason(false, nil, agentActionDenyFenced),
 		"node-caller", "node-caller", "default", "victim-pod", "mig-1",
 		"forbidden: leader denied slot",
 		true,
@@ -889,15 +896,22 @@ func TestAgentActionForbiddenMetricsStructuredLogAndRedaction(t *testing.T) {
 	rendered := metrics.Default().RenderText()
 	for _, wantLine := range []string{
 		`hibernaut_agent_action_forbidden_total{action="unknown",reason="auth_failed"}`,
-		fmt.Sprintf(`hibernaut_agent_action_forbidden_total{action=%q,reason="node_scope_denied"}`, internalauth.ActionDisownPod),
+		fmt.Sprintf(`hibernaut_agent_action_forbidden_total{action=%q,reason="node_scope"}`, internalauth.ActionDisownPod),
 		fmt.Sprintf(`hibernaut_agent_action_forbidden_total{action=%q,reason="invalid_request"}`, internalauth.ActionMintWIToken),
 	} {
 		if !strings.Contains(rendered, wantLine) {
 			t.Fatalf("expected Prometheus metric %q in output:\n%s", wantLine, rendered)
 		}
 	}
+	afterFwdFenced := parsePrometheusMetricValue(
+		rendered,
+		fmt.Sprintf(`hibernaut_agent_action_forbidden_total{action=%q,reason=%q}`, workload.ActionAcquireRestoreSlot, agentActionDenyFenced),
+	)
+	if afterFwdFenced != beforeFwdFenced {
+		t.Fatalf("standby must not double-count leader-forwarded 403s: before=%d after=%d", beforeFwdFenced, afterFwdFenced)
+	}
 	if strings.Contains(rendered, `reason="leader_forwarded"`) {
-		t.Fatalf("standby must not increment hibernaut_agent_action_forbidden_total for leader_forwarded 403s:\n%s", rendered)
+		t.Fatalf("standby must never emit legacy reason=\"leader_forwarded\":\n%s", rendered)
 	}
 	if strings.Contains(rendered, "attacker-high-cardinality-action-12345") {
 		t.Fatalf("unbounded attacker action leaked into Prometheus metrics:\n%s", rendered)

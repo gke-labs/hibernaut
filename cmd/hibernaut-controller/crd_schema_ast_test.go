@@ -167,10 +167,13 @@ func TestCRDStructuralPruningAndWriteOnceCEL(t *testing.T) {
 		t.Fatalf("expected non-empty spec and status properties in hibernauts.yaml")
 	}
 
-	for _, mustStatus := range []string{"abandonedSnapshots", "gcFirstFailedAt", "hydratedStateUID", "crossCluster"} {
+	for _, mustStatus := range []string{"abandonedSnapshots", "gcFirstFailedAt", "hydratedStateUID", "crossCluster", "coldRestartCause", "incompatibleSnapshotIDs", "uploadBucketOverride", "templateHash"} {
 		if _, ok := statusProps[mustStatus]; !ok {
 			t.Fatalf("status.%s missing from hibernauts.yaml openAPIV3Schema", mustStatus)
 		}
+	}
+	if maxLen, found, err := unstructured.NestedInt64(statusProps, "templateHash", "maxLength"); err != nil || !found || maxLen != 63 {
+		t.Fatalf("status.templateHash.maxLength = %d (found=%t err=%v), want 63", maxLen, found, err)
 	}
 
 	specObj := make(map[string]interface{}, len(specProps)+1)

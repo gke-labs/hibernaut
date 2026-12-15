@@ -1,10 +1,10 @@
 # Hibernaut runnable examples
 
-This directory contains Kubernetes manifests and Helm values files that show Hibernaut checkpointing and warm-restoring GPU workloads on GKE Standard with Cloud Storage, without application changes. The examples cover Spot VM preemption, Kueue priority preemption, and MultiKueue failover across regions. Each file starts with comments that explain its purpose and how to run it.
+This directory contains Kubernetes manifests and Helm values files that show Hibernaut checkpointing and warm-restoring GPU and x86_64 CPU-only workloads on GKE Standard with Cloud Storage, without application changes. The examples cover Spot VM preemption, Kueue and plain `PriorityClass` priority preemption, and MultiKueue failover across regions. Each file starts with comments that explain its purpose and how to run it.
 
 ## Prerequisites
 
-- Hibernaut v0.2.0 installed in the `hibernaut-system` namespace. See [`docs/quickstart.md`](../docs/quickstart.md).
+- Hibernaut v0.2.1 installed in the `hibernaut-system` namespace. See [`docs/quickstart.md`](../docs/quickstart.md).
 - A workload namespace with Pod Security Admission `baseline` pinned to `v1.33`, which Kubernetes 1.34 and later need for the Hibernaut `preStop` hook:
 
   ```bash
@@ -41,10 +41,11 @@ The following examples show each scenario:
 | [`spot-pytorch-fsdp-job.yaml`](./spot-pytorch-fsdp-job.yaml) | `torchrun` FSDP training on Spot | 2 L4 | [Spot VM with ComputeClasses](../docs/preemption.md#spot-vm-preemption-with-computeclasses) |
 | [`workloads/pytorch-spot-job.yaml`](./workloads/pytorch-spot-job.yaml) | `torchrun` DDP training on Spot | 2 L4 | [Spot VM with ComputeClasses](../docs/preemption.md#spot-vm-preemption-with-computeclasses) |
 | [`workloads/kueue-priority-preemption.yaml`](./workloads/kueue-priority-preemption.yaml) | Kueue `WorkloadPriorityClass` preemption, checkpointed in place without a node cordon | 2 L4 | [Kueue priority preemption](../docs/preemption.md#kueue-priority-preemption) |
-| [`workloads/priorityclass-preemption.yaml`](./workloads/priorityclass-preemption.yaml) | Plain kube-scheduler `PriorityClass` preemption (Experimental) | 1 L4 | [PriorityClass preemption](../docs/preemption.md#priorityclass-preemption-experimental) |
+| [`workloads/priorityclass-preemption.yaml`](./workloads/priorityclass-preemption.yaml) | Plain kube-scheduler `PriorityClass` preemption | 1 L4 | [PriorityClass preemption](../docs/preemption.md#priorityclass-preemption) |
 | [`multikueue-spot-job.yaml`](./multikueue-spot-job.yaml) | MultiKueue cross-region Spot Job with stockout eviction | 1 L4 | [Run Hibernaut with MultiKueue](../docs/multikueue.md) |
 | [`workloads/pytorch-generic-gpu-job.yaml`](./workloads/pytorch-generic-gpu-job.yaml) | Cloud-neutral 1-GPU Job with no GKE ComputeClass or cloud-specific selectors (for `storage.provider: "s3"` or generic Kubernetes) | 1 GPU | [Use S3-compatible storage](../docs/storage.md#use-s3-compatible-storage) |
-| [`spot-cpu-computeclass.yaml`](./spot-cpu-computeclass.yaml) | Homogeneous Spot CPU ComputeClass (`n2d` AMD Milan, Warden-safe `hibernaut-enabled: "true"`, `nodePoolAutoCreation.enabled: true`, 120s/5s Spot preemption notice) for Experimental CPU-only workloads | 0 GPUs (CPU-only, Experimental) | [Spot VM preemption for CPU-only workloads](../docs/preemption.md#spot-vm-preemption-for-cpu-only-workloads-experimental) |
+| [`spot-cpu-computeclass.yaml`](./spot-cpu-computeclass.yaml) | Homogeneous Spot CPU ComputeClass (`n2d` AMD Milan, Warden-safe `hibernaut-enabled: "true"`, `nodePoolAutoCreation.enabled: true`, 120s/5s Spot preemption notice, taint-free default) for x86_64 CPU-only workloads | 0 GPUs (CPU-only) | [Spot VM preemption for CPU-only workloads](../docs/preemption.md#spot-vm-preemption-for-cpu-only-workloads) |
+| [`spot-cpu-computeclass-startup-taint.yaml`](./spot-cpu-computeclass-startup-taint.yaml) | Opt-in Spot CPU ComputeClass adding `startup-taint.cluster-autoscaler.kubernetes.io/hibernaut-agent-cpu=pending:NoSchedule` to wait for `hibernaut-agent-cpu` `/readyz` on cold 0 -> 1 scale-up (verified on GKE 1.37.3+) | 0 GPUs (CPU-only) | [Spot VM preemption for CPU-only workloads](../docs/preemption.md#spot-vm-preemption-for-cpu-only-workloads) |
 | [`manual-trigger-rbac.yaml`](./manual-trigger-rbac.yaml) | Least-privilege namespaced RBAC `Role` and `RoleBinding` for custom controllers triggering `hibernaut.gke.io/trigger-preemption: "true"` on `Hibernaut` CRs | N/A | [Manual checkpoint trigger](../docs/preemption.md#manual-checkpoint-trigger-for-custom-controllers) |
 
 ## Workload types
@@ -58,6 +59,9 @@ The following examples cover each supported workload type:
 | [`kueue-pod-job.yaml`](./kueue-pod-job.yaml) | Kueue Pod and PodGroup with `max-fallback-snapshots: "0"`, `max-snapshot-age: "4h"`, and queue-wait retention beyond the 60 s standalone GC floor (`orphan-grace-period: "12h"`) | Supported | [Kueue Pod and PodGroup](../docs/workloads.md#kueue-pod-and-podgroup) |
 | [`workloads/workload-key-pod.yaml`](./workloads/workload-key-pod.yaml) | Standalone or custom-controller Pod with `workload-key` and `replica-index` | Supported | [Custom controllers and standalone Pods](../docs/workloads.md#custom-controllers-and-standalone-pods) |
 | [`workloads/statefulset-spot.yaml`](./workloads/statefulset-spot.yaml) | Opted-in StatefulSet | Experimental | [StatefulSet](../docs/workloads.md#statefulset-experimental) |
+| [`deployment-hibernate.yaml`](./deployment-hibernate.yaml) | Single-replica Deployment (`replicas: 1`, `Recreate`) with scale-to-zero hibernation | Experimental | [Deployment hibernate](../docs/workloads.md#deployment-replicas--1-hibernate-experimental) |
+| [`workloads/lws-single-node.yaml`](./workloads/lws-single-node.yaml) | Native single-worker LeaderWorkerSet (`size: 1`) | Experimental | [LeaderWorkerSet](../docs/workloads.md#leaderworkerset-size-1-experimental) |
+| [`trainjob-single-node.yaml`](./trainjob-single-node.yaml) | Single-node Kubeflow Trainer v2 `TrainJob` (`numNodes: 1`) with `runtimePatches` | Experimental | [TrainJob](../docs/workloads.md#kubeflow-trainer-v2-trainjob-numnodes-1-experimental) |
 | [`workloads/indexed-sweep-job.yaml`](./workloads/indexed-sweep-job.yaml) | Indexed Job sweep with `independent-tasks` | Supported | [Indexed sweeps](../docs/workloads.md#indexed-job-and-jobset-sweeps) |
 | [`workloads/jobset-sweep.yaml`](./workloads/jobset-sweep.yaml) | Indexed JobSet sweep with `independent-tasks` | Supported | [Indexed sweeps](../docs/workloads.md#indexed-job-and-jobset-sweeps) |
 

@@ -1,0 +1,70 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Opt-in homogeneous Spot CPU ComputeClass (cloud.google.com/v1) with the
+# startup readiness taint for x86_64 CPU-only workloads on GKE Standard.
+#
+# How it works:
+# - Attaches `startup-taint.cluster-autoscaler.kubernetes.io/hibernaut-agent-cpu=pending:NoSchedule`
+#   in `spec.nodePoolConfig.taints` so newly auto-created CPU nodes hold workload
+#   Pods until `hibernaut-agent-cpu` installs the host seccomp profile, passes
+#   Workload Identity / GCS token readiness, and reports `Ready` on `/readyz`.
+# - The leader `hibernaut-controller` removes only this exact taint using a
+#   conflict-safe JSON Patch once `hibernaut-agent-cpu` is Ready (zero Node write
+#   RBAC on the agent), and emits a `CPUStartupTaintStuck` Node Warning if the
+#   taint remains for 10 minutes or longer.
+#
+# Compatibility notes:
+# - Supported on GKE control plane versions that allow the
+#   `startup-taint.cluster-autoscaler.kubernetes.io/` taint prefix in custom
+#   ComputeClass `spec.nodePoolConfig.taints` (verified on GKE 1.37.3+).
+# - On earlier GKE versions where ComputeClass admission rejects `kubernetes.io`
+#   taint keys, apply `examples/spot-cpu-computeclass.yaml` instead (or attach the
+#   taint directly on manually created node pools via `--node-taints`), and use
+#   Image Streaming or `secondaryBootDisks` to warm the agent image.
+# - Verify that the taint propagates onto auto-provisioned nodes in your cluster
+#   version before relying on it in production.
+#
+# Usage:
+#   kubectl apply -f ./examples/spot-cpu-computeclass-startup-taint.yaml
+apiVersion: cloud.google.com/v1
+kind: ComputeClass
+metadata:
+  name: hibernaut-spot-cpu-n2d-startup-taint
+spec:
+  nodePoolAutoCreation:
+    enabled: true
+  nodePoolConfig:
+    imageType: cos_containerd
+    nodeLabels:
+      hibernaut-enabled: "true"
+    taints:
+    - key: startup-taint.cluster-autoscaler.kubernetes.io/hibernaut-agent-cpu
+      value: pending
+      effect: NoSchedule
+    gvnic:
+      enabled: true
+  priorityDefaults:
+    nodeSystemConfig:
+      kubeletConfig:
+        shutdownGracePeriodSeconds: 120
+        shutdownGracePeriodCriticalPodsSeconds: 5
+  priorities:
+  - machineFamily: n2d
+    minCpuPlatform: "AMD Milan"
+    spot: true
+    storage:
+      bootDiskType: pd-balanced
+      bootDiskSize: 200
+  whenUnsatisfiable: DoNotScaleUp

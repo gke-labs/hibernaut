@@ -1,0 +1,76 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Single-replica Deployment (Experimental) with scale-to-zero hibernation.
+#
+# - Requires spec.replicas <= 1 and strategy.type: Recreate (or RollingUpdate
+#   with maxSurge: 0 or "0%").
+# - The Hibernaut resource is named deploy-deployment-hibernate, and
+#   status.templateHash tracks pod-template-hash so template rollouts abandon
+#   prior snapshots and start cleanly in ColdRestart.
+# - Scale to 0 to hibernate and back to 1 to warm-restore. Delete the Deployment
+#   to skip capture and remove owned snapshots.
+# - Add annotation hibernaut.gke.io/hibernate-on-scale-zero: "false" to disable
+#   checkpointing on scale-to-zero while keeping preemption capture enabled.
+#
+# Usage:
+#   kubectl apply -n "${WORKLOAD_NS}" -f ./examples/deployment-hibernate.yaml
+#   kubectl get hibernauts,deployments,pods -n "${WORKLOAD_NS}" -w
+#   kubectl scale deployment -n "${WORKLOAD_NS}" deployment-hibernate --replicas=0
+#   kubectl scale deployment -n "${WORKLOAD_NS}" deployment-hibernate --replicas=1
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: deployment-hibernate
+  labels:
+    hibernaut.gke.io/enabled: "true"
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: deployment-hibernate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: deployment-hibernate
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+        hibernaut.gke.io/orphan-grace-period: "24h"
+    spec:
+      terminationGracePeriodSeconds: 180
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+      containers:
+      - name: worker
+        image: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
+        command: ["python3", "-u", "-c"]
+        args:
+        - |
+          import socket, time, torch
+          device = torch.device("cuda:0")
+          torch.manual_seed(42)
+          weights = torch.randn(4096, 4096, device=device)
+          step = 0
+          while True:
+              step += 1
+              val = (weights @ weights[:4096, :1]).mean().item()
+              torch.cuda.synchronize()
+              print(f"[Deployment host={socket.gethostname()} step={step:04d}] checksum={val:.6f}", flush=True)
+              time.sleep(2.0)
+        resources:
+          limits:
+            nvidia.com/gpu: "1"

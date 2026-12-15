@@ -1,0 +1,296 @@
+---
+# Source: gke-hibernaut/templates/rbac.yaml
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: hibernaut-critical-pods-quota
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  hard:
+    pods: "10000"
+  scopeSelector:
+    matchExpressions:
+    - operator: In
+      scopeName: PriorityClass
+      values:
+      - system-node-critical
+      - system-cluster-critical
+---
+# Source: gke-hibernaut/templates/rbac.yaml
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: hibernaut-controller-sa
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+---
+# Source: gke-hibernaut/templates/rbac.yaml
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: hibernaut-agent-sa
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+---
+# Source: gke-hibernaut/templates/rbac.yaml
+# Least-privilege control-plane ClusterRole for hibernaut-controller-sa.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: hibernaut-controller-role
+  labels:
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch", "update", "delete"]
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+- apiGroups: [""]
+  resources: ["persistentvolumeclaims"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create"]
+- apiGroups: ["authentication.k8s.io"]
+  resources: ["tokenreviews"]
+  verbs: ["create"]
+- apiGroups: ["apps"]
+  resources: ["statefulsets"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["get", "list", "watch", "update", "patch"]
+- apiGroups: ["jobset.x-k8s.io"]
+  resources: ["jobsets"]
+  verbs: ["get", "list", "watch", "update"]
+- apiGroups: ["kubeflow.org"]
+  resources: ["pytorchjobs"]
+  verbs: ["get", "list", "watch", "update"]
+- apiGroups: ["kueue.x-k8s.io"]
+  resources: ["workloads", "workloads/status"]
+  verbs: ["get", "list", "watch", "update"]
+- apiGroups: ["kueue.x-k8s.io"]
+  resources: ["localqueues"]
+  verbs: ["get", "list", "watch", "update"]
+- apiGroups: ["cloud.google.com"]
+  resources: ["computeclasses"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["hibernaut.gke.io"]
+  resources: ["hibernauts", "hibernauts/status"]
+  verbs: ["get", "list", "watch", "create", "update", "delete"]
+- apiGroups: ["admissionregistration.k8s.io"]
+  resources: ["mutatingwebhookconfigurations"]
+  resourceNames: ["z-hibernaut-webhook"]
+  verbs: ["get", "update"]
+---
+# Source: gke-hibernaut/templates/rbac.yaml
+# Least-privilege node-agent ClusterRole for hibernaut-agent-sa:
+# zero write permissions on Nodes, Pods, Workloads, or MutatingWebhookConfigurations.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: hibernaut-agent-role
+  labels:
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources: ["nodes"]
+  verbs: ["get"]
+- apiGroups: [""]
+  resources: ["events"]
+  verbs: ["create"]
+- apiGroups: ["apps"]
+  resources: ["statefulsets"]
+  verbs: ["get"]
+- apiGroups: ["batch"]
+  resources: ["jobs"]
+  verbs: ["get"]
+- apiGroups: ["jobset.x-k8s.io"]
+  resources: ["jobsets"]
+  verbs: ["get"]
+- apiGroups: ["kubeflow.org"]
+  resources: ["pytorchjobs"]
+  verbs: ["get"]
+- apiGroups: ["kueue.x-k8s.io"]
+  resources: ["workloads"]
+  verbs: ["get", "list"]
+- apiGroups: ["resource.k8s.io"]
+  resources: ["resourceclaims", "resourceslices"]
+  verbs: ["get", "list"]
+- apiGroups: ["hibernaut.gke.io"]
+  resources: ["hibernauts"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["hibernaut.gke.io"]
+  resources: ["hibernauts/status"]
+  verbs: ["get", "update"]
+---
+# Source: gke-hibernaut/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: hibernaut-controller-binding
+  labels:
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: hibernaut-controller-role
+subjects:
+- kind: ServiceAccount
+  name: hibernaut-controller-sa
+  namespace: hibernaut-system
+---
+# Source: gke-hibernaut/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: hibernaut-agent-binding
+  labels:
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: hibernaut-agent-role
+subjects:
+- kind: ServiceAccount
+  name: hibernaut-agent-sa
+  namespace: hibernaut-system
+---
+# Source: gke-hibernaut/templates/rbac.yaml
+# Namespace-scoped Role for shared webhook TLS, internal HMAC auth secret, and HA Lease.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hibernaut-controller-ns-role
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["create"]
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["hibernaut-webhook-tls", "hibernaut-internal-auth"]
+  verbs: ["get", "update"]
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  verbs: ["create"]
+- apiGroups: ["coordination.k8s.io"]
+  resources: ["leases"]
+  resourceNames: ["hibernaut-controller-leader"]
+  verbs: ["get", "update"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["create"]
+- apiGroups: [""]
+  resources: ["configmaps"]
+  resourceNames: ["hibernaut-restore-slots"]
+  verbs: ["get", "update"]
+- apiGroups: [""]
+  resources: ["serviceaccounts/token"]
+  resourceNames: ["hibernaut-controller-sa", "hibernaut-agent-sa"]
+  verbs: ["create"]
+---
+# Source: gke-hibernaut/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: hibernaut-agent-ns-role
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  resourceNames: ["hibernaut-internal-auth"]
+  verbs: ["get"]
+---
+# Source: gke-hibernaut/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hibernaut-controller-ns-binding
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: hibernaut-controller-ns-role
+subjects:
+- kind: ServiceAccount
+  name: hibernaut-controller-sa
+  namespace: hibernaut-system
+---
+# Source: gke-hibernaut/templates/rbac.yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: hibernaut-agent-ns-binding
+  namespace: hibernaut-system
+  labels:
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: hibernaut-agent-ns-role
+subjects:
+- kind: ServiceAccount
+  name: hibernaut-agent-sa
+  namespace: hibernaut-system

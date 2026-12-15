@@ -150,6 +150,9 @@ for hack_file in \
     cp -p "${REPO_ROOT}/hack/${hack_file}" "${STAGE_DIR}/hack/${hack_file}"
   fi
 done
+if [[ -d "${REPO_ROOT}/hack/testdata" ]]; then
+  cp -a "${REPO_ROOT}/hack/testdata" "${STAGE_DIR}/hack/testdata"
+fi
 
 if [[ -d "${REPO_ROOT}/test" ]]; then
   mkdir -p "${STAGE_DIR}/test/live"

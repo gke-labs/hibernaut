@@ -22,6 +22,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	runtimemetrics "runtime/metrics"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,6 +48,7 @@ var (
 		2048 * 1024 * 1024 * 1024,
 	}
 	defaultThroughputMBpsBuckets = []float64{50, 100, 250, 500, 1000, 2000, 4000, 8000, 12000, 16000, 25000}
+	orphanSweepDurationBuckets   = []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 60}
 )
 
 type histogramState struct {
@@ -112,6 +114,12 @@ type Registry struct {
 	nvmlCollectorPausesByPhase map[string]uint64
 	workloadStateSyncFailures  map[string]uint64
 	activeMigrationsByPhase    map[string]int64
+	orphanSweepDurations       map[labelPair]*histogramState
+	orphanSweepCandidatesTotal map[labelPair]uint64
+	orphanSweepFullPassesTotal map[string]uint64
+	orphanSweepSkippedTotal    map[string]uint64
+	ownedBucketSnapshots       map[string]int64
+	cpuStartupTaintRemovals    uint64
 	includeControllerGauges    bool
 	hasKubeletGraceGauge       bool
 	kubeletNonCritGraceSeconds float64
@@ -142,6 +150,11 @@ func NewRegistry(includeControllerGauges bool) *Registry {
 		nvmlCollectorPausesByPhase: make(map[string]uint64),
 		workloadStateSyncFailures:  make(map[string]uint64),
 		activeMigrationsByPhase:    make(map[string]int64),
+		orphanSweepDurations:       make(map[labelPair]*histogramState),
+		orphanSweepCandidatesTotal: make(map[labelPair]uint64),
+		orphanSweepFullPassesTotal: make(map[string]uint64),
+		orphanSweepSkippedTotal:    make(map[string]uint64),
+		ownedBucketSnapshots:       make(map[string]int64),
 		includeControllerGauges:    includeControllerGauges,
 	}
 }
@@ -345,6 +358,58 @@ func (r *Registry) RecordOrphanSweepError() {
 // RecordOrphanSweepError records an orphan snapshot sweep error on the default registry.
 func RecordOrphanSweepError() {
 	Default().RecordOrphanSweepError()
+}
+
+func (r *Registry) ObserveOrphanSweepDuration(phase, bucket string, durationSeconds float64) {
+	key := labelPair{
+		first:  sanitizeLabelValue(phase),
+		second: sanitizeLabelValue(bucket),
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	h, ok := r.orphanSweepDurations[key]
+	if !ok {
+		h = newHistogramState(orphanSweepDurationBuckets)
+		r.orphanSweepDurations[key] = h
+	}
+	h.observe(durationSeconds)
+}
+
+func (r *Registry) RecordOrphanSweepCandidate(bucket, result string) {
+	key := labelPair{
+		first:  sanitizeLabelValue(bucket),
+		second: sanitizeLabelValue(result),
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.orphanSweepCandidatesTotal[key]++
+}
+
+func (r *Registry) RecordOrphanSweepFullPass(bucket string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.orphanSweepFullPassesTotal[sanitizeLabelValue(bucket)]++
+}
+
+func (r *Registry) RecordOrphanSweepSkipped(reason string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.orphanSweepSkippedTotal[sanitizeLabelValue(reason)]++
+}
+
+func (r *Registry) SetOwnedBucketSnapshots(bucket string, count int64) {
+	if count < 0 {
+		count = 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ownedBucketSnapshots[sanitizeLabelValue(bucket)] = count
+}
+
+func (r *Registry) RecordCPUStartupTaintRemoval() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cpuStartupTaintRemovals++
 }
 
 func (r *Registry) RecordWorkloadStateSyncFailure(component string) {
@@ -776,9 +841,143 @@ func (r *Registry) RenderText() string {
 		for _, p := range extra {
 			fmt.Fprintf(&buf, "hibernaut_active_workloads{phase=\"%s\"} %d\n", p, r.activeMigrationsByPhase[p])
 		}
+
+		writeLabeledHistograms(&buf,
+			"hibernaut_orphan_sweep_duration_seconds",
+			"Duration in seconds of orphan snapshot sweep phases per bucket.",
+			"phase",
+			"bucket",
+			r.orphanSweepDurations,
+		)
+
+		writeLabeledCounterPairs(&buf,
+			"hibernaut_orphan_sweep_candidates_total",
+			"Total orphan snapshot sweep candidates evaluated by bucket and bounded outcome.",
+			"bucket",
+			"result",
+			r.orphanSweepCandidatesTotal,
+		)
+
+		fmt.Fprintln(&buf, "# HELP hibernaut_orphan_sweep_full_passes_total Total completed full orphan sweep listing passes per owned bucket.")
+		fmt.Fprintln(&buf, "# TYPE hibernaut_orphan_sweep_full_passes_total counter")
+		if len(r.orphanSweepFullPassesTotal) == 0 {
+			fmt.Fprintln(&buf, `hibernaut_orphan_sweep_full_passes_total{bucket="none"} 0`)
+		} else {
+			buckets := make([]string, 0, len(r.orphanSweepFullPassesTotal))
+			for b := range r.orphanSweepFullPassesTotal {
+				buckets = append(buckets, b)
+			}
+			sort.Strings(buckets)
+			for _, b := range buckets {
+				fmt.Fprintf(&buf, "hibernaut_orphan_sweep_full_passes_total{bucket=\"%s\"} %d\n", b, r.orphanSweepFullPassesTotal[b])
+			}
+		}
+
+		fmt.Fprintln(&buf, "# HELP hibernaut_orphan_sweep_skipped_total Total orphan sweep ticks skipped before deletion by bounded reason.")
+		fmt.Fprintln(&buf, "# TYPE hibernaut_orphan_sweep_skipped_total counter")
+		if len(r.orphanSweepSkippedTotal) == 0 {
+			fmt.Fprintln(&buf, `hibernaut_orphan_sweep_skipped_total{reason="none"} 0`)
+		} else {
+			reasons := make([]string, 0, len(r.orphanSweepSkippedTotal))
+			for reason := range r.orphanSweepSkippedTotal {
+				reasons = append(reasons, reason)
+			}
+			sort.Strings(reasons)
+			for _, reason := range reasons {
+				fmt.Fprintf(&buf, "hibernaut_orphan_sweep_skipped_total{reason=\"%s\"} %d\n", reason, r.orphanSweepSkippedTotal[reason])
+			}
+		}
+
+		fmt.Fprintln(&buf, "# HELP hibernaut_owned_bucket_snapshots Snapshot directory count observed on the latest completed full sweep pass per owned bucket.")
+		fmt.Fprintln(&buf, "# TYPE hibernaut_owned_bucket_snapshots gauge")
+		if len(r.ownedBucketSnapshots) == 0 {
+			fmt.Fprintln(&buf, `hibernaut_owned_bucket_snapshots{bucket="none"} 0`)
+		} else {
+			buckets := make([]string, 0, len(r.ownedBucketSnapshots))
+			for b := range r.ownedBucketSnapshots {
+				buckets = append(buckets, b)
+			}
+			sort.Strings(buckets)
+			for _, b := range buckets {
+				fmt.Fprintf(&buf, "hibernaut_owned_bucket_snapshots{bucket=\"%s\"} %d\n", b, r.ownedBucketSnapshots[b])
+			}
+		}
+
+		fmt.Fprintln(&buf, "# HELP hibernaut_cpu_startup_taint_removals_total Total opt-in hibernaut-agent-cpu node startup taints removed once the CPU agent Pod became Ready.")
+		fmt.Fprintln(&buf, "# TYPE hibernaut_cpu_startup_taint_removals_total counter")
+		fmt.Fprintf(&buf, "hibernaut_cpu_startup_taint_removals_total %d\n", r.cpuStartupTaintRemovals)
 	}
 
+	writeGoRuntimeMetrics(&buf)
+
 	return buf.String()
+}
+
+type goRuntimeMetricSpec struct {
+	runtimeName string
+	promName    string
+	promType    string
+	help        string
+}
+
+var goRuntimeMetricSpecs = []goRuntimeMetricSpec{
+	{
+		runtimeName: "/gc/heap/live:bytes",
+		promName:    "hibernaut_go_heap_live_bytes",
+		promType:    "gauge",
+		help:        "Live heap memory marked by the most recent Go GC cycle in bytes.",
+	},
+	{
+		runtimeName: "/gc/heap/goal:bytes",
+		promName:    "hibernaut_go_heap_goal_bytes",
+		promType:    "gauge",
+		help:        "Go GC target heap size in bytes.",
+	},
+	{
+		runtimeName: "/memory/classes/heap/released:bytes",
+		promName:    "hibernaut_go_heap_released_bytes",
+		promType:    "gauge",
+		help:        "Go heap memory returned to the OS by the scavenger in bytes.",
+	},
+	{
+		runtimeName: "/memory/classes/heap/unused:bytes",
+		promName:    "hibernaut_go_heap_unused_bytes",
+		promType:    "gauge",
+		help:        "Reserved but unused Go heap span memory in bytes.",
+	},
+	{
+		runtimeName: "/memory/classes/heap/stacks:bytes",
+		promName:    "hibernaut_go_heap_stacks_bytes",
+		promType:    "gauge",
+		help:        "Go goroutine stack memory allocated from heap in bytes.",
+	},
+	{
+		runtimeName: "/gc/cycles/total:gc-cycles",
+		promName:    "hibernaut_go_gc_cycles_total",
+		promType:    "counter",
+		help:        "Total completed Go garbage collection cycles.",
+	},
+}
+
+func writeGoRuntimeMetrics(buf *bytes.Buffer) {
+	samples := make([]runtimemetrics.Sample, len(goRuntimeMetricSpecs))
+	for i, spec := range goRuntimeMetricSpecs {
+		samples[i].Name = spec.runtimeName
+	}
+	runtimemetrics.Read(samples)
+	for i, spec := range goRuntimeMetricSpecs {
+		val := samples[i].Value
+		switch val.Kind() {
+		case runtimemetrics.KindUint64:
+			fmt.Fprintf(buf, "# HELP %s %s\n", spec.promName, spec.help)
+			fmt.Fprintf(buf, "# TYPE %s %s\n", spec.promName, spec.promType)
+			fmt.Fprintf(buf, "%s %d\n", spec.promName, val.Uint64())
+		case runtimemetrics.KindFloat64:
+			fmt.Fprintf(buf, "# HELP %s %s\n", spec.promName, spec.help)
+			fmt.Fprintf(buf, "# TYPE %s %s\n", spec.promName, spec.promType)
+			fmt.Fprintf(buf, "%s %s\n", spec.promName, strconv.FormatFloat(val.Float64(), 'f', -1, 64))
+		}
+	}
 }
 
 func (r *Registry) Handler() http.Handler {

@@ -324,7 +324,7 @@ func TestFormatShardedSnapshotIDAndGPUCount(t *testing.T) {
 func TestResolvePodTargetStatefulSetAndUnsupportedOwners(t *testing.T) {
 	isCtrl := true
 
-	// 1. Slinky NodeSet Pod is NOT resolved by ResolvePodTarget (Slurm is unsupported in v0.1.0).
+	// 1. Slinky NodeSet Pod is NOT resolved by ResolvePodTarget (Slurm is unsupported).
 	slinkyPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "slurm-worker-gpu-0",

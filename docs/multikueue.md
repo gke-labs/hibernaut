@@ -27,7 +27,7 @@ flowchart LR
 - Install Hibernaut on every worker with the same image digest. Hibernaut runs where the workload Pods run, so the manager only needs Kueue.
 - Keep GKE node patch versions aligned across workers. See [Keep node versions aligned](#keep-node-versions-aligned).
 - On the manager, enable only the Kueue frameworks whose CRDs exist on every worker. If the manager enables `kubeflow.org/pytorchjob` and a worker lacks the PyTorchJob CRD, Kueue marks that worker inactive and stops dispatching to it.
-- Run the commands from the root of a local clone of the repository (`git clone --branch v0.2.0 https://github.com/gke-labs/hibernaut.git`), with kubectl contexts for the manager and for each worker.
+- Run the commands from the root of a local clone of the repository (`git clone --branch v0.2.1 https://github.com/gke-labs/hibernaut.git`), with kubectl contexts for the manager and for each worker.
 
 The commands in this guide use the following variables. Set the worker variables again for each worker:
 
@@ -54,9 +54,11 @@ Each worker uses three kinds of buckets. The following table shows the Helm valu
 | This worker's regional bucket | `gcs.localBucket` | Snapshot chunks, in the same region as the worker's GPU nodes | `roles/storage.objectAdmin` |
 | Peer workers' regional buckets | `gcs.allowedBuckets` | Snapshots to restore after a move from another region | `roles/storage.objectViewer` |
 
-Hibernaut deletes objects only in a worker's own `gcs.bucket` and `gcs.localBucket`. It treats `gcs.allowedBuckets` as read-only sources.
+All garbage collection paths (per-snapshot completion, N-1 retention, expiry, purge, ABI-skew prompt GC, and decoupled periodic orphan sweeps) delete objects strictly within a worker's own buckets `O` (`gcs.bucket`, `gcs.localBucket`, `gcs.bucketsByZone`, and `gcs.retiredBuckets`). List only this cluster's zones in `gcs.bucketsByZone` (all keys must belong to a single GCE region, and both `gcs.bucketsByZone` values and `gcs.retiredBuckets` must be disjoint from `gcs.allowedBuckets`). Peer buckets listed in `gcs.allowedBuckets` (`A \ O`) are strictly read-only: a worker never uploads to or issues delete calls against peer buckets, relying on each owning worker's orphan sweep and the 30-day lifecycle rule in [`deploy/gcs-lifecycle.json`](../deploy/gcs-lifecycle.json) to reclaim snapshots stored in that peer's buckets.
 
-Workload Identity Federation treats a Kubernetes service account with the same namespace and name as one identity across all clusters in a project. When all workers run in one project, every worker therefore uses the same principals, and granting `roles/storage.objectAdmin` on each regional bucket gives every worker write access to all of them. To keep peer buckets read-only for each worker, run the workers in separate projects and grant `roles/storage.objectViewer` on peer buckets. With read-only access, a worker cannot remove leftover snapshots in a peer bucket after a cross-region restore. It emits a `GCSCleanupPeerBucketSkipped` event, and the 30-day lifecycle rule in [`deploy/gcs-lifecycle.json`](../deploy/gcs-lifecycle.json) removes them.
+Workload Identity Federation treats a Kubernetes service account with the same namespace and name as one identity across all clusters in a project. When all workers run in one project, every worker therefore uses the same principals, so granting `roles/storage.objectAdmin` on each regional bucket gives every worker IAM write access across all regional buckets (while Hibernaut still enforces strict owned-only uploads and deletions in software). To enforce IAM-level read-only isolation on peer buckets, run workers in separate projects and grant only `roles/storage.objectViewer` on peer buckets.
+
+Include only MultiKueue peer buckets that share the same `gcs.manifestHmacSecretRef` HMAC key in `gcs.allowedBuckets`. Exclude standalone single-cluster buckets signed with a distinct HMAC key; otherwise periodic reference scans verify manifests fail-closed against the local key and emit repeated sweep warnings.
 
 ## Set up the workers
 
@@ -324,7 +326,7 @@ The following table lists the settings that control how fast a workload leaves a
 
 For fleets with three or more workers and long regional stockouts, increase `holdDuration` and `maxHoldDuration`. Use a separate `LocalQueue` for each GPU flavor on the workers, so that a hold for one flavor does not pause the others. Within a region, list each verified GPU zone as its own entry in custom ComputeClass priorities, and set the cluster `--autoprovisioning-locations` to the same zones, so that a single-zone stockout moves to a sibling zone before the cross-region timer runs out.
 
-To drain a worker on purpose, for example before maintenance, first set `stopPolicy: Hold` on the matching `LocalQueue` of the peer workers, then set `stopPolicy: HoldAndDrain` on the source worker, and release the peers after the source `Hibernaut` resources report `SnapshotSaved`. Otherwise the manager can dispatch the workload to a peer within seconds, before the checkpoint finishes uploading. Hibernaut never overrides a `stopPolicy` that you set.
+To drain a worker on purpose, for example before maintenance, first verify that no `Hibernaut` resources on the source worker are actively `Snapshotting` (`kubectl --context="${WORKER_CONTEXT}" get hibernauts -A` and wait for any in-flight capture to finish). Next, set `stopPolicy: Hold` on the matching `LocalQueue` of the peer workers, then set `stopPolicy: HoldAndDrain` on the source worker, and release the peers only after all drained `Hibernaut` resources on the source worker emit a `SnapshotSaved` event (and transition out of `Snapshotting` to `Migrating` or `Suspended`). Otherwise the manager can dispatch the workload to a peer within seconds, before the checkpoint finishes uploading. Hibernaut never overrides a `stopPolicy` that you set.
 
 ## Keep node versions aligned
 
@@ -354,5 +356,5 @@ To keep cross-region restores warm, pin the same GKE node version on every worke
 ## What's next
 
 - [Checkpoint storage](./storage.md): bucket routing, retention, and Zonal Rapid Storage.
-- [Upgrade GKE Hibernaut](./upgrading.md): upgrade order for worker fleets.
+- [Upgrade Hibernaut](./upgrading.md): upgrade order for worker fleets.
 - [Preemption scenarios](./preemption.md): single-cluster Spot and Kueue preemption.

@@ -16,10 +16,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +37,7 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/tools/cache"
 
+	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/internalauth"
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
@@ -348,6 +352,89 @@ func (a *HibernautAgent) cancelAllInflightDownloadsOnPreemption() {
 	}
 }
 
+func (a *HibernautAgent) getRestoredSnapshotID(uid string) string {
+	if a == nil || uid == "" {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return strings.TrimSpace(a.restoredSnapshotID[uid])
+}
+
+// resolveRestoredSnapshotIDFromCR performs a side-effect-free read of the live Hibernaut CR
+// to recover the restored snapshot ID without issuing GCS calls or mutating download/log state.
+func (a *HibernautAgent) resolveRestoredSnapshotIDFromCR(ctx context.Context, pod *corev1.Pod) string {
+	if a == nil || pod == nil {
+		return ""
+	}
+	target, ok := resolvePodMigrationTarget(pod)
+	if !ok || target.HibernautName == "" {
+		return ""
+	}
+	sm, err := a.getCachedHibernaut(ctx, pod.Namespace, target.HibernautName)
+	if err != nil || sm == nil {
+		return ""
+	}
+	exhaustedSnap, _, _ := unstructured.NestedString(sm.Object, "status", "exhaustedSnapshotID")
+	exhaustedSnap = strings.TrimSpace(exhaustedSnap)
+	incompatSnapIDs, _, _ := unstructured.NestedStringSlice(sm.Object, "status", "incompatibleSnapshotIDs")
+	isUsable := func(id string) bool {
+		id = strings.TrimSpace(id)
+		if id == "" || strings.HasPrefix(id, pendingRestorePrefix) || !gcsstore.IsValidSnapshotID(id) {
+			return false
+		}
+		if exhaustedSnap != "" && id == exhaustedSnap {
+			return false
+		}
+		if slices.Contains(incompatSnapIDs, id) {
+			return false
+		}
+		return true
+	}
+	if activeSnap, _, _ := unstructured.NestedString(sm.Object, "status", "activeRestoreSnapshotID"); strings.TrimSpace(activeSnap) != "" {
+		if isUsable(activeSnap) {
+			return strings.TrimSpace(activeSnap)
+		}
+		return ""
+	}
+	if restoreTarget, _, _ := unstructured.NestedString(sm.Object, "status", "restoreTargetSnapshotID"); strings.TrimSpace(restoreTarget) != "" {
+		if isUsable(restoreTarget) {
+			return strings.TrimSpace(restoreTarget)
+		}
+		return ""
+	}
+	if lastSnap, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID"); isUsable(lastSnap) {
+		return strings.TrimSpace(lastSnap)
+	}
+	return ""
+}
+
+func (a *HibernautAgent) resolveRetryRestoreDoneSnapshotID(ctx context.Context, pod *corev1.Pod, restoreID, cachedSnap string) string {
+	if id := strings.TrimSpace(cachedSnap); id != "" && !strings.HasPrefix(id, pendingRestorePrefix) {
+		return id
+	}
+	trimmed := strings.TrimSpace(restoreID)
+	isPending := strings.HasPrefix(trimmed, pendingRestorePrefix)
+	podInfoID := a.readRestoredSnapshotIDFromPodInfo(ctx, pod)
+	if podInfoID != "" || isPending {
+		crSnap := a.resolveRestoredSnapshotIDFromCR(ctx, pod)
+		if podInfoID != "" {
+			if crSnap != "" && podInfoID == crSnap {
+				return podInfoID
+			}
+			a.log.Info("Ignoring pod-info.json restored_from because it does not match Hibernaut CR status",
+				"pod", pod.Name, "namespace", pod.Namespace, "podInfoSnapshotID", podInfoID, "crSnapshotID", crSnap)
+		}
+		if isPending {
+			// Never derive retry snapshot IDs by stripping the pending: prefix, because an N-1
+			// rollback or pending capture abandonment means the pending: annotation holds the
+			// abandoned snapshot ID rather than the snapshot actually restored.
+			return crSnap
+		}
+	}
+	return trimmed
+}
+
 func (a *HibernautAgent) maybeRetryMarkPodRestoreDone(ctx context.Context, pod *corev1.Pod, restoreID string) {
 	if a == nil || pod == nil || pod.Annotations[annRestoreDone] == "true" {
 		return
@@ -355,6 +442,10 @@ func (a *HibernautAgent) maybeRetryMarkPodRestoreDone(ctx context.Context, pod *
 	uid := string(pod.UID)
 	now := time.Now()
 	a.mu.Lock()
+	if a.activeRestores[uid] || a.restoreDoneInFlight[uid] {
+		a.mu.Unlock()
+		return
+	}
 	if a.lastRestoreDoneRetry == nil {
 		a.lastRestoreDoneRetry = make(map[string]time.Time)
 	}
@@ -362,14 +453,36 @@ func (a *HibernautAgent) maybeRetryMarkPodRestoreDone(ctx context.Context, pod *
 		a.mu.Unlock()
 		return
 	}
+	if a.restoreDoneInFlight == nil {
+		a.restoreDoneInFlight = make(map[string]bool)
+	}
+	cachedSnap := strings.TrimSpace(a.restoredSnapshotID[uid])
 	a.lastRestoreDoneRetry[uid] = now
+	a.restoreDoneInFlight[uid] = true
 	a.mu.Unlock()
-	snapID := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(restoreID), pendingRestorePrefix))
-	go func(p *corev1.Pod, sid string) {
+	go func(p *corev1.Pod, rawRestoreID, knownSnap string) {
+		defer func() {
+			a.mu.Lock()
+			delete(a.restoreDoneInFlight, uid)
+			a.mu.Unlock()
+		}()
 		rCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		a.markPodRestoreDone(rCtx, p, sid)
-	}(pod.DeepCopy(), snapID)
+		snapID := a.resolveRetryRestoreDoneSnapshotID(rCtx, p, rawRestoreID, knownSnap)
+		if strings.HasPrefix(strings.TrimSpace(rawRestoreID), pendingRestorePrefix) && snapID == "" {
+			a.log.V(1).Info("Skipping markPodRestoreDone retry because pending restore snapshot ID is not yet resolved",
+				"pod", p.Name, "namespace", p.Namespace)
+			return
+		}
+		if a.markPodRestoreDone(rCtx, p, snapID) && snapID != "" && uid != "" {
+			a.mu.Lock()
+			if a.restoredSnapshotID == nil {
+				a.restoredSnapshotID = make(map[string]string)
+			}
+			a.restoredSnapshotID[uid] = snapID
+			a.mu.Unlock()
+		}
+	}(pod.DeepCopy(), restoreID, cachedSnap)
 }
 
 // maybeKeepGCSConnectionsWarm refreshes the WIF token cache and keeps HTTP/1.1 TLS
@@ -397,6 +510,10 @@ func (a *HibernautAgent) maybeKeepGCSConnectionsWarm(ctx context.Context, pods [
 	if targetPod == nil {
 		return
 	}
+	refreshZone := len(a.effectiveBucketsByZone()) > 0
+	if a.gcsClient == nil && !refreshZone {
+		return
+	}
 	now := time.Now()
 	a.mu.Lock()
 	if a.gcsPrewarmInFlight || (!a.lastGCSPoolPrewarmAt.IsZero() && now.Sub(a.lastGCSPoolPrewarmAt) < 45*time.Second) {
@@ -407,7 +524,14 @@ func (a *HibernautAgent) maybeKeepGCSConnectionsWarm(ctx context.Context, pods [
 	a.lastGCSPoolPrewarmAt = now
 	a.mu.Unlock()
 
-	warmClient := a.clientForPodAndBucket(targetPod, a.selectUploadBucket(targetPod))
+	warmClient := a.uploadClientForPodAndBucket(targetPod, a.selectUploadBucket(targetPod))
+	if warmClient == nil && !refreshZone {
+		a.mu.Lock()
+		a.gcsPrewarmInFlight = false
+		a.mu.Unlock()
+		return
+	}
+
 	go func() {
 		defer func() {
 			a.mu.Lock()
@@ -416,6 +540,13 @@ func (a *HibernautAgent) maybeKeepGCSConnectionsWarm(ctx context.Context, pods [
 		}()
 		warmCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
+		if refreshZone {
+			// Refresh cached node zone off the preemption capture path on cooldown expiry.
+			_ = a.resolveNodeZone(warmCtx)
+		}
+		if warmClient == nil {
+			return
+		}
 		warmConns := max(128, min(384, warmClient.Concurrency))
 		if err := warmClient.PrewarmConnections(warmCtx, warmConns); err != nil && warmCtx.Err() == nil {
 			a.log.V(1).Info("Periodic GCS connection pool keep-warm skipped", "bucket", warmClient.Bucket, "error", err)
@@ -440,11 +571,16 @@ func (a *HibernautAgent) reconcileNode(ctx context.Context) {
 	preempted := gcePreempted || hostShuttingDown
 	if preempted {
 		a.latchPreemptionDetectedAt()
-		a.cordonNodeOnPreemption(ctx)
+		a.cordonNodeOnPreemption(ctx, true)
 		a.cancelAllInflightDownloadsOnPreemption()
 	} else {
 		a.mu.Lock()
 		a.preemptionDetectedAt = time.Time{}
+		a.spotPreempted = false
+		a.shutdownDetailsPending = false
+		a.shutdownMaxDuration = 0
+		a.shutdownRequestTime = time.Time{}
+		a.shutdownDetectedAt = time.Time{}
 		a.mu.Unlock()
 		a.uncordonNodeIfRebootedAfterPreemption(ctx)
 		a.maybeScheduleNodeGPUDriverReport(ctx)
@@ -591,8 +727,22 @@ func (a *HibernautAgent) reconcileNode(ctx context.Context) {
 			}
 		}
 		if restoreID != "" && podRestored && !deferExitCheck {
-			cleanRestoreID := strings.TrimSpace(strings.TrimPrefix(restoreID, pendingRestorePrefix))
 			if exited, exitCode, exitReason := a.hasRestoredContainerExited(pod, podRestored); exited {
+				uid := string(pod.UID)
+				cleanRestoreID := a.getRestoredSnapshotID(uid)
+				if cleanRestoreID == "" {
+					rCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+					cleanRestoreID = a.resolveRetryRestoreDoneSnapshotID(rCtx, pod, restoreID, "")
+					cancel()
+					if cleanRestoreID != "" && uid != "" {
+						a.mu.Lock()
+						if a.restoredSnapshotID == nil {
+							a.restoredSnapshotID = make(map[string]string)
+						}
+						a.restoredSnapshotID[uid] = cleanRestoreID
+						a.mu.Unlock()
+					}
+				}
 				go a.handleRestoredPodContainerExit(context.Background(), pod.DeepCopy(), cleanRestoreID, exitCode, exitReason, preempted)
 				continue
 			}
@@ -608,13 +758,19 @@ func (a *HibernautAgent) reconcileNode(ctx context.Context) {
 			reason = "SimulatedPreemption"
 		}
 		if !trigger {
+			var cachedSM *unstructured.Unstructured
 			if target, ok := resolvePodMigrationTarget(pod); ok {
 				if sm, err := a.getCachedHibernaut(ctx, pod.Namespace, target.HibernautName); err == nil {
+					cachedSM = sm
 					if sm.GetAnnotations()[annTriggerPreemption] == "true" {
 						trigger = true
 						reason = "SimulatedPreemption"
 					}
 				}
+			}
+			if !trigger && a.maybeTriggerPlannedFlexStartCapture(ctx, pod, cachedSM) {
+				trigger = true
+				reason = reasonFlexStartPlannedHandoff
 			}
 		}
 
@@ -625,7 +781,390 @@ func (a *HibernautAgent) reconcileNode(ctx context.Context) {
 			a.ensureRunningStatus(ctx, pod)
 		}
 	}
+	a.mu.Lock()
+	if len(a.restoredSnapshotID) > 0 || len(a.plannedTermTriggered) > 0 {
+		seenUIDs := make(map[string]struct{}, len(pods))
+		for i := range pods {
+			if uid := string(pods[i].UID); uid != "" {
+				seenUIDs[uid] = struct{}{}
+			}
+		}
+		for uid := range a.restoredSnapshotID {
+			if _, ok := seenUIDs[uid]; !ok && !a.activeRestores[uid] && !a.restoreDoneInFlight[uid] {
+				delete(a.restoredSnapshotID, uid)
+			}
+		}
+		seenKeys := make(map[string]struct{}, len(pods)*2)
+		for i := range pods {
+			if uid := string(pods[i].UID); uid != "" {
+				seenKeys[uid] = struct{}{}
+			}
+			if target, ok := resolvePodMigrationTarget(&pods[i]); ok && target.HibernautName != "" {
+				seenKeys[pods[i].Namespace+"/"+target.HibernautName] = struct{}{}
+			}
+		}
+		nowPrune := a.flexNow()
+		for k, termKey := range a.plannedTermTriggered {
+			if _, ok := seenKeys[k]; ok || a.activeCaptures[k] != nil {
+				continue
+			}
+			if strings.Contains(k, "/") {
+				if parsedTerm, err := time.Parse(time.RFC3339Nano, termKey); err == nil && !nowPrune.After(parsedTerm.Add(5*time.Minute)) {
+					continue
+				}
+			}
+			delete(a.plannedTermTriggered, k)
+		}
+	}
+	a.mu.Unlock()
 	a.recoverStrandedNVMLCollectorsIfIdle(ctx)
+}
+
+const (
+	gceShutdownDetailsEndpoint           = "/computeMetadata/v1/instance/shutdown-details/?recursive=true"
+	reasonFlexStartPlannedHandoff        = workload.FlexStartPlannedHandoffReason
+	flexNodeLookupTimeout                = 500 * time.Millisecond
+	labelGKEFlexStart                    = "cloud.google.com/gke-flex-start"
+	labelGKEProvisioning                 = "cloud.google.com/gke-provisioning"
+	annGKEMachineTerminationDatetime     = "node.gke.io/machine-termination-datetime"
+	defaultFlexACPICaptureTimeoutSeconds = 78
+	minFlexACPICaptureTimeoutSeconds     = 10
+	maxFlexACPICaptureTimeoutSeconds     = 88
+	maxPendingStopCaptureBudget          = 300 * time.Second
+	pendingStopSafetyMargin              = 10 * time.Second
+	minPendingStopCaptureBudget          = 5 * time.Second
+	plannedFlexCaptureMargin             = 60 * time.Second
+	defaultPlannedGPUCaptureEstimate     = 120 * time.Second
+	defaultPlannedCPUCaptureEstimate     = 60 * time.Second
+	minPlannedCaptureEstimate            = 15 * time.Second
+	maxPlannedCaptureEstimate            = 300 * time.Second
+)
+
+type gceShutdownDetails struct {
+	stopState        string
+	maxDuration      time.Duration
+	requestTimestamp time.Time
+}
+
+func (a *HibernautAgent) flexNow() time.Time {
+	if a != nil && a.flexNowFn != nil {
+		return a.flexNowFn()
+	}
+	return time.Now()
+}
+
+func nodeIsFlexStart(node *corev1.Node) bool {
+	if node == nil || node.Labels == nil {
+		return false
+	}
+	return strings.TrimSpace(node.Labels[labelGKEFlexStart]) == "true" ||
+		strings.TrimSpace(node.Labels[labelGKEProvisioning]) == "flex-start"
+}
+
+func (a *HibernautAgent) observeNodeFlexStart(node *corev1.Node) {
+	if a == nil || node == nil {
+		return
+	}
+	isFlex := nodeIsFlexStart(node)
+	a.flexStartMu.Lock()
+	a.isFlexStartNode = isFlex
+	a.flexStartResolved = true
+	a.flexStartMu.Unlock()
+}
+
+func (a *HibernautAgent) nodeLookupContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		return context.WithTimeout(context.Background(), flexNodeLookupTimeout)
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		return context.WithTimeout(ctx, flexNodeLookupTimeout)
+	}
+	return ctx, func() {}
+}
+
+func (a *HibernautAgent) nodeMachineTerminationTime(ctx context.Context) (time.Time, bool) {
+	if a == nil {
+		return time.Time{}, false
+	}
+	lookupCtx, cancel := a.nodeLookupContext(ctx)
+	defer cancel()
+	node, err := a.getNode(lookupCtx)
+	if err != nil || node == nil || node.Annotations == nil {
+		return time.Time{}, false
+	}
+	raw := strings.TrimSpace(node.Annotations[annGKEMachineTerminationDatetime])
+	if raw == "" {
+		return time.Time{}, false
+	}
+	termTime, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return termTime, true
+}
+
+func (a *HibernautAgent) isFlexStartHost(ctx context.Context) bool {
+	if a == nil {
+		return false
+	}
+	a.flexStartMu.Lock()
+	if a.flexStartResolved {
+		v := a.isFlexStartNode
+		a.flexStartMu.Unlock()
+		return v
+	}
+	a.flexStartMu.Unlock()
+	if a.clientset == nil || a.effectiveNodeName() == "" {
+		return false
+	}
+	lookupCtx, cancel := a.nodeLookupContext(ctx)
+	defer cancel()
+	node, err := a.getNode(lookupCtx)
+	if err != nil || node == nil {
+		return false
+	}
+	a.observeNodeFlexStart(node)
+	return nodeIsFlexStart(node)
+}
+
+func parseShutdownDetailsDuration(raw json.RawMessage) time.Duration {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0
+	}
+	const maxSeconds = float64(math.MaxInt64) / float64(time.Second)
+	var num float64
+	if err := json.Unmarshal(raw, &num); err == nil {
+		if math.IsNaN(num) || math.IsInf(num, 0) || num <= 0 {
+			return 0
+		}
+		if num >= maxSeconds {
+			return time.Duration(math.MaxInt64)
+		}
+		return time.Duration(num * float64(time.Second))
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err != nil {
+		return 0
+	}
+	str = strings.TrimSpace(str)
+	if str == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseFloat(str, 64); err == nil {
+		if math.IsNaN(secs) || math.IsInf(secs, 0) || secs <= 0 {
+			return 0
+		}
+		if secs >= maxSeconds {
+			return time.Duration(math.MaxInt64)
+		}
+		return time.Duration(secs * float64(time.Second))
+	}
+	if d, err := time.ParseDuration(str); err == nil && d > 0 {
+		return d
+	}
+	return 0
+}
+
+func parseShutdownDetailsTimestamp(raw json.RawMessage) time.Time {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return time.Time{}
+	}
+	var epoch int64
+	if err := json.Unmarshal(raw, &epoch); err == nil && epoch > 0 {
+		return time.Unix(epoch, 0).UTC()
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err != nil {
+		return time.Time{}
+	}
+	str = strings.TrimSpace(str)
+	if str == "" {
+		return time.Time{}
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, str); err == nil {
+		return ts.UTC()
+	}
+	if epoch, err := strconv.ParseInt(str, 10, 64); err == nil && epoch > 0 {
+		return time.Unix(epoch, 0).UTC()
+	}
+	return time.Time{}
+}
+
+func parseGCEShutdownDetails(rawBody string) (gceShutdownDetails, bool) {
+	trimmed := strings.TrimSpace(rawBody)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "{") {
+		return gceShutdownDetails{}, false
+	}
+	var payload struct {
+		StopState        string          `json:"stopState"`
+		MaxDuration      json.RawMessage `json:"maxDuration"`
+		RequestTimestamp json.RawMessage `json:"requestTimestamp"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return gceShutdownDetails{}, false
+	}
+	state := strings.TrimSpace(payload.StopState)
+	if state != "PENDING_STOP" {
+		return gceShutdownDetails{}, false
+	}
+	return gceShutdownDetails{
+		stopState:        state,
+		maxDuration:      parseShutdownDetailsDuration(payload.MaxDuration),
+		requestTimestamp: parseShutdownDetailsTimestamp(payload.RequestTimestamp),
+	}, true
+}
+
+func pendingStopCaptureBudget(maxDuration time.Duration, requestTime, detectedAt, now time.Time) (time.Duration, bool) {
+	if maxDuration <= 0 {
+		return 0, false
+	}
+	var elapsed time.Duration
+	if !requestTime.IsZero() {
+		elapsed = now.Sub(requestTime)
+		if elapsed < 0 {
+			if !detectedAt.IsZero() && now.After(detectedAt) {
+				elapsed = now.Sub(detectedAt)
+			} else {
+				elapsed = 0
+			}
+		}
+	} else if !detectedAt.IsZero() && now.After(detectedAt) {
+		elapsed = now.Sub(detectedAt)
+	}
+	if elapsed >= maxDuration {
+		return minPendingStopCaptureBudget, true
+	}
+	rem := maxDuration - elapsed - pendingStopSafetyMargin
+	return min(max(minPendingStopCaptureBudget, rem), maxPendingStopCaptureBudget), true
+}
+
+func (a *HibernautAgent) activePendingStopCaptureBudget() (time.Duration, bool) {
+	if a == nil {
+		return 0, false
+	}
+	a.mu.Lock()
+	pending := a.shutdownDetailsPending && !a.spotPreempted
+	maxDur := a.shutdownMaxDuration
+	reqTime := a.shutdownRequestTime
+	detAt := a.shutdownDetectedAt
+	a.mu.Unlock()
+	if !pending || maxDur <= 0 {
+		return 0, false
+	}
+	return pendingStopCaptureBudget(maxDur, reqTime, detAt, a.flexNow())
+}
+
+func estimatePodCaptureDuration(pod *corev1.Pod, sm *unstructured.Unstructured) time.Duration {
+	if sm != nil && sm.Object != nil {
+		if raw, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotDuration"); strings.TrimSpace(raw) != "" {
+			if d, err := time.ParseDuration(strings.TrimSpace(raw)); err == nil && d > 0 {
+				return min(max(d, minPlannedCaptureEstimate), maxPlannedCaptureEstimate)
+			}
+		}
+	}
+	if workload.PodRequestsGPUs(pod) {
+		return defaultPlannedGPUCaptureEstimate
+	}
+	return defaultPlannedCPUCaptureEstimate
+}
+
+// maybeTriggerPlannedFlexStartCapture checks node.gke.io/machine-termination-datetime on
+// Flex-Start nodes and fires a one-shot planned handoff at T_term - (estimatedCapture + 60s)
+// per (pod UID, deadline) via the existing simulated-preemption path.
+func (a *HibernautAgent) maybeTriggerPlannedFlexStartCapture(ctx context.Context, pod *corev1.Pod, sm *unstructured.Unstructured) bool {
+	if a == nil || pod == nil || pod.UID == "" || !a.isFlexStartHost(ctx) {
+		return false
+	}
+	lookupCtx, cancel := a.nodeLookupContext(ctx)
+	defer cancel()
+	node, err := a.getNode(lookupCtx)
+	if err != nil || node == nil || node.Annotations == nil {
+		return false
+	}
+	raw := strings.TrimSpace(node.Annotations[annGKEMachineTerminationDatetime])
+	if raw == "" {
+		return false
+	}
+	termTime, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		a.flexTermWarnMu.Lock()
+		shouldLog := a.flexTermWarnedRaw != raw
+		if shouldLog {
+			a.flexTermWarnedRaw = raw
+		}
+		a.flexTermWarnMu.Unlock()
+		if shouldLog {
+			a.log.Info("Ignoring malformed Flex-Start node machine-termination-datetime annotation",
+				"node", node.Name, "annotation", annGKEMachineTerminationDatetime, "value", raw, "error", err)
+		}
+		return false
+	}
+	est := estimatePodCaptureDuration(pod, sm)
+	lead := est + plannedFlexCaptureMargin
+	windowStart := termTime.Add(-lead)
+	now := a.flexNow()
+	if now.Before(windowStart) {
+		return false
+	}
+	// Skip Pods started or restored after the planned handoff window opened so replacements
+	// cannot thrash in a capture loop near node termination.
+	if pod.Annotations != nil {
+		if rawRestored := strings.TrimSpace(pod.Annotations[workload.AnnotationRestoredAt]); rawRestored != "" {
+			if restoredAt, pErr := time.Parse(time.RFC3339Nano, rawRestored); pErr == nil && restoredAt.After(windowStart) {
+				return false
+			}
+		}
+	}
+	if pod.Status.StartTime != nil && !pod.Status.StartTime.IsZero() && pod.Status.StartTime.Time.After(windowStart) {
+		return false
+	}
+	if pod.Status.StartTime == nil && !pod.CreationTimestamp.IsZero() && pod.CreationTimestamp.Time.After(windowStart) {
+		return false
+	}
+	dedupKey := string(pod.UID)
+	if target, ok := resolvePodMigrationTarget(pod); ok && target.HibernautName != "" {
+		dedupKey = pod.Namespace + "/" + target.HibernautName
+	}
+	termKey := termTime.UTC().Format(time.RFC3339Nano)
+	a.mu.Lock()
+	alreadyTriggered := a.plannedTermTriggered[dedupKey] == termKey
+	a.mu.Unlock()
+	if alreadyTriggered {
+		return false
+	}
+	if _, hasRS := workload.FindControllerOwnerRef(pod, workload.KindReplicaSet); hasRS {
+		rs, dep, dErr := a.resolveDeploymentForPod(lookupCtx, pod)
+		if dErr != nil || dep == nil {
+			return false
+		}
+		if rs != nil && rs.Spec.Replicas != nil && *rs.Spec.Replicas > 1 {
+			return false
+		}
+		if eligible, _ := workload.IsEligibleHibernateDeployment(dep); !eligible {
+			return false
+		}
+	}
+	a.mu.Lock()
+	if a.plannedTermTriggered == nil {
+		a.plannedTermTriggered = make(map[string]string)
+	}
+	if a.plannedTermTriggered[dedupKey] == termKey {
+		a.mu.Unlock()
+		return false
+	}
+	a.plannedTermTriggered[dedupKey] = termKey
+	a.mu.Unlock()
+	a.log.Info("Triggering planned Flex-Start capture ahead of node machine termination deadline",
+		"pod", pod.Name,
+		"namespace", pod.Namespace,
+		"node", node.Name,
+		"terminationTime", termKey,
+		"estimatedCapture", est.String(),
+		"leadTime", lead.String(),
+	)
+	return true
 }
 
 func isActiveGCEMaintenanceSignal(endpoint, rawBody string) bool {
@@ -643,6 +1182,9 @@ func isActiveGCEMaintenanceSignal(endpoint, rawBody string) bool {
 			return false
 		}
 		return strings.Contains(val, "TERMINATE_ON_HOST_MAINTENANCE") || strings.Contains(val, "MIGRATE_ON_HOST_MAINTENANCE")
+	case gceShutdownDetailsEndpoint:
+		_, active := parseGCEShutdownDetails(rawBody)
+		return active
 	default:
 		return false
 	}
@@ -666,38 +1208,79 @@ func (a *HibernautAgent) checkGCEPreemption(ctx context.Context) bool {
 		"/computeMetadata/v1/instance/preempted",
 		"/computeMetadata/v1/instance/maintenance-event",
 		"/computeMetadata/v1/instance/upcoming-maintenance",
+		gceShutdownDetailsEndpoint,
+	}
+	type probeResult struct {
+		endpoint string
+		active   bool
+		details  gceShutdownDetails
 	}
 	client := &http.Client{Timeout: 250 * time.Millisecond}
-	resCh := make(chan bool, len(endpoints))
+	resCh := make(chan probeResult, len(endpoints))
 	for _, ep := range endpoints {
 		go func(endpoint string) {
 			req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, base+endpoint, nil)
 			if err != nil {
-				resCh <- false
+				resCh <- probeResult{endpoint: endpoint}
 				return
 			}
 			req.Header.Set("Metadata-Flavor", "Google")
 			resp, err := client.Do(req)
 			if err != nil {
-				resCh <- false
+				resCh <- probeResult{endpoint: endpoint}
 				return
 			}
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
-				resCh <- false
+				resCh <- probeResult{endpoint: endpoint}
 				return
 			}
-			resCh <- isActiveGCEMaintenanceSignal(endpoint, string(body))
+			raw := string(body)
+			if endpoint == gceShutdownDetailsEndpoint {
+				details, active := parseGCEShutdownDetails(raw)
+				resCh <- probeResult{endpoint: endpoint, active: active, details: details}
+				return
+			}
+			resCh <- probeResult{endpoint: endpoint, active: isActiveGCEMaintenanceSignal(endpoint, raw)}
 		}(ep)
 	}
 
+	var sawPendingStop bool
+	var pendingDetails gceShutdownDetails
 	for range endpoints {
-		if <-resCh {
-			cancel()
-			a.latchPreemptionDetectedAt()
-			return true
+		res := <-resCh
+		if !res.active {
+			continue
 		}
+		if res.endpoint == gceShutdownDetailsEndpoint {
+			sawPendingStop = true
+			pendingDetails = res.details
+			continue
+		}
+		cancel()
+		if a != nil {
+			a.mu.Lock()
+			a.spotPreempted = true
+			a.mu.Unlock()
+		}
+		a.latchPreemptionDetectedAt()
+		return true
+	}
+	if sawPendingStop {
+		if a != nil {
+			now := a.flexNow()
+			a.mu.Lock()
+			a.shutdownDetailsPending = true
+			a.shutdownMaxDuration = pendingDetails.maxDuration
+			a.shutdownRequestTime = pendingDetails.requestTimestamp
+			if a.shutdownDetectedAt.IsZero() {
+				a.shutdownDetectedAt = now
+			}
+			a.mu.Unlock()
+		}
+		a.latchPreemptionDetectedAt()
+		return true
 	}
 	return false
 }
@@ -724,58 +1307,83 @@ func (a *HibernautAgent) effectiveBootID(node *corev1.Node) string {
 	return ""
 }
 
-func (a *HibernautAgent) cordonNodeOnPreemption(ctx context.Context) {
+func (a *HibernautAgent) cordonNodeOnPreemption(ctx context.Context, preempting bool) {
+	nodeName := a.effectiveNodeName()
+	if nodeName == "" {
+		return
+	}
 	if cachedBoot := a.readCachedHostBootID(); cachedBoot != "" {
 		a.mu.Lock()
 		alreadyCordoned := a.cordonedBootID == cachedBoot
+		if !preempting {
+			alreadyCordoned = alreadyCordoned || a.plannedCordonedBootID == cachedBoot
+		}
 		a.mu.Unlock()
 		if alreadyCordoned {
 			return
 		}
 	}
-	node, err := a.clientset.CoreV1().Nodes().Get(ctx, a.cfg.NodeName, metav1.GetOptions{})
+	node, err := a.clientset.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	if err != nil {
 		return
 	}
 	bootID := a.effectiveBootID(node)
-	if node.Spec.Unschedulable && node.Annotations["hibernaut.gke.io/preempted-boot-id"] == bootID {
+	recordCordoned := func() {
 		a.mu.Lock()
-		a.cordonedBootID = bootID
-		a.uncordonCheckedBoot = false
+		if preempting {
+			if bootID != "" {
+				a.cordonedBootID = bootID
+			}
+			a.uncordonCheckedBoot = false
+		} else if bootID != "" {
+			a.plannedCordonedBootID = bootID
+		}
 		a.mu.Unlock()
+	}
+	if preempting {
+		if node.Spec.Unschedulable && node.Annotations["hibernaut.gke.io/preempted-boot-id"] == bootID {
+			a.mu.Lock()
+			a.cordonedBootID = bootID
+			a.uncordonCheckedBoot = false
+			a.mu.Unlock()
+			return
+		}
+	} else if node.Spec.Unschedulable {
+		recordCordoned()
 		return
 	}
 	if a.useControllerProxy() {
 		if _, pErr := a.callControllerAgentAction(ctx, internalauth.AgentActionRequest{
 			Action:     internalauth.ActionCordonNode,
-			Preempting: true,
+			Preempting: preempting,
 		}); pErr == nil {
-			a.mu.Lock()
-			if bootID != "" {
-				a.cordonedBootID = bootID
+			recordCordoned()
+			if preempting {
+				a.log.Info("Cordoned preempting Spot node via controller proxy", "node", nodeName, "bootID", bootID)
+			} else {
+				a.log.Info("Cordoned Flex-Start node for planned handoff via controller proxy", "node", nodeName, "bootID", bootID)
 			}
-			a.uncordonCheckedBoot = false
-			a.mu.Unlock()
-			a.log.Info("Cordoned preempting Spot node via controller proxy", "node", a.cfg.NodeName, "bootID", bootID)
 		} else {
-			a.log.Error(pErr, "Controller proxy cordonNodeOnPreemption failed", "node", a.cfg.NodeName)
+			a.log.Error(pErr, "Controller proxy cordonNodeOnPreemption failed", "node", nodeName, "preempting", preempting)
 		}
 		return
 	}
-	node.Spec.Unschedulable = true
-	if node.Annotations == nil {
-		node.Annotations = map[string]string{}
-	}
-	node.Annotations["hibernaut.gke.io/preempted-at"] = time.Now().UTC().Format(time.RFC3339)
-	node.Annotations["hibernaut.gke.io/preempted-boot-id"] = bootID
-	if _, uErr := a.clientset.CoreV1().Nodes().Update(ctx, node, metav1.UpdateOptions{}); uErr == nil {
-		a.mu.Lock()
-		if bootID != "" {
-			a.cordonedBootID = bootID
+	nodeCopy := node.DeepCopy()
+	nodeCopy.Spec.Unschedulable = true
+	if preempting {
+		if nodeCopy.Annotations == nil {
+			nodeCopy.Annotations = map[string]string{}
 		}
-		a.uncordonCheckedBoot = false
-		a.mu.Unlock()
-		a.log.Info("Cordoned preempting Spot node so replacement pods schedule onto healthy nodes", "node", a.cfg.NodeName, "bootID", bootID)
+		nodeCopy.Annotations["hibernaut.gke.io/preempted-at"] = time.Now().UTC().Format(time.RFC3339)
+		nodeCopy.Annotations["hibernaut.gke.io/preempted-boot-id"] = bootID
+	}
+	if _, uErr := a.clientset.CoreV1().Nodes().Update(ctx, nodeCopy, metav1.UpdateOptions{}); uErr == nil {
+		recordCordoned()
+		if preempting {
+			a.log.Info("Cordoned preempting Spot node so replacement pods schedule onto healthy nodes", "node", nodeName, "bootID", bootID)
+		} else {
+			a.log.Info("Cordoned Flex-Start node for planned handoff so replacement pods schedule onto healthy nodes", "node", nodeName, "bootID", bootID)
+		}
 	}
 }
 
@@ -839,6 +1447,7 @@ func (a *HibernautAgent) uncordonNodeIfRebootedAfterPreemption(ctx context.Conte
 			a.mu.Lock()
 			a.uncordonCheckedBoot = true
 			a.cordonedBootID = ""
+			a.plannedCordonedBootID = ""
 			a.mu.Unlock()
 			a.log.Info("Uncordoned Spot node after post-preemption reboot via controller proxy", "node", a.cfg.NodeName, "newBootID", bootID, "oldBootID", preemptedBootID)
 		} else {
@@ -856,6 +1465,7 @@ func (a *HibernautAgent) uncordonNodeIfRebootedAfterPreemption(ctx context.Conte
 		a.mu.Lock()
 		a.uncordonCheckedBoot = true
 		a.cordonedBootID = ""
+		a.plannedCordonedBootID = ""
 		a.mu.Unlock()
 		a.log.Info("Uncordoned Spot node after post-preemption reboot into healthy instance", "node", a.cfg.NodeName, "newBootID", bootID, "oldBootID", preemptedBootID)
 	}

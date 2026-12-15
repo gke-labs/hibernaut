@@ -45,14 +45,61 @@ import (
 )
 
 func (a *HibernautAgent) selectUploadBucket(pod *corev1.Pod) string {
-	if a.gcsClient == nil {
+	if a == nil || a.gcsClient == nil {
 		return ""
 	}
-	local := strings.TrimSpace(a.localBucket)
-	if local != "" && parseBoolOption(pod, annUseLocalBucket, "HIBERNAUT_USE_LOCAL_BUCKET", true) {
-		return local
+	// Precedence 1: Controller-stamped hibernaut.gke.io/upload-bucket (if in writable set W).
+	if pod != nil && pod.Annotations != nil {
+		if override := strings.TrimSpace(pod.Annotations[workload.AnnotationUploadBucket]); override != "" {
+			if a.isWritableBucket(override) {
+				return override
+			}
+			a.log.Info("WARNING: Ignoring non-writable hibernaut.gke.io/upload-bucket annotation on Pod",
+				"pod", pod.Name,
+				"uploadBucket", override,
+			)
+		}
 	}
+	useLocal := parseBoolOption(pod, annUseLocalBucket, "HIBERNAUT_USE_LOCAL_BUCKET", true)
+	// Precedence 2: Zonal bucket from gcs.bucketsByZone[zone] (unless use-local-bucket=false).
+	if useLocal {
+		if byZone := a.effectiveBucketsByZone(); len(byZone) > 0 {
+			if zone := a.cachedNodeZone(); zone != "" {
+				if zonalBkt := strings.TrimSpace(byZone[zone]); zonalBkt != "" && a.isWritableBucket(zonalBkt) {
+					return zonalBkt
+				}
+			}
+		}
+		// Precedence 3: Regional gcs.localBucket.
+		if local := strings.TrimSpace(a.localBucket); local != "" {
+			return local
+		}
+	}
+	// Precedence 4: Primary gcs.bucket.
 	return a.gcsClient.Bucket
+}
+
+// uploadClientForPodAndBucket builds a storage client confined strictly to writable buckets W.
+func (a *HibernautAgent) uploadClientForPodAndBucket(pod *corev1.Pod, bucket string) *gcsstore.Client {
+	if a == nil || a.gcsClient == nil {
+		return nil
+	}
+	bucket = a.sanitizeWritableBucket(bucket)
+	liveTail := a.gcsClient.LiveTailEnabled
+	podNS := ""
+	if pod != nil {
+		podNS = pod.Namespace
+		if pod.Annotations != nil {
+			if v, ok := parseBoolString(pod.Annotations[annLiveChunkTailing]); ok {
+				liveTail = v
+			}
+		}
+	}
+	c := a.gcsClient.WithOptions(bucket, liveTail).WithNamespace(podNS)
+	if hmacKey, prevKey, reqSig := a.getManifestHMACKeysConfigForPod(context.Background(), pod); len(hmacKey) > 0 || len(prevKey) > 0 || reqSig {
+		c.SetManifestHMACKeys(hmacKey, prevKey, reqSig)
+	}
+	return c
 }
 
 // storageLabelForClient names the snapshot object store ("S3" or "GCS") configured on gcs for
@@ -581,6 +628,7 @@ func (a *HibernautAgent) getNode(ctx context.Context) (*corev1.Node, error) {
 	a.cachedNode = node.DeepCopy()
 	a.cachedNodeAt = time.Now()
 	a.nodeCacheMu.Unlock()
+	a.observeNodeFlexStart(node)
 	return node, nil
 }
 
@@ -1080,6 +1128,7 @@ func (a *HibernautAgent) deleteSnapshotFromBuckets(ctx context.Context, podNames
 		return total, nil
 	}
 	seen := make(map[string]bool)
+	owned := a.ownedBuckets()
 	ownedPrimary := strings.TrimSpace(a.gcsClient.Bucket)
 	ownedLocal := strings.TrimSpace(a.localBucket)
 	candidates := append([]string{}, buckets...)
@@ -1096,26 +1145,17 @@ func (a *HibernautAgent) deleteSnapshotFromBuckets(ctx context.Context, podNames
 			continue
 		}
 		seen[b] = true
-		if !a.isAllowedBucket(b) {
-			a.log.Info("Skipping snapshot deletion in unallowlisted bucket",
+		if !owned[b] {
+			a.log.Info("Skipping snapshot deletion in non-owned or read-only peer bucket",
 				"bucket", b,
 				"snapshotID", snapID,
 			)
 			continue
 		}
-		isOwned := b == ownedPrimary || (ownedLocal != "" && b == ownedLocal)
 		st, err := a.gcsClient.WithBucket(b).WithNamespace(podNamespace).DeleteSnapshot(ctx, snapID, a.log)
 		if err != nil {
-			if isOwned {
-				if firstErr == nil {
-					firstErr = err
-				}
-			} else {
-				a.log.Info("Skipped snapshot cleanup in read-only or unreachable peer allowedBucket",
-					"bucket", b,
-					"snapshotID", snapID,
-					"error", err,
-				)
+			if firstErr == nil {
+				firstErr = err
 			}
 			continue
 		}

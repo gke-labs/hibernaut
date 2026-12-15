@@ -543,7 +543,7 @@ func TestSlurmAndPrivilegedFailOpenBypasses(t *testing.T) {
 	if !respSlurm.Allowed || !strings.Contains(string(respSlurm.Patch), `"hibernaut.gke.io/bypassed":"true"`) {
 		t.Fatalf("expected Slurm pod fail-open bypass patch, got allowed=%v patch=%s", respSlurm.Allowed, string(respSlurm.Patch))
 	}
-	if len(respSlurm.Warnings) != 1 || !strings.Contains(respSlurm.Warnings[0], "not supported in GKE Hibernaut v0.1.0; pod admitted unmutated") {
+	if len(respSlurm.Warnings) != 1 || !strings.Contains(respSlurm.Warnings[0], "not supported in GKE Hibernaut; pod admitted unmutated") {
 		t.Fatalf("unexpected Slurm admission warnings: %v", respSlurm.Warnings)
 	}
 	if got := webhookBypassedCount("slurm_unsupported"); got != slurmMetricBefore+1 {
@@ -602,7 +602,7 @@ func TestSlurmAndPrivilegedFailOpenBypasses(t *testing.T) {
 	if !respPrivDry.Allowed || len(respPrivDry.Patch) != 0 {
 		t.Fatalf("expected Privileged DryRun=true to allow with empty Patch, got allowed=%v patch=%s", respPrivDry.Allowed, string(respPrivDry.Patch))
 	}
-	if len(respPrivDry.Warnings) != 1 || !strings.Contains(respPrivDry.Warnings[0], `Privileged container "priv-trainer" (securityContext.privileged=true) is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated`) {
+	if len(respPrivDry.Warnings) != 1 || !strings.Contains(respPrivDry.Warnings[0], `Privileged container "priv-trainer" (securityContext.privileged=true) is not supported in GKE Hibernaut; pod admitted unmutated`) {
 		t.Fatalf("unexpected Privileged DryRun warnings: %v", respPrivDry.Warnings)
 	}
 

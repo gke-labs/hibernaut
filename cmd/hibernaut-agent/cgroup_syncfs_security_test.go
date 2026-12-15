@@ -680,8 +680,12 @@ func TestRTXPro6000AndClusterWideKernelDriverSkewFastFail(t *testing.T) {
 		gotSMA, _ := dynA.Resource(hibernautGVR).Namespace("default").Get(ctx, "skew-job", metav1.GetOptions{})
 		gotTargetA, _, _ := unstructured.NestedString(gotSMA.Object, "status", "restoreTargetSnapshotID")
 		gotPhaseA, _, _ := unstructured.NestedString(gotSMA.Object, "status", "phase")
+		gotIncompatA, _, _ := unstructured.NestedStringSlice(gotSMA.Object, "status", "incompatibleSnapshotIDs")
 		if gotPhaseA != "Migrating" || gotTargetA != snapCompatiblePrev {
 			t.Fatalf("expected immediate fallback to compatible N-1 (%s) in phase Migrating, got phase=%q target=%q", snapCompatiblePrev, gotPhaseA, gotTargetA)
+		}
+		if !slices.Contains(gotIncompatA, snapOldPool) {
+			t.Fatalf("expected %s recorded in status.incompatibleSnapshotIDs, got %v", snapOldPool, gotIncompatA)
 		}
 
 		// Case B: BOTH Snapshot N and N-1 mismatch EVERY Ready GPU node -> immediate ColdRestartFallback on attempt 1 (0 extra retries)!
@@ -715,8 +719,16 @@ func TestRTXPro6000AndClusterWideKernelDriverSkewFastFail(t *testing.T) {
 		gotSMB, _ := dynB.Resource(hibernautGVR).Namespace("default").Get(ctx, "skew-job", metav1.GetOptions{})
 		gotPhaseB, _, _ := unstructured.NestedString(gotSMB.Object, "status", "phase")
 		gotExhaustedB, _, _ := unstructured.NestedString(gotSMB.Object, "status", "exhaustedSnapshotID")
+		gotCauseB, _, _ := unstructured.NestedString(gotSMB.Object, "status", "coldRestartCause")
+		gotIncompatB, _, _ := unstructured.NestedStringSlice(gotSMB.Object, "status", "incompatibleSnapshotIDs")
 		if gotPhaseB != "Migrating (ColdRestart)" || gotExhaustedB != snapOldPool {
 			t.Fatalf("expected immediate ColdRestartFallback when both N and N-1 mismatch all Ready GPU nodes, got phase=%q exhausted=%q", gotPhaseB, gotExhaustedB)
+		}
+		if gotCauseB != workload.ColdRestartCauseClusterWideABISkew {
+			t.Fatalf("expected coldRestartCause=%q, got %q", workload.ColdRestartCauseClusterWideABISkew, gotCauseB)
+		}
+		if !slices.Contains(gotIncompatB, snapOldPool) || !slices.Contains(gotIncompatB, snapIncompatiblePrev) {
+			t.Fatalf("expected both %s and %s in status.incompatibleSnapshotIDs, got %v", snapOldPool, snapIncompatiblePrev, gotIncompatB)
 		}
 
 		// Case C: Rolling node-pool upgrade in progress (g2-node-old still has matching 580.82.07!) -> MUST NOT fast-fail!

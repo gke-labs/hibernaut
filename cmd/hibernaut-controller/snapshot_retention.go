@@ -23,10 +23,13 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 
 	"github.com/gke-labs/hibernaut/pkg/events"
 	"github.com/gke-labs/hibernaut/pkg/workload"
@@ -879,7 +882,150 @@ func (c *Controller) expireStaleSnapshotsIfNeeded(
 	return sm, true, isFailClosed, denyMsg
 }
 
+type parentOwnerRefsFunc func(ns, kind, name string, wantUID types.UID) []metav1.OwnerReference
+
+func hasOwnerRefKind(refs []metav1.OwnerReference, kind string) bool {
+	for _, ref := range refs {
+		if strings.TrimSpace(ref.Kind) == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func filterOutOwnerRefKind(refs []metav1.OwnerReference, kind string) []metav1.OwnerReference {
+	if !hasOwnerRefKind(refs, kind) {
+		return refs
+	}
+	out := make([]metav1.OwnerReference, 0, len(refs))
+	for _, ref := range refs {
+		if strings.TrimSpace(ref.Kind) == kind {
+			continue
+		}
+		out = append(out, ref)
+	}
+	return out
+}
+
+// lookupMultiGroupLWSOrdinalEviction resolves Kueue eviction strictly for a single ordinal
+// Pod of a multi-group (replicas > 1) LeaderWorkerSet StatefulSet using only keys registered
+// in kueueEvictionIndex (ns/Pod/<name>, ns/uid/<uid>, and ns/workload/<prebuilt-label>).
+func lookupMultiGroupLWSOrdinalEviction(kueueEvictions map[string]kueueEvictionInfo, ns, podName string, ordPod *corev1.Pod) kueueEvictionInfo {
+	if len(kueueEvictions) == 0 || ns == "" || podName == "" {
+		return kueueEvictionInfo{}
+	}
+	if info, ok := kueueEvictions[fmt.Sprintf("%s/Pod/%s", ns, podName)]; ok {
+		return info
+	}
+	if ordPod == nil {
+		return kueueEvictionInfo{}
+	}
+	if ordPod.UID != "" {
+		if info, ok := kueueEvictions[fmt.Sprintf("%s/uid/%s", ns, string(ordPod.UID))]; ok {
+			return info
+		}
+	}
+	if prebuilt := strings.TrimSpace(ordPod.Labels[workload.LabelKueuePrebuiltWorkload]); prebuilt != "" {
+		if info, ok := kueueEvictions[ns+"/workload/"+prebuilt]; ok {
+			return info
+		}
+	}
+	return kueueEvictionInfo{}
+}
+
+func (c *Controller) ownerRefsForCachedParent(ns, kind, name string, wantUID types.UID) []metav1.OwnerReference {
+	if c == nil || ns == "" || name == "" {
+		return nil
+	}
+	switch strings.TrimSpace(kind) {
+	case workload.KindStatefulSet:
+		if sts := c.getCachedStatefulSetReadOnly(ns, name); sts != nil && (wantUID == "" || sts.UID == wantUID) {
+			if ptr.Deref(sts.Spec.Replicas, 1) > 1 {
+				return filterOutOwnerRefKind(sts.OwnerReferences, workload.KindLeaderWorkerSet)
+			}
+			return sts.OwnerReferences
+		}
+	case workload.KindJobSet:
+		if js := c.getCachedJobSetReadOnly(ns, name); js != nil && (wantUID == "" || js.GetUID() == wantUID) {
+			return js.GetOwnerReferences()
+		}
+	case workload.KindJob:
+		if job := c.getCachedJobReadOnly(ns, name); job != nil && (wantUID == "" || job.UID == wantUID) {
+			return job.OwnerReferences
+		}
+	case workload.KindReplicaSet:
+		if rs := c.getCachedReplicaSetReadOnly(ns, name); rs != nil && (wantUID == "" || rs.UID == wantUID) {
+			return rs.OwnerReferences
+		}
+	case workload.KindDeployment:
+		if dep := c.getCachedDeploymentReadOnly(ns, name); dep != nil && (wantUID == "" || dep.UID == wantUID) {
+			return dep.OwnerReferences
+		}
+	}
+	return nil
+}
+
+// lookupOwnerRefsKueueEviction performs up to a 2-hop walk over ownerReferences using
+// already-cached intermediate objects (no extra RBAC or live API reads) to match Kueue
+// Workload evictions registered on parent or grandparent owners (such as LeaderWorkerSet,
+// TrainJob, or RayJob).
+func lookupOwnerRefsKueueEviction(
+	kueueEvictions map[string]kueueEvictionInfo,
+	ns string,
+	refs []metav1.OwnerReference,
+	resolveParent parentOwnerRefsFunc,
+) kueueEvictionInfo {
+	if len(kueueEvictions) == 0 || len(refs) == 0 {
+		return kueueEvictionInfo{}
+	}
+	matchRefs := func(list []metav1.OwnerReference) (kueueEvictionInfo, bool) {
+		for _, ref := range list {
+			kind := strings.TrimSpace(ref.Kind)
+			name := strings.TrimSpace(ref.Name)
+			if kind != "" && name != "" {
+				if info, ok := kueueEvictions[fmt.Sprintf("%s/%s/%s", ns, kind, name)]; ok {
+					return info, true
+				}
+			}
+			if ref.UID != "" {
+				if info, ok := kueueEvictions[fmt.Sprintf("%s/uid/%s", ns, string(ref.UID))]; ok {
+					return info, true
+				}
+			}
+		}
+		return kueueEvictionInfo{}, false
+	}
+	if info, ok := matchRefs(refs); ok {
+		return info
+	}
+	if resolveParent == nil {
+		return kueueEvictionInfo{}
+	}
+	for _, ref := range refs {
+		kind := strings.TrimSpace(ref.Kind)
+		name := strings.TrimSpace(ref.Name)
+		if kind == "" || name == "" {
+			continue
+		}
+		if parentRefs := resolveParent(ns, kind, name, ref.UID); len(parentRefs) > 0 {
+			if info, ok := matchRefs(parentRefs); ok {
+				return info
+			}
+		}
+	}
+	return kueueEvictionInfo{}
+}
+
 func lookupKindPodKueueEviction(kueueEvictions map[string]kueueEvictionInfo, p *corev1.Pod, ownerUID types.UID) kueueEvictionInfo {
+	return lookupKindPodKueueEvictionWithResolver(kueueEvictions, p, ownerUID, nil)
+}
+
+func lookupKindPodKueueEvictionWithResolver(
+	kueueEvictions map[string]kueueEvictionInfo,
+	p *corev1.Pod,
+	ownerUID types.UID,
+	resolveParent parentOwnerRefsFunc,
+) kueueEvictionInfo {
 	if len(kueueEvictions) == 0 || p == nil {
 		return kueueEvictionInfo{}
 	}
@@ -902,17 +1048,7 @@ func lookupKindPodKueueEviction(kueueEvictions map[string]kueueEvictionInfo, p *
 			return info
 		}
 	}
-	for _, ref := range p.OwnerReferences {
-		if info, ok := kueueEvictions[fmt.Sprintf("%s/%s/%s", ns, ref.Kind, ref.Name)]; ok {
-			return info
-		}
-		if ref.UID != "" {
-			if info, ok := kueueEvictions[fmt.Sprintf("%s/uid/%s", ns, string(ref.UID))]; ok {
-				return info
-			}
-		}
-	}
-	return kueueEvictionInfo{}
+	return lookupOwnerRefsKueueEviction(kueueEvictions, ns, p.OwnerReferences, resolveParent)
 }
 
 func (c *Controller) hasUnfinishedKueueWorkloadForHibernaut(ctx context.Context, sm *unstructured.Unstructured) bool {
@@ -993,6 +1129,99 @@ func (c *Controller) shouldRetainSuspendedKindPod(ctx context.Context, sm *unstr
 		phase == "Suspended" ||
 		(kueueEvicted && hasAnySnapshot) ||
 		((phase == "Migrating" || phase == "Snapshotting") && hasAnySnapshot)
+	if !retainedState {
+		return false
+	}
+	grace := c.effectiveOrphanGracePeriod(sm)
+	if grace <= 0 {
+		return false
+	}
+	var refTime time.Time
+	if ltt, _, _ := unstructured.NestedString(sm.Object, "status", "lastTransitionTime"); strings.TrimSpace(ltt) != "" {
+		if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(ltt)); err == nil {
+			refTime = parsed
+		}
+	}
+	if refTime.IsZero() {
+		if ct := sm.GetCreationTimestamp(); !ct.IsZero() {
+			refTime = ct.Time
+		}
+	}
+	if refTime.IsZero() {
+		return true
+	}
+	return now.Sub(refTime) < grace
+}
+
+// shouldRetainHibernatedDeployment protects a scaled-to-zero single-replica Deployment's
+// Hibernaut CR from missing-desired orphan GC while the Deployment remains alive at
+// replicas == 0, bounded by effectiveOrphanGracePeriod (default suspendedPodRetentionSeconds).
+func (c *Controller) shouldRetainHibernatedDeployment(ctx context.Context, sm *unstructured.Unstructured, now time.Time) bool {
+	if c == nil || sm == nil || sm.GetDeletionTimestamp() != nil {
+		return false
+	}
+	wlKind, wlName, ownerUID := hibernautParentWorkload(sm)
+	if strings.TrimSpace(wlKind) != workload.KindDeployment || strings.TrimSpace(wlName) == "" {
+		return false
+	}
+	ns := sm.GetNamespace()
+	dep := c.getCachedDeploymentReadOnly(ns, wlName)
+	if dep != nil && ownerUID != "" && dep.UID != ownerUID {
+		return false
+	}
+	if dep == nil && c.clientset != nil {
+		fetched, err := c.clientset.AppsV1().Deployments(ns).Get(ctx, wlName, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return false
+			}
+			// Fail safe on transient API errors so hibernated snapshots are not deleted mid-blip.
+			return true
+		}
+		dep = fetched
+	}
+	return c.shouldRetainHibernatedDeploymentWithObj(ctx, sm, dep, now)
+}
+
+func (c *Controller) shouldRetainHibernatedDeploymentWithObj(ctx context.Context, sm *unstructured.Unstructured, dep *appsv1.Deployment, now time.Time) bool {
+	if c == nil || sm == nil || dep == nil || sm.GetDeletionTimestamp() != nil || dep.DeletionTimestamp != nil {
+		return false
+	}
+	if sm.GetAnnotations()[workload.AnnotationPurgeOnDelete] == "true" || sm.GetLabels()[workload.AnnotationPurgeOnDelete] == "true" {
+		return false
+	}
+	if dep.Annotations[workload.AnnotationPurgeOnDelete] == "true" || dep.Labels[workload.AnnotationPurgeOnDelete] == "true" {
+		return false
+	}
+	wlKind, _, ownerUID := hibernautParentWorkload(sm)
+	if strings.TrimSpace(wlKind) != workload.KindDeployment {
+		return false
+	}
+	if ownerUID != "" && dep.UID != "" && dep.UID != ownerUID {
+		return false
+	}
+	if ptr.Deref(dep.Spec.Replicas, 1) != 0 {
+		return false
+	}
+	if eligible, _ := workload.IsEligibleHibernateDeployment(dep); !eligible {
+		return false
+	}
+	if c.hasUnfinishedKueueWorkloadForHibernaut(ctx, sm) {
+		return true
+	}
+	phase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
+	kueueEvicted, _, _ := unstructured.NestedBool(sm.Object, "status", "kueueEvicted")
+	lastSnap, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
+	prevSnap, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotID")
+	inProgSnap, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotID")
+	hasAnySnapshot := strings.TrimSpace(lastSnap) != "" || strings.TrimSpace(prevSnap) != "" || strings.TrimSpace(inProgSnap) != ""
+	fb, _, _ := unstructured.NestedString(sm.Object, "spec", "fallbackPolicy")
+	statusMsg, _, _ := unstructured.NestedString(sm.Object, "status", "message")
+	expiredFailClosed := phase == "Failed" &&
+		workload.NormalizeFallbackPolicy(fb) == workload.FallbackFail &&
+		strings.Contains(statusMsg, "exceeds maxSnapshotAge")
+	retainedState := expiredFailClosed ||
+		(hasAnySnapshot && (phase == "Suspended" || phase == "Migrating" || phase == "Snapshotting" || kueueEvicted))
 	if !retainedState {
 		return false
 	}

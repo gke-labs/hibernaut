@@ -66,6 +66,9 @@ func (c *Controller) splitCandidateBuckets(extra ...string) ([]string, []string)
 			add(&priority, gcs.Bucket, false)
 		}
 		add(&priority, parseBucketFromStorageURI(c.storageURI), false)
+		for _, b := range c.ownedBucketList() {
+			add(&priority, b, false)
+		}
 	}
 	add(&priority, os.Getenv("GCS_LOCAL_BUCKET"), false)
 	add(&priority, os.Getenv("GCS_BUCKET"), false)
@@ -88,13 +91,20 @@ func (c *Controller) deleteSnapshotAcrossBucketsWithNS(ctx context.Context, ns, 
 	return c.deleteSnapshotAcrossBucketsForMigration(ctx, ns, snapID, nil, extraBuckets...)
 }
 
-// deleteSnapshotAcrossBucketsForMigration deletes snapID across candidateBuckets, treating
-// only this cluster's owned buckets ({effectiveBucket, localBucket}) as blocking GC targets
-// Peer allowedBuckets are read-only MultiKueue reference sources: best-effort cleanup
-// is attempted, and any error on a peer bucket (such as 403 Forbidden or 404 Not Found on a
-// decommissioned peer bucket) logs and emits a rate-limited GCSCleanupPeerBucketSkipped
-// Warning Event without failing GC or masking owned-bucket errors.
-func (c *Controller) deleteSnapshotAcrossBucketsForMigration(ctx context.Context, ns, snapID string, sm *unstructured.Unstructured, extraBuckets ...string) (gcsstore.DeleteStats, error) {
+// deleteSnapshotAcrossBucketsForMigration deletes snapID strictly across this cluster's
+// owned buckets O (W U gcs.retiredBuckets). Peer restore buckets in A \ O (GCS_ALLOWED_BUCKETS /
+// S3_ALLOWED_BUCKETS) are strictly read-only MultiKueue reference sources and never receive
+// list or delete requests from this cluster.
+func (c *Controller) deleteSnapshotAcrossBucketsForMigration(ctx context.Context, ns, snapID string, _ *unstructured.Unstructured, extraBuckets ...string) (gcsstore.DeleteStats, error) {
+	targets := make([]string, 0, len(extraBuckets)+len(c.ownedBucketList()))
+	targets = append(targets, extraBuckets...)
+	targets = append(targets, c.ownedBucketList()...)
+	return c.deleteSnapshotInOwnedBuckets(ctx, ns, snapID, targets)
+}
+
+// deleteSnapshotInOwnedBuckets deletes snapID strictly in the subset of candidateBuckets
+// that belong to this cluster's owned bucket set O. Peer buckets in A \ O are skipped.
+func (c *Controller) deleteSnapshotInOwnedBuckets(ctx context.Context, ns, snapID string, candidateBuckets []string) (gcsstore.DeleteStats, error) {
 	var total gcsstore.DeleteStats
 	snapID = strings.TrimSpace(snapID)
 	if snapID != "" {
@@ -105,50 +115,29 @@ func (c *Controller) deleteSnapshotAcrossBucketsForMigration(ctx context.Context
 		return total, nil
 	}
 	owned := c.ownedBuckets()
+	var targets []string
+	seen := make(map[string]bool, len(candidateBuckets))
+	for _, raw := range candidateBuckets {
+		b := strings.TrimSpace(raw)
+		if b == "" || !owned[b] || seen[b] {
+			continue
+		}
+		seen[b] = true
+		targets = append(targets, b)
+	}
 	var firstOwnedErr error
-	for _, bkt := range c.candidateBuckets(extraBuckets...) {
+	for _, bkt := range targets {
 		st, err := gcs.WithBucket(bkt).DeleteSnapshotInNamespace(ctx, ns, snapID, c.log)
 		if err != nil {
-			if owned[bkt] {
-				if firstOwnedErr == nil {
-					firstOwnedErr = err
-				}
-				continue
+			if firstOwnedErr == nil {
+				firstOwnedErr = err
 			}
-			c.warnPeerBucketCleanupSkipped(ctx, sm, ns, bkt, snapID, err)
 			continue
 		}
 		total.DeletedObjects += st.DeletedObjects
 		total.ReclaimedBytes += st.ReclaimedBytes
 	}
 	return total, firstOwnedErr
-}
-
-func (c *Controller) warnPeerBucketCleanupSkipped(ctx context.Context, sm *unstructured.Unstructured, ns, bucket, snapID string, err error) {
-	if c == nil {
-		return
-	}
-	scope := strings.TrimSpace(ns) + "/" + strings.TrimSpace(bucket)
-	if sm != nil && sm.GetName() != "" {
-		scope = strings.TrimSpace(sm.GetNamespace()) + "/" + strings.TrimSpace(sm.GetName()) + "/" + strings.TrimSpace(bucket)
-	}
-	if !c.allowRateLimitedWarning("peer-bucket-cleanup-skipped:"+scope, 10*time.Minute) {
-		return
-	}
-	scheme := storageSchemeForClient(c.currentGCSClient())
-	msg := fmt.Sprintf("Skipped snapshot %s cleanup in read-only or unreachable peer allowedBucket %s://%s (%v); leaving peer-region objects for that peer cluster's orphan sweep",
-		snapID, scheme, bucket, err)
-	c.log.Info(msg, "namespace", ns, "bucket", bucket, "snapshotID", snapID)
-	if !c.canEmitEvents() {
-		return
-	}
-	var refs []events.ObjectRef
-	if sm != nil && sm.GetName() != "" {
-		refs = append(refs, events.RefFromUnstructured(sm, "hibernaut.gke.io/v1alpha1", "Hibernaut"))
-	} else {
-		refs = append(refs, c.controllerEventObjectRef())
-	}
-	c.emitEvent(ctx, corev1.EventTypeWarning, events.ReasonGCSCleanupPeerBucketSkipped, msg, refs...)
 }
 
 func (c *Controller) inspectSnapshotProgressAcrossBuckets(ctx context.Context, ns, snapID, preferredContainer string, extraBuckets ...string) *gcsstore.SnapshotProgress {
@@ -356,11 +345,22 @@ func (c *Controller) resolveCommittedSnapshotContainerAndBucketChecked(ctx conte
 	return c.resolveCommittedSnapshotContainerAndBucketWithNSChecked(ctx, ns, sm, contentUID, preferredContainer, extraBuckets...)
 }
 
-func (c *Controller) resolveCommittedSnapshotContainerAndBucketWithNSChecked(ctx context.Context, ns string, sm *unstructured.Unstructured, contentUID, preferredContainer string, extraBuckets ...string) (string, string, bool, error) {
+type preparedSnapshotVerifyLookup struct {
+	gcs             *gcsstore.Client
+	ns              string
+	contentUID      string
+	candidates      []string
+	prefKey         string
+	hmacKeyID       string
+	priorityBuckets []string
+	peerBuckets     []string
+}
+
+func (c *Controller) prepareSnapshotVerifyLookup(ns string, sm *unstructured.Unstructured, contentUID, preferredContainer string, extraBuckets ...string) (preparedSnapshotVerifyLookup, bool) {
 	gcs := c.currentGCSClient()
 	contentUID = strings.TrimSpace(contentUID)
 	if gcs == nil || contentUID == "" {
-		return "", "", false, nil
+		return preparedSnapshotVerifyLookup{}, false
 	}
 	ns = strings.TrimSpace(ns)
 	preferred := strings.TrimSpace(preferredContainer)
@@ -406,16 +406,27 @@ func (c *Controller) resolveCommittedSnapshotContainerAndBucketWithNSChecked(ctx
 	hmacKeyID := snapshotManifestHMACKeyID(gcs)
 	allExtra := append(append([]string{}, extraBuckets...), smBuckets...)
 	priorityBuckets, peerBuckets := c.splitCandidateBuckets(allExtra...)
-	now := c.now()
+	return preparedSnapshotVerifyLookup{
+		gcs:             gcs,
+		ns:              ns,
+		contentUID:      contentUID,
+		candidates:      candidates,
+		prefKey:         prefKey,
+		hmacKeyID:       hmacKeyID,
+		priorityBuckets: priorityBuckets,
+		peerBuckets:     peerBuckets,
+	}, true
+}
 
-	checkCache := func(buckets []string) (string, string, bool) {
+func (c *Controller) checkPreparedSnapshotCache(p preparedSnapshotVerifyLookup, now time.Time) (string, string, bool) {
+	checkBuckets := func(buckets []string) (string, string, bool) {
 		for _, bkt := range buckets {
 			key := snapshotIndexCacheKey{
 				bucket:             bkt,
-				namespace:          ns,
-				contentUID:         contentUID,
-				preferredContainer: prefKey,
-				hmacKeyID:          hmacKeyID,
+				namespace:          p.ns,
+				contentUID:         p.contentUID,
+				preferredContainer: p.prefKey,
+				hmacKeyID:          p.hmacKeyID,
 			}
 			if cand, cachedBkt, hit := c.snapshotIndexCache.Get(key, now); hit {
 				return cand, cachedBkt, true
@@ -423,10 +434,35 @@ func (c *Controller) resolveCommittedSnapshotContainerAndBucketWithNSChecked(ctx
 		}
 		return "", "", false
 	}
-	if cand, cachedBkt, hit := checkCache(priorityBuckets); hit {
-		return cand, cachedBkt, true, nil
+	if cand, cachedBkt, hit := checkBuckets(p.priorityBuckets); hit {
+		return cand, cachedBkt, true
 	}
-	if cand, cachedBkt, hit := checkCache(peerBuckets); hit {
+	return checkBuckets(p.peerBuckets)
+}
+
+func (c *Controller) lookupCommittedSnapshotCache(ns string, sm *unstructured.Unstructured, contentUID, preferredContainer string, extraBuckets ...string) (string, string, bool) {
+	p, ok := c.prepareSnapshotVerifyLookup(ns, sm, contentUID, preferredContainer, extraBuckets...)
+	if !ok {
+		return "", "", false
+	}
+	return c.checkPreparedSnapshotCache(p, c.now())
+}
+
+func (c *Controller) resolveCommittedSnapshotContainerAndBucketWithNSChecked(ctx context.Context, ns string, sm *unstructured.Unstructured, contentUID, preferredContainer string, extraBuckets ...string) (string, string, bool, error) {
+	p, ok := c.prepareSnapshotVerifyLookup(ns, sm, contentUID, preferredContainer, extraBuckets...)
+	if !ok {
+		return "", "", false, nil
+	}
+	gcs := p.gcs
+	ns = p.ns
+	contentUID = p.contentUID
+	candidates := p.candidates
+	prefKey := p.prefKey
+	hmacKeyID := p.hmacKeyID
+	priorityBuckets := p.priorityBuckets
+	peerBuckets := p.peerBuckets
+
+	if cand, cachedBkt, hit := c.checkPreparedSnapshotCache(p, c.now()); hit {
 		return cand, cachedBkt, true, nil
 	}
 
@@ -746,6 +782,10 @@ func (c *Controller) reconcileInterruptedOrSupersededSnapshots(ctx context.Conte
 	// 1b. Post-Resume Fallback Pruning when maxFallbackSnapshots == 0.
 	sm = c.pruneFallbackSnapshotIfZeroOnResume(ctx, sm, dm)
 
+	// 1b2. Prompt async GC for snapshots confirmed incompatible on ClusterWideABISkew ColdRestart
+	// once >= 15m have elapsed and zero matching Ready nodes satisfy the snapshot ABI.
+	sm = c.reconcileClusterWideABISkewGC(ctx, sm, &dm)
+
 	// 1c. Proactive Snapshot Age Expiry while Migrating/Pending/Suspended waiting for
 	// GPU capacity or Kueue re-admission, so stale snapshots are pruned promptly and
 	// annExpiredSnapshotID is stamped before any Pending Pod schedules onto a GPU node.
@@ -791,9 +831,13 @@ func (c *Controller) reconcileInterruptedOrSupersededSnapshots(ctx context.Conte
 			strings.TrimSpace(currentNode) != "" &&
 			strings.TrimSpace(currentNode) == strings.TrimSpace(preemptedNode) &&
 			c.clientset != nil {
-			// Declarative fallback: cordon ONLY confirmed Spot-preempted nodes (never healthy
-			// nodes during Kueue/API evictions where preemptedNode is empty), stamping reboot-recovery metadata.
-			_ = c.cordonPreemptedNode(ctx, strings.TrimSpace(currentNode))
+			// Declarative fallback: cordon nodes where preemptedNode matches currentNode
+			// (never healthy nodes during Kueue/API evictions where preemptedNode is empty).
+			// Keep FlexStartPlannedHandoff cordons non-preempting so co-packed sibling Pods
+			// stay on their own lead-time window instead of tripping the 13s
+			// GracefulNodeShutdown path; real preemptions still stamp reboot-recovery metadata.
+			preempting := !isPlannedFlexStartHandoffSnapshotting(sm)
+			_ = c.cordonNodeScoped(ctx, strings.TrimSpace(currentNode), preempting)
 		}
 		withinCaptureWindow := true
 		if dl, hasDL := effectiveCaptureWatchdogDeadline(sm, 155*time.Second); hasDL {

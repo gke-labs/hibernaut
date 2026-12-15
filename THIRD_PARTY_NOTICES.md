@@ -1,6 +1,6 @@
-# Third-Party Notices (`v0.2.0`)
+# Third-Party Notices (`v0.2.1`)
 
-GKE Hibernaut (`v0.2.0`) incorporates or interoperates with the following open-source and third-party components:
+GKE Hibernaut (`v0.2.1`) incorporates or interoperates with the following open-source and third-party components:
 
 ---
 
@@ -171,12 +171,12 @@ All Go binaries (`hibernaut-controller`, `hibernaut-agent`, `nsrestore`, `snapsh
 | 73 | `go.uber.org/zap` | `v1.28.0` | `MIT` | Copyright (c) 2016-2024 Uber Technologies, Inc. | `root, agent` | https://github.com/uber-go/zap |
 | 74 | `go.yaml.in/yaml/v2` | `v2.4.4` | `Apache-2.0 / MIT` | Copyright (c) 2006 Kirill Simonov | `root, api, agent` | https://github.com/yaml/go-yaml |
 | 75 | `go.yaml.in/yaml/v3` | `v3.0.5` | `Apache-2.0 / MIT` | Copyright (c) 2006-2010 Kirill Simonov | `root, agent` | https://github.com/yaml/go-yaml |
-| 76 | `golang.org/x/net` | `v0.62.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, api, agent` | https://cs.opensource.google/go/x/net |
+| 76 | `golang.org/x/net` | `v0.64.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, api, agent` | https://cs.opensource.google/go/x/net |
 | 77 | `golang.org/x/oauth2` | `v0.36.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/oauth2 |
-| 78 | `golang.org/x/sync` | `v0.24.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/sync |
-| 79 | `golang.org/x/sys` | `v0.49.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/sys |
-| 80 | `golang.org/x/term` | `v0.47.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/term |
-| 81 | `golang.org/x/text` | `v0.43.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, api, agent` | https://cs.opensource.google/go/x/text |
+| 78 | `golang.org/x/sync` | `v0.25.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/sync |
+| 79 | `golang.org/x/sys` | `v0.50.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/sys |
+| 80 | `golang.org/x/term` | `v0.48.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/term |
+| 81 | `golang.org/x/text` | `v0.44.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, api, agent` | https://cs.opensource.google/go/x/text |
 | 82 | `golang.org/x/time` | `v0.16.0` | `BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://cs.opensource.google/go/x/time |
 | 83 | `google.golang.org/genproto/googleapis/rpc` | `v0.0.0-20260825221802-da73d73af1c5` | `Apache-2.0` | Copyright Google LLC / The Go Authors | `root, agent` | https://github.com/googleapis/go-genproto |
 | 84 | `google.golang.org/grpc` | `v1.85.0` | `Apache-2.0` | Copyright 2014 gRPC authors. | `root, agent` | https://github.com/grpc/grpc-go |

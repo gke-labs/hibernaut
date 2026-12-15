@@ -893,6 +893,9 @@ func TestStaleAndUnsyncedInformerGCSafety(t *testing.T) {
 	ctrl.reconcileHibernautsAndGC(ctx, map[string]bool{})
 	curNow = curNow.Add(75 * time.Second)
 	ctrl.reconcileHibernautsAndGC(ctx, map[string]bool{})
+	if !ctrl.runOrphanSweeperOnce(ctx, ctrl.leaderTerm.Load()) {
+		t.Fatal("expected decoupled orphan sweeper to run after reconcile published refSnapshot")
+	}
 	ctrl.WaitAsyncDeletes()
 
 	if !snapExists(snapLaggingJob) {
@@ -1156,12 +1159,8 @@ func TestPreExistingHibernautTransientVerifyFailClosed(t *testing.T) {
 	// 2 = timeout on snapN
 	// 3 = 503 on snapNMinus1
 	var faultMode atomic.Int32
-	var snapNMinus1Probes atomic.Int32
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		full := r.URL.Path + "?" + r.URL.RawQuery
-		if strings.Contains(full, snapNMinus1) {
-			snapNMinus1Probes.Add(1)
-		}
 		switch faultMode.Load() {
 		case 1:
 			if strings.Contains(full, snapN) {
@@ -1261,7 +1260,8 @@ func TestPreExistingHibernautTransientVerifyFailClosed(t *testing.T) {
 	scheme, listKinds := newAdmissionFencingDynamicScheme(t)
 	k8sClient := k8sfake.NewSimpleClientset(job)
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, preExistingSM)
-	curNow := time.Date(2026, 11, 11, 18, 0, 0, 0, time.UTC)
+	var curNowNano atomic.Int64
+	curNowNano.Store(time.Date(2026, 11, 11, 18, 0, 0, 0, time.UTC).UnixNano())
 	ctrl := &Controller{
 		clientset:      k8sClient,
 		dynClient:      dynClient,
@@ -1269,7 +1269,7 @@ func TestPreExistingHibernautTransientVerifyFailClosed(t *testing.T) {
 		localBucket:    "f2-bkt",
 		storageURI:     "gs://f2-bkt/hibernaut",
 		prestopHMACKey: []byte("0123456789abcdef0123456789abcdef"),
-		nowFn:          func() time.Time { return curNow },
+		nowFn:          func() time.Time { return time.Unix(0, curNowNano.Load()).UTC() },
 		log:            logr.Discard(),
 	}
 
@@ -1288,9 +1288,8 @@ func TestPreExistingHibernautTransientVerifyFailClosed(t *testing.T) {
 
 	beforeMetric := parsePrometheusMetricValue(metrics.Default().RenderText(), `hibernaut_workload_state_sync_failures_total{component="hydrate"}`)
 
-	// 1. Transient 503 on snapN with fallbackPolicy=ColdRestart -> Allowed=false (500), ZERO probes of snapNMinus1, NO ColdRestart!
+	// 1. Transient 503 on snapN with fallbackPolicy=ColdRestart -> Allowed=false (500), NO rollback to snapNMinus1, NO ColdRestart!
 	faultMode.Store(1)
-	snapNMinus1Probes.Store(0)
 	resp503 := ctrl.mutatePod(ctx, &admissionv1.AdmissionRequest{
 		UID:       "req-f2-503",
 		Namespace: "default",
@@ -1300,8 +1299,13 @@ func TestPreExistingHibernautTransientVerifyFailClosed(t *testing.T) {
 	if resp503.Allowed || resp503.Result == nil || resp503.Result.Code != http.StatusInternalServerError {
 		t.Fatalf("expected HTTP 500 deny on transient 503 under fallbackPolicy=ColdRestart, got allowed=%v result=%+v", resp503.Allowed, resp503.Result)
 	}
-	if gotProbes := snapNMinus1Probes.Load(); gotProbes != 0 {
-		t.Fatalf("expected 0 rollback probes of previousSnapshotID on transient lastSnapshotID error, got %d", gotProbes)
+	if len(resp503.Patch) != 0 {
+		t.Fatalf("expected no rollback mutation patch on transient lastSnapshotID error, got %s", string(resp503.Patch))
+	}
+	if smAfter503, gErr := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "f2-job", metav1.GetOptions{}); gErr == nil {
+		if ph, _, _ := unstructured.NestedString(smAfter503.Object, "status", "phase"); ph != "Migrating" {
+			t.Fatalf("expected Hibernaut to remain in Migrating on transient 503, got phase=%q", ph)
+		}
 	}
 	after503Metric := parsePrometheusMetricValue(metrics.Default().RenderText(), `hibernaut_workload_state_sync_failures_total{component="hydrate"}`)
 	if after503Metric < beforeMetric+1 {
@@ -1325,7 +1329,7 @@ func TestPreExistingHibernautTransientVerifyFailClosed(t *testing.T) {
 
 	// 2. Timeout on snapN -> Allowed=false (500).
 	faultMode.Store(2)
-	curNow = curNow.Add(15 * time.Minute)
+	curNowNano.Add(int64(15 * time.Minute))
 	shortCtx, cancelShort := context.WithTimeout(ctx, 250*time.Millisecond)
 	respTimeout := ctrl.mutatePod(shortCtx, &admissionv1.AdmissionRequest{
 		UID:       "req-f2-timeout",
@@ -1340,7 +1344,7 @@ func TestPreExistingHibernautTransientVerifyFailClosed(t *testing.T) {
 
 	// 3. Confirmed 404 on lastSnapshotID + transient 503 on previousSnapshotID -> Allowed=false (500), NOT ColdRestart!
 	faultMode.Store(3)
-	curNow = curNow.Add(15 * time.Minute)
+	curNowNano.Add(int64(15 * time.Minute))
 	sm404N, _ := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "f2-job", metav1.GetOptions{})
 	_ = unstructured.SetNestedField(sm404N.Object, snapUncommitted, "status", "lastSnapshotID")
 	_, _ = dynClient.Resource(hibernautGVR).Namespace("default").UpdateStatus(ctx, sm404N, metav1.UpdateOptions{})

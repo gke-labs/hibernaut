@@ -172,7 +172,6 @@ func buildScaleGateFixture(tb testing.TB) *scaleGateFixture {
 		podNamespace:        "hibernaut-system",
 		nowFn:               func() time.Time { return now },
 		stateBucketExplicit: true,
-		lastOrphanSweep:     now,
 	}
 
 	transform := ctrl.informerTransformFunc()
@@ -672,6 +671,12 @@ func buildScaleGateFixture(tb testing.TB) *scaleGateFixture {
 	ctrl.jobInformerSynced = alwaysSynced
 	ctrl.stsLister = appslisters.NewStatefulSetLister(stsIndexer)
 	ctrl.stsInformerSynced = alwaysSynced
+	deployIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	rsIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	ctrl.deployLister = appslisters.NewDeploymentLister(deployIndexer)
+	ctrl.deployInformerSynced = alwaysSynced
+	ctrl.rsLister = appslisters.NewReplicaSetLister(rsIndexer)
+	ctrl.rsInformerSynced = alwaysSynced
 	ctrl.podIndexer = podIndexer
 	ctrl.podLister = corelisters.NewPodLister(podIndexer)
 	ctrl.podInformerSynced = alwaysSynced

@@ -7,7 +7,7 @@ This is not an officially supported Google product.
 
 ## Report a vulnerability
 
-To report a suspected **security vulnerability** in GKE Hibernaut, submit your report exclusively through **<https://g.co/vulnz>**.
+To report a suspected **security vulnerability** in Hibernaut, submit your report exclusively through **<https://g.co/vulnz>**.
 
 - Reports submitted to `https://g.co/vulnz` are triaged by the Google Security Team in accordance with Google's Open Source Software Vulnerability Reward Program (<https://bughunters.google.com/open-source-security>; see program rules at <https://bughunters.google.com/about/rules/open-source/google-open-source-software-vulnerability-reward-program-rules>).
 - Please do **not** report security vulnerabilities via email, issues, or pull requests, and **never attach raw GCS checkpoint chunks, process/GPU memory dumps, or credentials**.

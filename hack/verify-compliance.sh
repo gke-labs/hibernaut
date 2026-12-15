@@ -231,7 +231,12 @@ else:
 
 spdx_exts = {".go", ".c", ".h", ".rs", ".sh", ".py", ".yaml", ".yml", ".proto", ".tpl", ".ldscript", ".toml"}
 spdx_names = {"Makefile", "Dockerfile"}
-spdx_skip_prefixes = ("third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/Cargo.lock",)
+spdx_skip_prefixes = (
+    "third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/Cargo.lock",
+    # Verbatim rendered v0.2.0 Helm golden snapshots (controller.yaml and rbac.yaml carry the
+    # Apache 2.0 header starting on line 25, immediately after their leading Service/ResourceQuota doc).
+    "hack/testdata/basic-install-v0.2.0/",
+)
 
 manifest_path = root / "hack/upstream-ai-dynamo-manifest.json"
 if not manifest_path.is_file():
@@ -295,6 +300,8 @@ audit_id_re = re.compile(
     r"|H-[1-3](?![A-Za-z0-9.])"
     r"|C-7(?![A-Za-z0-9])"
     r"|ISS-[0-9]+"
+    r"|I14"
+    r"|U-[0-9]{2}"
     r"|F-T3E-[0-9]+"
     r"|F-W3-[A-Z0-9_-]+"
     r"|soak-v[0-9]+"

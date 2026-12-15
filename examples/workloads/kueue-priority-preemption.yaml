@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Kueue Priority Preemption + GKE Hibernaut Warm-Restore Example
+# Kueue Priority Preemption + Hibernaut Warm-Restore Example
 #
 # Demonstrates zero-code GPU checkpointing on Kueue priority eviction without
 # cordoning the Spot GPU node, followed by immediate warm restore once the

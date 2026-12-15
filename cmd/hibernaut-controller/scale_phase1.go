@@ -354,6 +354,7 @@ func shouldWakeOnHibernautUpdate(oldObj, newObj interface{}) bool {
 		"kueueEvicted",
 		"crossCluster",
 		"abandonedSnapshots",
+		"templateHash",
 		"activePod",
 		"activePodUID",
 		"currentNode",
@@ -388,6 +389,8 @@ func shouldWakeOnHibernautUpdate(oldObj, newObj interface{}) bool {
 		"lastRestoreFailureTime",
 		"postRestoreCrashCount",
 		"coldRestartCount",
+		"coldRestartCause",
+		"incompatibleSnapshotIDs",
 		"preemptionCount",
 	} {
 		if !reflect.DeepEqual(oldStatus[field], newStatus[field]) {
@@ -600,6 +603,42 @@ func slimJobForCache(v *batchv1.Job) *batchv1.Job {
 }
 
 func slimStatefulSetForCache(v *appsv1.StatefulSet) *appsv1.StatefulSet {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	cp.ManagedFields = nil
+	if cleaned, changed := stripLastAppliedAnnotationMap(cp.Annotations); changed {
+		cp.Annotations = cleaned
+	}
+	optedIn := cp.Labels[labelEnabled] == "true" || cp.Spec.Template.Labels[labelEnabled] == "true"
+	if !optedIn {
+		cp.Spec.Template.Spec = corev1.PodSpec{}
+		return &cp
+	}
+	cp.Spec.Template.Spec = slimPodSpecForCache(cp.Spec.Template.Spec)
+	return &cp
+}
+
+func slimDeploymentForCache(v *appsv1.Deployment) *appsv1.Deployment {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	cp.ManagedFields = nil
+	if cleaned, changed := stripLastAppliedAnnotationMap(cp.Annotations); changed {
+		cp.Annotations = cleaned
+	}
+	optedIn := cp.Labels[labelEnabled] == "true" || cp.Spec.Template.Labels[labelEnabled] == "true"
+	if !optedIn {
+		cp.Spec.Template.Spec = corev1.PodSpec{}
+		return &cp
+	}
+	cp.Spec.Template.Spec = slimPodSpecForCache(cp.Spec.Template.Spec)
+	return &cp
+}
+
+func slimReplicaSetForCache(v *appsv1.ReplicaSet) *appsv1.ReplicaSet {
 	if v == nil {
 		return nil
 	}

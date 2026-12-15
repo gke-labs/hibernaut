@@ -11,6 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+{{- $flexStartRecycleLeadSeconds := "3600" -}}
+{{- if and (hasKey .Values "computeClasses") (kindIs "map" .Values.computeClasses) (hasKey .Values.computeClasses "flexStartRecycleLeadSeconds") -}}
+{{- $_ := include "gke-hibernaut.validateFlexStartRecycleLeadSeconds" .Values.computeClasses.flexStartRecycleLeadSeconds -}}
+{{- $flexStartRecycleLeadSeconds = include "gke-hibernaut.effectiveFlexStartRecycleLeadSeconds" .Values.computeClasses.flexStartRecycleLeadSeconds -}}
+{{- end -}}
 {{- if (include "gke-hibernaut.renderComputeClasses" .) }}
 {{- $graceTotal := int .Values.computeClasses.shutdownGracePeriodSeconds -}}
 {{- $graceCrit := int .Values.computeClasses.shutdownGracePeriodCriticalPodsSeconds -}}
@@ -123,9 +128,9 @@
 {{- else if $secondaryBootDisks -}}{{- $enableImageStreaming = "true" -}}{{- end -}}
 {{- $spotModes := list "spot" -}}
 {{- if $flexStartFallback -}}{{- $spotModes = append $spotModes "flex" -}}{{- end }}
-{{ include "gke-hibernaut.computeClassDoc" (dict "root" $ "docSep" (gt $idx 0) "name" $cc.name "cc" $cc "nodeLabels" $nodeLabels "enableGvnic" $enableGvnic "enableImageStreaming" $enableImageStreaming "graceTotal" $graceTotal "graceCrit" $graceCrit "zones" $zones "modes" $spotModes "secondaryBootDisks" $secondaryBootDisks "enableBundledLSSD" $enableBundledLSSD "enableOptionalLSSD" $enableOptionalLSSD "driverVersion" $driverVersion) -}}
+{{ include "gke-hibernaut.computeClassDoc" (dict "root" $ "docSep" (gt $idx 0) "name" $cc.name "cc" $cc "nodeLabels" $nodeLabels "enableGvnic" $enableGvnic "enableImageStreaming" $enableImageStreaming "graceTotal" $graceTotal "graceCrit" $graceCrit "zones" $zones "modes" $spotModes "secondaryBootDisks" $secondaryBootDisks "enableBundledLSSD" $enableBundledLSSD "enableOptionalLSSD" $enableOptionalLSSD "driverVersion" $driverVersion "flexStartRecycleLeadSeconds" $flexStartRecycleLeadSeconds) -}}
 {{- if $enableFlexStartClasses }}
-{{ include "gke-hibernaut.computeClassDoc" (dict "root" $ "docSep" true "name" $cc.flexName "cc" $cc "nodeLabels" $nodeLabels "enableGvnic" $enableGvnic "enableImageStreaming" $enableImageStreaming "graceTotal" $graceTotal "graceCrit" $graceCrit "zones" $zones "modes" (list "flex") "secondaryBootDisks" $secondaryBootDisks "enableBundledLSSD" $enableBundledLSSD "enableOptionalLSSD" $enableOptionalLSSD "driverVersion" $driverVersion) -}}
+{{ include "gke-hibernaut.computeClassDoc" (dict "root" $ "docSep" true "name" $cc.flexName "cc" $cc "nodeLabels" $nodeLabels "enableGvnic" $enableGvnic "enableImageStreaming" $enableImageStreaming "graceTotal" $graceTotal "graceCrit" $graceCrit "zones" $zones "modes" (list "flex") "secondaryBootDisks" $secondaryBootDisks "enableBundledLSSD" $enableBundledLSSD "enableOptionalLSSD" $enableOptionalLSSD "driverVersion" $driverVersion "flexStartRecycleLeadSeconds" $flexStartRecycleLeadSeconds) -}}
 {{- end }}
 {{- end }}
 {{- end }}

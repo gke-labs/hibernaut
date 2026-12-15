@@ -1,0 +1,218 @@
+---
+# Source: gke-hibernaut/templates/controller.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: hibernaut-controller
+  namespace: hibernaut-system
+  labels:
+    app: hibernaut-controller
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  selector:
+    app: hibernaut-controller
+  ports:
+  - name: https
+    port: 443
+    targetPort: 8443
+  - name: metrics
+    port: 2112
+    targetPort: 2112
+---
+# Source: gke-hibernaut/templates/controller.yaml
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hibernaut-controller
+  namespace: hibernaut-system
+  labels:
+    app: hibernaut-controller
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: hibernaut-controller
+  template:
+    metadata:
+      labels:
+        app: hibernaut-controller
+        helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+        app.kubernetes.io/part-of: gke-hibernaut
+        app.kubernetes.io/version: "__IMAGE_TAG__"
+        app.kubernetes.io/managed-by: Helm
+    spec:
+      serviceAccountName: hibernaut-controller-sa
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            preference:
+              matchExpressions:
+              - key: cloud.google.com/gke-spot
+                operator: DoesNotExist
+              - key: cloud.google.com/gke-provisioning
+                operator: NotIn
+                values: ["spot"]
+          - weight: 80
+            preference:
+              matchExpressions:
+              - key: cloud.google.com/gke-accelerator
+                operator: DoesNotExist
+              - key: nvidia.com/gpu.present
+                operator: DoesNotExist
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 100
+            podAffinityTerm:
+              labelSelector:
+                matchLabels:
+                  app: hibernaut-controller
+              topologyKey: kubernetes.io/hostname
+      containers:
+      - name: hibernaut-controller
+        image: example.pkg.dev/project/repo/gke-hibernaut:__IMAGE_TAG__@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/hibernaut-controller"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          capabilities:
+            drop:
+            - ALL
+        env:
+        - name: POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
+        - name: HIBERNAUT_INIT_IMAGE
+          value: "example.pkg.dev/project/repo/gke-hibernaut:__IMAGE_TAG__@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        - name: HIBERNAUT_AGENT_SA
+          value: "hibernaut-agent-sa"
+        - name: HIBERNAUT_CPU_AGENT_NODE_SELECTOR
+          value: "{\"hibernaut-enabled\":\"true\"}"
+        - name: HIBERNAUT_ORPHAN_SWEEP_GRACE
+          value: "1800"
+        - name: HIBERNAUT_FAILED_SNAPSHOT_TTL_HOURS
+          value: "24"
+        - name: HIBERNAUT_DEFAULT_MAX_FALLBACK_SNAPSHOTS
+          value: "1"
+        - name: HIBERNAUT_SUSPENDED_POD_RETENTION_SECONDS
+          value: "86400"
+        - name: HIBERNAUT_REGIONAL_EGRESS_BUDGET_GBPS
+          value: "200"
+        - name: HIBERNAUT_ESTIMATED_NODE_RESTORE_GBPS
+          value: "80"
+        - name: HIBERNAUT_DEFAULT_CROSS_CLUSTER_STOCKOUT_EVICT_AFTER
+          value: "10m"
+        - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_ENABLED
+          value: "true"
+        - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_HOLD_DURATION
+          value: "45s"
+        - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_MAX_HOLD_DURATION
+          value: "15m"
+        - name: HIBERNAUT_MULTIKUEUE_STOCKOUT_BACKOFF_FACTOR
+          value: "2"
+        - name: WEBHOOK_NAME
+          value: "z-hibernaut-webhook"
+        - name: WEBHOOK_SERVICE_NAME
+          value: "hibernaut-controller"
+        - name: HIBERNAUT_STORAGE_PROVIDER
+          value: "gcs"
+        - name: GCS_BUCKET
+          value: "example-snapshots-bucket"
+        - name: GCS_STATE_BUCKET_EXPLICIT
+          value: "true"
+        - name: GCS_PROTOCOL
+          value: "auto"
+        - name: GCS_PREFIX
+          value: "hibernaut"
+        - name: GCS_NAMESPACE_ISOLATION
+          value: "true"
+        - name: GCS_REQUIRE_SIGNED_MANIFESTS
+          value: "true"
+        - name: GCS_TCP_BUFFER_MIB
+          value: "0"
+        - name: HIBERNAUT_CUINTERPOSE_CARRIERS_FOR_ALL
+          value: "true"
+        - name: ENABLE_CAPACITY_ADVISOR
+          value: "true"
+        - name: METRICS_ADDR
+          value: ":2112"
+        - name: GCP_REQUIRE_WORKLOAD_IDENTITY
+          value: "true"
+        ports:
+        - name: https
+          containerPort: 8443
+        - name: metrics
+          containerPort: 2112
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: 8443
+            scheme: HTTPS
+          initialDelaySeconds: 2
+          periodSeconds: 5
+          timeoutSeconds: 4
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8443
+            scheme: HTTPS
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 5
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        resources:
+          limits:
+            cpu: "2"
+            memory: 4Gi
+          requests:
+            cpu: "2"
+            memory: 4Gi
+      volumes:
+      - name: tmp
+        emptyDir: {}

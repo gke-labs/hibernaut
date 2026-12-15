@@ -60,7 +60,7 @@ import (
 )
 
 const (
-	defaultHibernautInitImage  = "gke-hibernaut:v0.2.0"
+	defaultHibernautInitImage  = "gke-hibernaut:v0.2.1"
 	leaderElectionLeaseName    = "hibernaut-controller-leader"
 	restoreSlotsConfigMapName  = "hibernaut-restore-slots"
 	restoreSlotWaiterStaleTTL  = 15 * time.Second
@@ -961,11 +961,15 @@ func (c *Controller) startLeaderElectedReconciler(ctx context.Context, identity 
 						return
 					}
 					c.isLeader.Store(true)
+					term := c.leaderTerm.Add(1)
+					c.orphanRefSnap.Store(nil)
+					c.resetOrphanSweeperState()
+					c.resetCPUStartupTaintState()
 					c.disabledStockoutHoldCleaned.Store(false)
 					c.invalidateStockoutHoldIdleScan()
 					idCopy := identity
 					c.currentLeaderID.Store(&idCopy)
-					c.log.Info("Acquired controller leader lease", "identity", identity, "lease", leaderElectionLeaseName)
+					c.log.Info("Acquired controller leader lease", "identity", identity, "lease", leaderElectionLeaseName, "leaderTerm", term)
 					activeCA, _ := c.maybeRotateControllerTLS(leadCtx, c.webhookSvcName)
 					if len(activeCA) == 0 {
 						activeCA = c.currentCABundle()
@@ -976,10 +980,13 @@ func (c *Controller) startLeaderElectedReconciler(ctx context.Context, identity 
 					_ = c.patchWebhookCABundle(leadCtx, activeCA)
 					c.startLeaderInformers(leadCtx)
 					c.adoptRunningInjectedPods(leadCtx)
+					go c.runOrphanSweeper(leadCtx, term)
 					c.reconcileLoop(leadCtx, activeCA)
 				},
 				OnStoppedLeading: func() {
 					c.isLeader.Store(false)
+					c.leaderTerm.Add(1)
+					c.orphanRefSnap.Store(nil)
 					c.log.Info("Lost controller leader lease; standing by as webhook replica", "identity", identity)
 				},
 				OnNewLeader: func(currentID string) {
@@ -1017,7 +1024,7 @@ func (c *Controller) adoptRunningInjectedPods(ctx context.Context) {
 		if p.Annotations["hibernaut.gke.io/injected"] != "true" || p.Annotations["hibernaut.gke.io/disowned-on-preemption"] == "true" {
 			continue
 		}
-		target, ok := workload.ResolvePodTarget(p)
+		target, ok, _, _, _ := c.resolvePodTarget(ctx, p)
 		if !ok {
 			continue
 		}
@@ -1215,24 +1222,69 @@ func boundedAgentActionMetricLabel(action string) string {
 	}
 }
 
-func classifyAgentActionForbiddenReason(isAuthErr, leaderForwarded bool, errMsg string) string {
-	if isAuthErr {
-		return "auth_failed"
+const (
+	agentActionDenyHeader        = "X-Hibernaut-Deny-Reason"
+	agentActionDenyAuthFailed    = "auth_failed"
+	agentActionDenyFenced        = "fenced"
+	agentActionDenyNodeScope     = "node_scope"
+	agentActionDenySnapshotScope = "snapshot_scope"
+	agentActionDenyInvalidReq    = "invalid_request"
+	agentActionDenyPolicy        = "policy"
+)
+
+type agentActionDenial struct {
+	Reason string
+	Msg    string
+}
+
+func (d *agentActionDenial) Error() string {
+	if d == nil {
+		return ""
 	}
-	if leaderForwarded {
-		return "leader_forwarded"
+	return d.Msg
+}
+
+func newAgentActionDenial(reason, format string, args ...any) error {
+	return &agentActionDenial{
+		Reason: normalizeAgentActionDenyReason(reason),
+		Msg:    fmt.Sprintf(format, args...),
 	}
-	lower := strings.ToLower(strings.TrimSpace(errMsg))
-	switch {
-	case strings.Contains(lower, "fenced"):
-		return "fenced"
-	case strings.Contains(lower, "audience") || strings.Contains(lower, "invalid"):
-		return "invalid_request"
-	case strings.Contains(lower, "not scheduled on") || strings.Contains(lower, "not authorized") || strings.Contains(lower, "cannot claim") || strings.Contains(lower, "node"):
-		return "node_scope_denied"
+}
+
+func normalizeAgentActionDenyReason(raw string) string {
+	switch strings.TrimSpace(raw) {
+	case agentActionDenyAuthFailed,
+		agentActionDenyFenced,
+		agentActionDenyNodeScope,
+		agentActionDenySnapshotScope,
+		agentActionDenyInvalidReq,
+		agentActionDenyPolicy:
+		return strings.TrimSpace(raw)
 	default:
-		return "policy_denied"
+		return agentActionDenyPolicy
 	}
+}
+
+func isAgentActionForbiddenError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var denial *agentActionDenial
+	return errors.As(err, &denial)
+}
+
+func classifyAgentActionForbiddenReason(isAuthErr bool, err error, forwardedReason string) string {
+	if isAuthErr {
+		return agentActionDenyAuthFailed
+	}
+	if trimmed := strings.TrimSpace(forwardedReason); trimmed != "" {
+		return normalizeAgentActionDenyReason(trimmed)
+	}
+	var denial *agentActionDenial
+	if errors.As(err, &denial) && denial != nil {
+		return normalizeAgentActionDenyReason(denial.Reason)
+	}
+	return agentActionDenyPolicy
 }
 
 const maxUntrustedAgentActionLogFieldLen = 253
@@ -1320,15 +1372,17 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 
 	verifiedNode, authErr := c.verifyAgentCallerNode(r.Context(), bearer, req.NodeName)
 	if authErr != nil {
-		reasonCat := classifyAgentActionForbiddenReason(true, false, authErr.Error())
+		reasonCat := classifyAgentActionForbiddenReason(true, authErr, "")
+		w.Header().Set(agentActionDenyHeader, reasonCat)
 		c.recordAndLogAgentActionForbidden(req.Action, reasonCat, "", req.NodeName, req.PodNamespace, req.PodName, req.HibernautName, authErr.Error(), false)
 		writeAgentActionJSON(w, http.StatusForbidden, internalauth.AgentActionResponse{Error: authErr.Error()})
 		return
 	}
 
-	writeErrorResp := func(code int, resp any, errMsg string, leaderForwarded bool) {
+	writeErrorResp := func(code int, resp any, err error, errMsg, forwardedReason string, leaderForwarded bool) {
 		if code == http.StatusForbidden {
-			reasonCat := classifyAgentActionForbiddenReason(false, leaderForwarded, errMsg)
+			reasonCat := classifyAgentActionForbiddenReason(false, err, forwardedReason)
+			w.Header().Set(agentActionDenyHeader, reasonCat)
 			c.recordAndLogAgentActionForbidden(req.Action, reasonCat, verifiedNode, req.NodeName, req.PodNamespace, req.PodName, req.HibernautName, errMsg, leaderForwarded)
 		}
 		writeAgentActionJSON(w, code, resp)
@@ -1338,14 +1392,14 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 	switch req.Action {
 	case internalauth.ActionCordonNode:
 		if err := c.cordonNodeScoped(ctx, verifiedNode, req.Preempting); err != nil {
-			writeErrorResp(http.StatusInternalServerError, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
+			writeErrorResp(http.StatusInternalServerError, internalauth.AgentActionResponse{Error: err.Error()}, err, err.Error(), "", false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true})
 
 	case internalauth.ActionUncordonNode:
 		if err := c.uncordonNodeScoped(ctx, verifiedNode); err != nil {
-			writeErrorResp(http.StatusInternalServerError, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
+			writeErrorResp(http.StatusInternalServerError, internalauth.AgentActionResponse{Error: err.Error()}, err, err.Error(), "", false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true})
@@ -1354,10 +1408,10 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 		skipped, err := c.disownPodScoped(ctx, verifiedNode, req.PodNamespace, req.PodName, req.ExpectedPodUID, req.Action == internalauth.ActionDisownAndDeletePod)
 		if err != nil {
 			code := http.StatusInternalServerError
-			if strings.Contains(err.Error(), "forbidden") {
+			if isAgentActionForbiddenError(err) {
 				code = http.StatusForbidden
 			}
-			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err, err.Error(), "", false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true, Skipped: skipped})
@@ -1366,10 +1420,10 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 		skipped, err := c.deleteFixedIdentityPodScoped(ctx, verifiedNode, req.PodNamespace, req.PodName, req.ExpectedPodUID)
 		if err != nil {
 			code := http.StatusInternalServerError
-			if strings.Contains(err.Error(), "forbidden") {
+			if isAgentActionForbiddenError(err) {
 				code = http.StatusForbidden
 			}
-			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err, err.Error(), "", false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true, Skipped: skipped})
@@ -1407,10 +1461,10 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 		skipped, err := c.patchPodAnnotationsScopedWithRestoredCID(ctx, verifiedNode, req.Action, req.PodNamespace, req.PodName, req.ExpectedPodUID, setAnns, delKeys, restoredCID)
 		if err != nil {
 			code := http.StatusInternalServerError
-			if strings.Contains(err.Error(), "forbidden") {
+			if isAgentActionForbiddenError(err) {
 				code = http.StatusForbidden
 			}
-			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err, err.Error(), "", false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true, Skipped: skipped})
@@ -1418,10 +1472,10 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 	case internalauth.ActionClearHibernautAnnotations:
 		if err := c.clearHibernautTriggerAnnotationsScoped(ctx, verifiedNode, req.PodNamespace, req.HibernautName, req.AnnotationKeys); err != nil {
 			code := http.StatusInternalServerError
-			if strings.Contains(err.Error(), "forbidden") {
+			if isAgentActionForbiddenError(err) {
 				code = http.StatusForbidden
 			}
-			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err, err.Error(), "", false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true})
@@ -1430,10 +1484,10 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 		skipped, err := c.claimRestoreTargetScoped(ctx, verifiedNode, req.PodNamespace, req.PodName, req.ExpectedPodUID, req.HibernautName)
 		if err != nil {
 			code := http.StatusInternalServerError
-			if strings.Contains(err.Error(), "forbidden") {
+			if isAgentActionForbiddenError(err) {
 				code = http.StatusForbidden
 			}
-			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err, err.Error(), "", false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true, Skipped: skipped})
@@ -1442,10 +1496,10 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 		allMismatch, err := c.checkPoolKernelDriverCompatScoped(ctx, verifiedNode, req)
 		if err != nil {
 			code := http.StatusInternalServerError
-			if strings.Contains(err.Error(), "forbidden") {
+			if isAgentActionForbiddenError(err) {
 				code = http.StatusForbidden
 			}
-			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err, err.Error(), "", false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true, AllNodesMismatch: allMismatch})
@@ -1455,10 +1509,10 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			code := http.StatusInternalServerError
 			if strings.Contains(err.Error(), "invalid") {
 				code = http.StatusBadRequest
-			} else if strings.Contains(err.Error(), "forbidden") {
+			} else if isAgentActionForbiddenError(err) {
 				code = http.StatusForbidden
 			}
-			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err, err.Error(), "", false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true})
@@ -1469,18 +1523,18 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			code := http.StatusInternalServerError
 			if strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "missing") {
 				code = http.StatusBadRequest
-			} else if strings.Contains(err.Error(), "forbidden") {
+			} else if isAgentActionForbiddenError(err) {
 				code = http.StatusForbidden
 			}
-			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err, err.Error(), "", false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{OK: true, Applied: true, Skipped: skipped})
 
 	case workload.ActionAcquireRestoreSlot, "AcquireRestoreSlot":
 		if c.leaderElectionEnabled.Load() && !c.isLeader.Load() && r.Header.Get("X-Hibernaut-Leader-Forwarded") == "" {
-			if fwdResp, fwdCode, ok := c.forwardRestoreSlotToLeader(ctx, bearer, body); ok {
-				writeErrorResp(fwdCode, fwdResp, fwdResp.Error, true)
+			if fwdResp, fwdCode, fwdDenyReason, ok := c.forwardRestoreSlotToLeader(ctx, bearer, body); ok {
+				writeErrorResp(fwdCode, fwdResp, nil, fwdResp.Error, fwdDenyReason, true)
 				return
 			}
 			// Fail closed instead of granting split-brain standby slots when leader forwarding fails.
@@ -1498,21 +1552,21 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			writeAgentActionJSON(w, http.StatusBadRequest, internalauth.AgentActionResponse{Error: "malformed restore slot request"})
 			return
 		}
-		resp := c.acquireRestoreSlotScoped(ctx, verifiedNode, slotReq)
+		resp, slotErr := c.acquireRestoreSlotScopedWithErr(ctx, verifiedNode, slotReq)
 		if !resp.OK && resp.Error != "" {
 			code := http.StatusBadRequest
-			if strings.Contains(resp.Error, "forbidden") {
+			if isAgentActionForbiddenError(slotErr) {
 				code = http.StatusForbidden
 			}
-			writeErrorResp(code, resp, resp.Error, false)
+			writeErrorResp(code, resp, slotErr, resp.Error, "", false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, resp)
 
 	case workload.ActionReleaseRestoreSlot, "ReleaseRestoreSlot":
 		if c.leaderElectionEnabled.Load() && !c.isLeader.Load() && r.Header.Get("X-Hibernaut-Leader-Forwarded") == "" {
-			if fwdResp, fwdCode, ok := c.forwardRestoreSlotToLeader(ctx, bearer, body); ok {
-				writeErrorResp(fwdCode, fwdResp, fwdResp.Error, true)
+			if fwdResp, fwdCode, fwdDenyReason, ok := c.forwardRestoreSlotToLeader(ctx, bearer, body); ok {
+				writeErrorResp(fwdCode, fwdResp, nil, fwdResp.Error, fwdDenyReason, true)
 				return
 			}
 			writeAgentActionJSON(w, http.StatusOK, workload.RestoreSlotResponse{
@@ -1535,10 +1589,10 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 		tok, expSec, err := c.mintWITokenScoped(ctx, verifiedNode, req.Audience)
 		if err != nil {
 			code := http.StatusInternalServerError
-			if strings.Contains(err.Error(), "forbidden") || strings.Contains(err.Error(), "invalid") {
+			if isAgentActionForbiddenError(err) {
 				code = http.StatusForbidden
 			}
-			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err.Error(), false)
+			writeErrorResp(code, internalauth.AgentActionResponse{Error: err.Error()}, err, err.Error(), "", false)
 			return
 		}
 		writeAgentActionJSON(w, http.StatusOK, internalauth.AgentActionResponse{
@@ -1621,7 +1675,7 @@ func (c *Controller) mintWITokenScoped(ctx context.Context, verifiedNode, audien
 	}
 	aud := strings.TrimSpace(audience)
 	if !isAllowedWorkloadIdentityAudience(aud) {
-		return "", 0, fmt.Errorf("forbidden: invalid Workload Identity audience %q from node %q", aud, verifiedNode)
+		return "", 0, newAgentActionDenial(agentActionDenyInvalidReq, "forbidden: invalid Workload Identity audience %q from node %q", aud, verifiedNode)
 	}
 	ctrlNS := cmp.Or(strings.TrimSpace(c.podNamespace), "hibernaut-system")
 	agentSA := cmp.Or(strings.TrimSpace(c.agentServiceAccount), "hibernaut-agent-sa")
@@ -1726,34 +1780,34 @@ func (c *Controller) sharedLeaderForwardTransport(caPEM []byte, serverName strin
 	return tr
 }
 
-func (c *Controller) forwardRestoreSlotToLeader(ctx context.Context, bearer string, rawBody []byte) (workload.RestoreSlotResponse, int, bool) {
+func (c *Controller) forwardRestoreSlotToLeader(ctx context.Context, bearer string, rawBody []byte) (workload.RestoreSlotResponse, int, string, bool) {
 	if c == nil {
-		return workload.RestoreSlotResponse{}, 0, false
+		return workload.RestoreSlotResponse{}, 0, "", false
 	}
 	leaderPodName := strings.TrimSpace(ptr.Deref(c.currentLeaderID.Load(), ""))
 	if leaderPodName == "" {
-		return workload.RestoreSlotResponse{}, 0, false
+		return workload.RestoreSlotResponse{}, 0, "", false
 	}
 	ns := cmp.Or(strings.TrimSpace(c.podNamespace), "hibernaut-system")
 	leaderIP := c.resolveLeaderEndpointCached(ctx, ns, leaderPodName)
 	if leaderIP == "" {
-		return workload.RestoreSlotResponse{}, 0, false
+		return workload.RestoreSlotResponse{}, 0, "", false
 	}
 	caPEM := c.currentCABundle()
 	if len(caPEM) == 0 {
-		return workload.RestoreSlotResponse{}, 0, false
+		return workload.RestoreSlotResponse{}, 0, "", false
 	}
 	svcName := cmp.Or(strings.TrimSpace(c.webhookSvcName), "hibernaut-controller")
 	tr := c.sharedLeaderForwardTransport(caPEM, fmt.Sprintf("%s.%s.svc", svcName, ns))
 	if tr == nil {
-		return workload.RestoreSlotResponse{}, 0, false
+		return workload.RestoreSlotResponse{}, 0, "", false
 	}
 	fwdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	targetURL := fmt.Sprintf("https://%s:8443%s", leaderIP, internalauth.AgentActionPath)
 	httpReq, err := http.NewRequestWithContext(fwdCtx, http.MethodPost, targetURL, bytes.NewReader(rawBody))
 	if err != nil {
-		return workload.RestoreSlotResponse{}, 0, false
+		return workload.RestoreSlotResponse{}, 0, "", false
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+bearer)
@@ -1770,17 +1824,21 @@ func (c *Controller) forwardRestoreSlotToLeader(ctx context.Context, bearer stri
 			c.leaderFwdExpiresAt = time.Time{}
 		}
 		c.leaderFwdMu.Unlock()
-		return workload.RestoreSlotResponse{}, 0, false
+		return workload.RestoreSlotResponse{}, 0, "", false
 	}
 	defer httpResp.Body.Close()
 	if httpResp.StatusCode != http.StatusOK && httpResp.StatusCode != http.StatusForbidden && httpResp.StatusCode != http.StatusBadRequest {
-		return workload.RestoreSlotResponse{}, 0, false
+		return workload.RestoreSlotResponse{}, 0, "", false
 	}
 	var out workload.RestoreSlotResponse
 	if err := json.NewDecoder(io.LimitReader(httpResp.Body, 16<<10)).Decode(&out); err != nil {
-		return workload.RestoreSlotResponse{}, 0, false
+		return workload.RestoreSlotResponse{}, 0, "", false
 	}
-	return out, httpResp.StatusCode, true
+	denyReason := ""
+	if hdr := strings.TrimSpace(httpResp.Header.Get(agentActionDenyHeader)); hdr != "" {
+		denyReason = normalizeAgentActionDenyReason(hdr)
+	}
+	return out, httpResp.StatusCode, denyReason, true
 }
 
 // estimateZeroGPURestoreGbps prices a 0-GPU restore using max(floor, snapshotBytes/target)
@@ -2261,22 +2319,22 @@ func (c *Controller) verifyAcquireRestoreSlotPod(ctx context.Context, verifiedNo
 	reqPodUID := strings.TrimSpace(req.PodUID)
 	reqExpUID := strings.TrimSpace(req.ExpectedPodUID)
 	if reqPodUID != "" && reqExpUID != "" && reqPodUID != reqExpUID {
-		return fmt.Errorf("forbidden: pod %s/%s podUID %q conflicts with expectedPodUID %q", podNS, podName, reqPodUID, reqExpUID)
+		return newAgentActionDenial(agentActionDenyInvalidReq, "forbidden: pod %s/%s podUID %q conflicts with expectedPodUID %q", podNS, podName, reqPodUID, reqExpUID)
 	}
 	expUID := cmp.Or(reqPodUID, reqExpUID)
 	if podNS == "" || podName == "" {
-		return fmt.Errorf("forbidden: podNamespace and podName are required")
+		return newAgentActionDenial(agentActionDenyInvalidReq, "forbidden: podNamespace and podName are required")
 	}
 	if expUID == "" {
-		return fmt.Errorf("forbidden: podUID is required for pod %s/%s", podNS, podName)
+		return newAgentActionDenial(agentActionDenyInvalidReq, "forbidden: podUID is required for pod %s/%s", podNS, podName)
 	}
 	if snapID := strings.TrimSpace(req.SnapshotID); snapID != "" {
 		if len(snapID) > 128 || strings.ContainsAny(snapID, " \t\r\n") {
-			return fmt.Errorf("forbidden: invalid snapshotID length or characters")
+			return newAgentActionDenial(agentActionDenyInvalidReq, "forbidden: invalid snapshotID length or characters")
 		}
 	}
 	if c.isProtectedNamespace(podNS) {
-		return fmt.Errorf("forbidden namespace %q", podNS)
+		return newAgentActionDenial(agentActionDenyPolicy, "forbidden namespace %q", podNS)
 	}
 	kubeClient := c.webhookKubeClient()
 	var livePod *corev1.Pod
@@ -2284,7 +2342,7 @@ func (c *Controller) verifyAcquireRestoreSlotPod(ctx context.Context, verifiedNo
 		p, err := kubeClient.CoreV1().Pods(podNS).Get(ctx, podName, metav1.GetOptions{})
 		if err != nil {
 			if apierrors.IsNotFound(err) {
-				return fmt.Errorf("forbidden: pod %s/%s not found", podNS, podName)
+				return newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s not found", podNS, podName)
 			}
 			return err
 		}
@@ -2296,22 +2354,22 @@ func (c *Controller) verifyAcquireRestoreSlotPod(ctx context.Context, verifiedNo
 		}
 	}
 	if strings.TrimSpace(livePod.Spec.NodeName) != verifiedNode {
-		return fmt.Errorf("forbidden: pod %s/%s is scheduled on %q, not caller node %q", podNS, podName, livePod.Spec.NodeName, verifiedNode)
+		return newAgentActionDenial(agentActionDenyNodeScope, "forbidden: pod %s/%s is scheduled on %q, not caller node %q", podNS, podName, livePod.Spec.NodeName, verifiedNode)
 	}
 	if string(livePod.UID) != expUID {
-		return fmt.Errorf("forbidden: pod %s/%s UID %q does not match expected %q", podNS, podName, livePod.UID, expUID)
+		return newAgentActionDenial(agentActionDenyInvalidReq, "forbidden: pod %s/%s UID %q does not match expected %q", podNS, podName, livePod.UID, expUID)
 	}
 	if !isHibernautManagedPod(livePod) {
-		return fmt.Errorf("forbidden: pod %s/%s is not managed by Hibernaut", podNS, podName)
+		return newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is not managed by Hibernaut", podNS, podName)
 	}
 	if isPodDisowned(livePod) {
-		return fmt.Errorf("forbidden: pod %s/%s is disowned", podNS, podName)
+		return newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is disowned", podNS, podName)
 	}
 	if podRestoreFromSnapshotID(livePod) == "" {
-		return fmt.Errorf("forbidden: pod %s/%s has no valid restore-from snapshot annotation", podNS, podName)
+		return newAgentActionDenial(agentActionDenySnapshotScope, "forbidden: pod %s/%s has no valid restore-from snapshot annotation", podNS, podName)
 	}
 	if isPodDeadDeletedOrAlreadyRestored(livePod, expUID) {
-		return fmt.Errorf("forbidden: pod %s/%s is terminated, deleting, or already restored", podNS, podName)
+		return newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is terminated, deleting, or already restored", podNS, podName)
 	}
 	if dynClient := c.webhookDynamicClient(); !isNilDynamicClient(dynClient) {
 		var migName string
@@ -2333,7 +2391,7 @@ func (c *Controller) verifyAcquireRestoreSlotPod(ctx context.Context, verifiedNo
 				curPhase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
 				curPhase = strings.TrimSpace(curPhase)
 				if curPhase == "Completed" || curPhase == "Failed" {
-					return fmt.Errorf("forbidden: Hibernaut %s/%s is in terminal phase %q", podNS, migName, curPhase)
+					return newAgentActionDenial(agentActionDenyPolicy, "forbidden: Hibernaut %s/%s is in terminal phase %q", podNS, migName, curPhase)
 				}
 			}
 		}
@@ -2342,12 +2400,21 @@ func (c *Controller) verifyAcquireRestoreSlotPod(ctx context.Context, verifiedNo
 }
 
 func (c *Controller) acquireRestoreSlotScoped(ctx context.Context, verifiedNode string, req workload.RestoreSlotRequest) workload.RestoreSlotResponse {
+	resp, _ := c.acquireRestoreSlotScopedWithErr(ctx, verifiedNode, req)
+	return resp
+}
+
+func (c *Controller) acquireRestoreSlotScopedWithErr(ctx context.Context, verifiedNode string, req workload.RestoreSlotRequest) (workload.RestoreSlotResponse, error) {
 	if vErr := c.verifyAcquireRestoreSlotPod(ctx, verifiedNode, req); vErr != nil {
 		return workload.RestoreSlotResponse{
 			AgentActionResponse: internalauth.AgentActionResponse{Error: vErr.Error()},
 			Granted:             false,
-		}
+		}, vErr
 	}
+	return c.acquireRestoreSlotVerified(ctx, verifiedNode, req), nil
+}
+
+func (c *Controller) acquireRestoreSlotVerified(ctx context.Context, verifiedNode string, req workload.RestoreSlotRequest) workload.RestoreSlotResponse {
 	now := c.now()
 	ttl := c.effectiveRestoreSlotLeaseTTL()
 	budget := c.effectiveRegionalBudgetGbps()
@@ -2563,12 +2630,34 @@ func (c *Controller) releaseRestoreSlotScoped(ctx context.Context, verifiedNode 
 	})
 }
 
-func (c *Controller) cordonPreemptedNode(ctx context.Context, nodeName string) error {
-	nodeName = strings.TrimSpace(nodeName)
-	if nodeName == "" || c.clientset == nil {
-		return nil
+const plannedFlexStartHandoffSnapshottingPrefix = workload.PlannedFlexStartHandoffSnapshottingPrefix
+
+// isPlannedFlexStartHandoffSnapshotting reports whether sm carries the capture-start
+// status.message built via workload.FormatCaptureDetectedMessage for a proactive
+// Flex-Start planned handoff rather than an imminent node preemption.
+func isPlannedFlexStartHandoffSnapshotting(sm *unstructured.Unstructured) bool {
+	if sm == nil {
+		return false
 	}
-	return c.cordonNodeScoped(ctx, nodeName, true)
+	msg, _, _ := unstructured.NestedString(sm.Object, "status", "message")
+	return strings.HasPrefix(strings.TrimSpace(msg), plannedFlexStartHandoffSnapshottingPrefix)
+}
+
+// preservePlannedFlexStartHandoffPrefix appends nextMsg after an existing
+// FlexStartPlannedHandoff capture-start message so concurrent Snapshotting status
+// updates (Kueue eviction/re-admission, collision notes, or anti-affinity relaxation)
+// keep the non-preempting fallback cordon prefix intact at the front of status.message.
+func preservePlannedFlexStartHandoffPrefix(sm *unstructured.Unstructured, nextMsg string) string {
+	if !isPlannedFlexStartHandoffSnapshotting(sm) {
+		return nextMsg
+	}
+	curMsg, _, _ := unstructured.NestedString(sm.Object, "status", "message")
+	curMsg = strings.TrimSpace(curMsg)
+	nextMsg = strings.TrimSpace(nextMsg)
+	if nextMsg == "" {
+		return truncateUTF8Bytes(curMsg, maxHibernautStatusMsgLen)
+	}
+	return truncateUTF8Bytes(curMsg+" "+nextMsg, maxHibernautStatusMsgLen)
 }
 
 func (c *Controller) uncordonRecoveredNodes(ctx context.Context) {
@@ -2734,10 +2823,10 @@ func (c *Controller) claimRestoreTargetScoped(ctx context.Context, verifiedNode,
 		return false, fmt.Errorf("missing pod namespace or name")
 	}
 	if expectedUID == "" {
-		return false, fmt.Errorf("forbidden: missing expectedPodUID")
+		return false, newAgentActionDenial(agentActionDenyInvalidReq, "forbidden: missing expectedPodUID")
 	}
 	if c.isProtectedNamespace(ns) {
-		return false, fmt.Errorf("forbidden namespace %q", ns)
+		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden namespace %q", ns)
 	}
 	kubeClient := c.webhookKubeClient()
 	dynClient := c.webhookDynamicClient()
@@ -2747,25 +2836,25 @@ func (c *Controller) claimRestoreTargetScoped(ctx context.Context, verifiedNode,
 	livePod, err := kubeClient.CoreV1().Pods(ns).Get(ctx, podName, metav1.GetOptions{})
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return false, fmt.Errorf("forbidden: pod %s/%s not found", ns, podName)
+			return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s not found", ns, podName)
 		}
 		return false, err
 	}
 	if string(livePod.UID) != expectedUID {
-		return false, fmt.Errorf("forbidden: pod %s/%s UID %q does not match expectedPodUID %q", ns, podName, livePod.UID, expectedUID)
+		return false, newAgentActionDenial(agentActionDenyInvalidReq, "forbidden: pod %s/%s UID %q does not match expectedPodUID %q", ns, podName, livePod.UID, expectedUID)
 	}
 	if isPodDisowned(livePod) ||
 		livePod.Status.Phase == corev1.PodSucceeded ||
 		livePod.Status.Phase == corev1.PodFailed {
-		return false, fmt.Errorf("forbidden: pod %s/%s is disowned or terminal", ns, podName)
+		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is disowned or terminal", ns, podName)
 	}
 	if strings.TrimSpace(livePod.Spec.NodeName) != verifiedNode {
-		return false, fmt.Errorf("forbidden: pod %s/%s is scheduled on %q, not caller node %q", ns, podName, livePod.Spec.NodeName, verifiedNode)
+		return false, newAgentActionDenial(agentActionDenyNodeScope, "forbidden: pod %s/%s is scheduled on %q, not caller node %q", ns, podName, livePod.Spec.NodeName, verifiedNode)
 	}
 	if !isHibernautManagedPod(livePod) {
-		return false, fmt.Errorf("forbidden: pod %s/%s is not managed by Hibernaut", ns, podName)
+		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is not managed by Hibernaut", ns, podName)
 	}
-	target, hasTarget := workload.ResolvePodTarget(livePod)
+	target, hasTarget, _, _, _ := c.resolvePodTarget(ctx, livePod)
 	if smName == "" {
 		smName = strings.TrimSpace(livePod.Annotations[workload.AnnotationMigrationName])
 		if smName == "" && hasTarget {
@@ -2773,7 +2862,7 @@ func (c *Controller) claimRestoreTargetScoped(ctx context.Context, verifiedNode,
 		}
 	}
 	if smName == "" || !podMatchesMigration(livePod, smName) {
-		return false, fmt.Errorf("forbidden: pod %s/%s does not match Hibernaut %q", ns, podName, smName)
+		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s does not match Hibernaut %q", ns, podName, smName)
 	}
 	if hasTarget {
 		var existingSM *unstructured.Unstructured
@@ -2783,7 +2872,7 @@ func (c *Controller) claimRestoreTargetScoped(ctx context.Context, verifiedNode,
 		if _, spoofReason, vErr := c.verifyIncomingPodOwnerChain(ctx, target, livePod, existingSM); vErr != nil {
 			return false, vErr
 		} else if spoofReason != "" {
-			return false, fmt.Errorf("forbidden: %s", spoofReason)
+			return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: %s", spoofReason)
 		}
 	}
 
@@ -2810,7 +2899,7 @@ func (c *Controller) claimRestoreTargetScoped(ctx context.Context, verifiedNode,
 		// Pending replacements); if livePod itself is already terminating (for example a Hop 1
 		// preemption within 2s of pod start), any non-terminating replacement pod supersedes it.
 		if livePod.DeletionTimestamp != nil || p.CreationTimestamp.After(livePod.CreationTimestamp.Time) {
-			return false, fmt.Errorf("forbidden: pod %s/%s is superseded by newer live pod %s on %q", ns, podName, p.Name, pNode)
+			return false, newAgentActionDenial(agentActionDenyFenced, "forbidden: pod %s/%s is superseded by newer live pod %s on %q", ns, podName, p.Name, pNode)
 		}
 		if pNode != "" && c.isNodeReachableForRunningPod(ctx, pNode, 20*time.Second) {
 			hasOtherReachableLivePod = true
@@ -2885,7 +2974,7 @@ func (c *Controller) claimRestoreTargetScoped(ctx context.Context, verifiedNode,
 		curLastSnap = strings.TrimSpace(curLastSnap)
 
 		if curPhase == "Completed" || curPhase == "Failed" {
-			return false, fmt.Errorf("forbidden: Hibernaut %s/%s is in terminal phase %q", ns, smName, curPhase)
+			return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: Hibernaut %s/%s is in terminal phase %q", ns, smName, curPhase)
 		}
 		if livePod.DeletionTimestamp != nil {
 			matchesActive := (curActivePodUID != "" && string(livePod.UID) == curActivePodUID && (curActivePod == "" || livePod.Name == curActivePod)) ||
@@ -2902,10 +2991,10 @@ func (c *Controller) claimRestoreTargetScoped(ctx context.Context, verifiedNode,
 				(matchesActive || (curActivePod == "" && curActivePodUID == "" && curLastSnap == ""))
 			switch curPhase {
 			case "Migrating", "Migrating (ColdRestart)", "Restoring", "Failed", "Completed":
-				return false, fmt.Errorf("forbidden: terminating pod %s/%s cannot claim Hibernaut %s/%s in phase %q", ns, podName, ns, smName, curPhase)
+				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: terminating pod %s/%s cannot claim Hibernaut %s/%s in phase %q", ns, podName, ns, smName, curPhase)
 			case "Suspended":
 				if !kueueEvictionCapture {
-					return false, fmt.Errorf("forbidden: terminating pod %s/%s cannot claim Hibernaut %s/%s in phase %q", ns, podName, ns, smName, curPhase)
+					return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: terminating pod %s/%s cannot claim Hibernaut %s/%s in phase %q", ns, podName, ns, smName, curPhase)
 				}
 			}
 			allowTerminatingClaim := curCurrent == verifiedNode ||
@@ -2913,24 +3002,24 @@ func (c *Controller) claimRestoreTargetScoped(ctx context.Context, verifiedNode,
 				hop1Initial ||
 				kueueEvictionCapture
 			if !allowTerminatingClaim {
-				return false, fmt.Errorf("forbidden: terminating pod %s/%s on %q cannot claim Hibernaut %s/%s (phase=%q currentNode=%q targetNode=%q activePod=%q)", ns, podName, verifiedNode, ns, smName, curPhase, curCurrent, curTarget, curActivePod)
+				return false, newAgentActionDenial(agentActionDenyFenced, "forbidden: terminating pod %s/%s on %q cannot claim Hibernaut %s/%s (phase=%q currentNode=%q targetNode=%q activePod=%q)", ns, podName, verifiedNode, ns, smName, curPhase, curCurrent, curTarget, curActivePod)
 			}
 		} else {
 			nodeAlreadyAssigned := curCurrent == verifiedNode || curTarget == verifiedNode
 			if (curPhase == "Migrating" || curPhase == "Suspended" || curPhase == "Restoring") &&
 				(curLastSnap != "" || curInProg != "") &&
 				!liveIsUnrestoredRestoringPod && !nodeAlreadyAssigned {
-				return false, fmt.Errorf("forbidden: pod %s/%s is not an unrestored restoring pod and cannot claim Hibernaut %s/%s in phase %q with active snapshot state", ns, podName, ns, smName, curPhase)
+				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is not an unrestored restoring pod and cannot claim Hibernaut %s/%s in phase %q with active snapshot state", ns, podName, ns, smName, curPhase)
 			}
 			if curPhase == "Migrating (ColdRestart)" && (liveRestored || liveColdRestarted) && !nodeAlreadyAssigned {
-				return false, fmt.Errorf("forbidden: already-restored or cold-restarted pod %s/%s cannot claim Hibernaut %s/%s in phase %q", ns, podName, ns, smName, curPhase)
+				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: already-restored or cold-restarted pod %s/%s cannot claim Hibernaut %s/%s in phase %q", ns, podName, ns, smName, curPhase)
 			}
 			activePodMismatch := (curActivePodUID != "" && string(livePod.UID) != curActivePodUID) ||
 				(curActivePod != "" && livePod.Name != curActivePod)
 			switch curPhase {
 			case "Running", "Running (ColdRestart)", "Resumed", "Restoring", "Pending":
 				if activePodMismatch && isOtherActivePodLive(curActivePod, curActivePodUID) {
-					return false, fmt.Errorf("forbidden: Hibernaut %s/%s is actively owned by pod %s (uid=%s) in phase %q", ns, smName, curActivePod, curActivePodUID, curPhase)
+					return false, newAgentActionDenial(agentActionDenyFenced, "forbidden: Hibernaut %s/%s is actively owned by pod %s (uid=%s) in phase %q", ns, smName, curActivePod, curActivePodUID, curPhase)
 				}
 			}
 		}
@@ -2948,7 +3037,7 @@ func (c *Controller) claimRestoreTargetScoped(ctx context.Context, verifiedNode,
 			hasOtherReachableLivePod && c.isNodeReachableForRunningPod(ctx, curTarget, 20*time.Second)
 		holderless := (curCurrent == "" && curTarget == "") || (isHolderlessMigrationPhase(curPhase) && !targetAssignedToReachableOther)
 		if !holderless && hasOtherReachableLivePod && curCurrent != verifiedNode && curTarget != verifiedNode {
-			return false, fmt.Errorf("forbidden: Hibernaut %s/%s is actively held in phase %q (currentNode=%q targetNode=%q)", ns, smName, curPhase, curCurrent, curTarget)
+			return false, newAgentActionDenial(agentActionDenyFenced, "forbidden: Hibernaut %s/%s is actively held in phase %q (currentNode=%q targetNode=%q)", ns, smName, curPhase, curCurrent, curTarget)
 		}
 		status, _, _ := unstructured.NestedMap(sm.Object, "status")
 		if status == nil {
@@ -3020,10 +3109,10 @@ func (c *Controller) disownPodScoped(ctx context.Context, verifiedNode, ns, podN
 		return false, fmt.Errorf("missing pod namespace or name")
 	}
 	if expectedUID == "" {
-		return false, fmt.Errorf("forbidden: missing expectedPodUID")
+		return false, newAgentActionDenial(agentActionDenyInvalidReq, "forbidden: missing expectedPodUID")
 	}
 	if c.isProtectedNamespace(ns) {
-		return false, fmt.Errorf("forbidden namespace %q", ns)
+		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden namespace %q", ns)
 	}
 	kubeClient := c.webhookKubeClient()
 	if kubeClient == nil {
@@ -3050,16 +3139,16 @@ func (c *Controller) disownPodScoped(ctx context.Context, verifiedNode, ns, podN
 			return false, err
 		}
 		if strings.TrimSpace(livePod.Spec.NodeName) != verifiedNode {
-			return false, fmt.Errorf("forbidden: pod %s/%s is scheduled on %q, not caller node %q", ns, podName, livePod.Spec.NodeName, verifiedNode)
+			return false, newAgentActionDenial(agentActionDenyNodeScope, "forbidden: pod %s/%s is scheduled on %q, not caller node %q", ns, podName, livePod.Spec.NodeName, verifiedNode)
 		}
 		if expectedUID != "" && string(livePod.UID) != expectedUID {
 			return true, nil
 		}
 		if livePod.Status.Phase == corev1.PodSucceeded {
-			return false, fmt.Errorf("forbidden: pod %s/%s has already succeeded", ns, podName)
+			return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s has already succeeded", ns, podName)
 		}
 		if !isHibernautManagedPod(livePod) && livePod.Annotations[workload.AnnotationDisownedOnPreemption] != "true" {
-			return false, fmt.Errorf("forbidden: pod %s/%s is not managed by Hibernaut", ns, podName)
+			return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is not managed by Hibernaut", ns, podName)
 		}
 		if t, ok := workload.ResolvePodTarget(livePod); ok && t.FixedPodIdentity {
 			// FixedPodIdentity pods (opt-in StatefulSet) must NEVER
@@ -3085,7 +3174,7 @@ func (c *Controller) disownPodScoped(ctx context.Context, verifiedNode, ns, podN
 			livePod.Annotations = make(map[string]string)
 		}
 		annChanged := false
-		if t, ok := workload.ResolvePodTarget(livePod); ok && t.HibernautName != "" {
+		if t, ok, _, _, _ := c.resolvePodTarget(ctx, livePod); ok && t.HibernautName != "" {
 			resolvedMigName = t.HibernautName
 			if livePod.Annotations[workload.AnnotationOriginalMigration] != t.HibernautName {
 				livePod.Annotations[workload.AnnotationOriginalMigration] = t.HibernautName
@@ -3235,10 +3324,10 @@ func (c *Controller) deleteFixedIdentityPodScoped(ctx context.Context, verifiedN
 		return false, fmt.Errorf("missing pod namespace or name")
 	}
 	if expectedUID == "" {
-		return false, fmt.Errorf("forbidden: missing expectedPodUID")
+		return false, newAgentActionDenial(agentActionDenyInvalidReq, "forbidden: missing expectedPodUID")
 	}
 	if c.isProtectedNamespace(ns) {
-		return false, fmt.Errorf("forbidden namespace %q", ns)
+		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden namespace %q", ns)
 	}
 	kubeClient := c.webhookKubeClient()
 	if kubeClient == nil {
@@ -3252,20 +3341,20 @@ func (c *Controller) deleteFixedIdentityPodScoped(ctx context.Context, verifiedN
 		return false, err
 	}
 	if strings.TrimSpace(livePod.Spec.NodeName) != verifiedNode {
-		return false, fmt.Errorf("forbidden: pod %s/%s is scheduled on %q, not caller node %q", ns, podName, livePod.Spec.NodeName, verifiedNode)
+		return false, newAgentActionDenial(agentActionDenyNodeScope, "forbidden: pod %s/%s is scheduled on %q, not caller node %q", ns, podName, livePod.Spec.NodeName, verifiedNode)
 	}
 	if expectedUID != "" && string(livePod.UID) != expectedUID {
 		return true, nil
 	}
 	if livePod.Status.Phase == corev1.PodSucceeded {
-		return false, fmt.Errorf("forbidden: pod %s/%s has already succeeded", ns, podName)
+		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s has already succeeded", ns, podName)
 	}
 	if !isHibernautManagedPod(livePod) {
-		return false, fmt.Errorf("forbidden: pod %s/%s is not managed by Hibernaut", ns, podName)
+		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is not managed by Hibernaut", ns, podName)
 	}
 	target, ok := workload.ResolvePodTarget(livePod)
 	if !ok || !target.FixedPodIdentity {
-		return false, fmt.Errorf("forbidden: pod %s/%s is not a FixedPodIdentity workload", ns, podName)
+		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is not a FixedPodIdentity workload", ns, podName)
 	}
 	restoreSnapID := podRestoreFromSnapshotID(livePod)
 	wasAlreadyDeleting := livePod.DeletionTimestamp != nil
@@ -3336,6 +3425,31 @@ func (c *Controller) deleteFixedIdentityPodScoped(ctx context.Context, verifiedN
 	c.log.Info("Deleted FixedPodIdentity Pod post-commit without disownment via node-scoped controller proxy",
 		"pod", podName, "namespace", ns, "node", verifiedNode, "workloadKind", target.WorkloadKind, "workloadName", target.WorkloadName)
 	return false, nil
+}
+
+// isAuthorizedPendingRestoreDoneSnapshotOnSM authorizes wantSnap for ActionMarkPodRestoreDone
+// strictly against the live CR's active/target/committed snapshot precedence:
+// activeRestoreSnapshotID -> restoreTargetSnapshotID (if set) -> lastSnapshotID,
+// rejecting exhaustedSnapshotID and incompatibleSnapshotIDs.
+func isAuthorizedPendingRestoreDoneSnapshotOnSM(sm *unstructured.Unstructured, snapID string) bool {
+	snapID = strings.TrimSpace(snapID)
+	if sm == nil || snapID == "" || !gcsstore.IsValidSnapshotID(snapID) {
+		return false
+	}
+	if exhausted, _, _ := unstructured.NestedString(sm.Object, "status", "exhaustedSnapshotID"); strings.TrimSpace(exhausted) == snapID {
+		return false
+	}
+	if incompat, _, _ := unstructured.NestedStringSlice(sm.Object, "status", "incompatibleSnapshotIDs"); slices.Contains(incompat, snapID) {
+		return false
+	}
+	if active, _, _ := unstructured.NestedString(sm.Object, "status", "activeRestoreSnapshotID"); strings.TrimSpace(active) != "" {
+		return strings.TrimSpace(active) == snapID
+	}
+	if target, _, _ := unstructured.NestedString(sm.Object, "status", "restoreTargetSnapshotID"); strings.TrimSpace(target) != "" {
+		return strings.TrimSpace(target) == snapID
+	}
+	lastSnap, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
+	return strings.TrimSpace(lastSnap) == snapID
 }
 
 func isAuthorizedRestoreSnapshotOnSM(sm *unstructured.Unstructured, snapID string) bool {
@@ -3487,10 +3601,10 @@ func (c *Controller) patchPodAnnotationsScopedWithRestoredCID(ctx context.Contex
 		return false, fmt.Errorf("missing pod namespace or name")
 	}
 	if expectedUID == "" {
-		return false, fmt.Errorf("forbidden: missing expectedPodUID")
+		return false, newAgentActionDenial(agentActionDenyInvalidReq, "forbidden: missing expectedPodUID")
 	}
 	if c.isProtectedNamespace(ns) {
-		return false, fmt.Errorf("forbidden namespace %q", ns)
+		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden namespace %q", ns)
 	}
 	kubeClient := c.webhookKubeClient()
 	if kubeClient == nil {
@@ -3506,24 +3620,24 @@ func (c *Controller) patchPodAnnotationsScopedWithRestoredCID(ctx context.Contex
 			return false, err
 		}
 		if strings.TrimSpace(livePod.Spec.NodeName) != verifiedNode {
-			return false, fmt.Errorf("forbidden: pod %s/%s is scheduled on %q, not caller node %q", ns, podName, livePod.Spec.NodeName, verifiedNode)
+			return false, newAgentActionDenial(agentActionDenyNodeScope, "forbidden: pod %s/%s is scheduled on %q, not caller node %q", ns, podName, livePod.Spec.NodeName, verifiedNode)
 		}
 		if expectedUID != "" && string(livePod.UID) != expectedUID {
 			return true, nil
 		}
 		if !isHibernautManagedPod(livePod) {
-			return false, fmt.Errorf("forbidden: pod %s/%s is not managed by Hibernaut", ns, podName)
+			return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is not managed by Hibernaut", ns, podName)
 		}
 		if isPodDisowned(livePod) || livePod.DeletionTimestamp != nil {
-			return false, fmt.Errorf("forbidden: pod %s/%s is disowned or terminating", ns, podName)
+			return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is disowned or terminating", ns, podName)
 		}
 		if livePod.Status.Phase == corev1.PodSucceeded || livePod.Status.Phase == corev1.PodFailed {
-			return false, fmt.Errorf("forbidden: pod %s/%s is already terminated (%s)", ns, podName, livePod.Status.Phase)
+			return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is already terminated (%s)", ns, podName, livePod.Status.Phase)
 		}
 		var target workload.Target
 		var hasTarget bool
 		var migName string
-		if t, ok := workload.ResolvePodTarget(livePod); ok {
+		if t, ok, _, _, _ := c.resolvePodTarget(ctx, livePod); ok {
 			target = t
 			hasTarget = true
 			migName = t.HibernautName
@@ -3558,7 +3672,7 @@ func (c *Controller) patchPodAnnotationsScopedWithRestoredCID(ctx context.Contex
 		}
 		smTerminal := smErr == nil && sm != nil && (curPhase == "Completed" || curPhase == "Failed")
 		if smTerminal {
-			return false, fmt.Errorf("forbidden: Hibernaut %s/%s is in terminal phase %q", ns, migName, curPhase)
+			return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: Hibernaut %s/%s is in terminal phase %q", ns, migName, curPhase)
 		}
 		wasRestored := livePod.Annotations["hibernaut.gke.io/restored"] == "true"
 		activePodMismatch := smErr == nil && sm != nil &&
@@ -3566,7 +3680,7 @@ func (c *Controller) patchPodAnnotationsScopedWithRestoredCID(ctx context.Contex
 				(curActivePod != "" && livePod.Name != curActivePod))
 		if action == internalauth.ActionMarkPodColdRestarted && smErr == nil && sm != nil &&
 			(curPhase == "Running" || curPhase == "Running (ColdRestart)" || curPhase == "Resumed") && activePodMismatch {
-			return false, fmt.Errorf("forbidden: pod %s/%s on node %q cannot mark cold-restarted while Hibernaut %s/%s is %q for activePod %q",
+			return false, newAgentActionDenial(agentActionDenyFenced, "forbidden: pod %s/%s on node %q cannot mark cold-restarted while Hibernaut %s/%s is %q for activePod %q",
 				ns, podName, verifiedNode, ns, migName, curPhase, curActivePod)
 		}
 		// During holderless migration phases (Migrating, Migrating (ColdRestart), Suspended),
@@ -3582,10 +3696,12 @@ func (c *Controller) patchPodAnnotationsScopedWithRestoredCID(ctx context.Contex
 			(curCurrent != "" && curCurrent != verifiedNode) ||
 			(curTarget != "" && curTarget != verifiedNode))
 		if fencedByOtherHolder {
-			return false, fmt.Errorf("forbidden: pod %s/%s on node %q is fenced by Hibernaut %s/%s (phase=%q currentNode=%q targetNode=%q activePod=%q)",
+			return false, newAgentActionDenial(agentActionDenyFenced, "forbidden: pod %s/%s on node %q is fenced by Hibernaut %s/%s (phase=%q currentNode=%q targetNode=%q activePod=%q)",
 				ns, podName, verifiedNode, ns, migName, curPhase, curCurrent, curTarget, curActivePod)
 		}
 
+		liveRawRestoreFrom := strings.TrimSpace(livePod.Annotations[annRestoreFrom])
+		liveIsPending := strings.HasPrefix(liveRawRestoreFrom, pendingRestorePrefix)
 		liveSnap := podRestoreFromSnapshotID(livePod)
 		wantSnap := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(setAnns[annRestoreFrom]), pendingRestorePrefix))
 		isControllerless := hasTarget && target.WorkloadKind == workload.KindPod && metav1.GetControllerOfNoCopy(livePod) == nil
@@ -3597,49 +3713,56 @@ func (c *Controller) patchPodAnnotationsScopedWithRestoredCID(ctx context.Contex
 		switch action {
 		case internalauth.ActionMarkPodRestoreDone:
 			if liveSnap == "" {
-				return false, fmt.Errorf("forbidden: pod %s/%s has no valid restore-from snapshot annotation", ns, podName)
+				return false, newAgentActionDenial(agentActionDenySnapshotScope, "forbidden: pod %s/%s has no valid restore-from snapshot annotation", ns, podName)
 			}
 			if livePod.Annotations["hibernaut.gke.io/cold-restarted"] == "true" {
-				return false, fmt.Errorf("forbidden: pod %s/%s is already cold-restarted", ns, podName)
+				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is already cold-restarted", ns, podName)
+			}
+			if liveIsPending && wantSnap == "" {
+				return false, newAgentActionDenial(agentActionDenySnapshotScope, "forbidden: pending restore pod %s/%s requires explicit resolved snapshotID to mark restore done", ns, podName)
 			}
 			if wantSnap != "" {
 				if !gcsstore.IsValidSnapshotID(wantSnap) {
 					return false, fmt.Errorf("invalid snapshotID %q", wantSnap)
 				}
-				matchesLivePod := liveSnap != "" && wantSnap == liveSnap
+				// Pods carrying a pending:<id> restore-from annotation MUST authorize wantSnap
+				// strictly against the live Hibernaut CR (activeRestoreSnapshotID, else
+				// restoreTargetSnapshotID, else lastSnapshotID; rejecting exhausted/incompatible
+				// IDs) rather than matching the pending annotation or abandoned/inProgress IDs.
+				matchesLivePod := !liveIsPending && liveSnap != "" && wantSnap == liveSnap
 				matchesSM := smErr == nil && sm != nil && !wasRestored && !activePodMismatch &&
 					(curCurrent == verifiedNode || curTarget == verifiedNode) &&
-					isAuthorizedRestoreSnapshotOnSM(sm, wantSnap)
+					isAuthorizedPendingRestoreDoneSnapshotOnSM(sm, wantSnap)
 				if !matchesLivePod && !matchesSM {
-					return false, fmt.Errorf("forbidden: snapshotID %q is not authorized for pod %s/%s on node %q", wantSnap, ns, podName, verifiedNode)
+					return false, newAgentActionDenial(agentActionDenySnapshotScope, "forbidden: snapshotID %q is not authorized for pod %s/%s on node %q", wantSnap, ns, podName, verifiedNode)
 				}
 			}
 		case internalauth.ActionClearPodRestoreDone:
 			if !wasRestored {
-				return false, fmt.Errorf("forbidden: pod %s/%s is not marked restored", ns, podName)
+				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is not marked restored", ns, podName)
 			}
 			if !isControllerless {
-				return false, fmt.Errorf("forbidden: clear-pod-restore-done requires a controllerless KindPod (%s/%s)", ns, podName)
+				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: clear-pod-restore-done requires a controllerless KindPod (%s/%s)", ns, podName)
 			}
 			if livePod.Spec.RestartPolicy == corev1.RestartPolicyNever {
-				return false, fmt.Errorf("forbidden: clear-pod-restore-done is not allowed for RestartPolicy=Never pod %s/%s", ns, podName)
+				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: clear-pod-restore-done is not allowed for RestartPolicy=Never pod %s/%s", ns, podName)
 			}
 			if livePod.Annotations[annEntrypointContainer] == "true" {
-				return false, fmt.Errorf("forbidden: clear-pod-restore-done is not allowed for ENTRYPOINT-only pod %s/%s", ns, podName)
+				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: clear-pod-restore-done is not allowed for ENTRYPOINT-only pod %s/%s", ns, podName)
 			}
 			smMigrating := smErr == nil && sm != nil && (curPhase == "Migrating" || curPhase == "Migrating (ColdRestart)")
 			if !smMigrating && !targetContainerHasExited(livePod) {
-				return false, fmt.Errorf("forbidden: pod %s/%s target container has not exited and Hibernaut %s/%s is not migrating (phase=%q)", ns, podName, ns, migName, curPhase)
+				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s target container has not exited and Hibernaut %s/%s is not migrating (phase=%q)", ns, podName, ns, migName, curPhase)
 			}
 		case internalauth.ActionMarkPodColdRestarted:
 			if liveSnap == "" {
-				return false, fmt.Errorf("forbidden: pod %s/%s has no valid restore-from snapshot annotation", ns, podName)
+				return false, newAgentActionDenial(agentActionDenySnapshotScope, "forbidden: pod %s/%s has no valid restore-from snapshot annotation", ns, podName)
 			}
 			if wasRestored && !canControllerlessResetExited {
-				return false, fmt.Errorf("forbidden: pod %s/%s is already restored", ns, podName)
+				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is already restored", ns, podName)
 			}
 		default:
-			return false, fmt.Errorf("forbidden: unsupported pod annotation action %q", action)
+			return false, newAgentActionDenial(agentActionDenyInvalidReq, "forbidden: unsupported pod annotation action %q", action)
 		}
 
 		if livePod.Annotations == nil {
@@ -3753,7 +3876,7 @@ func (c *Controller) clearHibernautTriggerAnnotationsScoped(ctx context.Context,
 		return nil
 	}
 	if c.isProtectedNamespace(ns) {
-		return fmt.Errorf("forbidden namespace %q", ns)
+		return newAgentActionDenial(agentActionDenyPolicy, "forbidden namespace %q", ns)
 	}
 	dynClient := c.webhookDynamicClient()
 	if len(keys) == 0 || dynClient == nil {
@@ -3765,7 +3888,7 @@ func (c *Controller) clearHibernautTriggerAnnotationsScoped(ctx context.Context,
 	}
 	for _, k := range keys {
 		if !allowedKeys[k] {
-			return fmt.Errorf("forbidden annotation key %q", k)
+			return newAgentActionDenial(agentActionDenyPolicy, "forbidden annotation key %q", k)
 		}
 	}
 	for attempt := 0; attempt < 3; attempt++ {
@@ -3779,7 +3902,7 @@ func (c *Controller) clearHibernautTriggerAnnotationsScoped(ctx context.Context,
 		curPhase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
 		curPhase = strings.TrimSpace(curPhase)
 		if curPhase == "Completed" || curPhase == "Failed" {
-			return fmt.Errorf("forbidden: Hibernaut %s/%s is in terminal phase %q", ns, smName, curPhase)
+			return newAgentActionDenial(agentActionDenyPolicy, "forbidden: Hibernaut %s/%s is in terminal phase %q", ns, smName, curPhase)
 		}
 		curNode, _, _ := unstructured.NestedString(sm.Object, "status", "currentNode")
 		targetNode, _, _ := unstructured.NestedString(sm.Object, "status", "targetNode")
@@ -3791,7 +3914,7 @@ func (c *Controller) clearHibernautTriggerAnnotationsScoped(ctx context.Context,
 			(targetNode != "" && verifiedNode == targetNode) ||
 			(curNode == "" && targetNode == "" && c.nodeOwnsLivePodForMigration(ctx, verifiedNode, ns, smName, curActivePod, curActivePodUID))
 		if !nodeAuthorized {
-			return fmt.Errorf("forbidden: Hibernaut %s/%s belongs to node %q (targetNode %q), not %q", ns, smName, curNode, targetNode, verifiedNode)
+			return newAgentActionDenial(agentActionDenyNodeScope, "forbidden: Hibernaut %s/%s belongs to node %q (targetNode %q), not %q", ns, smName, curNode, targetNode, verifiedNode)
 		}
 		anns := sm.GetAnnotations()
 		if len(anns) == 0 {
@@ -3903,11 +4026,28 @@ func isMultiPodJobSetWithPodOptIn(js *unstructured.Unstructured, podRJName strin
 		return false, ""
 	}
 	topIndep := js.GetAnnotations()[annIndependentTasks] == "true"
-	anyEnabled := js.GetLabels()[labelEnabled] == "true"
+	topEnabled := js.GetLabels()[labelEnabled] == "true"
+	trimPodRJ := strings.TrimSpace(podRJName)
+	anyEnabled := topEnabled || trimPodRJ != ""
 	repJobs, _, _ := unstructured.NestedSlice(js.Object, "spec", "replicatedJobs")
-	totalPods := int64(0)
-	hasNonIndepRJ := false
-	var multiReason string
+
+	type parsedRJ struct {
+		name            string
+		enabled         bool
+		indep           bool
+		replicas        int64
+		parallelism     int64
+		completions     int64
+		compMode        string
+		completeDeps    map[string]bool
+		nonCompleteDeps map[string]bool
+		allDeps         map[string]bool
+	}
+	parsed := make([]parsedRJ, 0, len(repJobs))
+	nameCount := make(map[string]int, len(repJobs))
+	byName := make(map[string]int, len(repJobs))
+	enabledActive := make([]int, 0, len(repJobs))
+	enabledNames := make(map[string]bool, len(repJobs))
 	for _, rawRJ := range repJobs {
 		rj, ok := rawRJ.(map[string]interface{})
 		if !ok {
@@ -3915,16 +4055,24 @@ func isMultiPodJobSetWithPodOptIn(js *unstructured.Unstructured, podRJName strin
 		}
 		repName, _ := rj["name"].(string)
 		repName = strings.TrimSpace(repName)
+		if repName != "" {
+			nameCount[repName]++
+			byName[repName] = len(parsed)
+		}
 		podLabels, _, _ := unstructured.NestedStringMap(rj, "template", "spec", "template", "metadata", "labels")
-		if podLabels[labelEnabled] == "true" {
+		rjEnabled := topEnabled || podLabels[labelEnabled] == "true" || (trimPodRJ != "" && repName == trimPodRJ)
+		if rjEnabled {
 			anyEnabled = true
+			if repName != "" {
+				enabledNames[repName] = true
+			}
 		}
 		rjAnns, _, _ := unstructured.NestedStringMap(rj, "template", "metadata", "annotations")
 		podAnns, _, _ := unstructured.NestedStringMap(rj, "template", "spec", "template", "metadata", "annotations")
 		rjIndep := topIndep ||
 			rjAnns[annIndependentTasks] == "true" ||
 			podAnns[annIndependentTasks] == "true" ||
-			(podIndepOptIn && repName != "" && repName == strings.TrimSpace(podRJName))
+			(podIndepOptIn && repName != "" && repName == trimPodRJ)
 
 		replicas, hasRep, _ := unstructured.NestedInt64(rj, "replicas")
 		if !hasRep || replicas < 0 {
@@ -3941,27 +4089,161 @@ func isMultiPodJobSetWithPodOptIn(js *unstructured.Unstructured, podRJName strin
 		compMode, _, _ := unstructured.NestedString(rj, "template", "spec", "completionMode")
 		compMode = strings.TrimSpace(compMode)
 
-		if rjIndep {
-			if replicas > 0 && (parallelism > 1 || completions > 1) {
-				if !strings.EqualFold(compMode, string(batchv1.IndexedCompletion)) {
-					shownMode := cmp.Or(compMode, string(batchv1.NonIndexedCompletion))
+		rawDeps, _, _ := unstructured.NestedSlice(rj, "dependsOn")
+		var completeDeps, nonCompleteDeps, allDeps map[string]bool
+		for _, rawDep := range rawDeps {
+			dep, ok := rawDep.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			depName, _ := dep["name"].(string)
+			depName = strings.TrimSpace(depName)
+			if depName == "" {
+				continue
+			}
+			if allDeps == nil {
+				allDeps = make(map[string]bool)
+			}
+			allDeps[depName] = true
+			depStatus, _ := dep["status"].(string)
+			if strings.TrimSpace(depStatus) == "Complete" {
+				if completeDeps == nil {
+					completeDeps = make(map[string]bool)
+				}
+				completeDeps[depName] = true
+			} else {
+				if nonCompleteDeps == nil {
+					nonCompleteDeps = make(map[string]bool)
+				}
+				nonCompleteDeps[depName] = true
+			}
+		}
+		for depName := range nonCompleteDeps {
+			delete(completeDeps, depName)
+		}
+
+		idx := len(parsed)
+		parsed = append(parsed, parsedRJ{
+			name:            repName,
+			enabled:         rjEnabled,
+			indep:           rjIndep,
+			replicas:        replicas,
+			parallelism:     parallelism,
+			completions:     completions,
+			compMode:        compMode,
+			completeDeps:    completeDeps,
+			nonCompleteDeps: nonCompleteDeps,
+			allDeps:         allDeps,
+		})
+		if rjEnabled && replicas > 0 {
+			enabledActive = append(enabledActive, idx)
+		}
+	}
+
+	// hasCycleOrReachesEnabled reports whether node startIdx participates in or can reach
+	// a cycle, a duplicate replicatedJob name, or any opted-in replicatedJob via allDeps.
+	hasCycleOrReachesEnabled := func(startIdx int) bool {
+		state := make([]uint8, len(parsed)) // 0=unvisited, 1=visiting, 2=safe
+		var dfs func(int) bool
+		dfs = func(u int) bool {
+			state[u] = 1
+			for depName := range parsed[u].allDeps {
+				if enabledNames[depName] || nameCount[depName] > 1 {
+					return true
+				}
+				v, exists := byName[depName]
+				if !exists {
+					continue
+				}
+				if parsed[v].enabled || state[v] == 1 {
+					return true
+				}
+				if state[v] == 0 && dfs(v) {
+					return true
+				}
+			}
+			state[u] = 2
+			return false
+		}
+		return dfs(startIdx)
+	}
+
+	// reachesViaComplete reports whether enabledIdx reaches targetIdx strictly through
+	// status:"Complete" edges across uniquely named, acyclic, non-opted-in intermediates.
+	reachesViaComplete := func(enabledIdx, targetIdx int) bool {
+		visited := make([]bool, len(parsed))
+		queue := make([]string, 0, len(parsed[enabledIdx].completeDeps))
+		for depName := range parsed[enabledIdx].completeDeps {
+			queue = append(queue, depName)
+		}
+		for len(queue) > 0 {
+			curName := queue[0]
+			queue = queue[1:]
+			if curName == "" || nameCount[curName] != 1 {
+				continue
+			}
+			curIdx, exists := byName[curName]
+			if !exists || visited[curIdx] {
+				continue
+			}
+			visited[curIdx] = true
+			if parsed[curIdx].enabled || hasCycleOrReachesEnabled(curIdx) {
+				continue
+			}
+			if curIdx == targetIdx {
+				return true
+			}
+			for nextDep := range parsed[curIdx].completeDeps {
+				queue = append(queue, nextDep)
+			}
+		}
+		return false
+	}
+
+	isSequentialNonOptedInInit := func(targetIdx int) bool {
+		entry := parsed[targetIdx]
+		if entry.enabled || entry.name == "" || nameCount[entry.name] != 1 || len(enabledActive) == 0 {
+			return false
+		}
+		if hasCycleOrReachesEnabled(targetIdx) {
+			return false
+		}
+		for _, idx := range enabledActive {
+			if !reachesViaComplete(idx, targetIdx) {
+				return false
+			}
+		}
+		return true
+	}
+
+	totalPods := int64(0)
+	hasNonIndepRJ := false
+	var multiReason string
+	for i, entry := range parsed {
+		if entry.indep {
+			if entry.replicas > 0 && (entry.parallelism > 1 || entry.completions > 1) {
+				if !strings.EqualFold(entry.compMode, string(batchv1.IndexedCompletion)) {
+					shownMode := cmp.Or(entry.compMode, string(batchv1.NonIndexedCompletion))
 					if multiReason == "" {
 						multiReason = fmt.Sprintf("NonIndexed independent-tasks JobSet %s replicatedJob %q sets %s=true with parallelism=%d completions=%d and completionMode=%s; %s=true on multi-pod JobSet replicatedJobs requires template.spec.completionMode: Indexed",
-							js.GetName(), repName, annIndependentTasks, parallelism, completions, shownMode, annIndependentTasks)
+							js.GetName(), entry.name, annIndependentTasks, entry.parallelism, entry.completions, shownMode, annIndependentTasks)
 					}
 					anyEnabled = true
 				}
 			}
-			totalPods += replicas * parallelism
+			totalPods += entry.replicas * entry.parallelism
 			continue
 		}
-		if replicas > 0 {
+		if isSequentialNonOptedInInit(i) {
+			continue
+		}
+		if entry.replicas > 0 {
 			hasNonIndepRJ = true
 		}
-		if (replicas > 1 || parallelism > 1) && multiReason == "" && replicas > 0 {
-			multiReason = fmt.Sprintf("JobSet %s replicatedJob %q has replicas=%d parallelism=%d (>1 pod); Hibernaut v0.1.0 supports single-node workloads only", js.GetName(), repName, replicas, parallelism)
+		if (entry.replicas > 1 || entry.parallelism > 1) && multiReason == "" && entry.replicas > 0 {
+			multiReason = fmt.Sprintf("JobSet %s replicatedJob %q has replicas=%d parallelism=%d (>1 pod); Hibernaut supports single-node workloads only", js.GetName(), entry.name, entry.replicas, entry.parallelism)
 		}
-		totalPods += replicas * parallelism
+		totalPods += entry.replicas * entry.parallelism
 	}
 	if !anyEnabled {
 		return false, ""
@@ -3970,7 +4252,7 @@ func isMultiPodJobSetWithPodOptIn(js *unstructured.Unstructured, podRJName strin
 		return true, multiReason
 	}
 	if hasNonIndepRJ && totalPods > 1 {
-		return true, fmt.Sprintf("JobSet %s spans %d coordinated pods across replicatedJobs; Hibernaut v0.1.0 supports single-node workloads only", js.GetName(), totalPods)
+		return true, fmt.Sprintf("JobSet %s spans %d coordinated pods across replicatedJobs; Hibernaut supports single-node workloads only", js.GetName(), totalPods)
 	}
 	return false, ""
 }
@@ -4042,7 +4324,7 @@ func isMultiPodPyTorchJobWithPodOptIn(ptj *unstructured.Unstructured, podReplica
 			hasNonIndepSpec = true
 		}
 		if replicas > 1 && multiReason == "" {
-			multiReason = fmt.Sprintf("PyTorchJob %s %s has replicas=%d (>1 pod); Hibernaut v0.1.0 supports single-node workloads only", ptj.GetName(), rType, replicas)
+			multiReason = fmt.Sprintf("PyTorchJob %s %s has replicas=%d (>1 pod); Hibernaut supports single-node workloads only", ptj.GetName(), rType, replicas)
 		}
 		totalReplicas += replicas
 	}
@@ -4053,7 +4335,7 @@ func isMultiPodPyTorchJobWithPodOptIn(ptj *unstructured.Unstructured, podReplica
 		return true, multiReason
 	}
 	if hasNonIndepSpec && totalReplicas > 1 {
-		return true, fmt.Sprintf("PyTorchJob %s has %d total distributed pods (Master+Worker); Hibernaut v0.1.0 supports single-node workloads only", ptj.GetName(), totalReplicas)
+		return true, fmt.Sprintf("PyTorchJob %s has %d total distributed pods (Master+Worker); Hibernaut supports single-node workloads only", ptj.GetName(), totalReplicas)
 	}
 	return false, ""
 }
@@ -4083,7 +4365,7 @@ func isMultiPodJobWithPodOptIn(job *batchv1.Job, podIndepOptIn bool) (bool, stri
 		return false, ""
 	}
 	if parallelism > 1 {
-		return true, fmt.Sprintf("Job %s has parallelism=%d (>1 concurrent pod); Hibernaut v0.1.0 supports single-node workloads only (set %s=true with spec.completionMode: Indexed only for independent single-node array tasks)", job.Name, parallelism, annIndependentTasks)
+		return true, fmt.Sprintf("Job %s has parallelism=%d (>1 concurrent pod); Hibernaut supports single-node workloads only (set %s=true with spec.completionMode: Indexed only for independent single-node array tasks)", job.Name, parallelism, annIndependentTasks)
 	}
 	return false, ""
 }
@@ -4336,7 +4618,7 @@ func (c *Controller) reportNodeGPUDriverScoped(ctx context.Context, verifiedNode
 	verifiedNode = strings.TrimSpace(verifiedNode)
 	driver := strings.TrimSpace(rawDriver)
 	if verifiedNode == "" {
-		return fmt.Errorf("forbidden: empty verified node")
+		return newAgentActionDenial(agentActionDenyNodeScope, "forbidden: empty verified node")
 	}
 	if !workload.IsNumericDriverVersion(driver) {
 		return fmt.Errorf("invalid GPU driver version %q: must be numeric version string", rawDriver)
@@ -4391,7 +4673,7 @@ func (c *Controller) checkPoolKernelDriverCompatScoped(ctx context.Context, veri
 		return false, fmt.Errorf("missing pod namespace or name")
 	}
 	if c.isProtectedNamespace(ns) {
-		return false, fmt.Errorf("forbidden namespace %q", ns)
+		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden namespace %q", ns)
 	}
 	if workload.IsNumericDriverVersion(req.CallerNodeDriver) {
 		c.recordObservedNodeDriver(verifiedNode, req.CallerNodeDriver)
@@ -4415,7 +4697,7 @@ func (c *Controller) checkPoolKernelDriverCompatScoped(ctx context.Context, veri
 		livePod = fetched
 	}
 	if strings.TrimSpace(livePod.Spec.NodeName) != verifiedNode {
-		return false, fmt.Errorf("forbidden: pod %s/%s is scheduled on %q, not caller node %q", ns, podName, livePod.Spec.NodeName, verifiedNode)
+		return false, newAgentActionDenial(agentActionDenyNodeScope, "forbidden: pod %s/%s is scheduled on %q, not caller node %q", ns, podName, livePod.Spec.NodeName, verifiedNode)
 	}
 	if req.ExpectedPodUID != "" && string(livePod.UID) != strings.TrimSpace(req.ExpectedPodUID) {
 		return false, nil
@@ -5018,7 +5300,7 @@ func (c *Controller) recordSnapshotGCScoped(ctx context.Context, verifiedNode st
 		return false, fmt.Errorf("missing podNamespace or hibernautName")
 	}
 	if c.isProtectedNamespace(ns) {
-		return false, fmt.Errorf("forbidden namespace %q", ns)
+		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden namespace %q", ns)
 	}
 	if req.DeletedObjects < 0 || req.ReclaimedBytes < 0 {
 		return false, fmt.Errorf("invalid negative GC stats")
@@ -5143,7 +5425,7 @@ func (c *Controller) recordSnapshotGCScoped(ctx context.Context, verifiedNode st
 			slices.Contains(incompatNodes, verifiedNode) ||
 			slices.Contains(activeHostFaultNodes, verifiedNode)
 		if !nodeAuthorized {
-			return false, fmt.Errorf("forbidden: caller node %q is not authorized to record snapshot GC on %s/%s", verifiedNode, ns, smName)
+			return false, newAgentActionDenial(agentActionDenyNodeScope, "forbidden: caller node %q is not authorized to record snapshot GC on %s/%s", verifiedNode, ns, smName)
 		}
 
 		recordedIDs := parseCommaSeparatedSnapshotIDs(recordedRaw)
@@ -5192,13 +5474,13 @@ func (c *Controller) recordSnapshotGCScoped(ctx context.Context, verifiedNode st
 
 		for _, id := range cleanIDs {
 			if id == curLastSnap || id == curPrevSnap || id == curInProgSnap || id == curRestoreTargetSnap || id == curActiveRestoreSnap {
-				return false, fmt.Errorf("forbidden: snapshot %q is currently active on %s/%s", id, ns, smName)
+				return false, newAgentActionDenial(agentActionDenySnapshotScope, "forbidden: snapshot %q is currently active on %s/%s", id, ns, smName)
 			}
 			if !knownSet[id] {
-				return false, fmt.Errorf("forbidden: snapshot %q is not a known/evicted/expired snapshot of %s/%s", id, ns, smName)
+				return false, newAgentActionDenial(agentActionDenySnapshotScope, "forbidden: snapshot %q is not a known/evicted/expired snapshot of %s/%s", id, ns, smName)
 			}
 			if fencedCaller && !fencedAllowedSet[id] && !recordedSet[id] {
-				return false, fmt.Errorf("forbidden: fenced caller node %q is not authorized for snapshot %q on %s/%s (currentNode=%q targetNode=%q)", verifiedNode, id, ns, smName, curCurrent, curTarget)
+				return false, newAgentActionDenial(agentActionDenyFenced, "forbidden: fenced caller node %q is not authorized for snapshot %q on %s/%s (currentNode=%q targetNode=%q)", verifiedNode, id, ns, smName, curCurrent, curTarget)
 			}
 		}
 

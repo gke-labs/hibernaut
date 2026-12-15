@@ -21,8 +21,8 @@
 # dependencies and zero GPLv3 build tools (patchelf / binutils) in the final
 # runtime stage.
 
-ARG GO_VERSION=1.27.4
-ARG GO_IMAGE_DIGEST=sha256:6c84d962396dfb090cedb41e7ec9e9f979888641bb159a317a2bcb11c4f99bd5
+ARG GO_VERSION=1.27.5
+ARG GO_IMAGE_DIGEST=sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
 ARG UBUNTU_DIGEST=sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 ARG CUDA_HEADERS_IMAGE=nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-devel-ubuntu24.04@sha256:843a5e81ed49ad2a2787aa10e48e926dc1f9440522a122ec2a637c27039fc77d
 
@@ -36,7 +36,7 @@ FROM golang:${GO_VERSION}@${GO_IMAGE_DIGEST} AS go-builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.2.0
+ARG VERSION=0.2.1
 ARG GIT_COMMIT=unknown
 
 WORKDIR /workspace
@@ -236,7 +236,11 @@ FROM ubuntu:24.04@${UBUNTU_DIGEST} AS bundle
 
 ENV DEBIAN_FRONTEND=noninteractive
 
+# Upgrade glibc (libc6, libc-bin) from noble-security (>= 2.39-0ubuntu8.13, CVE-2026-136270)
+# because the pinned ubuntu:24.04 digest (noble-20261120.1) still ships 2.39-0ubuntu8.12.
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    --only-upgrade libc6 libc-bin \
+    && apt-get install -y --no-install-recommends \
     binutils \
     libacl1 \
     libbsd0 \
@@ -350,7 +354,11 @@ FROM ubuntu:24.04@${UBUNTU_DIGEST} AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
+# Upgrade glibc (libc6, libc-bin) from noble-security (>= 2.39-0ubuntu8.13, CVE-2026-136270)
+# because the pinned ubuntu:24.04 digest (noble-20261120.1) still ships 2.39-0ubuntu8.12.
 RUN apt-get update && apt-get install -y --no-install-recommends \
+    --only-upgrade libc6 libc-bin \
+    && apt-get install -y --no-install-recommends \
     ca-certificates \
     libacl1 \
     libbsd0 \

@@ -92,12 +92,22 @@ func (c *Controller) recordAdmissionSnapshotVerifyFailure(
 	if c == nil || err == nil || isDryRun {
 		return
 	}
-	metrics.Default().IncWorkloadStateSyncFailure("hydrate")
-	c.log.Error(err, "Transient GCS error verifying committed snapshot during Pod admission; failing closed for retry",
-		"hibernaut", target.HibernautName,
-		"namespace", target.Namespace,
-		"snapshotID", snapID,
-	)
+	isBudgetExhausted := errors.Is(err, errAdmissionVerifyBudgetExhausted)
+	if isBudgetExhausted {
+		metrics.Default().IncWorkloadStateSyncFailure("admission_budget")
+		c.log.Error(err, "Admission webhook deadline budget exhausted before verifying committed snapshot; failing closed for retry",
+			"hibernaut", target.HibernautName,
+			"namespace", target.Namespace,
+			"snapshotID", snapID,
+		)
+	} else {
+		metrics.Default().IncWorkloadStateSyncFailure("hydrate")
+		c.log.Error(err, "Transient GCS error verifying committed snapshot during Pod admission; failing closed for retry",
+			"hibernaut", target.HibernautName,
+			"namespace", target.Namespace,
+			"snapshotID", snapID,
+		)
+	}
 	if !c.canEmitEvents() || !c.allowRateLimitedWarning("workload-state-hydrate:"+target.Namespace+"/"+target.HibernautName, 10*time.Minute) {
 		return
 	}
@@ -123,7 +133,12 @@ func (c *Controller) recordAdmissionSnapshotVerifyFailure(
 	}
 	evCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	msg := fmt.Sprintf("Transient %s error verifying committed snapshot %s for Hibernaut %s/%s during Pod admission: %v", storageLabelForClient(c.currentGCSClient()), snapID, target.Namespace, target.HibernautName, err)
+	var msg string
+	if isBudgetExhausted {
+		msg = fmt.Sprintf("Admission webhook deadline budget exhausted before verifying committed snapshot %s for Hibernaut %s/%s during Pod admission: %v", snapID, target.Namespace, target.HibernautName, err)
+	} else {
+		msg = fmt.Sprintf("Transient %s error verifying committed snapshot %s for Hibernaut %s/%s during Pod admission: %v", storageLabelForClient(c.currentGCSClient()), snapID, target.Namespace, target.HibernautName, err)
+	}
 	c.emitEvent(evCtx, corev1.EventTypeWarning, events.ReasonWorkloadStateHydrationFailed, msg, refs...)
 }
 
@@ -224,7 +239,9 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 	// Section 4.2 + Hydrate GCS WorkloadState BEFORE creating the CR in apiserver
 	// and fail closed on any GCS/network/permission/timeout/verification error so transient
 	// GCS outages never create a blank Pending CR that wipes MultiKueue progress to step 0.
-	if gcs := c.currentGCSClient(); gcs != nil && !skipStateHydration && dm.LogicalKey != "" && !dm.Completed {
+	// Skip WorkloadState hydration for all Deployments in v0.2.1 because WorkloadState does not
+	// carry a signed templateHash yet (adding one would break v0.2.0 HMAC verification during rollback).
+	if gcs := c.currentGCSClient(); gcs != nil && !skipStateHydration && dm.LogicalKey != "" && !dm.Completed && dm.WorkloadKind != workload.KindDeployment {
 		candidateKeys := []string{dm.LogicalKey}
 		if dm.WorkloadKind == workload.KindJobSet {
 			suffix := strings.TrimPrefix(dm.Name, workload.SanitizeDNSName(dm.WorkloadName)+"-")
@@ -572,6 +589,9 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 	}
 	if hydratedColdRestartReason != "" {
 		status["lastColdRestartReason"] = hydratedColdRestartReason
+	}
+	if strings.TrimSpace(dm.TemplateHash) != "" {
+		status["templateHash"] = strings.TrimSpace(dm.TemplateHash)
 	}
 	if hydratedSnap != "" {
 		status["lastSnapshotID"] = hydratedSnap

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -27,22 +28,28 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
 	admissionv1 "k8s.io/api/admission/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/utils/ptr"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/internalauth"
 	"github.com/gke-labs/hibernaut/pkg/metrics"
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
 func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRequest) *admissionv1.AdmissionResponse {
+	admissionDeadline := c.now().Add(c.effectiveAdmissionDeadlineBudget())
 	var pod corev1.Pod
 	if err := json.Unmarshal(req.Object.Raw, &pod); err != nil {
 		return &admissionv1.AdmissionResponse{Allowed: true}
@@ -87,9 +94,12 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		stripPass1HibernautSpecMutations(&pod, wasEntrypointOnlyPass1)
 	}
 	var userSuppliedSnapshotBucket string
+	var pass1UploadBucket string
 	if isCreateOp {
 		if !wasInjectedPass1 && pod.Annotations != nil {
 			userSuppliedSnapshotBucket = strings.TrimSpace(pod.Annotations[annSnapshotBucket])
+		} else if wasInjectedPass1 && pod.Annotations != nil {
+			pass1UploadBucket = strings.TrimSpace(pod.Annotations[workload.AnnotationUploadBucket])
 		}
 		pod.Annotations = c.sanitizeIncomingPodAnnotationsOnCreate(pod.Annotations)
 	}
@@ -116,7 +126,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 	}
 
 	if isSlurm, detail := workload.IsSlurmPod(&pod); isSlurm {
-		slurmWarn := fmt.Sprintf("Slurm / Slinky / K8s Bridge pods (%s) are not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", detail)
+		slurmWarn := fmt.Sprintf("Slurm / Slinky / K8s Bridge pods (%s) are not supported in GKE Hibernaut; pod admitted unmutated", detail)
 		if !isDryRun {
 			recordWebhookBypassed("slurm_unsupported")
 			if c.canEmitEvents() {
@@ -241,7 +251,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, rayWarn)
 	}
 
-	target, hasTarget := workload.ResolvePodTarget(&pod)
+	target, hasTarget, deployObj, deployRejectName, deployRejectReason := c.resolvePodTargetForAdmission(ctx, &pod)
 	if isMulti, reason, ownerRef := c.detectMultiPodDistributedWorkload(ctx, &pod, target, hasTarget); isMulti {
 		if !isDryRun {
 			recordWebhookBypassed(events.ReasonMultiNodeUnsupported)
@@ -263,6 +273,11 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		// hibernaut.gke.io/bypassed="true" and stripped restore annotations so multiple replicas
 		// never collide on a single Hibernaut CR and hibernaut-agent never touches them.
 		_, ownerKind, ownerName, reason := workload.DetectUnsupportedPodOwner(&pod)
+		if deployRejectReason != "" {
+			ownerKind = workload.KindDeployment
+			ownerName = cmp.Or(deployRejectName, ownerName)
+			reason = deployRejectReason
+		}
 		if reason == "" {
 			reason = "Pod owner is not supported by Hibernaut; bypassing Hibernaut mutation"
 		}
@@ -270,8 +285,20 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 			recordWebhookBypassed(events.ReasonUnsupportedWorkload)
 			warnKey := fmt.Sprintf("%s/%s/%s", ns, cmp.Or(ownerKind, "Pod"), cmp.Or(ownerName, pod.GenerateName, pod.Name))
 			var refs []events.ObjectRef
+			if deployObj != nil {
+				refs = append(refs, events.ObjectRef{
+					APIVersion: "apps/v1",
+					Kind:       workload.KindDeployment,
+					Namespace:  ns,
+					Name:       deployObj.Name,
+					UID:        deployObj.UID,
+				})
+			}
 			if pod.Name != "" {
 				refs = append(refs, events.RefFromPod(&pod))
+			}
+			if deployObj != nil && deployRejectReason != "" {
+				c.invalidateDeploymentSnapshotsOnIneligibleBypass(ctx, ns, deployObj, deployRejectReason)
 			}
 			c.emitUnsupportedWorkloadWarningOnce(ctx, warnKey, reason, refs...)
 		}
@@ -302,9 +329,60 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		}
 	}
 
+	whDyn := c.webhookDynamicClient()
+	var preExistingSM *unstructured.Unstructured
+	if whDyn != nil {
+		existing, gErr := whDyn.Resource(hibernautGVR).Namespace(ns).Get(ctx, target.HibernautName, metav1.GetOptions{})
+		if gErr != nil && !apierrors.IsNotFound(gErr) {
+			return &admissionv1.AdmissionResponse{
+				Allowed: false,
+				Result: &metav1.Status{
+					Status:  metav1.StatusFailure,
+					Message: fmt.Sprintf("failed to inspect companion Hibernaut %s/%s: %v", ns, target.HibernautName, gErr),
+					Reason:  metav1.StatusReasonInternalError,
+					Code:    http.StatusInternalServerError,
+				},
+			}
+		}
+		if gErr == nil {
+			preExistingSM = existing
+		}
+	}
+
 	// Layer 1 WorkloadKeyCollision guard: query podByMigrationIndex for any active non-terminal
-	// Pod already bound to target.HibernautName without a distinct replica-index.
-	if colliding, collidingPodName, colReason := c.detectWorkloadKeyCollisionAtAdmission(ctx, ns, target.HibernautName, &pod); colliding {
+	// Pod already bound to target.HibernautName without a distinct replica-index, exempting
+	// only the source Pod of preExistingSM during a bounded deferred-kill handoff window.
+	if colliding, collidingPodName, colReason := c.detectWorkloadKeyCollisionAtAdmissionWithSM(ctx, ns, target.HibernautName, &pod, preExistingSM); colliding {
+		if target.WorkloadKind == workload.KindDeployment && deployObj != nil && deployObj.UID != "" {
+			if incomingHash := strings.TrimSpace(pod.Labels[workload.LabelPodTemplateHash]); incomingHash != "" {
+				var cp *corev1.Pod
+				if collidingPodName != "" {
+					cp = c.getCachedOrLivePodForCollision(ctx, ns, collidingPodName)
+				}
+				if c.podOwnedByDeploymentUID(ctx, ns, cp, deployObj.UID) {
+					storedHash := ""
+					if preExistingSM != nil && preExistingSM.Object != nil {
+						storedHash, _, _ = unstructured.NestedString(preExistingSM.Object, "status", "templateHash")
+						storedHash = strings.TrimSpace(storedHash)
+					}
+					collidingHash := ""
+					if cp.Labels != nil {
+						collidingHash = strings.TrimSpace(cp.Labels[workload.LabelPodTemplateHash])
+					}
+					if (storedHash != "" && storedHash != incomingHash) || (collidingHash != "" && collidingHash != incomingHash) {
+						return &admissionv1.AdmissionResponse{
+							Allowed: false,
+							Result: &metav1.Status{
+								Status:  metav1.StatusFailure,
+								Message: fmt.Sprintf("Deployment rollout Pod %s/%s (templateHash=%s) is waiting for prior revision Pod %s/%s to terminate; retry admission", ns, cmp.Or(pod.Name, pod.GenerateName), incomingHash, ns, collidingPodName),
+								Reason:  metav1.StatusReasonInternalError,
+								Code:    http.StatusInternalServerError,
+							},
+						}
+					}
+				}
+			}
+		}
 		if !isDryRun {
 			recordWebhookBypassed(workload.EventReasonWorkloadKeyCollision)
 			if c.canEmitEvents() {
@@ -329,7 +407,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, colReason)
 	}
 
-	var restoreTarget, restoreBucket, preemptedNode, currentNode, fallbackPolicy string
+	var restoreTarget, restoreBucket, uploadBucketOverride, preemptedNode, currentNode, fallbackPolicy string
 	var restoreInterruptions int64
 	var failedRestoreNodes, incompatibleRestoreNodes, incompatibleAccelerators []string
 	var rawHostFaultNodes []interface{}
@@ -340,27 +418,8 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		if !isDryRun {
 			c.clearHydrationBackoff(ns + "/" + target.HibernautName)
 		}
-		whDyn := c.webhookDynamicClient()
-		var preExistingSM *unstructured.Unstructured
 		var dryRunSM *unstructured.Unstructured
-		if whDyn != nil {
-			existing, gErr := whDyn.Resource(hibernautGVR).Namespace(ns).Get(ctx, target.HibernautName, metav1.GetOptions{})
-			if gErr != nil && !apierrors.IsNotFound(gErr) {
-				return &admissionv1.AdmissionResponse{
-					Allowed: false,
-					Result: &metav1.Status{
-						Status:  metav1.StatusFailure,
-						Message: fmt.Sprintf("failed to inspect companion Hibernaut %s/%s: %v", ns, target.HibernautName, gErr),
-						Reason:  metav1.StatusReasonInternalError,
-						Code:    http.StatusInternalServerError,
-					},
-				}
-			}
-			if gErr == nil {
-				preExistingSM = existing
-			}
-		}
-		if _, recreatedPre, spoofReason, oErr := c.evaluateHibernautWorkloadOwnerMatch(ctx, preExistingSM, target, &pod); oErr != nil {
+		if _, recreatedPre, spoofReason, oErr := c.evaluateHibernautWorkloadOwnerMatchWithDeploy(ctx, preExistingSM, target, &pod, deployObj); oErr != nil {
 			return &admissionv1.AdmissionResponse{
 				Allowed: false,
 				Result: &metav1.Status{
@@ -385,7 +444,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 				return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, isDryRun, cpuBypassReason)
 			}
 		} else if preExistingSM == nil && !recreatedPre && (whDyn != nil || isDryRun) {
-			createdSM, ensureErr := c.ensureHibernautFromPod(ctx, target, &pod, isDryRun)
+			createdSM, ensureErr := c.ensureHibernautFromPodWithDeploy(ctx, target, &pod, isDryRun, deployObj)
 			if ensureErr != nil {
 				var cpuBypassErr *cpuOnlyAdmissionBypassError
 				if errors.As(ensureErr, &cpuBypassErr) {
@@ -407,7 +466,11 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		} else if cpuNeedsContinuationCheck && preExistingSM == nil {
 			return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, isDryRun, cpuBypassReason)
 		}
-		for wait := 0; wait < 12; wait++ {
+		getRetries := 0
+		phaseInitRetries := 0
+		termWaitIters := 0
+		var terminatingWaitDeadline time.Time
+		for {
 			var sm *unstructured.Unstructured
 			var err error
 			if isDryRun && dryRunSM != nil {
@@ -419,9 +482,11 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 			}
 			if err != nil {
 				if !apierrors.IsNotFound(err) {
-					if wait < 2 && ctx.Err() == nil {
-						time.Sleep(25 * time.Millisecond)
-						continue
+					if getRetries < 2 && ctx.Err() == nil {
+						getRetries++
+						if sleepWithContext(ctx, 25*time.Millisecond) {
+							continue
+						}
 					}
 					return &admissionv1.AdmissionResponse{
 						Allowed: false,
@@ -438,7 +503,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 			if sm == nil {
 				break
 			}
-			matchesOwner, recreatedOwner, spoofReason, oErr := c.evaluateHibernautWorkloadOwnerMatch(ctx, sm, target, &pod)
+			matchesOwner, recreatedOwner, spoofReason, oErr := c.evaluateHibernautWorkloadOwnerMatchWithDeploy(ctx, sm, target, &pod, deployObj)
 			if oErr != nil {
 				return &admissionv1.AdmissionResponse{
 					Allowed: false,
@@ -462,7 +527,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 				return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, spoofReason)
 			}
 			if sm.GetDeletionTimestamp() != nil || (!matchesOwner && recreatedOwner) {
-				refreshed, rErr := c.resetStaleHibernautForRecreatedWorkload(ctx, sm, target, &pod, isDryRun)
+				refreshed, rErr := c.resetStaleHibernautForRecreatedWorkloadWithDeploy(ctx, sm, target, &pod, isDryRun, deployObj)
 				if rErr != nil {
 					var cpuBypassErr *cpuOnlyAdmissionBypassError
 					if errors.As(rErr, &cpuBypassErr) {
@@ -489,7 +554,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 						},
 					}
 				}
-				matchesRefreshed, recreatedRefreshed, spoofRefreshed, roErr := c.evaluateHibernautWorkloadOwnerMatch(ctx, refreshed, target, &pod)
+				matchesRefreshed, recreatedRefreshed, spoofRefreshed, roErr := c.evaluateHibernautWorkloadOwnerMatchWithDeploy(ctx, refreshed, target, &pod, deployObj)
 				if roErr != nil {
 					return &admissionv1.AdmissionResponse{
 						Allowed: false,
@@ -537,8 +602,11 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 			snapshotBucket, _, _ := unstructured.NestedString(sm.Object, "status", "snapshotBucket")
 			previousSnapshotID, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotID")
 			previousSnapshotBucket, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotBucket")
+			uploadBucketOverride, _, _ = unstructured.NestedString(sm.Object, "status", "uploadBucketOverride")
+			uploadBucketOverride = strings.TrimSpace(uploadBucketOverride)
 			restoreTargetSnapshotID, _, _ := unstructured.NestedString(sm.Object, "status", "restoreTargetSnapshotID")
 			exhaustedSnapshotID, _, _ := unstructured.NestedString(sm.Object, "status", "exhaustedSnapshotID")
+			incompatibleSnapshotIDs, _, _ := unstructured.NestedStringSlice(sm.Object, "status", "incompatibleSnapshotIDs")
 			antiAffinityRelaxed, _, _ = unstructured.NestedBool(sm.Object, "status", "antiAffinityRelaxed")
 			failedRestoreNodes, _, _ = unstructured.NestedStringSlice(sm.Object, "status", "failedRestoreNodes")
 			incompatibleRestoreNodes, _, _ = unstructured.NestedStringSlice(sm.Object, "status", "incompatibleRestoreNodes")
@@ -564,9 +632,11 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 			isFailClosed := workload.NormalizeFallbackPolicy(effectiveFB) == workload.FallbackFail
 
 			if phase == "" && !isDryRun {
-				if wait < 6 {
-					time.Sleep(100 * time.Millisecond)
-					continue
+				if phaseInitRetries < 6 && c.now().Before(admissionDeadline.Add(-c.effectiveAdmissionVerifyDeadlineSlack())) {
+					phaseInitRetries++
+					if sleepWithContext(ctx, 100*time.Millisecond) {
+						continue
+					}
 				}
 				return &admissionv1.AdmissionResponse{
 					Allowed: false,
@@ -576,6 +646,73 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 						Reason:  metav1.StatusReasonInternalError,
 						Code:    http.StatusInternalServerError,
 					},
+				}
+			}
+			if target.WorkloadKind == workload.KindDeployment {
+				storedHash, _, _ := unstructured.NestedString(sm.Object, "status", "templateHash")
+				storedHash = strings.TrimSpace(storedHash)
+				incomingHash := strings.TrimSpace(pod.Labels[workload.LabelPodTemplateHash])
+				if storedHash != "" && incomingHash != "" && storedHash != incomingHash {
+					if activeSnap, inFlight := isDeploymentCaptureInFlight(sm, c.now()); inFlight {
+						return &admissionv1.AdmissionResponse{
+							Allowed: false,
+							Result: &metav1.Status{
+								Status:  metav1.StatusFailure,
+								Message: fmt.Sprintf("Deployment Hibernaut %s/%s has in-flight snapshot %s within captureDeadline grace; retry rollout Pod admission once capture completes", ns, target.HibernautName, activeSnap),
+								Reason:  metav1.StatusReasonInternalError,
+								Code:    http.StatusInternalServerError,
+							},
+						}
+					}
+					if !isDryRun {
+						updatedSM, abandonErr := c.abandonDeploymentSnapshotsOnRollout(ctx, ns, sm, storedHash, incomingHash)
+						if abandonErr != nil {
+							return &admissionv1.AdmissionResponse{
+								Allowed: false,
+								Result: &metav1.Status{
+									Status:  metav1.StatusFailure,
+									Message: fmt.Sprintf("failed to abandon prior Deployment snapshots on template rollout for Hibernaut %s/%s: %v", ns, target.HibernautName, abandonErr),
+									Reason:  metav1.StatusReasonInternalError,
+									Code:    http.StatusInternalServerError,
+								},
+							}
+						}
+						sm = updatedSM
+						smObj = updatedSM
+					}
+					restoreTarget = ""
+					restoreBucket = ""
+					break
+				}
+				if storedHash == "" {
+					if incomingHash != "" && !isDryRun {
+						updatedSM, stampErr := c.persistTemplateHashOnHibernaut(ctx, ns, sm, incomingHash)
+						if stampErr != nil {
+							return &admissionv1.AdmissionResponse{
+								Allowed: false,
+								Result: &metav1.Status{
+									Status:  metav1.StatusFailure,
+									Message: fmt.Sprintf("failed to stamp Deployment templateHash on Hibernaut %s/%s: %v", ns, target.HibernautName, stampErr),
+									Reason:  metav1.StatusReasonInternalError,
+									Code:    http.StatusInternalServerError,
+								},
+							}
+						}
+						afterHash, _, _ := unstructured.NestedString(updatedSM.Object, "status", "templateHash")
+						if strings.TrimSpace(afterHash) != "" && strings.TrimSpace(afterHash) != incomingHash {
+							continue
+						}
+						sm = updatedSM
+						smObj = updatedSM
+					}
+					restoreTarget = ""
+					restoreBucket = ""
+					break
+				}
+				if incomingHash == "" {
+					restoreTarget = ""
+					restoreBucket = ""
+					break
 				}
 			}
 			if phase == "Failed" {
@@ -613,9 +750,21 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 					"hibernaut", target.HibernautName, "inProgressSnapshotID", inProgressID, "bucket", restoreBucket, "preemptedNode", preemptedNode)
 				break
 			}
-			if !isDryRun && phase != "Migrating" && phase != "Migrating (ColdRestart)" && c.hasTerminatingPodForMigration(ctx, ns, target.HibernautName) && wait < 11 {
-				time.Sleep(200 * time.Millisecond)
-				continue
+			if !isDryRun && phase != "Migrating" && phase != "Migrating (ColdRestart)" && c.hasTerminatingPodForMigration(ctx, ns, target.HibernautName) {
+				if terminatingWaitDeadline.IsZero() {
+					terminatingWaitDeadline = c.now().Add(c.effectiveTerminatingPodWaitBudget())
+					maxTermDeadline := admissionDeadline.Add(-c.effectiveAdmissionVerifyDeadlineSlack())
+					if maxTermDeadline.Before(terminatingWaitDeadline) {
+						terminatingWaitDeadline = maxTermDeadline
+					}
+				}
+				rem := terminatingWaitDeadline.Sub(c.now())
+				if rem > 0 && termWaitIters < 20 {
+					termWaitIters++
+					if sleepWithContext(ctx, min(200*time.Millisecond, rem)) {
+						continue
+					}
+				}
 			}
 			if lastSnapshotID != "" || previousSnapshotID != "" {
 				updatedSM, expired, failClosed, denyMsg := c.expireStaleSnapshotsIfNeeded(ctx, sm, ns, &pod, nil, isDryRun)
@@ -650,20 +799,17 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 					break
 				}
 			}
-			if restoreTargetSnapshotID != "" && restoreTargetSnapshotID == previousSnapshotID && previousSnapshotID != "" && restoreTargetSnapshotID != exhaustedSnapshotID {
+			if restoreTargetSnapshotID != "" && restoreTargetSnapshotID == previousSnapshotID && previousSnapshotID != "" && restoreTargetSnapshotID != exhaustedSnapshotID && !slices.Contains(incompatibleSnapshotIDs, previousSnapshotID) {
 				if c.currentGCSClient() != nil {
-					verifyCtx, cancelVerify := context.WithTimeout(ctx, 4*time.Second)
-					_, prevBkt, prevOK, prevTransientErr := c.resolveCommittedSnapshotContainerAndBucketWithNSChecked(verifyCtx, ns, sm, previousSnapshotID, containerName, previousSnapshotBucket)
-					cancelVerify()
-					if prevOK {
+					if _, cachedPrevBkt, hit := c.lookupCommittedSnapshotCache(ns, sm, previousSnapshotID, containerName, previousSnapshotBucket); hit {
 						restoreTarget = previousSnapshotID
-						restoreBucket = prevBkt
-						c.log.Info("Admitting replacement Pod targeting N-1 fallback snapshot",
-							"hibernaut", target.HibernautName, "previousSnapshotID", previousSnapshotID, "bucket", prevBkt)
-					} else if prevTransientErr != nil {
-						c.recordAdmissionSnapshotVerifyFailure(ctx, sm, target, &pod, isDryRun, previousSnapshotID, prevTransientErr)
-						msg := fmt.Sprintf("transient %s error verifying N-1 snapshot %s for %s/%s: %v",
-							storageLabelForClient(c.currentGCSClient()), previousSnapshotID, ns, target.HibernautName, prevTransientErr)
+						restoreBucket = cachedPrevBkt
+						c.log.Info("Admitting replacement Pod targeting cached N-1 fallback snapshot",
+							"hibernaut", target.HibernautName, "previousSnapshotID", previousSnapshotID, "bucket", cachedPrevBkt)
+					} else if verifyCtx, cancelVerify, budgetErr := c.admissionVerifyContext(ctx, admissionDeadline); budgetErr != nil {
+						c.recordAdmissionSnapshotVerifyFailure(ctx, sm, target, &pod, isDryRun, previousSnapshotID, budgetErr)
+						msg := fmt.Sprintf("admission webhook deadline budget exhausted verifying N-1 snapshot %s for %s/%s: %v",
+							previousSnapshotID, ns, target.HibernautName, budgetErr)
 						return &admissionv1.AdmissionResponse{
 							Allowed: false,
 							Result: &metav1.Status{
@@ -673,30 +819,52 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 								Code:    http.StatusInternalServerError,
 							},
 						}
-					} else if isFailClosed {
-						denyMsg := fmt.Sprintf("requested N-1 snapshot %s for %s/%s is uncommitted or corrupted in %s under fallback-policy=Fail; refusing step-0 cold restart",
-							previousSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
-						c.markHibernautFailedFromAdmission(ctx, sm, target, denyMsg, isDryRun)
-						return &admissionv1.AdmissionResponse{
-							Allowed: false,
-							Result: &metav1.Status{
-								Status:  metav1.StatusFailure,
-								Message: denyMsg,
-								Reason:  metav1.StatusReasonForbidden,
-								Code:    http.StatusForbidden,
-							},
-						}
 					} else {
-						coldMsg := fmt.Sprintf("Requested N-1 snapshot %s for %s/%s is missing, uncommitted, or corrupted in %s; fallbackPolicy=ColdRestart restarting from step 0",
-							previousSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
-						c.log.Info("Requested N-1 restoreTargetSnapshotID is not committed in GCS; transitioning Hibernaut to ColdRestart and omitting restore-from",
-							"hibernaut", target.HibernautName, "previousSnapshotID", previousSnapshotID)
-						excludedIDs := []string{previousSnapshotID}
-						if lastSnapshotID != "" && lastSnapshotID != previousSnapshotID {
-							excludedIDs = append(excludedIDs, lastSnapshotID)
+						_, prevBkt, prevOK, prevTransientErr := c.resolveCommittedSnapshotContainerAndBucketWithNSChecked(verifyCtx, ns, sm, previousSnapshotID, containerName, previousSnapshotBucket)
+						cancelVerify()
+						if prevOK {
+							restoreTarget = previousSnapshotID
+							restoreBucket = prevBkt
+							c.log.Info("Admitting replacement Pod targeting N-1 fallback snapshot",
+								"hibernaut", target.HibernautName, "previousSnapshotID", previousSnapshotID, "bucket", prevBkt)
+						} else if prevTransientErr != nil {
+							c.recordAdmissionSnapshotVerifyFailure(ctx, sm, target, &pod, isDryRun, previousSnapshotID, prevTransientErr)
+							msg := fmt.Sprintf("transient %s error verifying N-1 snapshot %s for %s/%s: %v",
+								storageLabelForClient(c.currentGCSClient()), previousSnapshotID, ns, target.HibernautName, prevTransientErr)
+							return &admissionv1.AdmissionResponse{
+								Allowed: false,
+								Result: &metav1.Status{
+									Status:  metav1.StatusFailure,
+									Message: msg,
+									Reason:  metav1.StatusReasonInternalError,
+									Code:    http.StatusInternalServerError,
+								},
+							}
+						} else if isFailClosed {
+							denyMsg := fmt.Sprintf("requested N-1 snapshot %s for %s/%s is uncommitted or corrupted in %s under fallback-policy=Fail; refusing step-0 cold restart",
+								previousSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
+							c.markHibernautFailedFromAdmission(ctx, sm, target, denyMsg, isDryRun)
+							return &admissionv1.AdmissionResponse{
+								Allowed: false,
+								Result: &metav1.Status{
+									Status:  metav1.StatusFailure,
+									Message: denyMsg,
+									Reason:  metav1.StatusReasonForbidden,
+									Code:    http.StatusForbidden,
+								},
+							}
+						} else {
+							coldMsg := fmt.Sprintf("Requested N-1 snapshot %s for %s/%s is missing, uncommitted, or corrupted in %s; fallbackPolicy=ColdRestart restarting from step 0",
+								previousSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
+							c.log.Info("Requested N-1 restoreTargetSnapshotID is not committed in GCS; transitioning Hibernaut to ColdRestart and omitting restore-from",
+								"hibernaut", target.HibernautName, "previousSnapshotID", previousSnapshotID)
+							excludedIDs := []string{previousSnapshotID}
+							if lastSnapshotID != "" && lastSnapshotID != previousSnapshotID {
+								excludedIDs = append(excludedIDs, lastSnapshotID)
+							}
+							sm = c.markHibernautColdRestartFromAdmission(ctx, sm, target, &pod, coldMsg, excludedIDs, isDryRun)
+							smObj = sm
 						}
-						sm = c.markHibernautColdRestartFromAdmission(ctx, sm, target, &pod, coldMsg, excludedIDs, isDryRun)
-						smObj = sm
 					}
 				} else {
 					restoreTarget = previousSnapshotID
@@ -704,10 +872,18 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 				}
 				break
 			}
-			if exhaustedSnapshotID != "" && (exhaustedSnapshotID == lastSnapshotID || (restoreTargetSnapshotID != "" && exhaustedSnapshotID == restoreTargetSnapshotID)) {
+			exhaustedBlocked := exhaustedSnapshotID != "" && (exhaustedSnapshotID == lastSnapshotID || (restoreTargetSnapshotID != "" && exhaustedSnapshotID == restoreTargetSnapshotID))
+			incompatBlocked := lastSnapshotID != "" && slices.Contains(incompatibleSnapshotIDs, lastSnapshotID) && (previousSnapshotID == "" || previousSnapshotID == lastSnapshotID || slices.Contains(incompatibleSnapshotIDs, previousSnapshotID))
+			if exhaustedBlocked || incompatBlocked {
 				if isFailClosed {
-					denyMsg := fmt.Sprintf("hibernaut %s/%s exhausted restore retries for snapshot %s under fallback-policy=Fail; refusing step-0 cold restart",
-						ns, target.HibernautName, exhaustedSnapshotID)
+					var denyMsg string
+					if incompatBlocked && !exhaustedBlocked {
+						denyMsg = fmt.Sprintf("hibernaut %s/%s marked snapshot %s ABI-incompatible with no compatible fallback under fallback-policy=Fail; refusing step-0 cold restart",
+							ns, target.HibernautName, cmp.Or(lastSnapshotID, exhaustedSnapshotID))
+					} else {
+						denyMsg = fmt.Sprintf("hibernaut %s/%s exhausted restore retries for snapshot %s under fallback-policy=Fail; refusing step-0 cold restart",
+							ns, target.HibernautName, cmp.Or(exhaustedSnapshotID, lastSnapshotID))
+					}
 					c.markHibernautFailedFromAdmission(ctx, sm, target, denyMsg, isDryRun)
 					return &admissionv1.AdmissionResponse{
 						Allowed: false,
@@ -719,23 +895,26 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 						},
 					}
 				}
-				c.log.Info("Admitting replacement Pod in ColdRestart step-0 mode after snapshot retries exhausted while retaining snapshots in GCS",
-					"hibernaut", target.HibernautName, "exhaustedSnapshotID", exhaustedSnapshotID)
+				c.log.Info("Admitting replacement Pod in ColdRestart step-0 mode after snapshot retries exhausted or ABI-incompatible while retaining snapshots in GCS",
+					"hibernaut", target.HibernautName, "exhaustedSnapshotID", exhaustedSnapshotID, "lastSnapshotID", lastSnapshotID)
 				restoreTarget = ""
 				restoreBucket = ""
 				break
 			}
 			if lastSnapshotID != "" {
+				lastIsIncompatible := slices.Contains(incompatibleSnapshotIDs, lastSnapshotID)
 				if c.currentGCSClient() != nil {
-					verifyCtx, cancelVerify := context.WithTimeout(ctx, 4*time.Second)
-					_, verifiedBkt, ok, lastTransientErr := c.resolveCommittedSnapshotContainerAndBucketWithNSChecked(verifyCtx, ns, sm, lastSnapshotID, containerName, snapshotBucket)
-					cancelVerify()
-					if ok {
-						restoreBucket = verifiedBkt
-					} else if lastTransientErr != nil {
-						c.recordAdmissionSnapshotVerifyFailure(ctx, sm, target, &pod, isDryRun, lastSnapshotID, lastTransientErr)
-						msg := fmt.Sprintf("transient %s error verifying snapshot %s for %s/%s: %v",
-							storageLabelForClient(c.currentGCSClient()), lastSnapshotID, ns, target.HibernautName, lastTransientErr)
+					if !lastIsIncompatible {
+						if _, cachedBkt, hit := c.lookupCommittedSnapshotCache(ns, sm, lastSnapshotID, containerName, snapshotBucket); hit {
+							restoreBucket = cachedBkt
+							restoreTarget = lastSnapshotID
+							break
+						}
+					}
+					if verifyCtx, cancelVerify, budgetErr := c.admissionVerifyContext(ctx, admissionDeadline); budgetErr != nil {
+						c.recordAdmissionSnapshotVerifyFailure(ctx, sm, target, &pod, isDryRun, lastSnapshotID, budgetErr)
+						msg := fmt.Sprintf("admission webhook deadline budget exhausted verifying snapshot %s for %s/%s: %v",
+							lastSnapshotID, ns, target.HibernautName, budgetErr)
 						return &admissionv1.AdmissionResponse{
 							Allowed: false,
 							Result: &metav1.Status{
@@ -746,67 +925,131 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 							},
 						}
 					} else {
-						origLastSnapshotID := lastSnapshotID
-						c.log.Info("Webhook detected uncommitted or corrupt lastSnapshotID; checking previousSnapshotID for rollback",
-							"hibernaut", target.HibernautName, "uncommittedSnapshot", origLastSnapshotID, "previousSnapshot", previousSnapshotID)
-						if previousSnapshotID != "" {
-							prevCtx, cancelPrev := context.WithTimeout(ctx, 4*time.Second)
-							_, prevBkt, prevOK, prevTransientErr := c.resolveCommittedSnapshotContainerAndBucketWithNSChecked(prevCtx, ns, sm, previousSnapshotID, containerName, previousSnapshotBucket)
-							cancelPrev()
-							if prevTransientErr != nil {
-								c.recordAdmissionSnapshotVerifyFailure(ctx, sm, target, &pod, isDryRun, previousSnapshotID, prevTransientErr)
-								msg := fmt.Sprintf("transient %s error verifying N-1 fallback snapshot %s for %s/%s: %v",
-									storageLabelForClient(c.currentGCSClient()), previousSnapshotID, ns, target.HibernautName, prevTransientErr)
-								return &admissionv1.AdmissionResponse{
-									Allowed: false,
-									Result: &metav1.Status{
-										Status:  metav1.StatusFailure,
-										Message: msg,
-										Reason:  metav1.StatusReasonInternalError,
-										Code:    http.StatusInternalServerError,
-									},
-								}
+						var verifiedBkt string
+						var ok bool
+						var lastTransientErr error
+						var prevBkt string
+						var prevOK bool
+						var prevTransientErr error
+
+						canCheckPrev := previousSnapshotID != "" && previousSnapshotID != lastSnapshotID && !slices.Contains(incompatibleSnapshotIDs, previousSnapshotID)
+						if lastIsIncompatible {
+							if canCheckPrev {
+								_, prevBkt, prevOK, prevTransientErr = c.resolveCommittedSnapshotContainerAndBucketWithNSChecked(
+									verifyCtx, ns, sm, previousSnapshotID, containerName, previousSnapshotBucket,
+								)
 							}
-							if prevOK {
-								c.log.Info("Webhook rolling back replacement Pod to verified previousSnapshotID",
-									"hibernaut", target.HibernautName, "rollbackSnapshot", previousSnapshotID, "bucket", prevBkt)
-								lastSnapshotID = previousSnapshotID
-								restoreBucket = prevBkt
+						} else if canCheckPrev {
+							prevCtx, cancelPrev := context.WithCancel(verifyCtx)
+							var eg errgroup.Group
+							eg.Go(func() error {
+								_, verifiedBkt, ok, lastTransientErr = c.resolveCommittedSnapshotContainerAndBucketWithNSChecked(
+									verifyCtx, ns, sm, lastSnapshotID, containerName, snapshotBucket,
+								)
+								if ok || lastTransientErr != nil {
+									cancelPrev()
+								}
+								return nil
+							})
+							eg.Go(func() error {
+								_, prevBkt, prevOK, prevTransientErr = c.resolveCommittedSnapshotContainerAndBucketWithNSChecked(
+									prevCtx, ns, sm, previousSnapshotID, containerName, previousSnapshotBucket,
+								)
+								return nil
+							})
+							_ = eg.Wait()
+							cancelPrev()
+						} else {
+							_, verifiedBkt, ok, lastTransientErr = c.resolveCommittedSnapshotContainerAndBucketWithNSChecked(
+								verifyCtx, ns, sm, lastSnapshotID, containerName, snapshotBucket,
+							)
+						}
+						cancelVerify()
+
+						if ok {
+							restoreBucket = verifiedBkt
+						} else if lastTransientErr != nil {
+							c.recordAdmissionSnapshotVerifyFailure(ctx, sm, target, &pod, isDryRun, lastSnapshotID, lastTransientErr)
+							msg := fmt.Sprintf("transient %s error verifying snapshot %s for %s/%s: %v",
+								storageLabelForClient(c.currentGCSClient()), lastSnapshotID, ns, target.HibernautName, lastTransientErr)
+							return &admissionv1.AdmissionResponse{
+								Allowed: false,
+								Result: &metav1.Status{
+									Status:  metav1.StatusFailure,
+									Message: msg,
+									Reason:  metav1.StatusReasonInternalError,
+									Code:    http.StatusInternalServerError,
+								},
+							}
+						} else {
+							origLastSnapshotID := lastSnapshotID
+							c.log.Info("Webhook detected uncommitted or corrupt lastSnapshotID; checking previousSnapshotID for rollback",
+								"hibernaut", target.HibernautName, "uncommittedSnapshot", origLastSnapshotID, "previousSnapshot", previousSnapshotID)
+							if canCheckPrev {
+								if prevTransientErr != nil {
+									c.recordAdmissionSnapshotVerifyFailure(ctx, sm, target, &pod, isDryRun, previousSnapshotID, prevTransientErr)
+									msg := fmt.Sprintf("transient %s error verifying N-1 fallback snapshot %s for %s/%s: %v",
+										storageLabelForClient(c.currentGCSClient()), previousSnapshotID, ns, target.HibernautName, prevTransientErr)
+									return &admissionv1.AdmissionResponse{
+										Allowed: false,
+										Result: &metav1.Status{
+											Status:  metav1.StatusFailure,
+											Message: msg,
+											Reason:  metav1.StatusReasonInternalError,
+											Code:    http.StatusInternalServerError,
+										},
+									}
+								}
+								if prevOK {
+									c.log.Info("Webhook rolling back replacement Pod to verified previousSnapshotID",
+										"hibernaut", target.HibernautName, "rollbackSnapshot", previousSnapshotID, "bucket", prevBkt)
+									lastSnapshotID = previousSnapshotID
+									restoreBucket = prevBkt
+								} else {
+									lastSnapshotID = ""
+								}
 							} else {
 								lastSnapshotID = ""
 							}
-						} else {
-							lastSnapshotID = ""
-						}
-						if lastSnapshotID == "" {
-							if isFailClosed {
-								denyMsg := fmt.Sprintf("snapshot for %s/%s is missing, uncommitted, or corrupted in %s under fallback-policy=Fail; refusing step-0 cold restart",
-									ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
-								c.markHibernautFailedFromAdmission(ctx, sm, target, denyMsg, isDryRun)
-								return &admissionv1.AdmissionResponse{
-									Allowed: false,
-									Result: &metav1.Status{
-										Status:  metav1.StatusFailure,
-										Message: denyMsg,
-										Reason:  metav1.StatusReasonForbidden,
-										Code:    http.StatusForbidden,
-									},
+							if lastSnapshotID == "" {
+								if isFailClosed {
+									denyMsg := fmt.Sprintf("snapshot for %s/%s is missing, uncommitted, or corrupted in %s under fallback-policy=Fail; refusing step-0 cold restart",
+										ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
+									c.markHibernautFailedFromAdmission(ctx, sm, target, denyMsg, isDryRun)
+									return &admissionv1.AdmissionResponse{
+										Allowed: false,
+										Result: &metav1.Status{
+											Status:  metav1.StatusFailure,
+											Message: denyMsg,
+											Reason:  metav1.StatusReasonForbidden,
+											Code:    http.StatusForbidden,
+										},
+									}
 								}
+								coldMsg := fmt.Sprintf("Snapshot %s for %s/%s is missing, uncommitted, or corrupted in %s; fallbackPolicy=ColdRestart restarting from step 0",
+									origLastSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
+								excludedIDs := []string{origLastSnapshotID}
+								if previousSnapshotID != "" && previousSnapshotID != origLastSnapshotID {
+									coldMsg = fmt.Sprintf("Snapshot %s and N-1 fallback %s for %s/%s are missing, uncommitted, or corrupted in %s; fallbackPolicy=ColdRestart restarting from step 0",
+										origLastSnapshotID, previousSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
+									excludedIDs = append(excludedIDs, previousSnapshotID)
+								}
+								sm = c.markHibernautColdRestartFromAdmission(ctx, sm, target, &pod, coldMsg, excludedIDs, isDryRun)
+								smObj = sm
 							}
-							coldMsg := fmt.Sprintf("Snapshot %s for %s/%s is missing, uncommitted, or corrupted in %s; fallbackPolicy=ColdRestart restarting from step 0",
-								origLastSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
-							excludedIDs := []string{origLastSnapshotID}
-							if previousSnapshotID != "" && previousSnapshotID != origLastSnapshotID {
-								coldMsg = fmt.Sprintf("Snapshot %s and N-1 fallback %s for %s/%s are missing, uncommitted, or corrupted in %s; fallbackPolicy=ColdRestart restarting from step 0",
-									origLastSnapshotID, previousSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
-								excludedIDs = append(excludedIDs, previousSnapshotID)
-							}
-							sm = c.markHibernautColdRestartFromAdmission(ctx, sm, target, &pod, coldMsg, excludedIDs, isDryRun)
-							smObj = sm
 						}
 					}
 				} else {
-					restoreBucket = snapshotBucket
+					canUsePrev := previousSnapshotID != "" && previousSnapshotID != lastSnapshotID && !slices.Contains(incompatibleSnapshotIDs, previousSnapshotID)
+					if lastIsIncompatible && canUsePrev {
+						lastSnapshotID = previousSnapshotID
+						restoreBucket = previousSnapshotBucket
+					} else if lastIsIncompatible {
+						lastSnapshotID = ""
+						restoreBucket = ""
+					} else {
+						restoreBucket = snapshotBucket
+					}
 				}
 				restoreTarget = lastSnapshotID
 			}
@@ -827,26 +1070,41 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 	entrypointOnly := len(pod.Spec.Containers) > 0 && len(pod.Spec.Containers[0].Command) == 0
 
 	var admissionWarnings []string
+	var effectiveUploadBucket string
+	if uploadBucketOverride != "" && c.isWritableBucket(uploadBucketOverride) {
+		effectiveUploadBucket = uploadBucketOverride
+	} else if wasInjectedPass1 && pass1UploadBucket != "" && c.isWritableBucket(pass1UploadBucket) {
+		effectiveUploadBucket = pass1UploadBucket
+	}
 	if userSuppliedSnapshotBucket != "" && restoreTarget == "" {
-		bktMsg := fmt.Sprintf(
-			"User-supplied annotation %s=%q was stripped on first-launch Pod admission; Hibernaut manages upload bucket routing via cluster gcs.bucket and gcs.localBucket to keep orphan garbage collection sound",
-			annSnapshotBucket, userSuppliedSnapshotBucket,
-		)
-		admissionWarnings = append(admissionWarnings, bktMsg)
-		if !isDryRun && c.canEmitEvents() {
-			warnKey := fmt.Sprintf("snapshot-bucket-ignored:%s/%s", ns, cmp.Or(target.HibernautName, pod.GenerateName, pod.Name, "pod"))
-			if c.allowRateLimitedWarning(warnKey, 10*time.Minute) {
-				var refs []events.ObjectRef
-				if smObj != nil {
-					refs = append(refs, events.RefFromUnstructured(smObj, "hibernaut.gke.io/v1alpha1", "Hibernaut"))
+		if c.isWritableBucket(userSuppliedSnapshotBucket) {
+			effectiveUploadBucket = userSuppliedSnapshotBucket
+			if !isDryRun && smObj != nil && uploadBucketOverride != effectiveUploadBucket {
+				if updatedSM := c.persistUploadBucketOverrideOnHibernaut(ctx, smObj, ns, effectiveUploadBucket); updatedSM != nil {
+					smObj = updatedSM
 				}
-				if ownerRef := resolvePodPrimaryOwnerObjectRef(&pod, ns); ownerRef.Name != "" {
-					refs = append(refs, ownerRef)
+			}
+		} else {
+			bktMsg := fmt.Sprintf(
+				"User-supplied annotation %s=%q is not in the controller's writable bucket set and was stripped on first-launch Pod admission; configure gcs.bucket, gcs.localBucket, or gcs.bucketsByZone to allow uploads to this bucket",
+				annSnapshotBucket, userSuppliedSnapshotBucket,
+			)
+			admissionWarnings = append(admissionWarnings, bktMsg)
+			if !isDryRun && c.canEmitEvents() {
+				warnKey := fmt.Sprintf("snapshot-bucket-not-writable:%s/%s", ns, cmp.Or(target.HibernautName, pod.GenerateName, pod.Name, "pod"))
+				if c.allowRateLimitedWarning(warnKey, 10*time.Minute) {
+					var refs []events.ObjectRef
+					if smObj != nil {
+						refs = append(refs, events.RefFromUnstructured(smObj, "hibernaut.gke.io/v1alpha1", "Hibernaut"))
+					}
+					if ownerRef := resolvePodPrimaryOwnerObjectRef(&pod, ns); ownerRef.Name != "" {
+						refs = append(refs, ownerRef)
+					}
+					if pod.Name != "" {
+						refs = append(refs, events.RefFromPod(&pod))
+					}
+					c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonSnapshotBucketNotWritable, bktMsg, refs...)
 				}
-				if pod.Name != "" {
-					refs = append(refs, events.RefFromPod(&pod))
-				}
-				c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonSnapshotBucketIgnored, bktMsg, refs...)
 			}
 		}
 	}
@@ -974,6 +1232,9 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 			// never let a user-supplied snapshot-bucket override restoreBucket.
 			anns[annSnapshotBucket] = restoreBucket
 		}
+	}
+	if effectiveUploadBucket != "" {
+		anns[workload.AnnotationUploadBucket] = effectiveUploadBucket
 	}
 	if cuInterpose {
 		anns[podcontract.CuInterposeAnnotation] = "enabled"
@@ -1801,22 +2062,33 @@ const (
 	reasonComputeClassMissingAgentNodeSelector = "ComputeClassMissingAgentNodeSelector"
 )
 
-func (c *Controller) lookupComputeClassObject(ctx context.Context, ccName string) *unstructured.Unstructured {
+func (c *Controller) lookupComputeClassObjectWithErr(ctx context.Context, ccName string) (*unstructured.Unstructured, error) {
 	ccName = strings.TrimSpace(ccName)
 	if c == nil || ccName == "" {
-		return nil
+		return nil, nil
 	}
 	if cached := c.getCachedComputeClass(ccName); cached != nil {
-		return cached
+		return cached, nil
 	}
 	whDyn := c.webhookDynamicClient()
 	if whDyn == nil {
-		return nil
+		return nil, fmt.Errorf("dynamic client unavailable for ComputeClass %q", ccName)
 	}
 	ccCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	obj, err := whDyn.Resource(computeClassGVR).Get(ccCtx, ccName, metav1.GetOptions{})
-	if err != nil || obj == nil {
+	if err != nil {
+		return nil, err
+	}
+	if obj == nil {
+		return nil, fmt.Errorf("ComputeClass %q returned nil object", ccName)
+	}
+	return obj, nil
+}
+
+func (c *Controller) lookupComputeClassObject(ctx context.Context, ccName string) *unstructured.Unstructured {
+	obj, err := c.lookupComputeClassObjectWithErr(ctx, ccName)
+	if err != nil {
 		return nil
 	}
 	return obj
@@ -2190,6 +2462,592 @@ func (c *Controller) markHibernautFailedFromAdmission(ctx context.Context, sm *u
 	if updated, err := c.dynClient.Resource(hibernautGVR).Namespace(target.Namespace).UpdateStatus(ctx, copySM, metav1.UpdateOptions{}); err == nil {
 		c.recordFailedSnapshotProtection(updated, c.now())
 		c.syncWorkloadStateToGCS(ctx, updated, target.LogicalKey)
+	}
+}
+
+func (c *Controller) persistUploadBucketOverrideOnHibernaut(ctx context.Context, sm *unstructured.Unstructured, ns, bucket string) *unstructured.Unstructured {
+	bucket = strings.TrimSpace(bucket)
+	if c == nil || sm == nil || bucket == "" {
+		return nil
+	}
+	dyn := c.webhookDynamicClient()
+	if dyn == nil {
+		return nil
+	}
+	smName := strings.TrimSpace(sm.GetName())
+	if smName == "" {
+		return nil
+	}
+	cur := sm
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			fetched, err := dyn.Resource(hibernautGVR).Namespace(ns).Get(ctx, smName, metav1.GetOptions{})
+			if err != nil || fetched == nil {
+				return nil
+			}
+			cur = fetched
+		}
+		existing, _, _ := unstructured.NestedString(cur.Object, "status", "uploadBucketOverride")
+		if strings.TrimSpace(existing) == bucket {
+			return cur
+		}
+		copySM := cur.DeepCopy()
+		status, _, _ := unstructured.NestedMap(copySM.Object, "status")
+		if status == nil {
+			status = map[string]interface{}{}
+		}
+		status["uploadBucketOverride"] = bucket
+		_ = unstructured.SetNestedMap(copySM.Object, status, "status")
+		updated, err := dyn.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, copySM, metav1.UpdateOptions{})
+		if err == nil && updated != nil {
+			c.detectAndWarnStaleCRDSchema(ctx, ns, smName, status, updated)
+			return updated
+		}
+		if !apierrors.IsConflict(err) {
+			return nil
+		}
+	}
+	return nil
+}
+
+func (c *Controller) persistTemplateHashOnHibernaut(ctx context.Context, ns string, sm *unstructured.Unstructured, templateHash string) (*unstructured.Unstructured, error) {
+	if c == nil || sm == nil {
+		return sm, nil
+	}
+	dyn := c.webhookDynamicClient()
+	if dyn == nil {
+		return nil, fmt.Errorf("missing webhook dynamic client")
+	}
+	smName := strings.TrimSpace(sm.GetName())
+	if smName == "" {
+		return nil, fmt.Errorf("missing Hibernaut name")
+	}
+	cur := sm
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			fetched, err := dyn.Resource(hibernautGVR).Namespace(ns).Get(ctx, smName, metav1.GetOptions{})
+			if err != nil {
+				return nil, err
+			}
+			cur = fetched
+		}
+		existing, _, _ := unstructured.NestedString(cur.Object, "status", "templateHash")
+		if strings.TrimSpace(existing) != "" {
+			return cur, nil
+		}
+		copySM := cur.DeepCopy()
+		status, _, _ := unstructured.NestedMap(copySM.Object, "status")
+		if status == nil {
+			status = map[string]interface{}{}
+		}
+		status["templateHash"] = templateHash
+		_ = unstructured.SetNestedMap(copySM.Object, status, "status")
+		updated, err := dyn.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, copySM, metav1.UpdateOptions{})
+		if err == nil && updated != nil {
+			c.detectAndWarnStaleCRDSchema(ctx, ns, smName, status, updated)
+			return updated, nil
+		}
+		lastErr = err
+		if !apierrors.IsConflict(err) {
+			return nil, err
+		}
+	}
+	return nil, cmp.Or(lastErr, fmt.Errorf("conflict stamping templateHash on %s/%s", ns, smName))
+}
+
+const (
+	admissionGCTailTimeout        = 5 * time.Second
+	maxConcurrentAdmissionGCTails = 32
+)
+
+type deploymentSnapEntry struct {
+	id     string
+	bucket string
+}
+
+func (c *Controller) getAdmissionGCTailSem() chan struct{} {
+	c.admissionGCTailSemOnce.Do(func() {
+		c.admissionGCTailSem = make(chan struct{}, maxConcurrentAdmissionGCTails)
+	})
+	return c.admissionGCTailSem
+}
+
+func (c *Controller) waitForAdmissionGCTail() {
+	if c != nil {
+		c.admissionGCTailWG.Wait()
+	}
+}
+
+func (c *Controller) isOwnedSnapshotActivelyRestoring(cur *unstructured.Unstructured, ns, id string, now time.Time) bool {
+	if isSnapshotActivelyRestoring(cur, id, now) {
+		return true
+	}
+	if ref, _ := c.hasInformerPodRestoringFrom(ns, id); ref {
+		return true
+	}
+	return false
+}
+
+func (c *Controller) podOwnedByDeploymentUID(ctx context.Context, ns string, pod *corev1.Pod, depUID types.UID) bool {
+	if c == nil || pod == nil || depUID == "" {
+		return false
+	}
+	rsRef, hasRS := workload.FindControllerOwnerRef(pod, workload.KindReplicaSet)
+	if !hasRS {
+		return false
+	}
+	rs, err := c.getReplicaSetReadOnly(ctx, c.webhookKubeClient(), ns, rsRef.Name, string(rsRef.UID))
+	if err != nil || rs == nil {
+		return false
+	}
+	if rsRef.UID != "" && rs.UID != "" && rs.UID != rsRef.UID {
+		return false
+	}
+	depRef, hasDep := findControllerOwnerRefInSlice(rs.OwnerReferences, workload.KindDeployment)
+	return hasDep && depRef.UID != "" && depRef.UID == depUID
+}
+
+func (c *Controller) runDetachedDeploymentGCTail(
+	ctx context.Context,
+	dyn dynamic.Interface,
+	ns, smName string,
+	updated *unstructured.Unstructured,
+	immediateDeletes []deploymentSnapEntry,
+	immediateIDs []string,
+	owned map[string]bool,
+	ownedBucketList []string,
+) {
+	sem := c.getAdmissionGCTailSem()
+	select {
+	case sem <- struct{}{}:
+	default:
+		c.log.Info("Skipping detached Deployment GC tail at concurrency cap; orphan sweep will reclaim abandoned snapshots",
+			"namespace", ns, "hibernaut", smName, "count", len(immediateDeletes))
+		return
+	}
+	updatedCopy := updated.DeepCopy()
+	idsCopy := slices.Clone(immediateIDs)
+	deletesCopy := slices.Clone(immediateDeletes)
+	ownedCopy := maps.Clone(owned)
+	ownedListCopy := slices.Clone(ownedBucketList)
+	c.admissionGCTailWG.Add(1)
+	go func() {
+		defer c.admissionGCTailWG.Done()
+		defer func() { <-sem }()
+		bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), admissionGCTailTimeout)
+		defer cancel()
+		curSM := updatedCopy
+		if len(idsCopy) > 0 {
+			if refreshed := c.persistAuthorizedGCOnHibernautWithClient(bgCtx, dyn, ns, smName, "", idsCopy...); refreshed != nil {
+				curSM = refreshed
+			}
+		}
+		logicalKey, _, _ := unstructured.NestedString(curSM.Object, "spec", "logicalKey")
+		c.syncWorkloadStateToGCSAllowEmpty(bgCtx, curSM, strings.TrimSpace(logicalKey), true, idsCopy...)
+		for _, d := range deletesCopy {
+			if d.bucket != "" && ownedCopy[d.bucket] {
+				c.enqueueAsyncBucketSnapshotDelete(bgCtx, d.bucket, ns, d.id)
+				continue
+			}
+			for _, ob := range ownedListCopy {
+				c.enqueueAsyncBucketSnapshotDelete(bgCtx, ob, ns, d.id)
+			}
+		}
+	}()
+}
+
+func (c *Controller) abandonDeploymentSnapshotsOnRollout(ctx context.Context, ns string, sm *unstructured.Unstructured, prevHash, incomingHash string) (*unstructured.Unstructured, error) {
+	if c == nil || sm == nil {
+		return sm, nil
+	}
+	dyn := c.webhookDynamicClient()
+	if dyn == nil {
+		return nil, fmt.Errorf("missing webhook dynamic client")
+	}
+	smName := strings.TrimSpace(sm.GetName())
+	if smName == "" {
+		return nil, fmt.Errorf("missing Hibernaut name")
+	}
+	owned := c.ownedBuckets()
+	ownedBucketList := c.ownedBucketList()
+	cur := sm
+	var lastErr error
+	var ownedDeletes []deploymentSnapEntry
+	var immediateDeletes []deploymentSnapEntry
+	var localClearOnly []deploymentSnapEntry
+	var updated *unstructured.Unstructured
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			fetched, err := dyn.Resource(hibernautGVR).Namespace(ns).Get(ctx, smName, metav1.GetOptions{})
+			if err != nil {
+				return nil, err
+			}
+			cur = fetched
+		}
+		curHash, _, _ := unstructured.NestedString(cur.Object, "status", "templateHash")
+		curHash = strings.TrimSpace(curHash)
+		if curHash == incomingHash {
+			return cur, nil
+		}
+		if activeSnap, inFlight := isDeploymentCaptureInFlight(cur, c.now()); inFlight {
+			return nil, fmt.Errorf("in-flight snapshot %s still within captureDeadline grace", activeSnap)
+		}
+		liveLast, _, _ := unstructured.NestedString(cur.Object, "status", "lastSnapshotID")
+		liveLastBkt, _, _ := unstructured.NestedString(cur.Object, "status", "snapshotBucket")
+		livePrev, _, _ := unstructured.NestedString(cur.Object, "status", "previousSnapshotID")
+		livePrevBkt, _, _ := unstructured.NestedString(cur.Object, "status", "previousSnapshotBucket")
+		liveInProg, _, _ := unstructured.NestedString(cur.Object, "status", "inProgressSnapshotID")
+		liveRT, _, _ := unstructured.NestedString(cur.Object, "status", "restoreTargetSnapshotID")
+		liveExh, _, _ := unstructured.NestedString(cur.Object, "status", "exhaustedSnapshotID")
+		liveActRest, _, _ := unstructured.NestedString(cur.Object, "status", "activeRestoreSnapshotID")
+
+		bucketByID := map[string]string{}
+		var order []string
+		addCand := func(rawID, rawBkt string) {
+			id := strings.TrimSpace(rawID)
+			bkt := strings.TrimSpace(rawBkt)
+			if !gcsstore.IsValidSnapshotID(id) {
+				return
+			}
+			if existingBkt, seen := bucketByID[id]; seen {
+				if existingBkt == "" && bkt != "" {
+					bucketByID[id] = bkt
+				}
+				return
+			}
+			bucketByID[id] = bkt
+			order = append(order, id)
+		}
+		trimmedInProg := strings.TrimSpace(liveInProg)
+		addCand(liveLast, liveLastBkt)
+		addCand(livePrev, livePrevBkt)
+		// Never enqueue inProgressSnapshotID for deletion on rollout; clear it from status only
+		// once captureDeadline grace has elapsed (orphan sweep reclaims any stranded object).
+		if strings.TrimSpace(liveRT) != trimmedInProg {
+			addCand(liveRT, "")
+		}
+		if strings.TrimSpace(liveExh) != trimmedInProg {
+			addCand(liveExh, "")
+		}
+		if strings.TrimSpace(liveActRest) != trimmedInProg {
+			addCand(liveActRest, "")
+		}
+
+		ownedDeletes = ownedDeletes[:0]
+		immediateDeletes = immediateDeletes[:0]
+		localClearOnly = localClearOnly[:0]
+		now := c.now().UTC()
+		for _, id := range order {
+			bkt := bucketByID[id]
+			if bkt != "" && !owned[bkt] {
+				localClearOnly = append(localClearOnly, deploymentSnapEntry{id: id, bucket: bkt})
+			} else if bkt != "" || len(ownedBucketList) > 0 {
+				entry := deploymentSnapEntry{id: id, bucket: bkt}
+				ownedDeletes = append(ownedDeletes, entry)
+				if !c.isOwnedSnapshotActivelyRestoring(cur, ns, id, now) {
+					immediateDeletes = append(immediateDeletes, entry)
+				}
+			} else {
+				localClearOnly = append(localClearOnly, deploymentSnapEntry{id: id, bucket: bkt})
+			}
+		}
+
+		copySM := cur.DeepCopy()
+		status, _, _ := unstructured.NestedMap(copySM.Object, "status")
+		if status == nil {
+			status = map[string]interface{}{}
+		}
+		status["phase"] = "Pending"
+		status["kueueEvicted"] = false
+		status["templateHash"] = incomingHash
+		status["activePod"] = ""
+		status["activePodUID"] = ""
+		status["currentNode"] = ""
+		status["targetNode"] = ""
+		status["preemptedNode"] = ""
+		status["failureReason"] = ""
+		status["lastSnapshotID"] = ""
+		status["snapshotBucket"] = ""
+		status["lastSnapshotCreatedAt"] = ""
+		status["previousSnapshotID"] = ""
+		status["previousSnapshotBucket"] = ""
+		status["previousSnapshotCreatedAt"] = ""
+		status["inProgressSnapshotID"] = ""
+		status["inProgressSnapshotBucket"] = ""
+		status["captureDeadline"] = ""
+		status["restoreTargetSnapshotID"] = ""
+		status["exhaustedSnapshotID"] = ""
+		status["activeRestoreSnapshotID"] = ""
+		status["activeRestoreStartedAt"] = ""
+		status["lastRestoreFailureTime"] = ""
+		status["restoreInterruptions"] = int64(0)
+		status["incompatibleSnapshotIDs"] = []interface{}{}
+		status["coldRestartCause"] = ""
+		status["failedRestoreNodes"] = []interface{}{}
+		status["incompatibleRestoreNodes"] = []interface{}{}
+		status["hostFaultRestoreNodes"] = []interface{}{}
+		status["incompatibleAccelerators"] = []interface{}{}
+		status["antiAffinityRelaxed"] = false
+		status["pendingRecreatePodUID"] = ""
+		status["pendingRecreateReason"] = ""
+		status["containerName"] = ""
+		status["hydratedStateUID"] = ""
+		status["lastTransitionTime"] = now.Format(time.RFC3339)
+		status["message"] = fmt.Sprintf("Deployment pod-template-hash changed from %s to %s; abandoned prior snapshots and admitting clean ColdRestart", cmp.Or(curHash, prevHash), incomingHash)
+		if len(ownedDeletes) > 0 {
+			additions := make([]abandonedSnapshotRecord, 0, len(ownedDeletes))
+			for _, d := range ownedDeletes {
+				additions = append(additions, abandonedSnapshotRecord{
+					snapID: d.id,
+					bucket: cmp.Or(d.bucket, c.localBucket),
+					expiry: now,
+				})
+			}
+			curAbandoned, _, _ := unstructured.NestedString(copySM.Object, "status", "abandonedSnapshots")
+			status["abandonedSnapshots"] = formatAbandonedSnapshotsWithAdditions(curAbandoned, additions)
+		}
+		_ = unstructured.SetNestedMap(copySM.Object, status, "status")
+
+		// Status-first barrier: UpdateStatus must succeed before enqueuing any snapshot deletion.
+		res, err := dyn.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, copySM, metav1.UpdateOptions{})
+		if err == nil && res != nil {
+			c.detectAndWarnStaleCRDSchema(ctx, ns, smName, status, res)
+			updated = res
+			lastErr = nil
+			break
+		}
+		lastErr = err
+		if !apierrors.IsConflict(err) {
+			return nil, err
+		}
+	}
+	if updated == nil {
+		return nil, cmp.Or(lastErr, fmt.Errorf("conflict abandoning Deployment snapshots for %s/%s", ns, smName))
+	}
+	for _, d := range localClearOnly {
+		c.invalidateCommittedSnapshotCache(d.id)
+	}
+	if len(ownedDeletes) > 0 {
+		for _, d := range ownedDeletes {
+			c.invalidateCommittedSnapshotCache(d.id)
+		}
+		immediateIDs := make([]string, 0, len(immediateDeletes))
+		for _, d := range immediateDeletes {
+			immediateIDs = append(immediateIDs, d.id)
+		}
+		if len(immediateIDs) > 0 {
+			c.clearFailedSnapshotProtectionByIDs(immediateIDs...)
+		}
+		if deferred := len(ownedDeletes) - len(immediateDeletes); deferred > 0 {
+			c.log.V(1).Info("Deferred immediate Deployment rollout snapshot delete for actively restoring snapshot(s) to orphan sweep",
+				"namespace", ns, "hibernaut", smName, "deferred", deferred)
+		}
+		c.runDetachedDeploymentGCTail(ctx, dyn, ns, smName, updated, immediateDeletes, immediateIDs, owned, ownedBucketList)
+	}
+	c.log.Info("Abandoned prior Deployment snapshots on pod-template-hash rollout",
+		"namespace", ns, "hibernaut", smName, "previousHash", prevHash, "templateHash", incomingHash,
+		"ownedDeleted", len(immediateDeletes), "deferredRestoring", len(ownedDeletes)-len(immediateDeletes), "peerClearedOnly", len(localClearOnly))
+	return updated, nil
+}
+
+func isDeploymentCaptureInFlight(sm *unstructured.Unstructured, now time.Time) (string, bool) {
+	if sm == nil || sm.Object == nil {
+		return "", false
+	}
+	phase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
+	inProg, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotID")
+	inProg = strings.TrimSpace(inProg)
+	if strings.TrimSpace(phase) != "Snapshotting" || inProg == "" {
+		return "", false
+	}
+	dlRaw, _, _ := unstructured.NestedString(sm.Object, "status", "captureDeadline")
+	dlRaw = strings.TrimSpace(dlRaw)
+	if dlRaw == "" {
+		return "", false
+	}
+	dl, err := time.Parse(time.RFC3339Nano, dlRaw)
+	if err != nil {
+		return "", false
+	}
+	if !now.After(dl.Add(deferredKillSnapshottingGrace)) {
+		return inProg, true
+	}
+	return "", false
+}
+
+func (c *Controller) getCachedOrLivePodForCollision(ctx context.Context, ns, name string) *corev1.Pod {
+	if c == nil || ns == "" || name == "" {
+		return nil
+	}
+	c.informersMu.RLock()
+	podLister := c.podLister
+	podSynced := c.podInformerSynced
+	standbyIdx := c.standbyPodIndexer
+	standbySynced := c.standbyPodInformerSynced
+	c.informersMu.RUnlock()
+	if c.listersReady() && podLister != nil && podSynced != nil && podSynced() {
+		if p, err := podLister.Pods(ns).Get(name); err == nil && p != nil {
+			return p
+		}
+	}
+	if standbyIdx != nil && standbySynced != nil && standbySynced() {
+		if obj, exists, err := standbyIdx.GetByKey(ns + "/" + name); err == nil && exists {
+			if p, ok := obj.(*corev1.Pod); ok && p != nil {
+				return p
+			}
+		}
+	}
+	if kubeClient := c.webhookKubeClient(); kubeClient != nil {
+		if p, err := kubeClient.CoreV1().Pods(ns).Get(ctx, name, metav1.GetOptions{}); err == nil && p != nil {
+			return p
+		}
+	}
+	return nil
+}
+
+// invalidateDeploymentSnapshotsOnIneligibleBypass moves last/previous snapshot references
+// on an existing deploy-<name> CR into status.abandonedSnapshots (status-first, owned buckets
+// only) when a Deployment Pod is bypassed as ineligible (for example after scaling above 1 or
+// raising maxSurge), skipping while Snapshotting and keeping templateHash, activePod, and phase.
+func (c *Controller) invalidateDeploymentSnapshotsOnIneligibleBypass(ctx context.Context, ns string, dep *appsv1.Deployment, rejectReason string) {
+	if c == nil || dep == nil || dep.DeletionTimestamp != nil {
+		return
+	}
+	dyn := c.webhookDynamicClient()
+	if dyn == nil {
+		return
+	}
+	smName := workload.DeploymentMigrationName(dep.Name)
+	if smName == "" {
+		return
+	}
+	owned := c.ownedBuckets()
+	ownedBucketList := c.ownedBucketList()
+	var ownedDeletes []deploymentSnapEntry
+	var immediateDeletes []deploymentSnapEntry
+	var localClearOnly []deploymentSnapEntry
+	var updated *unstructured.Unstructured
+	for attempt := 0; attempt < 3; attempt++ {
+		cur, err := dyn.Resource(hibernautGVR).Namespace(ns).Get(ctx, smName, metav1.GetOptions{})
+		if err != nil || cur == nil || cur.GetDeletionTimestamp() != nil {
+			return
+		}
+		specKind, _, _ := unstructured.NestedString(cur.Object, "spec", "workloadKind")
+		specName, _, _ := unstructured.NestedString(cur.Object, "spec", "workloadName")
+		if strings.TrimSpace(specKind) != workload.KindDeployment || strings.TrimSpace(specName) != dep.Name {
+			return
+		}
+		if ownerRef := metav1.GetControllerOfNoCopy(cur); ownerRef != nil && ownerRef.UID != "" && dep.UID != "" && ownerRef.UID != dep.UID {
+			return
+		}
+		phase, _, _ := unstructured.NestedString(cur.Object, "status", "phase")
+		inProg, _, _ := unstructured.NestedString(cur.Object, "status", "inProgressSnapshotID")
+		inProg = strings.TrimSpace(inProg)
+		if strings.TrimSpace(phase) == "Snapshotting" && inProg != "" {
+			return
+		}
+		liveLast, _, _ := unstructured.NestedString(cur.Object, "status", "lastSnapshotID")
+		liveLastBkt, _, _ := unstructured.NestedString(cur.Object, "status", "snapshotBucket")
+		livePrev, _, _ := unstructured.NestedString(cur.Object, "status", "previousSnapshotID")
+		livePrevBkt, _, _ := unstructured.NestedString(cur.Object, "status", "previousSnapshotBucket")
+		liveLast = strings.TrimSpace(liveLast)
+		livePrev = strings.TrimSpace(livePrev)
+		if liveLast == "" && livePrev == "" {
+			return
+		}
+		now := c.now().UTC()
+		ownedDeletes = ownedDeletes[:0]
+		immediateDeletes = immediateDeletes[:0]
+		localClearOnly = localClearOnly[:0]
+		seen := map[string]bool{}
+		addSnap := func(id, rawBkt string) {
+			if !gcsstore.IsValidSnapshotID(id) || seen[id] {
+				return
+			}
+			seen[id] = true
+			bkt := strings.TrimSpace(rawBkt)
+			if bkt != "" && !owned[bkt] {
+				localClearOnly = append(localClearOnly, deploymentSnapEntry{id: id, bucket: bkt})
+			} else if bkt != "" || len(ownedBucketList) > 0 {
+				entry := deploymentSnapEntry{id: id, bucket: bkt}
+				ownedDeletes = append(ownedDeletes, entry)
+				if !c.isOwnedSnapshotActivelyRestoring(cur, ns, id, now) {
+					immediateDeletes = append(immediateDeletes, entry)
+				}
+			} else {
+				localClearOnly = append(localClearOnly, deploymentSnapEntry{id: id, bucket: bkt})
+			}
+		}
+		addSnap(liveLast, liveLastBkt)
+		addSnap(livePrev, livePrevBkt)
+
+		copySM := cur.DeepCopy()
+		status, _, _ := unstructured.NestedMap(copySM.Object, "status")
+		if status == nil {
+			status = map[string]interface{}{}
+		}
+		status["lastSnapshotID"] = ""
+		status["snapshotBucket"] = ""
+		status["lastSnapshotCreatedAt"] = ""
+		status["previousSnapshotID"] = ""
+		status["previousSnapshotBucket"] = ""
+		status["previousSnapshotCreatedAt"] = ""
+		if rt, _, _ := unstructured.NestedString(cur.Object, "status", "restoreTargetSnapshotID"); seen[strings.TrimSpace(rt)] {
+			status["restoreTargetSnapshotID"] = ""
+		}
+		if exh, _, _ := unstructured.NestedString(cur.Object, "status", "exhaustedSnapshotID"); seen[strings.TrimSpace(exh)] {
+			status["exhaustedSnapshotID"] = ""
+		}
+		status["lastTransitionTime"] = now.Format(time.RFC3339)
+		status["message"] = fmt.Sprintf("Cleared stale Deployment snapshots after ineligible bypass (%s)", rejectReason)
+		if len(ownedDeletes) > 0 {
+			additions := make([]abandonedSnapshotRecord, 0, len(ownedDeletes))
+			for _, d := range ownedDeletes {
+				additions = append(additions, abandonedSnapshotRecord{
+					snapID: d.id,
+					bucket: cmp.Or(d.bucket, c.localBucket),
+					expiry: now,
+				})
+			}
+			curAbandoned, _, _ := unstructured.NestedString(copySM.Object, "status", "abandonedSnapshots")
+			status["abandonedSnapshots"] = formatAbandonedSnapshotsWithAdditions(curAbandoned, additions)
+		}
+		_ = unstructured.SetNestedMap(copySM.Object, status, "status")
+		res, uErr := dyn.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, copySM, metav1.UpdateOptions{})
+		if uErr == nil && res != nil {
+			c.detectAndWarnStaleCRDSchema(ctx, ns, smName, status, res)
+			updated = res
+			break
+		}
+		if !apierrors.IsConflict(uErr) {
+			c.log.V(1).Info("Failed to invalidate Deployment snapshots on ineligible bypass",
+				"namespace", ns, "hibernaut", smName, "error", uErr.Error())
+			return
+		}
+	}
+	if updated == nil {
+		return
+	}
+	for _, d := range localClearOnly {
+		c.invalidateCommittedSnapshotCache(d.id)
+	}
+	if len(ownedDeletes) > 0 {
+		for _, d := range ownedDeletes {
+			c.invalidateCommittedSnapshotCache(d.id)
+		}
+		immediateIDs := make([]string, 0, len(immediateDeletes))
+		for _, d := range immediateDeletes {
+			immediateIDs = append(immediateIDs, d.id)
+		}
+		if len(immediateIDs) > 0 {
+			c.clearFailedSnapshotProtectionByIDs(immediateIDs...)
+		}
+		if deferred := len(ownedDeletes) - len(immediateDeletes); deferred > 0 {
+			c.log.V(1).Info("Deferred immediate Deployment invalidation snapshot delete for actively restoring snapshot(s) to orphan sweep",
+				"namespace", ns, "hibernaut", smName, "deferred", deferred)
+		}
+		c.runDetachedDeploymentGCTail(ctx, dyn, ns, smName, updated, immediateDeletes, immediateIDs, owned, ownedBucketList)
 	}
 }
 

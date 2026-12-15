@@ -1,0 +1,257 @@
+---
+# Source: gke-hibernaut/templates/agent-daemonset.yaml
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: hibernaut-agent
+  namespace: hibernaut-system
+  labels:
+    app: hibernaut-agent
+    helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+    app.kubernetes.io/part-of: gke-hibernaut
+    app.kubernetes.io/version: "__IMAGE_TAG__"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: "50%"
+  selector:
+    matchLabels:
+      app: hibernaut-agent
+  template:
+    metadata:
+      labels:
+        app: hibernaut-agent
+        helm.sh/chart: gke-hibernaut-__CHART_VERSION__
+        app.kubernetes.io/part-of: gke-hibernaut
+        app.kubernetes.io/version: "__IMAGE_TAG__"
+        app.kubernetes.io/managed-by: Helm
+      annotations:
+        cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+    spec:
+      serviceAccountName: hibernaut-agent-sa
+      priorityClassName: system-node-critical
+      hostPID: true
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: cloud.google.com/gke-accelerator
+                operator: Exists
+            - matchExpressions:
+              - key: nvidia.com/gpu.present
+                operator: In
+                values: ["true"]
+      tolerations:
+      - operator: Exists
+      containers:
+      - name: hibernaut-agent
+        image: example.pkg.dev/project/repo/gke-hibernaut:__IMAGE_TAG__@sha256:0000000000000000000000000000000000000000000000000000000000000000
+        imagePullPolicy: IfNotPresent
+        command: ["/usr/local/bin/hibernaut-agent-entrypoint.sh"]
+        securityContext:
+          privileged: true
+          readOnlyRootFilesystem: true
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: POD_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: POD_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
+        - name: CONTROLLER_SERVICE_URL
+          value: "https://hibernaut-controller.hibernaut-system.svc:443"
+        - name: RUNTIME_TYPE
+          value: containerd
+        - name: RUNTIME_SOCKET
+          value: /run/containerd/containerd.sock
+        - name: HIBERNAUT_STORAGE_PROVIDER
+          value: "gcs"
+        - name: GCS_BUCKET
+          value: "example-snapshots-bucket"
+        - name: GCS_PROTOCOL
+          value: "auto"
+        - name: GCS_PREFIX
+          value: "hibernaut"
+        - name: GCS_NAMESPACE_ISOLATION
+          value: "true"
+        - name: GCS_REQUIRE_SIGNED_MANIFESTS
+          value: "true"
+        - name: HIBERNAUT_FAILED_SNAPSHOT_TTL_HOURS
+          value: "24"
+        - name: GCS_CHUNK_SIZE_MIB
+          value: "64"
+        - name: GCS_TCP_BUFFER_MIB
+          value: "0"
+        - name: HIBERNAUT_LIVE_CHUNK_TAILING
+          value: "true"
+        - name: HIBERNAUT_PRESTAGE_ON_SCHEDULE
+          value: "true"
+        - name: HIBERNAUT_CRIU_AUTO_DEDUP
+          value: "true"
+        - name: HIBERNAUT_RELAX_MEMCG_ON_EVACUATE
+          value: "true"
+        - name: HIBERNAUT_MIN_HOST_AVAILABLE_MIB
+          value: "4096"
+        - name: HIBERNAUT_MAX_RESTORE_ATTEMPTS_PER_SNAPSHOT
+          value: "2"
+        - name: HIBERNAUT_SPOT_CAPTURE_TIMEOUT_SECONDS
+          value: "110"
+        - name: HIBERNAUT_RESTORE_TIMEOUT_SECONDS
+          value: "300"
+        - name: HIBERNAUT_RESTORE_TIMEOUT_STRICT
+          value: "false"
+        - name: HIBERNAUT_DEFER_SOURCE_KILL
+          value: "commit"
+        - name: HIBERNAUT_PAUSE_NVML_COLLECTORS
+          value: "auto"
+        - name: HIBERNAUT_AUTO_PATCH_KUBELET
+          value: "false"
+        - name: HIBERNAUT_TMPFS_HUGEPAGES
+          value: "true"
+        - name: TMPFS_HUGE_MODE
+          value: "always"
+        - name: TMPFS_SIZE_PERCENT
+          value: "85"
+        - name: HIBERNAUT_EPHEMERAL_STAGING_DIR
+          value: "/ephemeral-staging"
+        - name: METRICS_ADDR
+          value: "127.0.0.1:2113"
+        - name: GCP_REQUIRE_WORKLOAD_IDENTITY
+          value: "true"
+        - name: LD_LIBRARY_PATH
+          value: /usr/local/nvidia/lib64
+        - name: PATH
+          value: /usr/local/nvidia/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+        ports:
+        - name: metrics
+          containerPort: 2113
+        readinessProbe:
+          httpGet:
+            scheme: HTTP
+            host: 127.0.0.1
+            port: 18443
+            path: /readyz
+          initialDelaySeconds: 2
+          periodSeconds: 10
+          timeoutSeconds: 3
+        livenessProbe:
+          httpGet:
+            scheme: HTTP
+            host: 127.0.0.1
+            port: 18443
+            path: /healthz
+          initialDelaySeconds: 15
+          periodSeconds: 20
+          timeoutSeconds: 5
+        resources:
+          requests:
+            cpu: 250m
+            memory: 1Gi
+        volumeMounts:
+        - name: agent-run
+          mountPath: /run
+        - name: checkpoints
+          mountPath: /checkpoints
+          mountPropagation: HostToContainer
+        - name: nvidia-install-dir-host
+          mountPath: /usr/local/nvidia
+          mountPropagation: HostToContainer
+          readOnly: true
+        - name: host-proc
+          mountPath: /host/proc
+          readOnly: true
+        - name: containerd-sock
+          mountPath: /run/containerd
+        - name: hibernaut-run
+          mountPath: /run/hibernaut
+        - name: runtime-storage
+          mountPath: /var/lib/containerd
+          readOnly: true
+        - name: kubelet-pods
+          mountPath: /var/lib/kubelet/pods
+          readOnly: true
+        - name: kubelet-pod-resources
+          mountPath: /var/lib/kubelet/pod-resources
+          readOnly: true
+        - name: securityfs
+          mountPath: /sys/kernel/security
+          readOnly: true
+        - name: host-cgroup
+          mountPath: /sys/fs/cgroup
+        - name: criu-work
+          mountPath: /var/criu-work
+        - name: tmp
+          mountPath: /tmp
+        - name: ephemeral-staging
+          mountPath: /ephemeral-staging
+        - name: dshm
+          mountPath: /dev/shm
+      volumes:
+      - name: agent-run
+        emptyDir:
+          medium: Memory
+      - name: checkpoints
+        hostPath:
+          path: /var/lib/hibernaut/checkpoints
+          type: DirectoryOrCreate
+      - name: nvidia-install-dir-host
+        hostPath:
+          path: /home/kubernetes/bin/nvidia
+      - name: host-proc
+        hostPath:
+          path: /proc
+      - name: containerd-sock
+        hostPath:
+          path: /run/containerd
+      - name: hibernaut-run
+        hostPath:
+          path: /run/hibernaut
+          type: DirectoryOrCreate
+      - name: runtime-storage
+        hostPath:
+          path: /var/lib/containerd
+      - name: kubelet-pods
+        hostPath:
+          path: /var/lib/kubelet/pods
+      - name: kubelet-pod-resources
+        hostPath:
+          path: /var/lib/kubelet/pod-resources
+      - name: securityfs
+        hostPath:
+          path: /sys/kernel/security
+      - name: host-cgroup
+        hostPath:
+          path: /sys/fs/cgroup
+      - name: criu-work
+        emptyDir: {}
+      - name: tmp
+        emptyDir: {}
+      - name: ephemeral-staging
+        emptyDir: {}
+      - name: dshm
+        emptyDir:
+          medium: Memory

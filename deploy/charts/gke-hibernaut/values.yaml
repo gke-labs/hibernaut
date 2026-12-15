@@ -16,7 +16,7 @@ image:
   # Required container image repository in your Artifact Registry (for example:
   # "us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut").
   repository: ""
-  tag: v0.2.0
+  tag: v0.2.1
   # Required immutable image digest (for example: "sha256:abcdef..."). Renders <repo>:<tag>@<digest>.
   # Set allowTagOnly=true only when intentionally deploying by mutable tag without a digest.
   digest: ""
@@ -48,6 +48,12 @@ gcs:
   localBucket: ""
   # Optional explicit bucket allowlist beyond gcs.bucket and gcs.localBucket (for example MultiKueue peer regional buckets).
   allowedBuckets: []
+  # Optional experimental map of GCE zone (for example "us-central1-a") to GCS bucket for zone-local
+  # snapshot uploads. Bucket values must be disjoint from gcs.allowedBuckets.
+  bucketsByZone: {}
+  # Optional list of owned GCS buckets being drained (read-only for restores, eligible for orphan sweep,
+  # never selected for new uploads). Must be disjoint from gcs.bucket, gcs.localBucket, and gcs.bucketsByZone.
+  retiredBuckets: []
   prefix: "hibernaut"
   # GCS wire protocol: "auto" (JSON for Regional/Multi-Regional buckets with transparent XML API
   # fallback for Zonal Rapid Storage buckets), "json", or "xml".
@@ -260,6 +266,9 @@ computeClasses:
   flexStartFallback: false
   # Optional dedicated hibernaut-flex-start-* ComputeClasses for pure DWS Flex-Start workloads.
   flexStartClasses: false
+  # Default DWS Flex-Start node recycling lead time in seconds applied only to opt-in
+  # Flex-Start priorities (hibernaut-flex-start-* and flexStartFallback tiers). Set to 0 to disable.
+  flexStartRecycleLeadSeconds: 3600
   shutdownGracePeriodSeconds: 120
   shutdownGracePeriodCriticalPodsSeconds: 5
   # Optional explicit zone allowlist; when empty, GKE automatically considers all zones in the cluster region.

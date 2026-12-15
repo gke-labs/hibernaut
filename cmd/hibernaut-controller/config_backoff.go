@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
@@ -239,15 +240,20 @@ func (c *Controller) effectiveIncompatibleAccelPendingTimeout() time.Duration {
 }
 
 func (c *Controller) effectiveOrphanSweepTimeout() time.Duration {
+	d, _ := c.effectiveOrphanSweepTimeoutWithExplicit()
+	return d
+}
+
+func (c *Controller) effectiveOrphanSweepTimeoutWithExplicit() (time.Duration, bool) {
 	if c != nil && c.orphanSweepTimeout > 0 {
-		return c.orphanSweepTimeout
+		return c.orphanSweepTimeout, true
 	}
 	if raw := strings.TrimSpace(os.Getenv("HIBERNAUT_ORPHAN_SWEEP_TIMEOUT")); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
-			return d
+			return d, true
 		}
 	}
-	return defaultOrphanSweepTimeout
+	return defaultOrphanSweepTimeout, false
 }
 
 func (c *Controller) shouldBackoffReconcileHydration(migKey string, ownerUID types.UID, now time.Time) (bool, time.Duration) {
@@ -589,10 +595,40 @@ func parseBucketFromStorageURI(uri string) string {
 	return strings.TrimSpace(rest)
 }
 
-// ownedBucketList returns the deduplicated storage buckets owned by this cluster ({effective
-// state bucket, regional localBucket}). Peer buckets listed only in GCS_ALLOWED_BUCKETS or on
-// hydrated status fields are read-only MultiKueue reference sources and are never included.
-func (c *Controller) ownedBucketList() []string {
+func (c *Controller) effectiveBucketsByZone() map[string]string {
+	if c != nil && len(c.bucketsByZone) > 0 {
+		return c.bucketsByZone
+	}
+	raw := strings.TrimSpace(os.Getenv("GCS_BUCKETS_BY_ZONE"))
+	if raw == "" {
+		return nil
+	}
+	parsed, err := gcsstore.ParseBucketsByZone(raw)
+	if err != nil {
+		return nil
+	}
+	return parsed
+}
+
+func (c *Controller) effectiveRetiredBuckets() []string {
+	if c != nil && len(c.retiredBuckets) > 0 {
+		return c.retiredBuckets
+	}
+	raw := strings.TrimSpace(os.Getenv("GCS_RETIRED_BUCKETS"))
+	if raw == "" {
+		return nil
+	}
+	parsed, err := gcsstore.ParseBucketList(raw)
+	if err != nil {
+		return nil
+	}
+	return parsed
+}
+
+// primaryAndLocalBucketList returns the effective state bucket and regional localBucket
+// owned by this cluster (excluding bucketsByZone and retiredBuckets). Used as the legacy
+// fallback when a CR record lacks a recorded snapshot bucket field.
+func (c *Controller) primaryAndLocalBucketList() []string {
 	var out []string
 	seen := make(map[string]bool)
 	add := func(b string) {
@@ -612,6 +648,102 @@ func (c *Controller) ownedBucketList() []string {
 	add(os.Getenv("GCS_BUCKET"))
 	add(os.Getenv("GCS_LOCAL_BUCKET"))
 	add(os.Getenv("S3_BUCKET"))
+	return out
+}
+
+// workloadStateOwnedBucketList returns the owned buckets that may hold WorkloadState
+// (state.json) files: {primary, local} U retiredBuckets. Zonal buckets in bucketsByZone
+// hold snapshot chunks only (SaveWorkloadState writes to primary), avoiding synchronous
+// completion-GC fan-out across all zonal buckets.
+func (c *Controller) workloadStateOwnedBucketList() []string {
+	out := c.primaryAndLocalBucketList()
+	seen := make(map[string]bool, len(out))
+	for _, b := range out {
+		seen[b] = true
+	}
+	for _, b := range c.retiredBucketList() {
+		if !seen[b] {
+			seen[b] = true
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// writableBucketList returns the deduplicated writable upload bucket set W:
+// {effective state bucket, regional localBucket} U values(gcs.bucketsByZone).
+// Retired buckets and peer allowedBuckets are never writable upload targets.
+func (c *Controller) writableBucketList() []string {
+	out := c.primaryAndLocalBucketList()
+	seen := make(map[string]bool, len(out))
+	for _, b := range out {
+		seen[b] = true
+	}
+	for _, b := range gcsstore.SortedBucketsByZoneValues(c.effectiveBucketsByZone()) {
+		if b != "" && !seen[b] {
+			seen[b] = true
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func (c *Controller) writableBuckets() map[string]bool {
+	list := c.writableBucketList()
+	out := make(map[string]bool, len(list))
+	for _, b := range list {
+		out[b] = true
+	}
+	return out
+}
+
+func (c *Controller) isWritableBucket(bucket string) bool {
+	bucket = strings.TrimSpace(bucket)
+	if bucket == "" {
+		return false
+	}
+	return c.writableBuckets()[bucket]
+}
+
+// retiredBucketList returns deduplicated draining buckets in O \ W configured via
+// gcs.retiredBuckets (GCS_RETIRED_BUCKETS).
+func (c *Controller) retiredBucketList() []string {
+	writable := c.writableBuckets()
+	var out []string
+	seen := make(map[string]bool)
+	for _, raw := range c.effectiveRetiredBuckets() {
+		b := strings.TrimSpace(raw)
+		if b != "" && !writable[b] && !seen[b] {
+			seen[b] = true
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+func (c *Controller) isRetiredBucket(bucket string) bool {
+	bucket = strings.TrimSpace(bucket)
+	if bucket == "" {
+		return false
+	}
+	return slices.Contains(c.retiredBucketList(), bucket)
+}
+
+// ownedBucketList returns the deduplicated storage buckets owned by this cluster
+// (O = W U gcs.retiredBuckets). Peer buckets listed only in GCS_ALLOWED_BUCKETS /
+// S3_ALLOWED_BUCKETS are read-only MultiKueue restore sources and are never included.
+func (c *Controller) ownedBucketList() []string {
+	out := c.writableBucketList()
+	seen := make(map[string]bool, len(out))
+	for _, b := range out {
+		seen[b] = true
+	}
+	for _, b := range c.retiredBucketList() {
+		if !seen[b] {
+			seen[b] = true
+			out = append(out, b)
+		}
+	}
 	return out
 }
 
@@ -691,6 +823,10 @@ func (c *Controller) sanitizeTrackingAnnotations(anns map[string]string) map[str
 		c.log.Info("Stripping user-supplied hibernaut.gke.io/snapshot-bucket from workload tracking metadata", "bucket", bkt)
 		delete(anns, annSnapshotBucket)
 	}
+	if bkt, exists := anns[workload.AnnotationUploadBucket]; exists {
+		c.log.Info("Stripping hibernaut.gke.io/upload-bucket from workload tracking metadata", "bucket", bkt)
+		delete(anns, workload.AnnotationUploadBucket)
+	}
 	return anns
 }
 
@@ -726,6 +862,7 @@ func (c *Controller) sanitizeIncomingPodAnnotationsOnCreate(in map[string]string
 			workload.AnnotationMaxSnapshotAge,
 			workload.AnnotationReplicaIndex,
 			workload.AnnotationOrphanGracePeriod,
+			workload.AnnotationHibernateOnScaleZero,
 			annIndependentTasks,
 			annUseLocalBucket,
 			annPrestageOnSchedule,
@@ -824,7 +961,41 @@ func (c *Controller) runAsyncDeleteTask(parentCtx context.Context, task asyncDel
 	delCtx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
 	defer cancel()
 	if task.orphanSweep {
-		if c.isProtectedFailedSnapshot(task.snapID, c.now()) || c.isSnapshotReferencedLiveInAPIServer(delCtx, task.ns, task.snapID) {
+		if task.enforceLeaderTerm && c.leaderTerm.Load() != task.expectedLeaderTerm {
+			c.log.Info("Aborted queued orphan snapshot deletion after leadership term changed",
+				"bucket", task.bucket,
+				"namespace", task.ns,
+				"snapshotID", task.snapID,
+			)
+			return
+		}
+		if c.isProtectedFailedSnapshot(task.snapID, c.now()) {
+			c.log.Info("Aborted queued orphan snapshot deletion after failed-snapshot protection check",
+				"bucket", task.bucket,
+				"namespace", task.ns,
+				"snapshotID", task.snapID,
+			)
+			return
+		}
+		if task.liveConfirm != nil {
+			// O(1) informer re-check at dequeue time + cycle-memoized O(namespaces) live confirmation.
+			if c.isSnapshotReferencedInInformers(task.ns, task.snapID, c.now()) {
+				c.log.Info("Aborted queued orphan snapshot deletion after informer re-check found active reference",
+					"bucket", task.bucket,
+					"namespace", task.ns,
+					"snapshotID", task.snapID,
+				)
+				return
+			}
+			if isRef, _ := task.liveConfirm.isReferenced(delCtx, task.ns, task.snapID); isRef {
+				c.log.Info("Aborted queued orphan snapshot deletion after batched live confirmation found active reference",
+					"bucket", task.bucket,
+					"namespace", task.ns,
+					"snapshotID", task.snapID,
+				)
+				return
+			}
+		} else if c.isSnapshotReferencedLiveInAPIServer(delCtx, task.ns, task.snapID) {
 			c.log.Info("Aborted queued orphan snapshot deletion after live re-verification found active reference",
 				"bucket", task.bucket,
 				"namespace", task.ns,
@@ -834,6 +1005,14 @@ func (c *Controller) runAsyncDeleteTask(parentCtx context.Context, task asyncDel
 		}
 	}
 	if task.bucket != "" {
+		if !c.isOwnedBucket(task.bucket) {
+			c.log.V(1).Info("Refusing async snapshot deletion against non-owned peer bucket",
+				"bucket", task.bucket,
+				"namespace", task.ns,
+				"snapshotID", task.snapID,
+			)
+			return
+		}
 		if gcs := c.currentGCSClient(); gcs != nil {
 			_, _ = gcs.WithBucket(task.bucket).DeleteSnapshotInNamespace(delCtx, task.ns, task.snapID, c.log)
 		}
@@ -857,9 +1036,39 @@ func (c *Controller) asyncDeleteDedupKey(bucket, ns, snapID string) string {
 }
 
 func (c *Controller) enqueueAsyncDeleteTaskWithStatus(ctx context.Context, bucket, ns, snapID string, orphanSweep bool, extraBuckets ...string) (enqueued bool, queueFull bool) {
+	return c.enqueueAsyncDeleteTaskInternal(ctx, bucket, ns, snapID, orphanSweep, nil, 0, false, extraBuckets...)
+}
+
+func (c *Controller) enqueueAsyncOrphanSweepDeleteWithStatus(
+	ctx context.Context,
+	bucket, ns, snapID string,
+	liveConfirm *sweepLiveConfirmCache,
+	expectedLeaderTerm uint64,
+	enforceLeaderTerm bool,
+) (enqueued bool, queueFull bool) {
+	return c.enqueueAsyncDeleteTaskInternal(ctx, bucket, ns, snapID, true, liveConfirm, expectedLeaderTerm, enforceLeaderTerm)
+}
+
+func (c *Controller) enqueueAsyncDeleteTaskInternal(
+	ctx context.Context,
+	bucket, ns, snapID string,
+	orphanSweep bool,
+	liveConfirm *sweepLiveConfirmCache,
+	expectedLeaderTerm uint64,
+	enforceLeaderTerm bool,
+	extraBuckets ...string,
+) (enqueued bool, queueFull bool) {
 	snapID = strings.TrimSpace(snapID)
 	bucket = strings.TrimSpace(bucket)
 	if c == nil || snapID == "" {
+		return false, false
+	}
+	if bucket != "" && !c.isOwnedBucket(bucket) {
+		c.log.V(1).Info("Skipping snapshot deletion enqueue for non-owned peer bucket",
+			"bucket", bucket,
+			"namespace", ns,
+			"snapshotID", snapID,
+		)
 		return false, false
 	}
 	c.invalidateCommittedSnapshotCache(snapID)
@@ -869,12 +1078,15 @@ func (c *Controller) enqueueAsyncDeleteTaskWithStatus(ctx context.Context, bucke
 	}
 	dedupKey := c.asyncDeleteDedupKey(bucket, ns, snapID)
 	task := asyncDeleteTask{
-		dedupKey:     dedupKey,
-		bucket:       bucket,
-		ns:           ns,
-		snapID:       snapID,
-		extraBuckets: slices.Clone(extraBuckets),
-		orphanSweep:  orphanSweep,
+		dedupKey:           dedupKey,
+		bucket:             bucket,
+		ns:                 ns,
+		snapID:             snapID,
+		extraBuckets:       slices.Clone(extraBuckets),
+		orphanSweep:        orphanSweep,
+		liveConfirm:        liveConfirm,
+		expectedLeaderTerm: expectedLeaderTerm,
+		enforceLeaderTerm:  enforceLeaderTerm,
 	}
 
 	tryEnqueue := func() (sent bool, stop bool, qCap int) {
@@ -1226,6 +1438,15 @@ func (c *Controller) recordFailedSnapshotProtection(sm *unstructured.Unstructure
 	}
 	c.failedSnapshotProtectedMu.Lock()
 	defer c.failedSnapshotProtectedMu.Unlock()
+	for k, tExp := range c.failedSnapshotClearedTill {
+		if !now.Before(tExp) {
+			delete(c.failedSnapshotClearedTill, k)
+		}
+	}
+	isCleared := func(id string) bool {
+		tExp, ok := c.failedSnapshotClearedTill[id]
+		return ok && now.Before(tExp)
+	}
 	if c.failedSnapshotProtectedTill == nil {
 		c.failedSnapshotProtectedTill = make(map[string]time.Time)
 	}
@@ -1233,7 +1454,7 @@ func (c *Controller) recordFailedSnapshotProtection(sm *unstructured.Unstructure
 		for _, field := range []string{"lastSnapshotID", "previousSnapshotID", "restoreTargetSnapshotID", "exhaustedSnapshotID"} {
 			id, _, _ := unstructured.NestedString(sm.Object, "status", field)
 			id = strings.TrimSpace(id)
-			if id == "" {
+			if id == "" || isCleared(id) {
 				continue
 			}
 			if prevExp, exists := c.failedSnapshotProtectedTill[id]; !exists || exp.After(prevExp) {
@@ -1242,7 +1463,7 @@ func (c *Controller) recordFailedSnapshotProtection(sm *unstructured.Unstructure
 		}
 	}
 	for _, rec := range abandoned {
-		if !now.Before(rec.expiry) {
+		if !now.Before(rec.expiry) || isCleared(rec.snapID) {
 			continue
 		}
 		if prevExp, exists := c.failedSnapshotProtectedTill[rec.snapID]; !exists || rec.expiry.After(prevExp) {
@@ -1381,6 +1602,7 @@ func extractTrackingMetadata(labels, annotations map[string]string) (map[string]
 		workload.AnnotationMaxSnapshotAge,
 		workload.AnnotationReplicaIndex,
 		workload.AnnotationOrphanGracePeriod,
+		workload.AnnotationHibernateOnScaleZero,
 		annIndependentTasks,
 		workload.LabelKueueQueueName,
 		workload.LabelKueuePrebuiltWorkload,

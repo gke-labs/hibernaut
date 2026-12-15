@@ -144,10 +144,22 @@ spec:
                 type: integer
               lastColdRestartReason:
                 type: string
+              coldRestartCause:
+                type: string
+                maxLength: 128
+              incompatibleSnapshotIDs:
+                type: array
+                maxItems: 16
+                items:
+                  type: string
+                  maxLength: 253
               lastSnapshotID:
                 type: string
               snapshotBucket:
                 type: string
+              uploadBucketOverride:
+                type: string
+                maxLength: 63
               lastSnapshotCreatedAt:
                 type: string
               previousSnapshotID:
@@ -231,6 +243,9 @@ spec:
                 type: string
               pendingRecreateReason:
                 type: string
+              templateHash:
+                type: string
+                maxLength: 63
               message:
                 type: string
               lastTransitionTime:

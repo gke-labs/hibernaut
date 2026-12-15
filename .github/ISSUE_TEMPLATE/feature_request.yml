@@ -13,7 +13,7 @@
 # limitations under the License.
 
 name: Feature request
-description: Propose an improvement or new capability for GKE Hibernaut
+description: Propose an improvement or new capability for Hibernaut
 labels:
   - enhancement
 body:

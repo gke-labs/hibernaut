@@ -15,6 +15,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -125,6 +126,8 @@ func (c *Controller) informersReadyForGC() bool {
 		c.nodeInformerSynced,
 		c.jobInformerSynced,
 		c.stsInformerSynced,
+		c.deployInformerSynced,
+		c.rsInformerSynced,
 		c.hibernautInformerSynced,
 		c.jobSetInformerSynced,
 		c.pyTorchJobInformerSynced,
@@ -235,6 +238,89 @@ func podMigrationIndexFunc(obj interface{}) ([]string, error) {
 	return keys, nil
 }
 
+func normalizeRestoreFromSnapshotID(raw string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), pendingRestorePrefix))
+}
+
+func podRestoreFromIndexFunc(obj interface{}) ([]string, error) {
+	if d, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+		obj = d.Obj
+	}
+	p, ok := obj.(*corev1.Pod)
+	if !ok || p == nil || p.Annotations == nil {
+		return nil, nil
+	}
+	if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		return nil, nil
+	}
+	snapID := normalizeRestoreFromSnapshotID(p.Annotations[annRestoreFrom])
+	if snapID == "" {
+		return nil, nil
+	}
+	ns := strings.TrimSpace(p.Namespace)
+	if ns == "" {
+		return []string{snapID}, nil
+	}
+	return []string{ns + "/" + snapID, snapID}, nil
+}
+
+// hasInformerPodRestoringFrom checks the synced Pod byRestoreFrom indexers in O(1)
+// for any non-terminal, non-disowned Pod referencing snapID. Disowned Pods are
+// intentionally excluded from orphan reference protection so stuck terminating
+// disowned Pods cannot pin snapshots indefinitely.
+func (c *Controller) hasInformerPodRestoringFrom(ns, snapID string) (referenced bool, synced bool) {
+	snapID = strings.TrimSpace(snapID)
+	ns = strings.TrimSpace(ns)
+	if c == nil || snapID == "" || !c.listersReady() {
+		return false, false
+	}
+	c.informersMu.RLock()
+	podIdx := c.podIndexer
+	podSynced := c.podInformerSynced
+	disIdx := c.disownedPodIndexer
+	disSynced := c.disownedPodInformerSynced
+	c.informersMu.RUnlock()
+	if podIdx == nil || podSynced == nil || !podSynced() {
+		return false, false
+	}
+	if disIdx != nil && (disSynced == nil || !disSynced()) {
+		return false, false
+	}
+	indexKey := snapID
+	if ns != "" {
+		indexKey = ns + "/" + snapID
+	}
+	checkIndexer := func(idx cache.Indexer) bool {
+		if idx == nil {
+			return false
+		}
+		objs, err := idx.ByIndex(podByRestoreFromIndex, indexKey)
+		if err != nil {
+			return false
+		}
+		for _, obj := range objs {
+			p, ok := obj.(*corev1.Pod)
+			if !ok || p == nil {
+				continue
+			}
+			if ns != "" && p.Namespace != ns {
+				continue
+			}
+			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || isPodDisowned(p) {
+				continue
+			}
+			if normalizeRestoreFromSnapshotID(p.Annotations[annRestoreFrom]) == snapID {
+				return true
+			}
+		}
+		return false
+	}
+	if checkIndexer(podIdx) || checkIndexer(disIdx) {
+		return true, true
+	}
+	return false, true
+}
+
 func (c *Controller) informerTransformFunc() cache.TransformFunc {
 	return func(obj interface{}) (interface{}, error) {
 		switch v := obj.(type) {
@@ -258,6 +344,16 @@ func (c *Controller) informerTransformFunc() cache.TransformFunc {
 				return obj, nil
 			}
 			return slimStatefulSetForCache(v), nil
+		case *appsv1.Deployment:
+			if v == nil {
+				return obj, nil
+			}
+			return slimDeploymentForCache(v), nil
+		case *appsv1.ReplicaSet:
+			if v == nil {
+				return obj, nil
+			}
+			return slimReplicaSetForCache(v), nil
 		case *unstructured.Unstructured:
 			if v == nil || v.Object == nil {
 				return obj, nil
@@ -647,6 +743,185 @@ func (c *Controller) getCachedStatefulSetReadOnly(ns, name string) *appsv1.State
 	return sts
 }
 
+func (c *Controller) getCachedDeploymentReadOnly(ns, name string) *appsv1.Deployment {
+	if c == nil || ns == "" || name == "" {
+		return nil
+	}
+	c.informersMu.RLock()
+	lister := c.deployLister
+	synced := c.deployInformerSynced
+	standbyLister := c.standbyDeployLister
+	standbySynced := c.standbyDeployInformerSynced
+	c.informersMu.RUnlock()
+	if c.listersReady() && lister != nil && synced != nil && synced() {
+		if d, err := lister.Deployments(ns).Get(name); err == nil && d != nil {
+			return d
+		}
+		return nil
+	}
+	if standbyLister != nil && standbySynced != nil && standbySynced() {
+		if d, err := standbyLister.Deployments(ns).Get(name); err == nil && d != nil {
+			return d
+		}
+	}
+	return nil
+}
+
+func (c *Controller) getCachedReplicaSetReadOnly(ns, name string) *appsv1.ReplicaSet {
+	if c == nil || ns == "" || name == "" {
+		return nil
+	}
+	c.informersMu.RLock()
+	lister := c.rsLister
+	synced := c.rsInformerSynced
+	standbyLister := c.standbyRSLister
+	standbySynced := c.standbyRSInformerSynced
+	c.informersMu.RUnlock()
+	if c.listersReady() && lister != nil && synced != nil && synced() {
+		if rs, err := lister.ReplicaSets(ns).Get(name); err == nil && rs != nil {
+			return rs
+		}
+		return nil
+	}
+	if standbyLister != nil && standbySynced != nil && standbySynced() {
+		if rs, err := standbyLister.ReplicaSets(ns).Get(name); err == nil && rs != nil {
+			return rs
+		}
+	}
+	return nil
+}
+
+func (c *Controller) getDeploymentReadOnly(ctx context.Context, kubeClient kubernetes.Interface, ns, name string, wantUID metav1.Object) (*appsv1.Deployment, error) {
+	var uid string
+	if wantUID != nil {
+		uid = string(wantUID.GetUID())
+	}
+	if cached := c.getCachedDeploymentReadOnly(ns, name); cached != nil && (uid == "" || string(cached.UID) == uid) {
+		return cached, nil
+	}
+	if kubeClient == nil {
+		return nil, nil
+	}
+	d, err := kubeClient.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return d, nil
+}
+
+func (c *Controller) getReplicaSetReadOnly(ctx context.Context, kubeClient kubernetes.Interface, ns, name string, wantUID string) (*appsv1.ReplicaSet, error) {
+	if cached := c.getCachedReplicaSetReadOnly(ns, name); cached != nil && (wantUID == "" || string(cached.UID) == wantUID) {
+		return cached, nil
+	}
+	if kubeClient == nil {
+		return nil, nil
+	}
+	rs, err := kubeClient.AppsV1().ReplicaSets(ns).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return rs, nil
+}
+
+func (c *Controller) resolveDeploymentForPod(ctx context.Context, pod *corev1.Pod, live bool) (deploy *appsv1.Deployment, deployName, rejectReason string, err error) {
+	if c == nil || pod == nil {
+		return nil, "", "", nil
+	}
+	rsRef, hasRS := workload.FindControllerOwnerRef(pod, workload.KindReplicaSet)
+	if !hasRS {
+		return nil, "", "", nil
+	}
+	ns := pod.Namespace
+	if ns == "" {
+		ns = "default"
+	}
+	kubeClient := c.clientset
+	if live {
+		kubeClient = c.webhookKubeClient()
+	}
+	rs, rsErr := c.getReplicaSetReadOnly(ctx, kubeClient, ns, rsRef.Name, string(rsRef.UID))
+	if rsErr != nil {
+		return nil, "", "", fmt.Errorf("get ReplicaSet %s/%s: %w", ns, rsRef.Name, rsErr)
+	}
+	if rs == nil {
+		return nil, "", "", nil
+	}
+	if rsRef.UID != "" && rs.UID != "" && rs.UID != rsRef.UID {
+		return nil, "", fmt.Sprintf("Pod controller ReplicaSet %s/%s UID %q does not match live ReplicaSet UID %q", ns, rsRef.Name, rsRef.UID, rs.UID), nil
+	}
+	depRef, hasDep := findControllerOwnerRefInSlice(rs.OwnerReferences, workload.KindDeployment)
+	if !hasDep {
+		return nil, "", "", nil
+	}
+	var dep *appsv1.Deployment
+	if live {
+		if kubeClient != nil {
+			fetched, depErr := kubeClient.AppsV1().Deployments(ns).Get(ctx, depRef.Name, metav1.GetOptions{})
+			if depErr != nil {
+				if apierrors.IsNotFound(depErr) {
+					return nil, "", "", nil
+				}
+				return nil, depRef.Name, "", fmt.Errorf("get Deployment %s/%s: %w", ns, depRef.Name, depErr)
+			}
+			dep = fetched
+		} else {
+			dep = c.getCachedDeploymentReadOnly(ns, depRef.Name)
+		}
+	} else {
+		fetched, depErr := c.getDeploymentReadOnly(ctx, kubeClient, ns, depRef.Name, &metav1.ObjectMeta{UID: depRef.UID})
+		if depErr != nil {
+			return nil, depRef.Name, "", fmt.Errorf("get Deployment %s/%s: %w", ns, depRef.Name, depErr)
+		}
+		dep = fetched
+	}
+	if dep == nil {
+		return nil, "", "", nil
+	}
+	if depRef.UID != "" && dep.UID != "" && dep.UID != depRef.UID {
+		return nil, depRef.Name, fmt.Sprintf("ReplicaSet %s/%s controller Deployment UID %q does not match live Deployment UID %q", ns, rs.Name, depRef.UID, dep.UID), nil
+	}
+	if rs.Spec.Replicas != nil && *rs.Spec.Replicas > 1 {
+		return dep, dep.Name, fmt.Sprintf("ReplicaSet %s/%s has spec.replicas=%d (>1); Hibernaut Deployment hibernate only supports replicas <= 1", ns, rs.Name, *rs.Spec.Replicas), nil
+	}
+	if eligible, reason := workload.IsEligibleHibernateDeployment(dep); !eligible {
+		return dep, dep.Name, reason, nil
+	}
+	return dep, dep.Name, "", nil
+}
+
+func (c *Controller) resolvePodTarget(ctx context.Context, pod *corev1.Pod) (target workload.Target, ok bool, deploy *appsv1.Deployment, rejectName, rejectReason string) {
+	return c.resolvePodTargetWithMode(ctx, pod, false)
+}
+
+func (c *Controller) resolvePodTargetForAdmission(ctx context.Context, pod *corev1.Pod) (target workload.Target, ok bool, deploy *appsv1.Deployment, rejectName, rejectReason string) {
+	return c.resolvePodTargetWithMode(ctx, pod, true)
+}
+
+func (c *Controller) resolvePodTargetWithMode(ctx context.Context, pod *corev1.Pod, liveDeploy bool) (target workload.Target, ok bool, deploy *appsv1.Deployment, rejectName, rejectReason string) {
+	if t, matched := workload.ResolvePodTarget(pod); matched {
+		return t, true, nil, "", ""
+	}
+	dep, depName, reason, err := c.resolveDeploymentForPod(ctx, pod, liveDeploy)
+	if err != nil {
+		return workload.Target{}, false, nil, depName, fmt.Sprintf("failed to inspect owning Deployment for Pod %s/%s (%v); failing open without Hibernaut mutation", pod.Namespace, cmp.Or(pod.Name, pod.GenerateName), err)
+	}
+	if reason != "" {
+		return workload.Target{}, false, dep, depName, reason
+	}
+	if dep != nil {
+		if t, matched := workload.ResolveDeploymentPodTarget(pod, dep.Name); matched {
+			return t, true, dep, dep.Name, ""
+		}
+	}
+	return workload.Target{}, false, nil, "", ""
+}
+
 func (c *Controller) getCachedHibernautReadOnly(ns, name string) (*unstructured.Unstructured, bool) {
 	if !c.listersReady() || ns == "" || name == "" {
 		return nil, false
@@ -759,14 +1034,16 @@ func (c *Controller) getCachedComputeClass(name string) *unstructured.Unstructur
 	return u.DeepCopy()
 }
 
-// listPodsForMigrationFromCacheOnly queries the synced leader or standby podByMigrationIndex
-// without ever issuing a live apiserver List. Returns (pods, true) when an index was consulted,
-// or (nil, false) when neither leader nor standby pod index is synced.
-func (c *Controller) listPodsForMigrationFromCacheOnly(ns, smName string) ([]*corev1.Pod, bool) {
+// listPodsForMigrationFromCacheOnlyWithErr queries the synced leader or standby
+// podByMigrationIndex without ever issuing a live apiserver List. It returns:
+//   - (pods, true, nil) when a synced cache index was consulted successfully,
+//   - (nil, true, err) when a synced cache index returned an index lookup error,
+//   - (nil, false, nil) when neither leader nor standby pod index is synced yet.
+func (c *Controller) listPodsForMigrationFromCacheOnlyWithErr(ns, smName string) ([]*corev1.Pod, bool, error) {
 	ns = strings.TrimSpace(ns)
 	smName = strings.TrimSpace(smName)
 	if c == nil || ns == "" || smName == "" {
-		return nil, false
+		return nil, false, nil
 	}
 	c.informersMu.RLock()
 	leaderReady := c.listersReady()
@@ -776,31 +1053,37 @@ func (c *Controller) listPodsForMigrationFromCacheOnly(ns, smName string) ([]*co
 	disownedSynced := c.disownedPodInformerSynced
 	standbyIndexer := c.standbyPodIndexer
 	standbySynced := c.standbyPodInformerSynced
+	standbyDisownedIndexer := c.standbyDisownedPodIndexer
+	standbyDisownedSynced := c.standbyDisownedPodInformerSynced
 	c.informersMu.RUnlock()
 	var activeIndexer cache.Indexer
 	var extraIndexer cache.Indexer
 	if leaderReady && indexer != nil && synced != nil && synced() {
 		if disownedIndexer != nil && (disownedSynced == nil || !disownedSynced()) {
-			return nil, false
+			return nil, false, nil
 		}
 		activeIndexer = indexer
 		extraIndexer = disownedIndexer
 	} else if standbyIndexer != nil && standbySynced != nil && standbySynced() {
+		if standbyDisownedIndexer != nil && (standbyDisownedSynced == nil || !standbyDisownedSynced()) {
+			return nil, false, nil
+		}
 		activeIndexer = standbyIndexer
+		extraIndexer = standbyDisownedIndexer
 	}
 	if activeIndexer == nil {
-		return nil, false
+		return nil, false, nil
 	}
 	indexKey := ns + "/" + smName
 	objs, err := activeIndexer.ByIndex(podByMigrationIndex, indexKey)
 	if err != nil {
-		return nil, false
+		return nil, true, err
 	}
 	var extraObjs []interface{}
 	if extraIndexer != nil {
 		eo, eErr := extraIndexer.ByIndex(podByMigrationIndex, indexKey)
 		if eErr != nil {
-			return nil, false
+			return nil, true, eErr
 		}
 		extraObjs = eo
 	}
@@ -832,7 +1115,19 @@ func (c *Controller) listPodsForMigrationFromCacheOnly(ns, smName string) ([]*co
 	for _, obj := range extraObjs {
 		appendPod(obj)
 	}
-	return out, true
+	return out, true, nil
+}
+
+// listPodsForMigrationFromCacheOnly queries the synced leader or standby podByMigrationIndex
+// without ever issuing a live apiserver List. Returns (pods, true) when an index was consulted
+// without error, or (nil, false) when neither leader nor standby pod index is synced or when
+// an index error occurs.
+func (c *Controller) listPodsForMigrationFromCacheOnly(ns, smName string) ([]*corev1.Pod, bool) {
+	pods, synced, err := c.listPodsForMigrationFromCacheOnlyWithErr(ns, smName)
+	if !synced || err != nil {
+		return nil, false
+	}
+	return pods, true
 }
 
 func (c *Controller) listPodsForMigrationReadOnly(ctx context.Context, ns, smName string) ([]*corev1.Pod, error) {
@@ -1007,6 +1302,39 @@ func (c *Controller) listStatefulSetsReadOnly(ctx context.Context) ([]*appsv1.St
 		return nil, err
 	}
 	out := make([]*appsv1.StatefulSet, 0, len(list.Items))
+	for i := range list.Items {
+		out = append(out, &list.Items[i])
+	}
+	return out, nil
+}
+
+func (c *Controller) listDeploymentsReadOnly(ctx context.Context) ([]*appsv1.Deployment, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if c.listersReady() {
+		c.informersMu.RLock()
+		lister := c.deployLister
+		synced := c.deployInformerSynced
+		c.informersMu.RUnlock()
+		if lister != nil && synced != nil && synced() {
+			deps, err := lister.List(labels.Everything())
+			if err == nil {
+				return deps, nil
+			}
+		}
+	}
+	if c.clientset == nil {
+		return nil, nil
+	}
+	list, err := c.clientset.AppsV1().Deployments("").List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+	if err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	out := make([]*appsv1.Deployment, 0, len(list.Items))
 	for i := range list.Items {
 		out = append(out, &list.Items[i])
 	}

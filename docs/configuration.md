@@ -1,6 +1,6 @@
-# Configuration & Helm Values Reference (`v0.2.0`)
+# Configuration & Helm Values Reference (`v0.2.1`)
 
-This reference lists every Helm value in [`deploy/charts/gke-hibernaut/values.yaml`](../deploy/charts/gke-hibernaut/values.yaml) (114 leaf keys), the advanced `extraEnv` tuning variables, the environment variables you can set on workload containers, and the Pod labels and annotations that Hibernaut reads. For task-oriented guidance, see [`storage.md`](./storage.md), [`multikueue.md`](./multikueue.md), [`workloads.md`](./workloads.md), and [`upgrading.md`](./upgrading.md).
+This reference lists every Helm value in [`deploy/charts/gke-hibernaut/values.yaml`](../deploy/charts/gke-hibernaut/values.yaml) (117 leaf keys), the advanced `extraEnv` tuning variables, the environment variables you can set on workload containers, and the Pod labels and annotations that Hibernaut reads. For task-oriented guidance, see [`storage.md`](./storage.md), [`multikueue.md`](./multikueue.md), [`workloads.md`](./workloads.md), and [`upgrading.md`](./upgrading.md).
 
 ---
 
@@ -11,7 +11,7 @@ This reference lists every Helm value in [`deploy/charts/gke-hibernaut/values.ya
 
 ### 1.1 Build the Runtime Image in Your GCP Project
 
-Clone the repository (`git clone --branch v0.2.0 https://github.com/gke-labs/hibernaut.git`) and build the image with Cloud Build or local Docker BuildKit into your own Artifact Registry repository, then look up the pushed digest with `gcloud artifacts docker images describe`. For the full procedure, including the least-privilege Cloud Build service account, see [quickstart section 2](./quickstart.md#2-build-the-runtime-image-in-your-gcp-project). Outside Google Cloud, run `make docker-build IMAGE_REPO="<YOUR_IMAGE_REPO>"` and push the image to any OCI registry that your nodes can pull from; see [Use S3-compatible storage](./storage.md#use-s3-compatible-storage).
+Clone the repository (`git clone --branch v0.2.1 https://github.com/gke-labs/hibernaut.git`) and build the image with Cloud Build or local Docker BuildKit into your own Artifact Registry repository, then look up the pushed digest with `gcloud artifacts docker images describe`. For the full procedure, including the least-privilege Cloud Build service account, see [quickstart section 2](./quickstart.md#2-build-the-runtime-image-in-your-gcp-project). Outside Google Cloud, run `make docker-build IMAGE_REPO="<YOUR_IMAGE_REPO>"` and push the image to any OCI registry that your nodes can pull from; see [Use S3-compatible storage](./storage.md#use-s3-compatible-storage).
 
 ### 1.2 Container Image & Registry Override Table
 
@@ -20,7 +20,7 @@ The following table lists the image values and how to set them:
 | Helm value | Default in `values.yaml` | Recommended value | `--set` flag | Effect |
 | :--- | :--- | :--- | :--- | :--- |
 | `image.repository` | `""` (required) | `${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/gke-hibernaut` | `--set image.repository=${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}/gke-hibernaut` | Image path for `hibernaut-controller`, `hibernaut-agent`, and `HIBERNAUT_INIT_IMAGE`. |
-| `image.tag` | `v0.2.0` | `v0.2.0` | `--set image.tag=v0.2.0` | Renders `<repository>:<tag>@<digest>`, or `<repository>:<tag>` only when `image.allowTagOnly=true` and `image.digest` is empty. |
+| `image.tag` | `v0.2.1` | `v0.2.1` | `--set image.tag=v0.2.1` | Renders `<repository>:<tag>@<digest>`, or `<repository>:<tag>` only when `image.allowTagOnly=true` and `image.digest` is empty. |
 | `image.digest` | Tagged releases: `""`. Development branches of this repository can pin a release build digest (for example `sha256:<64-hex>`). | `sha256:<YOUR_BUILT_IMAGE_DIGEST>` | `--set image.digest=sha256:<YOUR_BUILT_IMAGE_DIGEST>` | Pulls by immutable digest for the controller, the agent, and injected init containers. When you build into your own registry, always set the digest of your build; a pinned upstream digest does not exist in your registry. |
 | `image.allowTagOnly` | `false` | `false` | `--set image.allowTagOnly=false` | Keep `false` on evaluation and shared clusters. Set `true` only for local development with mutable tags. |
 | `image.pullPolicy` | `IfNotPresent` | `IfNotPresent` | `--set image.pullPolicy=IfNotPresent` | Avoids repeated pulls once the image is cached on the node or on a secondary boot disk. |
@@ -31,7 +31,7 @@ Keep your values in a file such as `my-values.yaml`, so that every later `helm u
 # my-values.yaml
 image:
   repository: "us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut"
-  tag: "v0.2.0"
+  tag: "v0.2.1"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
   pullPolicy: IfNotPresent
 
@@ -48,14 +48,14 @@ agent:
 
 ---
 
-## 2. Complete Helm `values.yaml` Reference (All `114` Leaf Keys)
+## 2. Complete Helm `values.yaml` Reference (All `117` Leaf Keys)
 
 ### 2.1 Container Image (`image.*` - `5` Keys)
 
 | Helm Value | Type | Default | Target Component | Description |
 | :--- | :---: | :--- | :--- | :--- |
 | `image.repository` | `string` | `""` *(required)* | Controller, Agent, InitContainers | Container image repository for all Hibernaut components (for example `us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut`). |
-| `image.tag` | `string` | `"v0.2.0"` | Controller, Agent, InitContainers | Container image tag rendered into `<repository>:<tag>@<digest>` (or `<repository>:<tag>` when `allowTagOnly=true`). |
+| `image.tag` | `string` | `"v0.2.1"` | Controller, Agent, InitContainers | Container image tag rendered into `<repository>:<tag>@<digest>` (or `<repository>:<tag>` when `allowTagOnly=true`). |
 | `image.digest` | `string` | `""` in tagged releases (development branches can pin the release build digest) *(required unless `allowTagOnly=true`)* | Controller, Agent, InitContainers | Immutable `sha256:<64-hex>` digest of the image you built. Required on all evaluation and shared clusters. |
 | `image.allowTagOnly` | `bool` | `false` | Helm template validation | Explicit opt-in permitting an empty `image.digest` (`<repository>:<tag>`) strictly for local unpublished dev builds. |
 | `image.pullPolicy` | `string` | `"IfNotPresent"` | Controller, Agent | Kubernetes `imagePullPolicy` on `hibernaut-controller` and `hibernaut-agent`. |
@@ -66,7 +66,7 @@ agent:
 > - **Checkpoint Object Store (`storage.provider`):** Where Hibernaut stores HMAC-signed GPU/CPU checkpoints (`gcs` for Regional, Multi-Regional, and Zonal Rapid Storage buckets; `s3` for AWS S3, MinIO, Ceph RGW, or S3-compatible stores).
 > - **Workload Mounted Volumes:** Filesystems mounted inside user training Pods across CRIU dump/restore (`emptyDir`, Cloud Filestore / NFS `RWX`, GCE Persistent Disk `RWO`, and read-only GCS FUSE CSI).
 
-This section covers 27 keys: 10 `storage.*` keys and 17 `gcs.*` keys. Despite their prefix, most `gcs.*` keys also apply when `storage.provider` is `"s3"`: `prefix`, `namespaceIsolation`, `requireSignedManifests`, `manifestHmacSecretRef.*`, `allowedBuckets` (used as the S3 bucket allowlist), `chunkSizeMiB`, `httpTransports`, `tcpBufferMiB`, `uploadConcurrency`, `downloadConcurrency`, `maxCompressedInflightMiB`, and `liveChunkTailing`. Only `gcs.bucket`, `gcs.localBucket`, and `gcs.protocol` are specific to Cloud Storage. For bucket choices and routing, see [`storage.md`](./storage.md). For a complete S3 configuration, start from [`examples/s3-minio-values.yaml`](../examples/s3-minio-values.yaml).
+This section covers 29 keys: 10 `storage.*` keys and 19 `gcs.*` keys. Despite their prefix, most `gcs.*` keys also apply when `storage.provider` is `"s3"`: `prefix`, `namespaceIsolation`, `requireSignedManifests`, `manifestHmacSecretRef.*`, `allowedBuckets` (used as the S3 bucket allowlist), `chunkSizeMiB`, `httpTransports`, `tcpBufferMiB`, `uploadConcurrency`, `downloadConcurrency`, `maxCompressedInflightMiB`, and `liveChunkTailing`. `gcs.bucket`, `gcs.localBucket`, `gcs.bucketsByZone`, `gcs.retiredBuckets`, and `gcs.protocol` are specific to Cloud Storage (Helm render fails closed if `bucketsByZone` or `retiredBuckets` is set with `storage.provider=s3`). For bucket choices, routing, and the required Cloud Storage IAM matrix across the `W / O / A` bucket sets (writable `W`: controller and agent `roles/storage.objectAdmin`; retired owned `O \ W`: controller `roles/storage.objectAdmin`, agent `roles/storage.objectViewer`; read-only peer `A \ O`: controller and agent `roles/storage.objectViewer`), see [How Hibernaut chooses buckets](./storage.md#required-cloud-storage-iam-by-bucket-set-w--o--a). For a complete S3 configuration, start from [`examples/s3-minio-values.yaml`](../examples/s3-minio-values.yaml).
 
 | Helm Value | Type | Default | Env Var & Component | Description |
 | :--- | :---: | :--- | :--- | :--- |
@@ -83,7 +83,9 @@ This section covers 27 keys: 10 `storage.*` keys and 17 `gcs.*` keys. Despite th
 | `gcs.protocol` | `string` | `"auto"` | `GCS_PROTOCOL` (Controller & Agent) | Cloud Storage only. Wire protocol: `"auto"` uses the JSON API and switches to the XML API for Zonal Rapid Storage buckets, without the `storage.buckets.get` permission; `"json"` or `"xml"` force one API. For the Zonal Rapid quota, see [Size the Zonal Rapid quota](./storage.md#size-the-zonal-rapid-quota). |
 | `gcs.bucket` | `string` | `""` *(required when `storage.provider=gcs` unless `gcs.localBucket` is set)* | `GCS_BUCKET` (Controller & Agent) | Cloud Storage only. Primary bucket for `WorkloadState` (`state.json`) and, when `gcs.localBucket` is empty, for snapshots. Use the same value on every MultiKueue worker. |
 | `gcs.localBucket` | `string` | `""` | `GCS_LOCAL_BUCKET` (Controller & Agent) | Cloud Storage only. Optional bucket in the cluster's region. When set, new snapshots are uploaded here (unless a Pod sets `hibernaut.gke.io/use-local-bucket: "false"`), while `gcs.bucket` keeps the cross-cluster `WorkloadState`. |
-| `gcs.allowedBuckets` | `list[string]` | `[]` | `GCS_ALLOWED_BUCKETS` / `S3_ALLOWED_BUCKETS` (Controller & Agent) | Additional allowlisted peer regional buckets readable during MultiKueue cross-region warm restore and orphan reference checks in both `gcs` (`GCS_ALLOWED_BUCKETS`) and `s3` (`S3_ALLOWED_BUCKETS`) provider modes (orphan GC never deletes from `allowedBuckets`). |
+| `gcs.allowedBuckets` | `list[string]` | `[]` | `GCS_ALLOWED_BUCKETS` / `S3_ALLOWED_BUCKETS` (Controller & Agent) | Additional allowlisted peer regional buckets readable during MultiKueue cross-region warm restore and orphan reference checks in both `gcs` (`GCS_ALLOWED_BUCKETS`) and `s3` (`S3_ALLOWED_BUCKETS`) provider modes (strictly read-only: zero uploads and zero delete attempts). |
+| `gcs.bucketsByZone` | `map[string]string` | `{}` | `GCS_BUCKETS_BY_ZONE` (Controller & Agent, omitted when empty) | Cloud Storage only (Experimental). Optional map of single-region GCE zone keys (`^[a-z]+-[a-z]+[0-9]+-([a-z]|ai[0-9]+[a-z])$`, for example `us-central1-a` or `us-central1-ai1a`) to GCS bucket names for zone-local snapshot uploads. List only this cluster's zones; values belong to `W` and must be disjoint from `gcs.allowedBuckets`. |
+| `gcs.retiredBuckets` | `list[string]` | `[]` | `GCS_RETIRED_BUCKETS` (Controller & Agent, omitted when empty) | Cloud Storage only. Optional list of owned GCS buckets being drained (`O \ W`: excluded from new uploads, preserved for restores, swept by the decoupled orphan sweeper until 2 clean full passes emit `RetiredBucketDrained`). Must be disjoint from `W` (`gcs.bucket`, `gcs.localBucket`, `gcs.bucketsByZone`) and from `gcs.allowedBuckets`. |
 | `gcs.prefix` | `string` | `"hibernaut"` | `GCS_PREFIX` (Controller & Agent) | Root object key prefix inside the GCS bucket: cross-cluster `WorkloadState` pointers live at `gs://<bucket>/<prefix>/workloads/<namespace>__<key>/state.json`, while snapshot chunks and manifests live at `gs://<bucket>/<prefix>/ns/<namespace>/<4hex>-snap-.../` (when `namespaceIsolation: true`). |
 | `gcs.namespaceIsolation` | `bool` | `true` | `GCS_NAMESPACE_ISOLATION` (Controller & Agent) | Partitions snapshot chunks and `gcs-index.json` under `<prefix>/ns/<namespace>/<4hex>-snap-...` (vs `<prefix>/<4hex>-snap-...` when `false`, while `WorkloadState` always uses `<prefix>/workloads/`). **Must remain `true` on shared clusters.** |
 | `gcs.requireSignedManifests` | `bool` | `true` | `GCS_REQUIRE_SIGNED_MANIFESTS` (Controller & Agent) | Requires namespace-bound `HMAC-SHA256` verification on `gcs-index.json` (`SnapshotIndex`) and `state.json`. |
@@ -120,7 +122,7 @@ This section covers 27 keys: 10 `storage.*` keys and 17 `gcs.*` keys. Despite th
 | `controller.failedSnapshotTTLHours` | `number/string` | `24` | `HIBERNAUT_FAILED_SNAPSHOT_TTL_HOURS` (Controller & Agent) | Hours (`24` = `24h` default; accepts non-negative numbers such as `0.5` or `48`, non-negative Go durations such as `"2h"`, or `0` / `"0"` / `"0s"` to disable protection immediately) to protect failed warm-restore or `IncompatibleAcceleratorFallback` snapshots from orphan sweep and agent-side superseded snapshot GC for post-mortem triage. |
 | `controller.maxFallbackSnapshots` | `int` | `1` | `HIBERNAUT_DEFAULT_MAX_FALLBACK_SNAPSHOTS` | Number of fallback snapshots retained in object storage after warm restore completes (`0` = prune restored snapshot once `Resumed` Pod is verified `Running` + `Ready` on a healthy node; `1` = retain `N-1` fallback as in `v0.1.1`). Overridable per Pod via `hibernaut.gke.io/max-fallback-snapshots`. |
 | `controller.maxSnapshotAge` | `string` | `""` | `HIBERNAUT_DEFAULT_MAX_SNAPSHOT_AGE` (Controller & Agent) | Optional maximum snapshot staleness age before restore (Go duration `>= 1m`, or `""`/`"0"` for unlimited). Enforced by both `hibernaut-controller` and `hibernaut-agent` (including rollback/fallback paths). Expired snapshots emit `Warning SnapshotExpired`, are deleted from owned buckets, and follow `fallback-policy` (`ColdRestart` vs `Fail`). Overridable per Pod via `hibernaut.gke.io/max-snapshot-age`. |
-| `controller.suspendedPodRetentionSeconds` | `int` | `86400` | `HIBERNAUT_SUSPENDED_POD_RETENTION_SECONDS` | Queue-wait retention grace period (`24h` default) protecting Kueue-evicted or suspended `KindPod` / `PodGroup` `Hibernaut` CRs from the `60 s` missing-desired orphan GC while waiting for quota. A CR whose matching Kueue `Workload` is still unfinished stays retained until that `Workload` finishes, and, when no `hibernaut.gke.io/orphan-grace-period` is set, the grace period is capped by `maxSnapshotAge` when shorter (unless `fallback-policy=Fail`). Overridable per Pod via `hibernaut.gke.io/orphan-grace-period`. |
+| `controller.suspendedPodRetentionSeconds` | `int` | `86400` | `HIBERNAUT_SUSPENDED_POD_RETENTION_SECONDS` | Retention grace period (`24h` default) protecting Kueue-evicted or suspended `KindPod` / `PodGroup` and scaled-to-zero single-replica `Deployment` `Hibernaut` CRs from the `60 s` missing-desired orphan GC while waiting for quota or scale-up. A CR whose matching Kueue `Workload` is still unfinished stays retained until that `Workload` finishes, and, when no `hibernaut.gke.io/orphan-grace-period` is set, the grace period is capped by `maxSnapshotAge` when shorter (unless `fallback-policy=Fail`). Overridable per Pod via `hibernaut.gke.io/orphan-grace-period`. |
 | `controller.regionalEgressBudgetGbps` | `int` | `200` | `HIBERNAUT_REGIONAL_EGRESS_BUDGET_GBPS` | Regional egress bandwidth budget (Gbps) used by FIFO restore-wave admission control (`hibernaut-restore-slots`). Large full-node restores charge `controller.estimatedNodeRestoreGbps` (`80` Gbps default), small 1 to 7 GPU Pods charge `25` Gbps each, 0-GPU restores charge a `10` Gbps floor (scaling with snapshot size), and each node's aggregate lease charge is capped at `min(sum(node_leases), controller.estimatedNodeRestoreGbps)` so 8 co-packed 1-GPU restores on one node never claim `200` Gbps and starve sibling nodes. Raise this value to match higher Cloud Storage egress quotas (for example set `controller.regionalEgressBudgetGbps: 1000` for a `1 Tbps` GCS bucket quota). |
 | `controller.estimatedNodeRestoreGbps` | `int` | `80` | `HIBERNAUT_ESTIMATED_NODE_RESTORE_GBPS` | Estimated per-node download demand (Gbps) charged against `regionalEgressBudgetGbps` per concurrent large restore, and upper per-node cap on aggregate restore leases across co-packed small Pods sharing a node. |
 | `controller.defaultCrossClusterStockoutEvictAfter` | `string` | `"10m"` | `HIBERNAUT_DEFAULT_CROSS_CLUSTER_STOCKOUT_EVICT_AFTER` | Default `Unschedulable` stockout eviction timeout applied automatically to MultiKueue (`multikueue-origin`) or `cross-cluster: "true"` Kueue workloads (`"0"` disables; single-cluster Kueue workloads can opt into stockout eviction via explicit `hibernaut.gke.io/stockout-evict-after`). |
@@ -145,8 +147,8 @@ This section covers 27 keys: 10 `storage.*` keys and 17 `gcs.*` keys. Despite th
 
 | Helm Value | Type | Default | Env Var / Manifest Target | Description |
 | :--- | :---: | :--- | :--- | :--- |
-| `agent.gpuNodesOnly` | `bool` | `true` | GPU `DaemonSet` `nodeAffinity` (`cloud.google.com/gke-accelerator Exists` or `nvidia.com/gpu.present=true`); also gates `hibernaut-agent-cpu` | Scopes `hibernaut-agent` to GPU nodes and enables the companion `hibernaut-agent-cpu` DaemonSet (Experimental CPU-only, 0 Pods until a CPU pool is labeled `hibernaut-enabled=true`). Keep `true`; setting `false` skips `hibernaut-agent-cpu` and omits `HIBERNAUT_CPU_AGENT_NODE_SELECTOR` (with a `NOTES.txt` warning) to avoid `hostNetwork` port 18443/2113 collisions. |
-| `agent.nodeSelector` | `map[string]string` | `{}` | `DaemonSet.nodeSelector`, `HIBERNAUT_AGENT_NODE_SELECTOR`, `HIBERNAUT_CPU_AGENT_NODE_SELECTOR`, `ComputeClass.nodeLabels` | Scopes `hibernaut-agent` and opted-in GPU Pods to dedicated GPU pools (for example `{"hibernaut-enabled": "true"}`). For Experimental CPU-only pools, `hibernaut-agent-cpu` AND-composes `merge(agent.nodeSelector, {"hibernaut-enabled": "true"})` (if `agent.nodeSelector` sets `hibernaut-enabled` to any value other than `"true"`, `hibernaut-agent-cpu` is skipped with a `NOTES.txt` warning). **Required on shared clusters with non-Hibernaut GPU pools**; avoid `gke.io`/`kubernetes.io`/`k8s.io`/`cloud.google.com` keys. |
+| `agent.gpuNodesOnly` | `bool` | `true` | GPU `DaemonSet` `nodeAffinity` (`cloud.google.com/gke-accelerator Exists` or `nvidia.com/gpu.present=true`); also gates `hibernaut-agent-cpu` | Scopes `hibernaut-agent` to GPU nodes and enables the companion `hibernaut-agent-cpu` DaemonSet (x86_64 CPU-only: `n2d`/`n4` Supported, other families Experimental; 0 Pods until a CPU pool is labeled `hibernaut-enabled=true`). Keep `true`; setting `false` skips `hibernaut-agent-cpu` and omits `HIBERNAUT_CPU_AGENT_NODE_SELECTOR` (with a `NOTES.txt` warning) to avoid `hostNetwork` port 18443/2113 collisions. |
+| `agent.nodeSelector` | `map[string]string` | `{}` | `DaemonSet.nodeSelector`, `HIBERNAUT_AGENT_NODE_SELECTOR`, `HIBERNAUT_CPU_AGENT_NODE_SELECTOR`, `ComputeClass.nodeLabels` | Scopes `hibernaut-agent` and opted-in GPU Pods to dedicated GPU pools (for example `{"hibernaut-enabled": "true"}`). For x86_64 CPU-only pools, `hibernaut-agent-cpu` AND-composes `merge(agent.nodeSelector, {"hibernaut-enabled": "true"})` (if `agent.nodeSelector` sets `hibernaut-enabled` to any value other than `"true"`, `hibernaut-agent-cpu` is skipped with a `NOTES.txt` warning). **Required on shared clusters with non-Hibernaut GPU pools**; avoid `gke.io`/`kubernetes.io`/`k8s.io`/`cloud.google.com` keys. |
 | `agent.nvidiaDriverHostPath` | `string` | `"/home/kubernetes/bin/nvidia"` | `DaemonSet` volume `nvidia-install-dir-host` (`hostPath.path`, mounted `ro` at `/usr/local/nvidia`) | Host directory containing the NVIDIA driver installation (`lib64/libcuda.so.1` and `bin/nvidia-smi`). Defaults to GKE's path; override on Kubernetes distributions that install host drivers elsewhere (must be an absolute normalized path). |
 | `agent.autoPatchKubelet` | `bool` | `false` | `HIBERNAUT_AUTO_PATCH_KUBELET` | **Deprecated.** Keep `false`; configure `120 s / 5 s` `GracefulNodeShutdown` via Hibernaut `ComputeClass`es or `deploy/cluster/system-config.yaml`. |
 | `agent.tmpfsSizePercent` | `int` | `85` | `TMPFS_SIZE_PERCENT` | Maximum size of `/checkpoints` `tmpfs` mount as a percentage of host RAM (`MemTotal`). |
@@ -160,7 +162,7 @@ This section covers 27 keys: 10 `storage.*` keys and 17 `gcs.*` keys. Despite th
 | `agent.relaxMemcgOnEvacuate` | `bool` | `true` | `HIBERNAUT_RELAX_MEMCG_ON_EVACUATE` | Crash-safely elevates Pod slice and container `cgroup v2` `memory.max` / `memory.high` (backed by atomic on-disk markers and bounded restore `SnapshotIndex` headroom) during terminal evacuation and warm restore, preventing `Guaranteed` QoS OOM kills. |
 | `agent.minHostAvailableMiB` | `int` | `4096` | `HIBERNAUT_MIN_HOST_AVAILABLE_MIB` | Minimum host `MemAvailable` floor (`4 GiB` default) preserved by `/checkpoints` `tmpfs` staging headroom and `CuInterpose` backpressure. |
 | `agent.maxRestoreAttemptsPerSnapshot` | `int` | `2` | `HIBERNAUT_MAX_RESTORE_ATTEMPTS_PER_SNAPSHOT` | Bounded warm-restore attempts per snapshot (`N -> N-1 -> ColdRestart` or `Fail`; mid-restore Spot VM preemptions do not burn attempts up to `restoreInterruptions <= 6`). |
-| `agent.spotCaptureTimeoutSeconds` | `int` | `110` | `HIBERNAUT_SPOT_CAPTURE_TIMEOUT_SECONDS` | Upper Spot capture ceiling in seconds (`min(110s, nonCritGrace - 8s) = 107s` on `120s/5s` nodes). |
+| `agent.spotCaptureTimeoutSeconds` | `int` | `110` | `HIBERNAUT_SPOT_CAPTURE_TIMEOUT_SECONDS` | Upper Spot capture ceiling in seconds (`min(110s, nonCritGrace - 8s) = 107s` on `120s/5s` nodes). On DWS Flex-Start nodes when kubelet graceful node shutdown is disabled or unreadable, override the ACPI capture cap via `agent.extraEnv` with `HIBERNAUT_FLEX_ACPI_CAPTURE_TIMEOUT_SECONDS` (default `78`, clamped to `[10, 88]`). |
 | `agent.restoreTimeoutSeconds` | `int` | `300` | `HIBERNAUT_RESTORE_TIMEOUT_SECONDS` | Base warm-restore timeout in seconds (`300s`), auto-scaled up to `1800s` for large/spilled snapshots unless `restoreTimeoutStrict=true`. |
 | `agent.restoreTimeoutStrict` | `bool` | `false` | `HIBERNAUT_RESTORE_TIMEOUT_STRICT` | When `true`, disables size/spillover restore timeout auto-scaling and enforces `restoreTimeoutSeconds` strictly. |
 | `agent.deferSourceKill` | `string` | `"commit"` | `HIBERNAUT_DEFER_SOURCE_KILL` | Controls CRIU page-server & source-process termination mode (`"commit"` default holds frozen source until GCS commit; `"workers_async"` opt-in). |
@@ -189,7 +191,10 @@ This section covers 27 keys: 10 `storage.*` keys and 17 `gcs.*` keys. Despite th
 | `rbac.podValidatingAdmissionPolicy.enabled` | `bool` | `true` | `ValidatingAdmissionPolicy/hibernaut-pod-annotation-guard` | Blocks non-system users from spoofing or mutating internal `hibernaut.gke.io/*` or `nvidia.com/*` Pod metadata. |
 | `rbac.specValidatingAdmissionPolicy.enabled` | `bool` | `true` | `ValidatingAdmissionPolicy/hibernaut-spec-guard` | Restricts `Hibernaut` CR `CREATE`, `Hibernaut.spec` mutations, and controller-owned `hibernaut.gke.io/*` / `kueue.x-k8s.io/*` annotation or label mutations exclusively to `hibernaut-controller-sa` (while allowing namespace editors to patch `hibernaut.gke.io/trigger-preemption=true` and `hibernaut.gke.io/purge-on-delete=true`). |
 
-### 2.7 Turnkey GKE Custom Compute Classes (`computeClasses.*` - `14` Keys)
+> [!NOTE]
+> **Key controller observability metrics (`:2112/metrics`):** In addition to capture/restore and API-client counters, `hibernaut-controller` exports multi-bucket orphan sweep metrics (`hibernaut_orphan_sweep_duration_seconds{phase,bucket}`, `hibernaut_orphan_sweep_candidates_total{bucket,result}`, `hibernaut_orphan_sweep_full_passes_total{bucket}`, `hibernaut_orphan_sweep_skipped_total{reason}`, `hibernaut_owned_bucket_snapshots{bucket}`) and `hibernaut_cpu_startup_taint_removals_total` for opt-in CPU startup taint removal.
+
+### 2.7 Turnkey GKE Custom Compute Classes (`computeClasses.*` - `15` Keys)
 
 | Helm Value | Type | Default | Target Resource | Description |
 | :--- | :---: | :--- | :--- | :--- |
@@ -201,6 +206,7 @@ This section covers 27 keys: 10 `storage.*` keys and 17 `gcs.*` keys. Despite th
 | `computeClasses.driverVersion` | `string` | `"latest"` | `ComputeClass` `gpu.driverVersion` | GPU driver version (`"latest"` on `cos_containerd`; automatically normalized to `"default"` on `ubuntu_containerd` where GKE API rejects `LATEST`). |
 | `computeClasses.flexStartFallback` | `bool` | `false` | `hibernaut-spot-*` priorities | Appends experimental DWS Flex-Start fallback priority rules after Spot priority rules in `hibernaut-spot-*` classes. |
 | `computeClasses.flexStartClasses` | `bool` | `false` | `hibernaut-flex-start-*` `ComputeClass`es | Renders dedicated `hibernaut-flex-start-*` `ComputeClass` objects for pure DWS Flex-Start workloads (`Experimental`). |
+| `computeClasses.flexStartRecycleLeadSeconds` | `int` | `3600` | Flex-Start `ComputeClass` priorities | Emits `flexStart.nodeRecycling.leadTimeSeconds` on opt-in `hibernaut-flex-start-*` and `flexStartFallback` priorities (integer `0` to `604800`; `0` omits the field; never emitted on Spot priorities). |
 | `computeClasses.shutdownGracePeriodSeconds` | `int` | `120` | `kubeletConfig.shutdownGracePeriodSeconds` | Total kubelet `GracefulNodeShutdown` window in seconds (`120s` matching GCE's Spot preemption window). |
 | `computeClasses.shutdownGracePeriodCriticalPodsSeconds` | `int` | `5` | `kubeletConfig.shutdownGracePeriodCriticalPodsSeconds` | Critical-pod shutdown slice (`5s`), giving workload `preStop` captures `115s` non-critical grace (`107s` effective capture budget). |
 | `computeClasses.zones` | `list[string]` | `[]` | `location.zones` | Optional explicit zone allowlist (include only verified GPU-capable zones for the target SKU and align GKE `--autoprovisioning-locations` to the exact same zones; in custom multi-zone `ComputeClass`es, prefer separate single-zone `spec.priorities[]` entries for instant zone fallback). |
@@ -210,7 +216,7 @@ This section covers 27 keys: 10 `storage.*` keys and 17 `gcs.*` keys. Despite th
 
 ### 2.8 Additional Optional Override Keys (`values.schema.json`)
 
-The Helm chart includes [`deploy/charts/gke-hibernaut/values.schema.json`](../deploy/charts/gke-hibernaut/values.schema.json) to reject unknown key typos at `helm template`, `helm lint`, and `helm install`/`helm upgrade` time (Helm 3.16+ also supports `--skip-schema-validation` if an override escape hatch is needed). In addition to the 114 default leaf keys in `values.yaml`, the chart templates and schema accept the following optional override keys:
+The Helm chart includes [`deploy/charts/gke-hibernaut/values.schema.json`](../deploy/charts/gke-hibernaut/values.schema.json) to reject unknown key typos at `helm template`, `helm lint`, and `helm install`/`helm upgrade` time (Helm 3.16+ also supports `--skip-schema-validation` if an override escape hatch is needed). In addition to the 117 default leaf keys in `values.yaml`, the chart templates and schema accept the following optional override keys:
 
 | Helm Value | Type | Default | Description |
 | :--- | :---: | :--- | :--- |
@@ -226,7 +232,7 @@ The Helm chart includes [`deploy/charts/gke-hibernaut/values.schema.json`](../de
 You can pass advanced tuning variables to the controller and the agent with `controller.extraEnv` and `agent.extraEnv` in `my-values.yaml`. At render time, the chart's `validateExtraEnv` check rejects:
 
 - Entries without a name, and duplicate names (which Server-Side Apply rejects).
-- Any variable that the chart already manages, such as `GCS_BUCKET`, `GCS_PROTOCOL`, `HIBERNAUT_STORAGE_PROVIDER`, `HIBERNAUT_AGENT_NODE_SELECTOR`, `HIBERNAUT_CPU_AGENT_NODE_SELECTOR`, `HIBERNAUT_NODE_CLASS`, the `HIBERNAUT_DEFAULT_*` retention defaults, the HMAC key names, and the S3 credential variables.
+- Any variable that the chart already manages, such as `GCS_BUCKET`, `GCS_BUCKETS_BY_ZONE`, `GCS_RETIRED_BUCKETS`, `GCS_PROTOCOL`, `HIBERNAUT_STORAGE_PROVIDER`, `HIBERNAUT_AGENT_NODE_SELECTOR`, `HIBERNAUT_CPU_AGENT_NODE_SELECTOR`, `HIBERNAUT_NODE_CLASS`, the `HIBERNAUT_DEFAULT_*` retention defaults, the HMAC key names, and the S3 credential variables.
 - Reserved security, integrity, and path variables, such as `HIBERNAUT_REQUIRE_MANIFEST_HMAC`, `HIBERNAUT_CHUNK_SHA256`, `HIBERNAUT_USE_LOCAL_BUCKET`, `HIBERNAUT_CAPTURE_SPILLOVER_DIR`, `CRIU_LIBS_DIR`, `CUDA_CHECKPOINT_JOB_FILE`, `GOMEMLIMIT`, `GCS_CONCURRENCY`, `GCS_ENDPOINT`, `GCE_ACCESS_TOKEN`, `GCP_ALLOW_METADATA_FALLBACK`, `KUBE_API_SERVER_URL`, `KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`, `CONTROLLER_SERVICE_URL`, `METRICS_BIND_ALL`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `HIBERNAUT_ENABLE_TEST_FAULT_ANNOTATIONS`.
 - Proxy overrides (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and their lowercase forms) and runtime or dynamic-linker overrides (`GODEBUG`, `PATH`, `LD_PRELOAD`, `LD_AUDIT`, `LD_LIBRARY_PATH`, and `GLIBC_TUNABLES`).
 
@@ -237,8 +243,7 @@ controller:
   extraEnv:
     - name: HIBERNAUT_INCOMPATIBLE_ACCEL_PENDING_TIMEOUT
       value: "3m"
-    - name: HIBERNAUT_ORPHAN_SWEEP_TIMEOUT
-      value: "30s"
+    # Leave HIBERNAUT_ORPHAN_SWEEP_TIMEOUT unset to use wave-computed multi-bucket sizing.
     - name: HIBERNAUT_ANTIAFFINITY_RELAX_AFTER
       value: "30s"
     - name: HIBERNAUT_GC_MAX_RETRY_AGE
@@ -262,7 +267,7 @@ agent:
 | `HIBERNAUT_INCOMPATIBLE_ACCEL_PENDING_TIMEOUT` | `3m` | Maximum duration a warm-restore replacement Pod carrying hard `NotIn` `status.incompatibleAccelerators` `nodeAffinity` may stay `Pending` (`Unschedulable`) before `hibernaut-controller` emits `Warning IncompatibleAcceleratorFallback` and transitions to `ColdRestart` (or `Failed` under `fallbackPolicy: Fail`). |
 | `HIBERNAUT_INCOMPATIBLE_ACCEL_RETRY_MAX_RUNNING_AGE` | `10m` | Maximum `Running`/`Ready` age within which a delayed `pendingRecreateReason=IncompatibleAcceleratorFallback` disown-and-recreate retry will still replace a Pod that got bound concurrently during retry backoff. |
 | `HIBERNAUT_ANTIAFFINITY_RELAX_AFTER` | `30s` | Duration after which `hibernaut-controller` relaxes transient failed-node `kubernetes.io/hostname` avoidance on an `Unschedulable` replacement Pod so 1-node or capacity-constrained pools can reschedule onto the sole available GPU host. |
-| `HIBERNAUT_ORPHAN_SWEEP_TIMEOUT` | `30s` | Hard context deadline bounding each periodic `sweepOrphanSnapshots` GCS pass so a throttled or unreachable GCS endpoint cannot block `reconcileLoop`. |
+| `HIBERNAUT_ORPHAN_SWEEP_TIMEOUT` | Unset (wave-computed) | Optional hard override disabling wave-computed multi-bucket cycle sizing for the dedicated leader-only decoupled orphan sweeper goroutine. When unset, the controller computes the outer cycle deadline from Phase 1 reference-scan waves (`ceil(|A| / 8) * 20 s`) plus Phase 2 owned-bucket list waves (`ceil(|O| / 4) * 25 s`) plus `10 s` (floored at `30 s`), so every owned bucket gets a full slice even across 13+ buckets without blocking `reconcileLoop`. Setting an explicit value (such as `"30s"`) overrides that formula and can starve sweeps on large bucket sets. |
 | `HIBERNAUT_GC_MAX_RETRY_AGE` | `1h` | Maximum duration `hibernaut-controller` retains `hibernaut.gke.io/gcs-cleanup` with exponential backoff (`2s -> 5m` cap) on transient owned-bucket GCS delete errors before emitting `Warning GCSCleanupIncomplete` (listing exact `gs://` paths) and releasing the finalizer. |
 | `HIBERNAUT_KUBE_QPS` / `HIBERNAUT_KUBE_BURST` | `100` / `200` | Reconciler `kube-apiserver` client-go rate limiter QPS and burst (`HIBERNAUT_WEBHOOK_KUBE_QPS` / `HIBERNAUT_WEBHOOK_KUBE_BURST` default to `150` / `300` on `/mutate-pods`). |
 
@@ -277,6 +282,8 @@ agent:
 | `HIBERNAUT_QUIESCE_RETRY_MIN_MS` / `HIBERNAUT_QUIESCE_RETRY_JITTER_MS` | `80` / `120` (`80-200 ms`) | Outer retry backoff window between `cuCheckpointProcessLock` quiesce attempts when an asynchronous CUDA stream reports `CUDA_ERROR_NOT_READY`. |
 | `HIBERNAUT_GCS_SHARED_UPLOAD_WORKERS` | Enabled (host default upload concurrency, or higher explicit `gcs.uploadConcurrency`) | Bounds aggregate concurrent GCS upload I/O across all co-packed captures on a node using a shared node-wide semaphore (default ON when unset, `"true"`, `"yes"`, or `"on"`). Set a positive integer for an exact node-wide worker cap, or set `"0"`, `"false"`, `"no"`, or `"off"` (case-insensitive) to disable the shared semaphore. |
 | `HIBERNAUT_KUBE_QPS` / `HIBERNAUT_KUBE_BURST` | `15` / `30` | Node-agent `kube-apiserver` client-go rate limiter QPS and burst. |
+| `HIBERNAUT_FLEX_ACPI_CAPTURE_TIMEOUT_SECONDS` | `78` (clamped `10` to `88`) | Capture and `WorkloadState` persistence timeout cap (in seconds) on DWS Flex-Start nodes when kubelet graceful node shutdown (GNS) is disabled or unreadable (roughly 90 s ACPI window). |
+| `HIBERNAUT_AGENT_PPROF` | Unset (off) | Set `"1"` temporarily to register Go `net/http/pprof` handlers strictly on loopback `127.0.0.1:18443/debug/pprof/` (never on `:2113`). See [`troubleshooting-and-uninstall.md`](./troubleshooting-and-uninstall.md). |
 
 ---
 
@@ -313,7 +320,7 @@ The environment variables below execute inside **user workload Pods** (either in
 
 ## 5. Workload Pod Labels & Annotations Reference
 
-Hibernaut reads the following keys. Set Pod keys in the workload's Pod template. When a Pod is created, Hibernaut keeps the `hibernaut.gke.io/*` annotations in the first table and strips all other `hibernaut.gke.io/*` annotations, including a user-supplied `hibernaut.gke.io/snapshot-bucket`.
+Hibernaut reads the following keys. Set Pod keys in the workload's Pod template. When a Pod is created, Hibernaut keeps the `hibernaut.gke.io/*` annotations in the first table and strips all other `hibernaut.gke.io/*` annotations; on first-launch Pods, a user-supplied `hibernaut.gke.io/snapshot-bucket` is accepted only when it belongs to the cluster's writable bucket set `W` (and converted into controller-owned `hibernaut.gke.io/upload-bucket`).
 
 ### User-settable on Pods
 
@@ -329,8 +336,9 @@ Hibernaut reads the following keys. Set Pod keys in the workload's Pod template.
 | `hibernaut.gke.io/stockout-evict-after` | Pod annotation | Go duration; `"10m"` by default on MultiKueue and `cross-cluster` workloads; `"0"` disables | How long a Kueue workload may stay unschedulable before Hibernaut evicts it. Workloads without Kueue emit `StockoutAnnotationIgnored`. |
 | `hibernaut.gke.io/max-fallback-snapshots` | Pod annotation | `"0"` or `"1"` | Overrides `controller.maxFallbackSnapshots` for this workload. |
 | `hibernaut.gke.io/max-snapshot-age` | Pod annotation | Go duration of at least `1m`, or `"0"`, `"off"`, `"disabled"`, or `"none"` | Overrides `controller.maxSnapshotAge`. The disable values turn the age limit off for this workload; invalid values and values below 1 minute are ignored. |
-| `hibernaut.gke.io/orphan-grace-period` | Pod annotation | Go duration (default: `controller.suspendedPodRetentionSeconds`, 24h) | How long Hibernaut keeps the snapshot of an evicted or suspended Kueue Pod or PodGroup while it waits for a replacement Pod. |
-| `hibernaut.gke.io/use-local-bucket` | Pod annotation | `"true"` or `"false"` (default: `true` when `gcs.localBucket` is set) | `"false"` uploads this workload's snapshots to `gcs.bucket` instead of `gcs.localBucket`. |
+| `hibernaut.gke.io/orphan-grace-period` | Pod annotation | Go duration (default: `controller.suspendedPodRetentionSeconds`, 24h) | How long Hibernaut keeps the snapshot of an evicted or suspended Kueue Pod, PodGroup, or scaled-to-zero single-replica Deployment while it waits for a replacement Pod. |
+| `hibernaut.gke.io/hibernate-on-scale-zero` | Deployment or Pod annotation | `"false"` to disable (default enabled) | Disables checkpoint capture when an eligible single-replica Deployment scales from 1 to 0, while keeping preemption capture active. |
+| `hibernaut.gke.io/use-local-bucket` | Pod annotation | `"true"` or `"false"` (default: `true` when `gcs.localBucket` or `gcs.bucketsByZone` is set) | `"false"` bypasses `gcs.bucketsByZone[zone]` and `gcs.localBucket`, uploading this workload's snapshots to `gcs.bucket` (unless an explicit writable `upload-bucket` override is active). |
 | `hibernaut.gke.io/prestage-on-schedule` | Pod annotation | `"true"` or `"false"` (default: `agent.prestageOnSchedule`) | Starts the restore preflight and chunk download as soon as a replacement Pod is bound to a node. |
 | `hibernaut.gke.io/live-chunk-tailing` | Pod annotation | `"true"` or `"false"` (default: `gcs.liveChunkTailing`) | Streams chunks to the replacement node while the source node is still uploading (LiveTail). |
 | `hibernaut.gke.io/criu-auto-dedup` | Pod annotation | `"true"` or `"false"` (default: `agent.criuAutoDedup`) | Controls CRIU `--auto-dedup` page reclamation during restore. |
@@ -350,7 +358,8 @@ Hibernaut reads the following keys. Set Pod keys in the workload's Pod template.
 | Key | Where | Meaning |
 | :--- | :--- | :--- |
 | `hibernaut.gke.io/bypassed` | Pod annotation | `"true"` when Hibernaut admitted the Pod unchanged and does not checkpoint it. See [Unsupported workloads and bypass](./workloads.md#unsupported-workloads-and-bypass). |
-| `hibernaut.gke.io/snapshot-bucket` | Pod annotation | Bucket that holds the snapshot to restore. The controller sets it during warm restores. Hibernaut strips user-supplied values when a Pod is created (first-launch Pods get a `SnapshotBucketIgnored` warning), and it does not select the upload bucket. See [`storage.md`](./storage.md#how-hibernaut-chooses-buckets). |
+| `hibernaut.gke.io/snapshot-bucket` | Pod annotation | Bucket that holds the snapshot to restore (set by the controller on warm restores). On first-launch Pods, a user-supplied value in the writable bucket set `W` is promoted to controller-owned `hibernaut.gke.io/upload-bucket` and persisted in `Hibernaut.status.uploadBucketOverride`; non-writable values are stripped with a `SnapshotBucketNotWritable` warning. See [`storage.md`](./storage.md#how-hibernaut-chooses-buckets). |
+| `hibernaut.gke.io/upload-bucket` | Pod annotation | Controller-stamped, VAP-locked writable upload bucket override propagated from first-launch `hibernaut.gke.io/snapshot-bucket` via `Hibernaut.status.uploadBucketOverride`. Takes highest precedence during agent upload bucket selection while the bucket remains in `W`. |
 | `hibernaut.gke.io/restore-from` | Pod annotation | Snapshot that the replacement Pod restores from. |
 | `hibernaut.gke.io/gcs-cleanup` | Finalizer on the `Hibernaut` resource | Makes sure Hibernaut deletes the resource's snapshots and `WorkloadState` before the resource goes away. |
 | `hibernaut.gke.io/stockout-hold-until` | `LocalQueue` annotation | End of an active MultiKueue stockout hold on that queue. |

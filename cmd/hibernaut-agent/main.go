@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -260,6 +261,18 @@ type HibernautAgent struct {
 	mounter              agentRestoreMounter
 	gcsClient            *gcsstore.Client
 	localBucket          string
+	bucketsByZone        map[string]string
+	retiredBuckets       []string
+	zoneMu               sync.Mutex
+	zoneResolved         bool
+	cachedZone           string
+	zoneNextRetryAt      time.Time
+	zoneLastWarnAt       time.Time
+	zoneRetryCooldown    time.Duration
+	zoneNowFn            func() time.Time
+	requireSeccompReady  bool
+	seccompReady         atomic.Bool
+	seccompDirOverride   string
 	podNamespace         string
 	controllerServiceURL string
 	saTokenPath          string
@@ -282,14 +295,29 @@ type HibernautAgent struct {
 	bootIDOnce       sync.Once
 	cachedHostBootID string
 
-	nodeCacheMu  sync.Mutex
-	cachedNode   *corev1.Node
-	cachedNodeAt time.Time
+	nodeCacheMu       sync.Mutex
+	cachedNode        *corev1.Node
+	cachedNodeAt      time.Time
+	flexStartMu       sync.Mutex
+	flexStartResolved bool
+	isFlexStartNode   bool
+	flexACPIWarnMu    sync.Mutex
+	flexACPIWarnedRaw string
+	flexTermWarnMu    sync.Mutex
+	flexTermWarnedRaw string
+	flexNowFn         func() time.Time
 
 	mu                       sync.Mutex
 	cordonedBootID           string
+	plannedCordonedBootID    string
 	uncordonCheckedBoot      bool
 	preemptionDetectedAt     time.Time
+	spotPreempted            bool
+	shutdownDetailsPending   bool
+	shutdownMaxDuration      time.Duration
+	shutdownRequestTime      time.Time
+	shutdownDetectedAt       time.Time
+	plannedTermTriggered     map[string]string
 	processShutdownAt        time.Time
 	activeCaptures           map[string]chan struct{}
 	activeCapturePods        map[string]*corev1.Pod
@@ -306,6 +334,8 @@ type HibernautAgent struct {
 	pendingClearRestoreDone  map[string]bool
 	resumedAt                map[string]time.Time
 	restoredContainers       map[string]restoredContainerIdentity
+	restoredSnapshotID       map[string]string
+	restoreDoneInFlight      map[string]bool
 	snapshotExitCounts       map[string]int64
 	loggedPreflightRejects   map[string]time.Time
 	lastRestoreDoneRetry     map[string]time.Time
@@ -601,6 +631,12 @@ func main() {
 		}
 	}
 	log := logging.ConfigureLogger("stdout").WithName("hibernaut-agent")
+	// Install the host seccomp profile at the very start of process startup so the
+	// profile is on disk before runtime/API clients initialize and before /readyz serves 200.
+	seccompInstallErr := installHostSeccompProfiles(hostSeccompDir, log)
+	if seccompInstallErr != nil {
+		log.Error(seccompInstallErr, "Initial host seccomp profile installation failed; /readyz will retry before signaling Ready")
+	}
 	gcsstore.SetXMLTransitionLogger(func(bucket, endpoint string) {
 		log.Info("Bucket transitioned to GCS XML API mode", "bucket", bucket, "endpoint", endpoint)
 	})
@@ -617,6 +653,8 @@ func main() {
 
 	if err := ensureHostPrerequisites(log); err != nil {
 		log.Error(err, "Warning while preparing host files")
+	} else if seccompInstallErr != nil {
+		seccompInstallErr = nil
 	}
 
 	timeoutSec := 300
@@ -692,11 +730,33 @@ func main() {
 		log.Error(bucketErr, "Invalid snapshot bucket configuration")
 		os.Exit(1)
 	}
+	bucketsByZone, bzErr := gcsstore.ParseBucketsByZone(os.Getenv("GCS_BUCKETS_BY_ZONE"))
+	if bzErr != nil {
+		log.Error(bzErr, "Invalid GCS_BUCKETS_BY_ZONE configuration")
+		os.Exit(1)
+	}
+	retiredBuckets, rbErr := gcsstore.ParseBucketList(os.Getenv("GCS_RETIRED_BUCKETS"))
+	if rbErr != nil {
+		log.Error(rbErr, "Invalid GCS_RETIRED_BUCKETS configuration")
+		os.Exit(1)
+	}
+	var allowedBucketsRaw []string
+	for _, rawEnv := range []string{os.Getenv("GCS_ALLOWED_BUCKETS"), os.Getenv("S3_ALLOWED_BUCKETS")} {
+		for _, item := range strings.Split(rawEnv, ",") {
+			if b := strings.TrimSpace(item); b != "" {
+				allowedBucketsRaw = append(allowedBucketsRaw, b)
+			}
+		}
+	}
 	if bucket != "" {
 		prefix := cmp.Or(strings.TrimSpace(os.Getenv("GCS_PREFIX")), "hibernaut")
 		gcsClient = gcsstore.NewClient(bucket, prefix)
 		if epErr := gcsClient.ValidateEndpoint(); epErr != nil {
 			log.Error(epErr, "Invalid object storage endpoint configuration")
+			os.Exit(1)
+		}
+		if algErr := gcsstore.ValidateBucketRoutingConfig(gcsClient.Provider, bucket, localBucket, bucketsByZone, retiredBuckets, allowedBucketsRaw); algErr != nil {
+			log.Error(algErr, "Invalid bucket routing configuration")
 			os.Exit(1)
 		}
 		if gcsClient.EphemeralStagingBasePath != "" {
@@ -724,6 +784,9 @@ func main() {
 		mounter:                nsmount.New(log.WithName("nsmount")),
 		gcsClient:              gcsClient,
 		localBucket:            localBucket,
+		bucketsByZone:          bucketsByZone,
+		retiredBuckets:         retiredBuckets,
+		requireSeccompReady:    true,
 		podNamespace:           podNamespace,
 		controllerServiceURL:   controllerSvcURL,
 		saTokenPath:            saTokenPath,
@@ -731,6 +794,7 @@ func main() {
 		metrics:                metrics.Default(),
 		lastWorkloadStateEvAt:  make(map[string]time.Time),
 		activeCaptures:         make(map[string]chan struct{}),
+		plannedTermTriggered:   make(map[string]string),
 		activeCapturePods:      make(map[string]*corev1.Pod),
 		activeCaptureSnapshots: make(map[string]int),
 		activeRestoreSnapshots: make(map[string]int),
@@ -742,6 +806,8 @@ func main() {
 		exitedRestoredPods:     make(map[string]bool),
 		resumedAt:              make(map[string]time.Time),
 		restoredContainers:     make(map[string]restoredContainerIdentity),
+		restoredSnapshotID:     make(map[string]string),
+		restoreDoneInFlight:    make(map[string]bool),
 		lastRestoreDoneRetry:   make(map[string]time.Time),
 		inflightDownloads:      make(map[string]*sharedDownload),
 		prestagedStats:         make(map[string]prestagedDownloadInfo),
@@ -749,11 +815,30 @@ func main() {
 		activeSlotLeases:       make(map[string]*agentRestoreSlotLease),
 		reconcileWakeCh:        make(chan struct{}, 1),
 	}
+	if seccompInstallErr == nil {
+		agent.seccompReady.Store(true)
+	}
 	if gcsClient != nil && agent.useControllerProxy() {
 		gcsClient.SetBoundTokenMinter(agent.mintBoundWIToken)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	if len(bucketsByZone) > 0 {
+		zoneCtx, zoneCancel := context.WithTimeout(ctx, 5*time.Second)
+		resolvedZone := agent.resolveNodeZone(zoneCtx)
+		zoneCancel()
+		log.Info("Resolved node zone for multi-zone upload bucket routing",
+			"node", nodeName,
+			"zone", resolvedZone,
+			"zoneBucket", bucketsByZone[resolvedZone],
+		)
+	}
+	nodeCtx, nodeCancel := context.WithTimeout(ctx, 5*time.Second)
+	flexStart := agent.isFlexStartHost(nodeCtx)
+	nodeCancel()
+	if flexStart {
+		log.Info("Detected DWS Flex-Start node provisioning labels", "node", nodeName)
+	}
 	defer stop()
 	stopShutdownHook := context.AfterFunc(ctx, agent.markProcessShuttingDown)
 	defer stopShutdownHook()

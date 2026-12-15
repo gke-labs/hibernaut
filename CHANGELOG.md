@@ -1,9 +1,72 @@
 # Changelog
 
-All notable changes to **GKE Hibernaut** are documented in this file.
+All notable changes to **Hibernaut** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.2.1] - 2026-12-15
+
+Multi-zone Cloud Storage routing (`gcs.bucketsByZone`) with strict owned-only decoupled orphan garbage collection (`W <= O <= A`), prompt cleanup of ABI-incompatible snapshots, DWS Flex-Start `maxRunDuration` hardening, Experimental single-replica `Deployment` hibernation, native single-worker `LeaderWorkerSet` (`size: 1`) and Kubeflow Trainer v2 `TrainJob` (`numNodes: 1`) support, opt-in CPU startup readiness tainting, standby webhook latency and deferred-kill collision fixes, security dependency updates, and evidence-first graduation of plain kube-scheduler `PriorityClass` preemption and x86_64 CPU-only `n2d` and `n4` families to `Supported`, while preserving byte-identical `v0.2.0` default single-cluster GPU manifests and zero extra Helm flags.
+
+### Upgrade notes
+
+1. **Apply the updated CRD before `helm upgrade`:** The CRD adds four additive status fields: `status.coldRestartCause` (`maxLength: 128`), `status.incompatibleSnapshotIDs` (`maxItems: 16`, item `maxLength: 253`), `status.uploadBucketOverride` (`maxLength: 63`), and `status.templateHash` (`maxLength: 63`). Always run `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml` before `helm upgrade` so the API server preserves these fields without emitting `StaleHibernautCRDSchema`.
+2. **Read-only RBAC addition for `Deployment` hibernation:** Both `hibernaut-controller-role` and `hibernaut-agent-role` add read-only `get`, `list`, and `watch` on `apps` `deployments` and `replicasets` (no write verbs, no HPA RBAC, and no `LeaderWorkerSet` or `TrainJob` RBAC).
+3. **Auto-enrollment for labeled single-replica `Deployment` and native `LeaderWorkerSet` (`size: 1`):** Pre-existing labeled `Deployment` objects with `spec.replicas <= 1` and `Recreate` or `maxSurge: 0`, and labeled `LeaderWorkerSet` (`size: 1`) groups without `hibernaut.gke.io/allow-statefulset: "true"`, are now enrolled automatically (single-worker `LeaderWorkerSet` workloads that already set `allow-statefulset: "true"` keep their `sts-<pod>` CR names). Wait until all agent Pods finish rolling out to `v0.2.1` before relying on these features.
+4. **Staged rollout for `gcs.bucketsByZone` (Experimental):** Keep `gcs.bucketsByZone` and `gcs.retiredBuckets` unset during the initial upgrade to `v0.2.1`. Once every controller and agent Pod runs `v0.2.1`, stage new zonal buckets in `gcs.allowedBuckets` for one full rollout, then move them into `gcs.bucketsByZone`. See [`docs/upgrading.md`](./docs/upgrading.md#from-v020-to-v021) for the full rollout and rollback steps.
+5. **Agent `/readyz` seccomp gate:** Both `hibernaut-agent` and `hibernaut-agent-cpu` install `hibernaut-runtime-default.json` at earliest startup and return HTTP 503 on `/readyz` until installation succeeds (in addition to Workload Identity / Cloud Storage token readiness).
+6. **Rebuild and upgrade with `-f my-values.yaml`:** Rebuild the runtime image from `v0.2.1`, update `image.tag: "v0.2.1"` and `image.digest` in `my-values.yaml`, and upgrade with `-f my-values.yaml` (never `--reuse-values`). Upgrade all MultiKueue worker clusters together. `CuInterpose` Rust source is unchanged relative to `v0.2.0`.
+
+### Added
+
+- **Multi-zone Cloud Storage routing (`gcs.bucketsByZone`, Experimental) and `W <= O <= A` bucket partitioning:**
+  - Added `gcs.bucketsByZone` (map of single-region GCE zone keys, including AI zones such as `us-central1-ai1a`, to Cloud Storage buckets) and `gcs.retiredBuckets` (owned buckets being drained: excluded from new uploads, preserved for restores, swept until 2 consecutive clean full passes emit `Normal RetiredBucketDrained` and export `hibernaut_owned_bucket_snapshots{bucket}`). Both values fail closed in Helm and at runtime if set with `storage.provider: "s3"` or if overlapping `gcs.allowedBuckets`.
+  - Partitioned buckets into writable (`W`), owned (`O`), and allowed restore (`A`) sets so every GC path deletes strictly inside `O` and peer buckets in `gcs.allowedBuckets` (`A \ O`) receive zero upload or delete calls.
+  - Promoted first-launch user-supplied `hibernaut.gke.io/snapshot-bucket` annotations matching a bucket in `W` to controller-owned, VAP-locked `hibernaut.gke.io/upload-bucket` persisted in `Hibernaut.status.uploadBucketOverride`; values outside `W` are stripped with `Warning SnapshotBucketNotWritable`.
+  - Added frozen `v0.2.0` basic-install golden snapshot tests verifying default single-cluster GPU manifests remain byte-identical when new opt-in keys are unset.
+- **Decoupled resumable multi-bucket orphan sweeper:**
+  - Moved orphan sweeping onto a dedicated leader-only goroutine with leader-term and staleness fencing, bounded-parallel fail-closed `WorkloadState` reference scanning across `A` (aborting all deletions on any read error), and resumable paginated round-robin sweeping across `O` with wave-computed cycle deadlines when `HIBERNAUT_ORPHAN_SWEEP_TIMEOUT` is unset, so slow buckets never block `reconcileLoop`.
+  - Exported `hibernaut_orphan_sweep_duration_seconds{phase,bucket}`, `hibernaut_orphan_sweep_candidates_total{bucket,result}`, `hibernaut_orphan_sweep_full_passes_total{bucket}`, `hibernaut_orphan_sweep_skipped_total{reason}`, and `hibernaut_owned_bucket_snapshots{bucket}`.
+- **Prompt async GC of ABI-incompatible snapshots:**
+  - Recorded `status.coldRestartCause` (`ClusterWideABISkew`) and `status.incompatibleSnapshotIDs` when node upgrades make snapshots incompatible across all matching Ready nodes, clearing references status-first and scheduling async deletion strictly in owned buckets under non-`Fail` fallback policies (preserving snapshots untouched under `fallback-policy: Fail`).
+- **DWS Flex-Start `maxRunDuration` hardening (Experimental):**
+  - Added `computeClasses.flexStartRecycleLeadSeconds` (default `3600`, range `0` to `604800`, `0` to omit) emitting `flexStart.nodeRecycling.leadTimeSeconds` on opt-in `hibernaut-flex-start-*` and `flexStartFallback` priorities (Spot priorities unchanged).
+  - Detected Flex-Start nodes via either `cloud.google.com/gke-flex-start: "true"` or `cloud.google.com/gke-provisioning: "flex-start"`, polled `/computeMetadata/v1/instance/shutdown-details/?recursive=true` for `PENDING_STOP`, scheduled deduplicated one-shot `FlexStartPlannedHandoff` captures ahead of `node.gke.io/machine-termination-datetime` using a non-preempting fallback cordon (`preempting: false`) so sibling co-packed Pods on the same node are not clamped into shutdown captures, preserved the planned-handoff status prefix across anti-affinity relaxation, and added `HIBERNAUT_FLEX_ACPI_CAPTURE_TIMEOUT_SECONDS` (default `78`, clamped `10` to `88`) when kubelet graceful node shutdown is disabled or unreadable (while keeping the 13 s default-GNS capture budget with clean N-1 rollback on raw expiry).
+- **Single-replica `Deployment` hibernate (Experimental):**
+  - Added support for `apps/v1` `Deployment` with `spec.replicas <= 1` and `Recreate` or `RollingUpdate` (`maxSurge: 0` / `"0%"`) using CR name `deploy-<name>`, `status.templateHash` rollout invalidation and old-snapshot async GC, `1 -> 0 -> 1` scale-to-zero hibernation (opt out via `hibernaut.gke.io/hibernate-on-scale-zero: "false"`), `1 -> 2 -> 1` stale-snapshot invalidation with active-restore guards, and [`examples/deployment-hibernate.yaml`](./examples/deployment-hibernate.yaml). `WorkloadState` hydration is skipped for `Deployment` in `v0.2.1` to preserve `v0.2.0` HMAC compatibility across rollbacks.
+- **Native single-worker `LeaderWorkerSet` (`size: 1`) and Kubeflow Trainer v2 `TrainJob` (`numNodes: 1`) (Experimental):**
+  - Resolved `LeaderWorkerSet` (`size: 1`) natively to `lws-<name>-<groupIndex>` without requiring `hibernaut.gke.io/allow-statefulset: "true"` (preserving `sts-<pod>` when explicitly set), with 2-hop Kueue eviction tracking through cached `StatefulSet` objects and [`examples/workloads/lws-single-node.yaml`](./examples/workloads/lws-single-node.yaml).
+  - Excluded non-opted-in JobSet initializer `replicatedJobs` reached strictly via acyclic `dependsOn` `status: "Complete"` chains so single-node Kubeflow Trainer v2 `TrainJob` (`numNodes: 1`) workloads work via `runtimePatches` with 2-hop Kueue eviction tracking through cached `JobSet` objects and [`examples/trainjob-single-node.yaml`](./examples/trainjob-single-node.yaml).
+  - Added single-node `ray.init()` `batch/v1` Job collapse guidance in [`docs/workloads.md`](./docs/workloads.md).
+- **Opt-in CPU startup readiness taint:**
+  - Added leader-only conflict-safe removal of `startup-taint.cluster-autoscaler.kubernetes.io/hibernaut-agent-cpu=pending:NoSchedule` once `hibernaut-agent-cpu` passes `/readyz` (zero Node write RBAC on the agent), exporting `hibernaut_cpu_startup_taint_removals_total`, emitting `Warning CPUStartupTaintStuck` after 10 minutes, and shipping [`examples/spot-cpu-computeclass-startup-taint.yaml`](./examples/spot-cpu-computeclass-startup-taint.yaml) (keeping `examples/spot-cpu-computeclass.yaml` taint-free).
+- **Optional agent loopback `pprof` profiling:**
+  - Added `HIBERNAUT_AGENT_PPROF=1` (off by default) registering `net/http/pprof` strictly on `127.0.0.1:18443/debug/pprof/` (never on `:2113`), plus 6 Go `runtime/metrics` series.
+
+### Changed
+
+- **Graduation outcomes (evidence-first):**
+  - Graduated **plain kube-scheduler `PriorityClass` preemption** to `Supported` (6/6 standalone Kueue-disabled cycles plus 6/6 in the 36.10 h soak, 0 node cordons, 0 cold restarts).
+  - Graduated x86_64 CPU-only **`n2d`** (25/25 envelope cycles, 9/9 organic Spot workload warm restores across 10 GCE events in the 36.10 h soak) and **`n4`** (31/31 envelope cycles, AMX `EINVAL` + `io_uring` `ENOSYS` verified, 7/7 organic Spot workload warm restores) to `Supported`.
+  - Kept x86_64 CPU-only **`c4d`** (4/4 organic Spot, 1 shy of the 5-event bar), **`n2`** (1/1 organic Spot plus 3 controlled moves), **`c3d`** (1/1 organic Spot plus 3 controlled moves), **`c4`** (0/0 organic Spot), **`c3`** (25/25 benchmarked, not soaked), and **`e2`** (18/18 benchmarked up to 96 GiB, 128 GiB VM ceiling, not soaked) as `Experimental`.
+  - Kept `gcs.bucketsByZone` (opt-in), DWS Flex-Start `maxRunDuration`, single-replica `Deployment` hibernate, native `LeaderWorkerSet` (`size: 1`), Kubeflow Trainer v2 `TrainJob` (`numNodes: 1`), `a2-ultragpu-8g` (4/4 Flex-Start VRAM-Max verified, 555.9 GiB, 0 Xids; 12 h soak not run), and opted-in `StatefulSet` as `Experimental`.
+- **Admission index verification timeout & parallelization:** Raised and parallelized snapshot index verification on large chunk counts with bounded cache reuse, and improved `pod-info.json` and standby webhook fast paths so standby replicas avoid live `Pods.List` calls on admission.
+- **Documentation & messaging:** Updated runtime bypass strings to remove stale `v0.1.0` references, added `v0.2.1` 8-GPU, controller scale, `a2-ultragpu-8g` Flex-Start, 8-family x86_64 CPU-only envelope, and 36.10 h soak results in [`docs/benchmarks.md`](./docs/benchmarks.md), and aligned storage, security, architecture, and configuration guides with the `W <= O <= A` bucket model and decoupled orphan sweeper.
+
+### Fixed
+
+- **Deferred-kill collision exemption:** Allowed replacement Pods admitted during an active `Snapshotting` window to attach via `pending:<snapID>` and warm-restore cleanly instead of hitting `WorkloadKeyCollision` while the terminating source Pod completes capture.
+- **Standby webhook & restore-done retries:** Eliminated standby disowned-Pod live `Pods.List` latency spikes, tightened `pod-info.json` TOCTOU handling, fixed stale snapshot ID retries in `maybeRetryMarkPodRestoreDone`, and improved `classifyAgentActionForbiddenReason` labeling for `/internal/agent-action` HTTP 403 telemetry.
+- **Flex-Start metadata query, grace log, and sibling-Pod cordon:** Added `/?recursive=true` to the GCE `shutdown-details` metadata query (avoiding HTTP 301 directory listings), tailored Flex-Start kubelet grace logging so non-Spot nodes do not emit Spot `--system-config-from-file` warnings, and ensured both agent-initiated and controller-fallback `FlexStartPlannedHandoff` cordons pass `preempting: false` and preserve the planned-handoff status prefix across anti-affinity relaxation.
+
+### Security
+
+- Upgraded the Go toolchain from `1.27.4` to `1.27.5` (SHA-pinned `golang:1.27.5` in `Dockerfile`, `go.work`, `go.mod`, and `third_party/ai-dynamo-snapshot/{agent,api}/go.mod`), `golang.org/x/net` (`v0.62.0` -> `v0.64.0`), `golang.org/x/sync` (`v0.24.0` -> `v0.25.0`), `golang.org/x/sys` (`v0.49.0` -> `v0.50.0`), `golang.org/x/term` (`v0.47.0` -> `v0.48.0`), and `golang.org/x/text` (`v0.43.0` -> `v0.44.0`).
+- Upgraded `libc6` and `libc-bin` to `2.39-0ubuntu8.13` from `noble-security` in `Dockerfile` (resolving `CVE-2026-136270`). The frozen `v0.2.1` runtime image passes with `0` Critical and `0` High `effectiveSeverity` Artifact Analysis CVEs and `0` reachable `govulncheck` vulnerabilities across all three Go modules.
+- Extended `hack/verify-compliance.sh` internal audit-ID and naming hygiene checks and synchronized `THIRD_PARTY_NOTICES.md`.
 
 ## [0.2.0] - 2026-12-10
 
@@ -153,7 +216,7 @@ S3-compatible checkpoint storage, GCS Zonal Rapid Storage support, configurable 
 3. The default `controller.webhookName` is now `z-hibernaut-webhook`. `helm upgrade` replaces the old `hibernaut-webhook` object automatically. If you installed from `deploy/manifests/install.yaml`, delete the old object:
    `kubectl delete mutatingwebhookconfiguration hibernaut-webhook --ignore-not-found`
 
-For the full procedure, see [Upgrade GKE Hibernaut](docs/upgrading.md).
+For the full procedure, see [Upgrade Hibernaut](docs/upgrading.md).
 
 ### Added
 
@@ -216,7 +279,7 @@ Performance, multi-GPU collective quiesce reliability, zero-config multi-process
 
 ## [0.1.0] - 2026-11-17
 
-Initial experimental release (`hibernaut.gke.io/v1alpha1` API) of **GKE Hibernaut** for zero-code, state-preserving GPU checkpoint and warm restore on Google Kubernetes Engine (GKE) Standard clusters.
+Initial experimental release (`hibernaut.gke.io/v1alpha1` API) of **Hibernaut** for zero-code, state-preserving GPU checkpoint and warm restore on Google Kubernetes Engine (GKE) Standard clusters.
 
 ### Added
 
@@ -230,7 +293,8 @@ Initial experimental release (`hibernaut.gke.io/v1alpha1` API) of **GKE Hibernau
   - Agent-rooted `criu restore` (`criu-agent-nsenter` + `criu-pinned-exec`), `fexecve`-based `nsrestore --extract-criu-tmpfs-fd` `/dev/shm` extraction, `openat2`-confined `(st_dev, st_ino)` overlay/`emptyDir` capture and restore with `setuid`/`setgid`/`security.capability` stripping, permanent `MS_RDONLY` `/proc/sys` confinement, pod-slice frozen-cgroup `/proc` alignment, and two-layer `workload.PodRequiresSecurityBypass` admission/runtime refusal.
   - Keyless GKE Workload Identity Federation, namespace-bound `HMAC-SHA256` manifest signing with live zero-restart `Secret` rotation, `TokenReview`-authenticated `/internal/agent-action` proxy, three chart-managed CEL `ValidatingAdmissionPolicy` guards (`hibernaut-agent-node-scope-status`, `hibernaut-pod-annotation-guard`, `hibernaut-spec-guard`), immutable Helm `@sha256` image digest validation, Cloud Build SLSA provenance + SPDX/CycloneDX SBOM generation (`cloudbuild.yaml`), `hack/setup-tester-namespace.sh`, and `hack/collect-debug.sh`.
 
-[Unreleased]: https://github.com/gke-labs/hibernaut/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/gke-labs/hibernaut/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/gke-labs/hibernaut/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/gke-labs/hibernaut/compare/v0.1.5...v0.2.0
 [0.1.5]: https://github.com/gke-labs/hibernaut/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/gke-labs/hibernaut/compare/v0.1.3...v0.1.4

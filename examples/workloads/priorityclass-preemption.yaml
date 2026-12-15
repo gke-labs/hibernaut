@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Plain kube-scheduler PriorityClass preemption (Experimental), without Kueue.
+# Plain kube-scheduler PriorityClass preemption, without Kueue.
 #
 # The first Job (hibernaut-pc-low) is opted in to Hibernaut and runs at low priority
 # on a 1-GPU Spot L4 node. The second Job (hibernaut-pc-high) is not opted in, runs

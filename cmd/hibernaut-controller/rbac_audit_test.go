@@ -944,3 +944,44 @@ func TestStaticASTClientCallsMatchRenderedRBAC(t *testing.T) {
 			c.file, c.line, c.apiGroup, c.resource, c.subresource, c.verb)
 	}
 }
+
+func TestRBACDeploymentsReplicaSetsReadOnlyAndNoExtraCRDs(t *testing.T) {
+	rbac := renderChartRBAC(t)
+	for _, res := range []string{"deployments", "replicasets"} {
+		for _, verb := range []string{"get", "list", "watch"} {
+			if !rbac.controllerAllows("", "apps", res, "", verb, "") {
+				t.Errorf("controller missing apps/%s %s", res, verb)
+			}
+			if !rbac.agentAllows("", "apps", res, "", verb, "") {
+				t.Errorf("agent missing apps/%s %s", res, verb)
+			}
+		}
+		for _, verb := range []string{"create", "update", "patch", "delete"} {
+			if rbac.controllerAllows("", "apps", res, "", verb, "") {
+				t.Errorf("controller unexpectedly granted apps/%s %s", res, verb)
+			}
+			if rbac.agentAllows("", "apps", res, "", verb, "") {
+				t.Errorf("agent unexpectedly granted apps/%s %s", res, verb)
+			}
+		}
+	}
+	for _, denied := range []struct {
+		group string
+		res   string
+	}{
+		{"autoscaling", "horizontalpodautoscalers"},
+		{"leaderworkerset.x-k8s.io", "leaderworkersets"},
+		{"trainer.kubeflow.org", "trainjobs"},
+		{"ray.io", "rayclusters"},
+		{"ray.io", "rayjobs"},
+	} {
+		for _, verb := range []string{"get", "list", "watch", "create", "update", "patch", "delete"} {
+			if rbac.controllerAllows("", denied.group, denied.res, "", verb, "") {
+				t.Errorf("controller unexpectedly granted %s/%s %s", denied.group, denied.res, verb)
+			}
+			if rbac.agentAllows("", denied.group, denied.res, "", verb, "") {
+				t.Errorf("agent unexpectedly granted %s/%s %s", denied.group, denied.res, verb)
+			}
+		}
+	}
+}

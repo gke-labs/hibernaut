@@ -467,53 +467,38 @@ func TestCompletionGCOrderingAndNoFailedTTLFlip(t *testing.T) {
 }
 
 func TestPeerAllowedBucketsBackoffAndMaxRetryAge(t *testing.T) {
-	t.Run("peer allowedBuckets returning 403 or 404 on DELETE or LIST emit GCSCleanupPeerBucketSkipped and drop finalizer on Pass 1", func(t *testing.T) {
-		for _, tc := range []struct {
-			name       string
-			faultOnGet bool
-			code       int
-		}{
-			{name: "peer DELETE 403 Forbidden", faultOnGet: false, code: http.StatusForbidden},
-			{name: "peer LIST 403 Forbidden", faultOnGet: true, code: http.StatusForbidden},
-			{name: "peer LIST 404 NotFound (missing peer bucket)", faultOnGet: true, code: http.StatusNotFound},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				const peer = "peer-ro-bkt"
-				t.Setenv("GCS_ALLOWED_BUCKETS", peer)
-				f := newCompletionGCFixture(t, "Running", nil)
-				rec := &gate1bRecorder{}
-				rec.attach(f.k8s, f.dyn)
-				peerSnap := "beef-snap-peer-ro-1"
-				seedCommittedSnapshotInFakeGCS(t, f.gcs.WithBucket(peer), gate3NS, peerSnap, "trainer")
-				sm := f.live(t)
-				_ = unstructured.SetNestedField(sm.Object, peerSnap, "status", "previousSnapshotID")
-				_ = unstructured.SetNestedField(sm.Object, peer, "status", "previousSnapshotBucket")
-				if _, err := f.dyn.Resource(hibernautGVR).Namespace(gate3NS).UpdateStatus(f.ctx, sm, metav1.UpdateOptions{}); err != nil {
-					t.Fatal(err)
-				}
-				f.markDeletedByGarbageCollector(t)
-				f.gcsSrv.setFault(func(r *http.Request, bucket, object string) int {
-					if bucket != peer {
-						return 0
-					}
-					if tc.faultOnGet && r.Method == http.MethodGet && object == "" {
-						return tc.code
-					}
-					if !tc.faultOnGet && r.Method == http.MethodDelete {
-						return tc.code
-					}
-					return 0
-				})
+	t.Run("peer allowedBuckets are strictly read-only during GC (zero list/delete requests) and finalizer drops on Pass 1", func(t *testing.T) {
+		const peer = "peer-ro-bkt"
+		t.Setenv("GCS_ALLOWED_BUCKETS", peer)
+		f := newCompletionGCFixture(t, "Running", nil)
+		peerSnap := "beef-snap-peer-ro-1"
+		seedCommittedSnapshotInFakeGCS(t, f.gcs.WithBucket(peer), gate3NS, peerSnap, "trainer")
+		sm := f.live(t)
+		_ = unstructured.SetNestedField(sm.Object, peerSnap, "status", "previousSnapshotID")
+		_ = unstructured.SetNestedField(sm.Object, peer, "status", "previousSnapshotBucket")
+		if _, err := f.dyn.Resource(hibernautGVR).Namespace(gate3NS).UpdateStatus(f.ctx, sm, metav1.UpdateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		f.markDeletedByGarbageCollector(t)
+		var peerHits atomic.Int32
+		f.gcsSrv.setFault(func(r *http.Request, bucket, object string) int {
+			if bucket == peer {
+				peerHits.Add(1)
+				return http.StatusForbidden
+			}
+			return 0
+		})
 
-				f.ctrl.reconcileHibernautsAndGC(f.ctx, map[string]bool{})
-				f.assertGarbageCollected(t)
-				if f.hasFinalizer(t) {
-					t.Fatalf("%s: expected %s removed on Pass 1 despite peer bucket HTTP %d", tc.name, gcFinalizer, tc.code)
-				}
-				if !slices.Contains(rec.eventReasons(), "Warning/"+events.ReasonGCSCleanupPeerBucketSkipped) {
-					t.Fatalf("%s: expected Warning/%s Event, got %v", tc.name, events.ReasonGCSCleanupPeerBucketSkipped, rec.eventReasons())
-				}
-			})
+		f.ctrl.reconcileHibernautsAndGC(f.ctx, map[string]bool{})
+		f.assertGarbageCollected(t)
+		if f.hasFinalizer(t) {
+			t.Fatalf("expected %s removed on Pass 1 without touching peer bucket", gcFinalizer)
+		}
+		if got := peerHits.Load(); got != 0 {
+			t.Fatalf("expected 0 HTTP requests against read-only peer bucket %s during GC, got %d", peer, got)
+		}
+		if !f.gcsSrv.hasSnapshotIndex(peer, f.gcs.Prefix, gate3NS, peerSnap, "trainer") {
+			t.Fatalf("expected peer snapshot %s in read-only peer bucket %s to remain untouched", peerSnap, peer)
 		}
 	})
 

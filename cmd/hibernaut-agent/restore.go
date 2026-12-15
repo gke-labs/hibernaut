@@ -76,6 +76,8 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		if a.unlatchRestorePods != nil && a.unlatchRestorePods[uid] {
 			delete(a.unlatchRestorePods, uid)
 			delete(a.restoredPods, uid)
+			delete(a.restoredSnapshotID, uid)
+			delete(a.restoreDoneInFlight, uid)
 		} else if latchRestored {
 			a.restoredPods[uid] = true
 		}
@@ -106,11 +108,33 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		if resolvedTS.IsZero() {
 			resolvedTS = time.Now()
 		}
+		actualSnapID := ""
+		if trimmed := strings.TrimSpace(contentUID); trimmed != "" && !strings.HasPrefix(trimmed, pendingRestorePrefix) {
+			actualSnapID = trimmed
+		}
+		if actualSnapID == "" {
+			if podInfoID := a.readRestoredSnapshotIDFromPodInfo(ctx, pod); podInfoID != "" && podInfoID == a.resolveRestoredSnapshotIDFromCR(ctx, pod) {
+				actualSnapID = podInfoID
+			}
+		}
 		a.mu.Lock()
 		a.resumedAt[uid] = resolvedTS
+		if a.restoreDoneInFlight == nil {
+			a.restoreDoneInFlight = make(map[string]bool)
+		}
+		a.restoreDoneInFlight[uid] = true
 		a.mu.Unlock()
 		a.ensureRestoredContainerIdentityFromLivePod(ctx, pod, containerName)
-		a.markPodRestoreDone(ctx, pod, contentUID)
+		accepted := a.markPodRestoreDone(ctx, pod, actualSnapID)
+		a.mu.Lock()
+		if accepted && actualSnapID != "" {
+			if a.restoredSnapshotID == nil {
+				a.restoredSnapshotID = make(map[string]string)
+			}
+			a.restoredSnapshotID[uid] = actualSnapID
+		}
+		delete(a.restoreDoneInFlight, uid)
+		a.mu.Unlock()
 		return
 	}
 
@@ -706,12 +730,25 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 	a.log.Info("Restore succeeded", "pod", pod.Name, "restoredPID", res.RestoredPID, "duration", duration)
 	a.mu.Lock()
 	a.resumedAt[uid] = time.Now()
+	if strings.TrimSpace(contentUID) != "" && !strings.HasPrefix(strings.TrimSpace(contentUID), pendingRestorePrefix) {
+		if a.restoredSnapshotID == nil {
+			a.restoredSnapshotID = make(map[string]string)
+		}
+		a.restoredSnapshotID[uid] = strings.TrimSpace(contentUID)
+	}
+	if a.restoreDoneInFlight == nil {
+		a.restoreDoneInFlight = make(map[string]bool)
+	}
+	a.restoreDoneInFlight[uid] = true
 	a.mu.Unlock()
 	a.recordRestoredContainerIdentity(pod, containerID)
 
 	doneCtx, cancelDone := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancelDone()
 	a.markPodRestoreDone(doneCtx, pod, contentUID)
+	a.mu.Lock()
+	delete(a.restoreDoneInFlight, uid)
+	a.mu.Unlock()
 
 	var curSM *unstructured.Unstructured
 	if target, ok := resolvePodMigrationTarget(pod); ok && target.HibernautName != "" && a.dynClient != nil {
@@ -1190,6 +1227,8 @@ func (a *HibernautAgent) clearPodRestoreDoneForRetry(ctx context.Context, pod *c
 	delete(a.restoredPods, uid)
 	delete(a.resumedAt, uid)
 	delete(a.restoredContainers, uid)
+	delete(a.restoredSnapshotID, uid)
+	delete(a.restoreDoneInFlight, uid)
 	delete(a.lastRestoreDoneRetry, uid)
 	if a.pendingClearRestoreDone != nil && uid != "" {
 		delete(a.pendingClearRestoreDone, uid)

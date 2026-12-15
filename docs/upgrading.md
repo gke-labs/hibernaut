@@ -1,4 +1,4 @@
-# Upgrade GKE Hibernaut
+# Upgrade Hibernaut
 
 This runbook upgrades an existing Hibernaut installation in place with Helm, verifies the result, and rolls back if needed. Use it for every version upgrade.
 
@@ -7,7 +7,7 @@ This runbook upgrades an existing Hibernaut installation in place with Helm, ver
 - Read the upgrade notes for the target version in [`CHANGELOG.md`](../CHANGELOG.md) and in [Version-specific notes](#version-specific-notes).
 - Keep your Helm values in a file, such as `my-values.yaml`, under version control. Every upgrade starts from that file.
 - Build or mirror the image for the new version and note its digest. See [quickstart section 2](./quickstart.md#2-build-the-runtime-image-in-your-gcp-project).
-- Check out the new release in your local clone of the repository (`git clone --branch v0.2.0 https://github.com/gke-labs/hibernaut.git`), so that the chart and the CRD match the image.
+- Check out the new release in your local clone of the repository (`git clone --branch v0.2.1 https://github.com/gke-labs/hibernaut.git`), so that the chart and the CRD match the image.
 - Plan the upgrade between restore waves. Running GPU workloads keep training while Hibernaut upgrades. However, when `hibernaut-agent` restarts on a node during the DaemonSet rollout, it cancels any warm restore in progress on that node, and the cancellation counts as one of the `agent.maxRestoreAttemptsPerSnapshot` attempts (2 by default).
 
 ## Upgrade Hibernaut
@@ -25,7 +25,7 @@ This runbook upgrades an existing Hibernaut installation in place with Helm, ver
    ```yaml
    image:
      repository: "<YOUR_IMAGE_REPO>"
-     tag: "v0.2.0"
+     tag: "v0.2.1"
      digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
    ```
 
@@ -49,7 +49,7 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
   --namespace hibernaut-system \
   --reset-then-reuse-values \
   --set image.repository="<YOUR_IMAGE_REPO>" \
-  --set image.tag=v0.2.0 \
+  --set image.tag=v0.2.1 \
   --set image.digest="sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 ```
 
@@ -60,7 +60,7 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
    ```bash
    kubectl rollout status -n hibernaut-system deployment/hibernaut-controller
    kubectl rollout status -n hibernaut-system daemonset/hibernaut-agent
-   # If Experimental CPU-only pools are labeled (hibernaut-enabled=true):
+   # If CPU-only pools are labeled (hibernaut-enabled=true):
    kubectl rollout status -n hibernaut-system daemonset/hibernaut-agent-cpu
    ```
 
@@ -84,6 +84,18 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
    ```
 
 ## Version-specific notes
+
+### From v0.2.0 to v0.2.1
+
+- **CRD fields (`kubectl apply` required before `helm upgrade`)**: The CRD adds `status.coldRestartCause` (string, `maxLength: 128`), `status.incompatibleSnapshotIDs` (array, `maxItems: 16`, item `maxLength: 253`) for controller-driven prompt async GC of ABI-incompatible snapshots, `status.uploadBucketOverride` (string, `maxLength: 63`) to propagate writable per-workload upload bucket overrides across migrations, and `status.templateHash` (string, `maxLength: 63`) to track the active `pod-template-hash` for Experimental single-replica Deployment hibernation and rollout invalidation. Apply `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml` before running `helm upgrade` so the Kubernetes API server preserves these fields without triggering `StaleHibernautCRDSchema`.
+- **Read-only RBAC addition for Deployment hibernation**: Both `hibernaut-controller-role` and `hibernaut-agent-role` add read-only `get`, `list`, and `watch` access on `apps` `deployments` and `replicasets` (no write verbs, no HPA RBAC, and no `LeaderWorkerSet` or `TrainJob` RBAC).
+- **DWS Flex-Start `ComputeClass` default**: Opt-in Flex-Start priorities (`computeClasses.flexStartClasses` or `flexStartFallback`) now emit `flexStart.nodeRecycling.leadTimeSeconds: 3600` by default via `computeClasses.flexStartRecycleLeadSeconds` (0 to 604800; set to `0` to disable). Default Spot GPU `ComputeClass` manifests are unchanged.
+- **Auto-enrollment, mixed-version order, and rollback for Deployment hibernate and native single-node LWS**: Any pre-existing `apps/v1` Deployment labeled `hibernaut.gke.io/enabled: "true"` with `spec.replicas <= 1` and `Recreate` or `maxSurge: 0` (and any labeled single-worker `LeaderWorkerSet` with `size: 1` and no `hibernaut.gke.io/allow-statefulset: "true"`) that `v0.2.0` bypassed will be enrolled automatically after upgrading to `v0.2.1` (single-worker LWS workloads that already set `hibernaut.gke.io/allow-statefulset: "true"` keep their `sts-<pod>` CR names). Wait until all `hibernaut-agent` Pods finish rolling out to `v0.2.1` before relying on Deployment hibernation or native `size: 1` LWS. Rolling back the controller to `v0.2.0` treats `deploy-*` and `lws-*` CRs as absent from desired state and garbage-collects them after the missing-desired grace window.
+- **MultiKueue / cross-cluster Deployment continuation**: In `v0.2.1`, `WorkloadState` hydration is skipped for all `Deployment` CRs (preserving `v0.2.0` HMAC compatibility during rolling upgrades and rollbacks), so cross-cluster Deployment continuation starts cleanly in `ColdRestart`.
+- **Safe staged rollout and rollback for `gcs.bucketsByZone` (Experimental)**: Keep `gcs.bucketsByZone` and `gcs.retiredBuckets` unset when first upgrading from `v0.2.0` to `v0.2.1` so mixed-version nodes never see unknown upload buckets. Wait for all controller and agent Pods to finish rolling out to `v0.2.1`, then stage the new zonal buckets in `gcs.allowedBuckets` for one full rollout (so every agent permits restores from them), and finally move them from `gcs.allowedBuckets` into `gcs.bucketsByZone` (listing only this cluster's single-region zones). To retire or roll back a zonal bucket while staying on `v0.2.1`, move it from `gcs.bucketsByZone` to `gcs.retiredBuckets` until the controller emits `RetiredBucketDrained` after 2 clean full sweep passes. If you roll back the chart to `v0.2.0` while snapshots remain in former zonal buckets, retain those buckets in `gcs.allowedBuckets` so `v0.2.0` agents can still restore them.
+- **First-launch `hibernaut.gke.io/snapshot-bucket` promotion**: In `v0.2.0`, user-supplied `hibernaut.gke.io/snapshot-bucket` values on first-launch Pods were always stripped with `SnapshotBucketIgnored`. In `v0.2.1`, a first-launch value matching any writable bucket in `W` (`gcs.bucket`, `gcs.localBucket`, or `gcs.bucketsByZone`, including `gcs.bucket` itself) is promoted to controller-owned, VAP-locked `hibernaut.gke.io/upload-bucket` and persisted in `status.uploadBucketOverride`. Values outside `W` (such as peer buckets in `gcs.allowedBuckets` or buckets in `gcs.retiredBuckets`) are stripped with `SnapshotBucketNotWritable`.
+- **Agent `/readyz` seccomp readiness gate (GPU and CPU agents)**: Both `hibernaut-agent` and `hibernaut-agent-cpu` now install the host seccomp profile (`hibernaut-runtime-default.json`) at earliest startup and return HTTP 503 on `/readyz` until installation succeeds (in addition to Workload Identity / GCS token readiness). Ensure `/var/lib/kubelet/seccomp` remains writable on both GPU and opted-in CPU nodes.
+- **Strict owned-only deletions**: All GC paths now target owned buckets `O` only (`0` delete attempts against peer buckets in `gcs.allowedBuckets`).
 
 ### From v0.1.5 to v0.2.0
 

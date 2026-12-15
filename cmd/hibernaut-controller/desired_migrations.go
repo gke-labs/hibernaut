@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/utils/ptr"
 
@@ -47,9 +48,32 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 	kueueEvictions := c.listKueueEvictions(ctx)
 	managedJobSetNames := make(map[string]bool)
 
-	lookupEviction := func(ns, kind, name string, labels, _ map[string]string) kueueEvictionInfo {
+	type cachedOwnerEntry struct {
+		uid  types.UID
+		refs []metav1.OwnerReference
+	}
+	parentRefsByKey := make(map[string]cachedOwnerEntry)
+	recordParentRefs := func(ns, kind, name string, uid types.UID, refs []metav1.OwnerReference) {
+		if ns == "" || kind == "" || name == "" || len(refs) == 0 {
+			return
+		}
+		parentRefsByKey[fmt.Sprintf("%s/%s/%s", ns, kind, name)] = cachedOwnerEntry{uid: uid, refs: refs}
+	}
+	resolveParentRefs := func(ns, kind, name string, wantUID types.UID) []metav1.OwnerReference {
+		if entry, ok := parentRefsByKey[fmt.Sprintf("%s/%s/%s", ns, kind, name)]; ok && (wantUID == "" || entry.uid == wantUID) {
+			return entry.refs
+		}
+		return c.ownerRefsForCachedParent(ns, kind, name, wantUID)
+	}
+
+	lookupEviction := func(ns, kind, name string, uid types.UID, ownerRefs []metav1.OwnerReference, labels, _ map[string]string) kueueEvictionInfo {
 		if info, ok := kueueEvictions[fmt.Sprintf("%s/%s/%s", ns, kind, name)]; ok {
 			return info
+		}
+		if uid != "" {
+			if info, ok := kueueEvictions[fmt.Sprintf("%s/uid/%s", ns, string(uid))]; ok {
+				return info
+			}
 		}
 		prebuilt := strings.TrimSpace(labels[workload.LabelKueuePrebuiltWorkload])
 		if prebuilt != "" {
@@ -57,7 +81,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 				return info
 			}
 		}
-		return kueueEvictionInfo{}
+		return lookupOwnerRefsKueueEviction(kueueEvictions, ns, ownerRefs, resolveParentRefs)
 	}
 
 	// 1. Reconcile JobSets (jobset.x-k8s.io/v1alpha2).
@@ -70,6 +94,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 			}
 			ns := js.GetNamespace()
 			jsName := js.GetName()
+			recordParentRefs(ns, workload.KindJobSet, jsName, js.GetUID(), js.GetOwnerReferences())
 			if multi, msg := isMultiPodJobSet(js); multi {
 				c.emitMultiNodeWarningOnce(ctx, ns+"/JobSet/"+jsName, msg, events.RefFromUnstructured(js, "jobset.x-k8s.io/v1alpha2", workload.KindJobSet))
 				managedJobSetNames[ns+"/"+jsName] = true
@@ -137,7 +162,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 				hasExplicitKey := explicitKey != ""
 				prebuiltWL := extractPrebuiltWorkloadName(mergedLabels, mergedAnns)
 				specFP := workload.ComputePodSpecFingerprint(workload.KindJobSet, &jsPodSynth.Spec)
-				evInfo := lookupEviction(ns, workload.KindJobSet, jsName, mergedLabels, mergedAnns)
+				evInfo := lookupEviction(ns, workload.KindJobSet, jsName, js.GetUID(), js.GetOwnerReferences(), mergedLabels, mergedAnns)
 				tLabels, tAnns := extractTrackingMetadata(mergedLabels, mergedAnns)
 				tAnns = c.sanitizeTrackingAnnotations(tAnns)
 				var jsTemplatePod *corev1.Pod
@@ -245,7 +270,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 				hasExplicitKey := explicitKey != ""
 				prebuiltWL := extractPrebuiltWorkloadName(mergedLabels, mergedAnns)
 				specFP := workload.ComputePodSpecFingerprint(workload.KindPyTorchJob, &ptjPodSynth.Spec)
-				evInfo := lookupEviction(ns, workload.KindPyTorchJob, ptjName, mergedLabels, mergedAnns)
+				evInfo := lookupEviction(ns, workload.KindPyTorchJob, ptjName, ptj.GetUID(), ptj.GetOwnerReferences(), mergedLabels, mergedAnns)
 				tLabels, tAnns := extractTrackingMetadata(mergedLabels, mergedAnns)
 				tAnns = c.sanitizeTrackingAnnotations(tAnns)
 				var ptjTemplatePod *corev1.Pod
@@ -380,7 +405,8 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 		hasExplicitKey := explicitKey != ""
 		prebuiltWL := extractPrebuiltWorkloadName(mergedLabels, mergedAnns)
 		specFP := workload.ComputePodSpecFingerprint(workload.KindJob, &job.Spec.Template.Spec)
-		evInfo := lookupEviction(ns, workload.KindJob, job.Name, mergedLabels, mergedAnns)
+		recordParentRefs(ns, workload.KindJob, job.Name, job.UID, job.OwnerReferences)
+		evInfo := lookupEviction(ns, workload.KindJob, job.Name, job.UID, job.OwnerReferences, mergedLabels, mergedAnns)
 		tLabels, tAnns := extractTrackingMetadata(mergedLabels, mergedAnns)
 		tAnns = c.sanitizeTrackingAnnotations(tAnns)
 
@@ -449,11 +475,19 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 	if stsItems, stsErr := c.listStatefulSetsReadOnly(ctx); stsErr != nil {
 		return nil, false, fmt.Errorf("list StatefulSets: %w", stsErr)
 	} else {
+		var managedPodByKey map[string]*corev1.Pod
 		for _, sts := range stsItems {
 			if sts == nil || sts.DeletionTimestamp != nil {
 				continue
 			}
 			ns := sts.Namespace
+			replicas := int(ptr.Deref(sts.Spec.Replicas, 1))
+			isMultiGroupLWS := replicas > 1 && hasOwnerRefKind(sts.OwnerReferences, workload.KindLeaderWorkerSet)
+			stsOwnerRefsForEviction := sts.OwnerReferences
+			if isMultiGroupLWS {
+				stsOwnerRefsForEviction = filterOutOwnerRefKind(sts.OwnerReferences, workload.KindLeaderWorkerSet)
+			}
+			recordParentRefs(ns, workload.KindStatefulSet, sts.Name, sts.UID, stsOwnerRefsForEviction)
 			if sts.Labels[labelEnabled] != "true" && sts.Spec.Template.Labels[labelEnabled] != "true" {
 				continue
 			}
@@ -466,9 +500,17 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 				Name:       sts.Name,
 				UID:        sts.UID,
 			}
-			replicas := int(ptr.Deref(sts.Spec.Replicas, 1))
 			if replicas <= 0 {
 				continue
+			}
+			_, isNativeSingleLWS := workload.LWSMigrationNameForStatefulSetOrdinal(sts, 0)
+			stsOrdMigName := func(ord int) string {
+				if isNativeSingleLWS {
+					if lwsMig, ok := workload.LWSMigrationNameForStatefulSetOrdinal(sts, ord); ok {
+						return lwsMig
+					}
+				}
+				return workload.FixedPodMigrationName(workload.KindStatefulSet, fmt.Sprintf("%s-%d", sts.Name, ord))
 			}
 			stsPodSynth := corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Labels: mergedLabels, Annotations: mergedAnns, OwnerReferences: sts.OwnerReferences},
@@ -477,11 +519,11 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 			if evReason, warnMsg := c.detectSlurmOrPrivilegedBypass(&stsPodSynth); evReason != "" {
 				c.emitUnsupportedPodSpecWorkloadWarningOnce(ctx, evReason, ns+"/StatefulSet/"+sts.Name, warnMsg, stsRef)
 				for ord := 0; ord < replicas; ord++ {
-					c.markPreExistingHostNsHibernautBypassed(ctx, ns, workload.FixedPodMigrationName(workload.KindStatefulSet, fmt.Sprintf("%s-%d", sts.Name, ord)), warnMsg)
+					c.markPreExistingHostNsHibernautBypassed(ctx, ns, stsOrdMigName(ord), warnMsg)
 				}
 				continue
 			}
-			if !workload.IsStatefulSetAllowed(mergedLabels, mergedAnns) {
+			if !isNativeSingleLWS && !workload.IsStatefulSetAllowed(mergedLabels, mergedAnns) {
 				msg := fmt.Sprintf("StatefulSet %s/%s sets %s=true without %s=\"true\"; bypassing Hibernaut until explicitly opted in",
 					ns, sts.Name, labelEnabled, workload.AnnotationAllowStatefulSet)
 				c.emitUnsupportedWorkloadWarningOnce(ctx, ns+"/StatefulSet/"+sts.Name, msg, stsRef)
@@ -494,7 +536,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 				hostMsg := fmt.Sprintf("StatefulSet %s/%s Pod template uses host namespaces (hostNetwork, hostPID, or hostIPC), which CRIU cannot checkpoint or restore safely; skipping Hibernaut CR creation", ns, sts.Name)
 				c.emitHostNamespaceWorkloadWarningOnce(ctx, ns+"/StatefulSet/"+sts.Name, hostMsg, stsRef)
 				for ord := 0; ord < replicas; ord++ {
-					c.markPreExistingHostNsHibernautBypassed(ctx, ns, workload.FixedPodMigrationName(workload.KindStatefulSet, fmt.Sprintf("%s-%d", sts.Name, ord)), hostMsg)
+					c.markPreExistingHostNsHibernautBypassed(ctx, ns, stsOrdMigName(ord), hostMsg)
 				}
 				continue
 			}
@@ -503,7 +545,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 			hasExplicitKey := explicitKey != ""
 			prebuiltWL := extractPrebuiltWorkloadName(mergedLabels, mergedAnns)
 			specFP := workload.ComputePodSpecFingerprint(workload.KindStatefulSet, &sts.Spec.Template.Spec)
-			evInfo := lookupEviction(ns, workload.KindStatefulSet, sts.Name, mergedLabels, mergedAnns)
+			evInfo := lookupEviction(ns, workload.KindStatefulSet, sts.Name, sts.UID, stsOwnerRefsForEviction, mergedLabels, mergedAnns)
 			tLabels, tAnns := extractTrackingMetadata(mergedLabels, mergedAnns)
 			tAnns = c.sanitizeTrackingAnnotations(tAnns)
 			var stsTemplatePod *corev1.Pod
@@ -511,13 +553,39 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 				stsTemplatePod = &stsPodSynth
 			}
 
+			lwsName := strings.TrimSpace(mergedLabels[workload.LabelLWSName])
 			for ord := 0; ord < replicas; ord++ {
 				podName := fmt.Sprintf("%s-%d", sts.Name, ord)
-				smName := workload.FixedPodMigrationName(workload.KindStatefulSet, podName)
+				ordEvInfo := evInfo
+				if isMultiGroupLWS && !ordEvInfo.evicted && len(kueueEvictions) > 0 {
+					if managedPodByKey == nil {
+						managedPodByKey = make(map[string]*corev1.Pod, len(managedPods))
+						for i := range managedPods {
+							mp := &managedPods[i]
+							managedPodByKey[mp.Namespace+"/"+mp.Name] = mp
+						}
+					}
+					ordPod := managedPodByKey[ns+"/"+podName]
+					if ordPod == nil {
+						ordPod = c.getCachedPodReadOnly(ns, podName)
+					}
+					ordEvInfo = lookupMultiGroupLWSOrdinalEviction(kueueEvictions, ns, podName, ordPod)
+				}
+				smName := stsOrdMigName(ord)
+				replicaKey := podName
+				if isNativeSingleLWS && lwsName != "" {
+					if sts.Name == lwsName {
+						replicaKey = strconv.Itoa(ord)
+					} else if stsSuffix := strings.TrimPrefix(sts.Name, lwsName+"-"); ord == 0 {
+						replicaKey = stsSuffix
+					} else {
+						replicaKey = stsSuffix + "-" + strconv.Itoa(ord)
+					}
+				}
 				desired[ns+"/"+smName] = desiredMigration{
 					Namespace:            ns,
 					Name:                 smName,
-					LogicalKey:           workload.BuildLogicalKey(ns, smName, podName, explicitKey),
+					LogicalKey:           workload.BuildLogicalKey(ns, smName, replicaKey, explicitKey),
 					WorkloadKind:         workload.KindStatefulSet,
 					WorkloadName:         sts.Name,
 					OwnerAPIVer:          "apps/v1",
@@ -529,10 +597,97 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 					CrossCluster:         hasCrossClusterMetadata(tLabels, tAnns),
 					Labels:               tLabels,
 					Annotations:          tAnns,
-					KueueEvicted:         evInfo.evicted,
-					EvictionReason:       evInfo.reason,
+					KueueEvicted:         ordEvInfo.evicted,
+					EvictionReason:       ordEvInfo.reason,
 					TemplatePod:          stsTemplatePod,
 				}
+			}
+		}
+	}
+
+	// 5b. Reconcile eligible single-replica apps/v1 Deployments (replicas == 1;
+	// replicas == 0 is retained via shouldRetainHibernatedDeployment during GC).
+	if deployItems, depErr := c.listDeploymentsReadOnly(ctx); depErr != nil {
+		return nil, false, fmt.Errorf("list Deployments: %w", depErr)
+	} else {
+		for _, dep := range deployItems {
+			if dep == nil || dep.DeletionTimestamp != nil {
+				continue
+			}
+			ns := dep.Namespace
+			recordParentRefs(ns, workload.KindDeployment, dep.Name, dep.UID, dep.OwnerReferences)
+			if dep.Labels[labelEnabled] != "true" && dep.Spec.Template.Labels[labelEnabled] != "true" {
+				continue
+			}
+			replicas := int(ptr.Deref(dep.Spec.Replicas, 1))
+			if replicas == 0 {
+				continue
+			}
+			depRef := events.ObjectRef{
+				APIVersion: "apps/v1",
+				Kind:       workload.KindDeployment,
+				Namespace:  ns,
+				Name:       dep.Name,
+				UID:        dep.UID,
+			}
+			if eligible, reason := workload.IsEligibleHibernateDeployment(dep); !eligible {
+				c.emitUnsupportedWorkloadWarningOnce(ctx, ns+"/Deployment/"+dep.Name, reason, depRef)
+				continue
+			}
+			smName := workload.DeploymentMigrationName(dep.Name)
+			if smName == "" {
+				continue
+			}
+			mergedLabels := mergeStringMaps(dep.Labels, dep.Spec.Template.Labels)
+			mergedAnns := mergeStringMaps(dep.Annotations, dep.Spec.Template.Annotations)
+			depPodSynth := corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Labels: mergedLabels, Annotations: mergedAnns, OwnerReferences: dep.OwnerReferences},
+				Spec:       dep.Spec.Template.Spec,
+			}
+			if evReason, warnMsg := c.detectSlurmOrPrivilegedBypass(&depPodSynth); evReason != "" {
+				c.emitUnsupportedPodSpecWorkloadWarningOnce(ctx, evReason, ns+"/Deployment/"+dep.Name, warnMsg, depRef)
+				c.markPreExistingHostNsHibernautBypassed(ctx, ns, smName, warnMsg)
+				continue
+			}
+			if rwoWarn := c.detectPodSpecRWOPVCWarning(ctx, workload.KindDeployment, ns, dep.Name, &dep.Spec.Template.Spec); rwoWarn != "" {
+				c.emitRWOPVCAttachDelayWarningOnce(ctx, ns+"/Deployment/"+dep.Name, rwoWarn, depRef)
+			}
+			if podSpecUsesHostNamespaces(&dep.Spec.Template.Spec) {
+				hostMsg := fmt.Sprintf("Deployment %s/%s Pod template uses host namespaces (hostNetwork, hostPID, or hostIPC), which CRIU cannot checkpoint or restore safely; skipping Hibernaut CR creation", ns, dep.Name)
+				c.emitHostNamespaceWorkloadWarningOnce(ctx, ns+"/Deployment/"+dep.Name, hostMsg, depRef)
+				c.markPreExistingHostNsHibernautBypassed(ctx, ns, smName, hostMsg)
+				continue
+			}
+			fb := workload.NormalizeFallbackPolicy(mergedAnns[workload.AnnotationFallbackPolicy])
+			explicitKey := workload.ExplicitWorkloadKey(mergedLabels, mergedAnns)
+			hasExplicitKey := explicitKey != ""
+			prebuiltWL := extractPrebuiltWorkloadName(mergedLabels, mergedAnns)
+			specFP := workload.ComputePodSpecFingerprint(workload.KindDeployment, &dep.Spec.Template.Spec)
+			evInfo := lookupEviction(ns, workload.KindDeployment, dep.Name, dep.UID, dep.OwnerReferences, mergedLabels, mergedAnns)
+			tLabels, tAnns := extractTrackingMetadata(mergedLabels, mergedAnns)
+			tAnns = c.sanitizeTrackingAnnotations(tAnns)
+			var depTemplatePod *corev1.Pod
+			if !workload.PodRequestsGPUs(&depPodSynth) {
+				depTemplatePod = &depPodSynth
+			}
+			desired[ns+"/"+smName] = desiredMigration{
+				Namespace:            ns,
+				Name:                 smName,
+				LogicalKey:           workload.BuildLogicalKey(ns, smName, "", explicitKey),
+				WorkloadKind:         workload.KindDeployment,
+				WorkloadName:         dep.Name,
+				OwnerAPIVer:          "apps/v1",
+				OwnerUID:             dep.UID,
+				FallbackPolicy:       fb,
+				PrebuiltWorkloadName: prebuiltWL,
+				ExplicitWorkloadKey:  hasExplicitKey,
+				SpecFingerprint:      specFP,
+				CrossCluster:         hasCrossClusterMetadata(tLabels, tAnns),
+				Labels:               tLabels,
+				Annotations:          tAnns,
+				KueueEvicted:         evInfo.evicted,
+				EvictionReason:       evInfo.reason,
+				TemplatePod:          depTemplatePod,
 			}
 		}
 	}
@@ -574,7 +729,7 @@ func (c *Controller) collectDesiredMigrations(ctx context.Context) (map[string]d
 			ownerAPIVer = cmp.Or(strings.TrimSpace(effRef.APIVersion), "v1")
 			ownerUID = effRef.UID
 		}
-		evInfo := lookupKindPodKueueEviction(kueueEvictions, p, ownerUID)
+		evInfo := lookupKindPodKueueEvictionWithResolver(kueueEvictions, p, ownerUID, resolveParentRefs)
 		var podTemplate *corev1.Pod
 		if !workload.PodRequestsGPUs(p) {
 			podTemplate = p
@@ -1103,7 +1258,7 @@ func defaultOwnerAPIVersionForKind(kind string) string {
 		return "jobset.x-k8s.io/v1alpha2"
 	case workload.KindPyTorchJob:
 		return "kubeflow.org/v1"
-	case workload.KindStatefulSet:
+	case workload.KindStatefulSet, workload.KindDeployment:
 		return "apps/v1"
 	case workload.KindPod:
 		return "v1"

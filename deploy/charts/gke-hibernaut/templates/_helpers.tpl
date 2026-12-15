@@ -88,6 +88,154 @@ true
 {{- $raw -}}
 {{- end -}}
 
+{{- define "gke-hibernaut.validateBucketName" -}}
+{{- $field := .field -}}
+{{- $b := trim (toString .bucket) -}}
+{{- if or (eq $b "") (not (regexMatch "^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$" $b)) (contains ".." $b) -}}
+{{- fail (printf "%s contains invalid GCS bucket name %q (must match ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ without consecutive dots)" $field $b) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.validateBucketRouting" -}}
+{{- $provider := include "gke-hibernaut.storageProvider" . -}}
+{{- $gcs := dict -}}
+{{- if and (hasKey .Values "gcs") (kindIs "map" .Values.gcs) -}}
+{{- $gcs = .Values.gcs -}}
+{{- end -}}
+{{- $explicitBucket := (index $gcs "bucket" | default "" | toString | trim) -}}
+{{- $localBucket := (index $gcs "localBucket" | default "" | toString | trim) -}}
+{{- $byZoneVals := dict -}}
+{{- if and (hasKey $gcs "bucketsByZone") (not (kindIs "invalid" (index $gcs "bucketsByZone"))) -}}
+{{- $rawByZone := index $gcs "bucketsByZone" -}}
+{{- if not (kindIs "map" $rawByZone) -}}
+{{- fail (printf "gcs.bucketsByZone must be a map of GCE zone to GCS bucket name, got %s" (kindOf $rawByZone)) -}}
+{{- end -}}
+{{- $firstRegion := "" -}}
+{{- $firstZone := "" -}}
+{{- range $z := (keys $rawByZone | sortAlpha) -}}
+{{- $zt := trim (toString $z) -}}
+{{- if not (regexMatch "^[a-z]+-[a-z]+[0-9]+-([a-z]|ai[0-9]+[a-z])$" $zt) -}}
+{{- fail (printf "gcs.bucketsByZone contains invalid GCE zone key %q (expected format like \"us-central1-a\" or \"us-central1-ai1a\")" $zt) -}}
+{{- end -}}
+{{- $reg := regexReplaceAll "-[^-]+$" $zt "" -}}
+{{- if eq $firstRegion "" -}}
+{{- $firstRegion = $reg -}}
+{{- $firstZone = $zt -}}
+{{- else if ne $reg $firstRegion -}}
+{{- fail (printf "gcs.bucketsByZone must only contain zones from a single GCE region (got %q in %q and %q in %q; list only this cluster's zones in gcs.bucketsByZone and use gcs.allowedBuckets for peer regions)" $firstZone $firstRegion $zt $reg) -}}
+{{- end -}}
+{{- $rawVal := index $rawByZone $z -}}
+{{- if or (kindIs "invalid" $rawVal) (not (kindIs "string" $rawVal)) -}}
+{{- fail (printf "gcs.bucketsByZone[%q] must be a non-empty GCS bucket name string" $zt) -}}
+{{- end -}}
+{{- $bt := trim $rawVal -}}
+{{- $_ := include "gke-hibernaut.validateBucketName" (dict "field" (printf "gcs.bucketsByZone[%q]" $zt) "bucket" $bt) -}}
+{{- $_ := set $byZoneVals $bt true -}}
+{{- end -}}
+{{- end -}}
+{{- $retiredSet := dict -}}
+{{- if and (hasKey $gcs "retiredBuckets") (not (kindIs "invalid" (index $gcs "retiredBuckets"))) -}}
+{{- $rawRetired := index $gcs "retiredBuckets" -}}
+{{- if kindIs "slice" $rawRetired -}}
+{{- range $item := $rawRetired -}}
+{{- if or (kindIs "invalid" $item) (not (kindIs "string" $item)) -}}
+{{- fail (printf "gcs.retiredBuckets entries must be GCS bucket name strings, got %s" (kindOf $item)) -}}
+{{- end -}}
+{{- $bt := trim $item -}}
+{{- $_ := include "gke-hibernaut.validateBucketName" (dict "field" "gcs.retiredBuckets" "bucket" $bt) -}}
+{{- $_ := set $retiredSet $bt true -}}
+{{- end -}}
+{{- else if kindIs "string" $rawRetired -}}
+{{- if ne (trim $rawRetired) "" -}}
+{{- range $item := (splitList "," $rawRetired) -}}
+{{- $bt := trim $item -}}
+{{- $_ := include "gke-hibernaut.validateBucketName" (dict "field" "gcs.retiredBuckets" "bucket" $bt) -}}
+{{- $_ := set $retiredSet $bt true -}}
+{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "gcs.retiredBuckets must be a list of GCS bucket names, got %s" (kindOf $rawRetired)) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (eq $provider "s3") (or (gt (len $byZoneVals) 0) (gt (len $retiredSet) 0)) -}}
+{{- fail "gcs.bucketsByZone and gcs.retiredBuckets are only supported when storage.provider=gcs (cannot be set with storage.provider=s3)" -}}
+{{- end -}}
+{{- $allowedSet := dict -}}
+{{- if and (hasKey $gcs "allowedBuckets") (not (kindIs "invalid" (index $gcs "allowedBuckets"))) -}}
+{{- $rawAllowed := index $gcs "allowedBuckets" -}}
+{{- if kindIs "slice" $rawAllowed -}}
+{{- range $item := $rawAllowed -}}
+{{- if not (kindIs "invalid" $item) -}}
+{{- $bt := trim (toString $item) -}}
+{{- if ne $bt "" -}}
+{{- $_ := set $allowedSet $bt true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- else if kindIs "string" $rawAllowed -}}
+{{- range $item := (splitList "," $rawAllowed) -}}
+{{- $bt := trim $item -}}
+{{- if ne $bt "" -}}
+{{- $_ := set $allowedSet $bt true -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range $b := (keys $byZoneVals | sortAlpha) -}}
+{{- if hasKey $allowedSet $b -}}
+{{- fail (printf "gcs.bucketsByZone bucket %q must be disjoint from gcs.allowedBuckets (allowedBuckets is reserved for read-only peer buckets)" $b) -}}
+{{- end -}}
+{{- end -}}
+{{- $writableSet := dict -}}
+{{- if ne $explicitBucket "" -}}{{- $_ := set $writableSet $explicitBucket true -}}{{- end -}}
+{{- if ne $localBucket "" -}}{{- $_ := set $writableSet $localBucket true -}}{{- end -}}
+{{- range $b := (keys $byZoneVals | sortAlpha) -}}{{- $_ := set $writableSet $b true -}}{{- end -}}
+{{- range $b := (keys $retiredSet | sortAlpha) -}}
+{{- if hasKey $writableSet $b -}}
+{{- fail (printf "gcs.retiredBuckets bucket %q must be disjoint from writable buckets (gcs.bucket, gcs.localBucket, gcs.bucketsByZone)" $b) -}}
+{{- end -}}
+{{- if hasKey $allowedSet $b -}}
+{{- fail (printf "gcs.retiredBuckets bucket %q must be disjoint from gcs.allowedBuckets (allowedBuckets is reserved for read-only peer buckets)" $b) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.gcsBucketsByZoneEnvValue" -}}
+{{- if and (hasKey .Values "gcs") (kindIs "map" .Values.gcs) (hasKey .Values.gcs "bucketsByZone") (kindIs "map" .Values.gcs.bucketsByZone) (gt (len .Values.gcs.bucketsByZone) 0) -}}
+{{- $pairs := list -}}
+{{- range $z := (keys .Values.gcs.bucketsByZone | sortAlpha) -}}
+{{- $pairs = append $pairs (printf "%s=%s" (trim (toString $z)) (trim (toString (index $.Values.gcs.bucketsByZone $z)))) -}}
+{{- end -}}
+{{- join "," $pairs -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.gcsRetiredBucketsEnvValue" -}}
+{{- if and (hasKey .Values "gcs") (kindIs "map" .Values.gcs) (hasKey .Values.gcs "retiredBuckets") (not (kindIs "invalid" .Values.gcs.retiredBuckets)) -}}
+{{- $raw := .Values.gcs.retiredBuckets -}}
+{{- $out := list -}}
+{{- $seen := dict -}}
+{{- if kindIs "slice" $raw -}}
+{{- range $item := $raw -}}
+{{- $bt := trim (toString $item) -}}
+{{- if and (ne $bt "") (not (hasKey $seen $bt)) -}}
+{{- $_ := set $seen $bt true -}}
+{{- $out = append $out $bt -}}
+{{- end -}}
+{{- end -}}
+{{- else if kindIs "string" $raw -}}
+{{- range $item := (splitList "," $raw) -}}
+{{- $bt := trim $item -}}
+{{- if and (ne $bt "") (not (hasKey $seen $bt)) -}}
+{{- $_ := set $seen $bt true -}}
+{{- $out = append $out $bt -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- join "," $out -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "gke-hibernaut.nvidiaDriverHostPath" -}}
 {{- $p := "/home/kubernetes/bin/nvidia" -}}
 {{- if and (hasKey .Values "agent") (kindIs "map" .Values.agent) (hasKey .Values.agent "nvidiaDriverHostPath") (not (kindIs "invalid" .Values.agent.nvidiaDriverHostPath)) -}}
@@ -286,6 +434,35 @@ nodeSelectorConflict
 {{- end -}}
 {{- end -}}
 
+{{- define "gke-hibernaut.validateFlexStartRecycleLeadSeconds" -}}
+{{- if not (kindIs "invalid" .) -}}
+{{- if or (kindIs "int" .) (kindIs "int64" .) -}}
+{{- if or (lt (int64 .) 0) (gt (int64 .) 604800) -}}
+{{- fail (printf "computeClasses.flexStartRecycleLeadSeconds %q must be an integer between 0 and 604800 (seconds; 0 disables)" (toString .)) -}}
+{{- end -}}
+{{- else if kindIs "float64" . -}}
+{{- if or (ne (floor .) .) (lt . 0.0) (gt . 604800.0) -}}
+{{- fail (printf "computeClasses.flexStartRecycleLeadSeconds %q must be an integer between 0 and 604800 (seconds; 0 disables)" (toString .)) -}}
+{{- end -}}
+{{- else if kindIs "string" . -}}
+{{- $raw := trim . -}}
+{{- if or (not (regexMatch "^[0-9]+$" $raw)) (gt (float64 $raw) 604800.0) -}}
+{{- fail (printf "computeClasses.flexStartRecycleLeadSeconds %q must be an integer between 0 and 604800 (seconds; 0 disables)" $raw) -}}
+{{- end -}}
+{{- else -}}
+{{- fail (printf "computeClasses.flexStartRecycleLeadSeconds (%v) must be an integer between 0 and 604800 (seconds; 0 disables)" .) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.effectiveFlexStartRecycleLeadSeconds" -}}
+{{- if kindIs "invalid" . -}}3600
+{{- else if or (kindIs "int" .) (kindIs "int64" .) -}}{{ printf "%d" (int64 .) }}
+{{- else if kindIs "float64" . -}}{{ printf "%.0f" . }}
+{{- else -}}{{- $norm := regexReplaceAll "^0+" (trim (toString .)) "" -}}{{ if eq $norm "" }}0{{ else }}{{ $norm }}{{ end }}
+{{- end -}}
+{{- end -}}
+
 {{- define "gke-hibernaut.effectiveStockoutHoldDuration" -}}
 {{- if kindIs "invalid" . -}}45s{{- else -}}{{ trim (toString .) }}{{- end -}}
 {{- end -}}
@@ -433,6 +610,10 @@ spec:
     spot: false
     flexStart:
       enabled: true
+      {{- if gt (int64 $.flexStartRecycleLeadSeconds) 0 }}
+      nodeRecycling:
+        leadTimeSeconds: {{ $.flexStartRecycleLeadSeconds }}
+      {{- end }}
     {{- end }}
     gpu:
       type: {{ $.cc.gpuType }}
@@ -506,6 +687,8 @@ spec:
   "GCS_STATE_BUCKET_EXPLICIT"
   "GCS_LOCAL_BUCKET"
   "GCS_ALLOWED_BUCKETS"
+  "GCS_BUCKETS_BY_ZONE"
+  "GCS_RETIRED_BUCKETS"
   "GCS_PREFIX"
   "GCS_NAMESPACE_ISOLATION"
   "GCS_REQUIRE_SIGNED_MANIFESTS"

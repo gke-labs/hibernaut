@@ -82,7 +82,14 @@ func (c *Controller) reconcileDeadNodePods(ctx context.Context, desired map[stri
 		if nodeName == "" {
 			continue
 		}
-		target, ok := workload.ResolvePodTarget(p)
+		// Deployment Pods never have fixed pod identity, so skip RS-owned Pods on reachable
+		// nodes before resolving their owning Deployment.
+		if _, hasRS := workload.FindControllerOwnerRef(p, workload.KindReplicaSet); hasRS {
+			if c.isNodeReachableForRunningPod(ctx, nodeName, 20*time.Second) {
+				continue
+			}
+		}
+		target, ok, _, _, _ := c.resolvePodTarget(ctx, p)
 		if !ok {
 			continue
 		}
@@ -315,7 +322,7 @@ func (c *Controller) checkStockoutFailover(ctx context.Context, sm *unstructured
 		if p == nil {
 			continue
 		}
-		t, ok := workload.ResolvePodTarget(p)
+		t, ok, _, _, _ := c.resolvePodTarget(ctx, p)
 		if !ok || t.HibernautName != dm.Name {
 			continue
 		}
@@ -971,6 +978,10 @@ var rc15RequiredStatusSchemaKeys = []string{
 	"hostFaultRestoreNodes",
 	"collision",
 	"collisionPods",
+	"coldRestartCause",
+	"incompatibleSnapshotIDs",
+	"uploadBucketOverride",
+	"templateHash",
 }
 
 func isStatusFieldNonEmptyForCRDCheck(val interface{}) bool {
@@ -1082,7 +1093,7 @@ func (c *Controller) haltParentWorkloadOnTerminalFailure(ctx context.Context, sm
 	// multi-replica independent-tasks workloads (JobSet, Indexed Job) isolate
 	// terminal failures per replica: mutatePod denies replacement pods for this failed
 	// replica CR while healthy sibling replicas continue running uninterrupted.
-	if dm.WorkloadKind == workload.KindStatefulSet {
+	if dm.WorkloadKind == workload.KindStatefulSet || dm.WorkloadKind == workload.KindDeployment {
 		isoMsg := fmt.Sprintf("Isolated terminal Failed state on %s replica %s/%s under fallback-policy=Fail (%s); healthy sibling ordinals continue running",
 			dm.WorkloadKind, dm.Namespace, dm.Name, cmp.Or(strings.TrimSpace(failReason), "checkpoint or restore failed"))
 		c.emitFallbackFailHaltedOnce(ctx, dm.Namespace+"/"+dm.Name, isoMsg,

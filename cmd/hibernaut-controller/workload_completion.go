@@ -1082,6 +1082,19 @@ func (c *Controller) parentWorkloadMetadataForHibernaut(ctx context.Context, sm 
 		if sts != nil {
 			return mergeStringMaps(sts.Labels, sts.Spec.Template.Labels), mergeStringMaps(sts.Annotations, sts.Spec.Template.Annotations), true
 		}
+	case workload.KindDeployment:
+		dep := c.getCachedDeploymentReadOnly(ns, name)
+		if dep != nil && ownerUID != "" && dep.UID != ownerUID {
+			dep = nil
+		}
+		if dep == nil && c.clientset != nil {
+			if fetched, err := c.clientset.AppsV1().Deployments(ns).Get(ctx, name, metav1.GetOptions{}); err == nil && fetched != nil && (ownerUID == "" || fetched.UID == ownerUID) {
+				dep = fetched
+			}
+		}
+		if dep != nil {
+			return mergeStringMaps(dep.Labels, dep.Spec.Template.Labels), mergeStringMaps(dep.Annotations, dep.Spec.Template.Annotations), true
+		}
 	}
 	return nil, nil, false
 }

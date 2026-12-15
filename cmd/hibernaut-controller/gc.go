@@ -15,13 +15,10 @@
 package main
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -234,7 +231,7 @@ func (c *Controller) disownPodMetadataOnlyIf(
 			livePod.Annotations = map[string]string{}
 		}
 		annChanged := false
-		if t, ok := workload.ResolvePodTarget(livePod); ok && t.HibernautName != "" {
+		if t, ok, _, _, _ := c.resolvePodTarget(ctx, livePod); ok && t.HibernautName != "" {
 			if livePod.Annotations[workload.AnnotationOriginalMigration] != t.HibernautName {
 				livePod.Annotations[workload.AnnotationOriginalMigration] = t.HibernautName
 				annChanged = true
@@ -379,38 +376,71 @@ func (c *Controller) deleteSnapshotsForMigrationCheckedExcept(ctx context.Contex
 	if c.currentGCSClient() == nil {
 		return 0, 0, nil
 	}
-	var extraBuckets []string
-	for _, bf := range []string{"snapshotBucket", "previousSnapshotBucket", "inProgressSnapshotBucket"} {
-		if bv, _, _ := unstructured.NestedString(sm.Object, "status", bf); strings.TrimSpace(bv) != "" {
-			extraBuckets = append(extraBuckets, strings.TrimSpace(bv))
+	owned := c.ownedBuckets()
+	var recordedOwned []string
+	seenRecorded := make(map[string]bool)
+	addRecorded := func(b string) {
+		b = strings.TrimSpace(b)
+		if b != "" && owned[b] && !seenRecorded[b] {
+			seenRecorded[b] = true
+			recordedOwned = append(recordedOwned, b)
+		}
+	}
+	hasUnattributed := false
+	var candidateSnaps []string
+	seen := make(map[string]bool)
+	for _, pair := range []struct {
+		idField     string
+		bucketField string
+	}{
+		{"lastSnapshotID", "snapshotBucket"},
+		{"previousSnapshotID", "previousSnapshotBucket"},
+		{"inProgressSnapshotID", "inProgressSnapshotBucket"},
+	} {
+		snapID, _, _ := unstructured.NestedString(sm.Object, "status", pair.idField)
+		snapID = strings.TrimSpace(snapID)
+		bkt, _, _ := unstructured.NestedString(sm.Object, "status", pair.bucketField)
+		bkt = strings.TrimSpace(bkt)
+		if bkt != "" {
+			addRecorded(bkt)
+		}
+		if snapID != "" && !seen[snapID] && !skipSnapIDs[snapID] {
+			seen[snapID] = true
+			candidateSnaps = append(candidateSnaps, snapID)
+			if bkt == "" {
+				hasUnattributed = true
+			}
 		}
 	}
 	for _, rec := range abandoned {
 		if rec.bucket != "" {
-			extraBuckets = append(extraBuckets, rec.bucket)
+			addRecorded(rec.bucket)
 		}
-	}
-	var candidateSnaps []string
-	seen := make(map[string]bool)
-	for _, field := range []string{"lastSnapshotID", "previousSnapshotID", "inProgressSnapshotID"} {
-		snapID, _, _ := unstructured.NestedString(sm.Object, "status", field)
-		snapID = strings.TrimSpace(snapID)
-		if snapID != "" && !seen[snapID] && !skipSnapIDs[snapID] {
-			seen[snapID] = true
-			candidateSnaps = append(candidateSnaps, snapID)
-		}
-	}
-	for _, rec := range abandoned {
 		if rec.snapID != "" && !seen[rec.snapID] && !skipSnapIDs[rec.snapID] {
 			seen[rec.snapID] = true
 			candidateSnaps = append(candidateSnaps, rec.snapID)
+			if rec.bucket == "" {
+				hasUnattributed = true
+			}
+		}
+	}
+	// Target recordedBuckets ∩ O synchronously (avoiding O(|O|) fan-out across unrelated
+	// zonal/retired buckets); fall back to {primary, local} ∩ O only when any candidate
+	// snapshot lacks a recorded bucket (legacy CR records). Orphan sweep reclaims strays.
+	targetBuckets := append([]string(nil), recordedOwned...)
+	if hasUnattributed {
+		for _, b := range c.primaryAndLocalBucketList() {
+			if owned[b] && !seenRecorded[b] {
+				seenRecorded[b] = true
+				targetBuckets = append(targetBuckets, b)
+			}
 		}
 	}
 	var deletedCount int
 	var reclaimedBytes int64
 	var firstErr error
 	for _, snapID := range candidateSnaps {
-		stats, err := c.deleteSnapshotAcrossBucketsForMigration(ctx, sm.GetNamespace(), snapID, sm, extraBuckets...)
+		stats, err := c.deleteSnapshotInOwnedBuckets(ctx, sm.GetNamespace(), snapID, targetBuckets)
 		if err != nil {
 			c.log.Error(err, "Failed to delete snapshot in owned bucket during Hibernaut GC", "snapshotID", snapID)
 			if firstErr == nil {
@@ -580,7 +610,7 @@ func (c *Controller) deleteOwnedWorkloadStateCollectingForeign(ctx context.Conte
 		return nil, nil
 	}
 	foreignProtected := make(map[string]bool)
-	stateBuckets := c.ownedBucketList()
+	stateBuckets := c.workloadStateOwnedBucketList()
 	if len(stateBuckets) == 0 {
 		if err := c.deleteOwnedWorkloadStateInBucket(ctx, gcs, sm, logicalKey, foreignProtected); err != nil {
 			return nil, err
@@ -596,10 +626,11 @@ func (c *Controller) deleteOwnedWorkloadStateCollectingForeign(ctx context.Conte
 }
 
 // garbageCollectHibernautStorage deletes the GCS WorkloadState of Hibernaut sm in owned
-// bucket(s) FIRST, so a failure can never leave a state.json behind that references snapshots
-// deleted after it, and then every snapshot recorded on sm across candidate buckets (treating
-// peer allowedBuckets as best-effort / non-blocking;). An invalid
-// or cross-namespace logicalKey is never deleted.
+// state bucket(s) ({primary, local} U retiredBuckets) FIRST, so a failure can never leave
+// a state.json behind that references snapshots deleted after it, and then deletes every
+// snapshot recorded on sm strictly in owned buckets O (peer buckets in A \ O are strictly
+// read-only and never receive delete calls). An invalid or cross-namespace logicalKey is
+// never deleted.
 func (c *Controller) garbageCollectHibernautStorage(ctx context.Context, gcs *gcsstore.Client, sm *unstructured.Unstructured, logicalKey string, validKey bool) (int, int64, error) {
 	if c == nil || gcs == nil || sm == nil {
 		return 0, 0, nil
@@ -729,7 +760,8 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 		}
 		mergedLabels := mergeStringMaps(sts.Labels, sts.Spec.Template.Labels)
 		mergedAnns := mergeStringMaps(sts.Annotations, sts.Spec.Template.Annotations)
-		if !workload.IsStatefulSetAllowed(mergedLabels, mergedAnns) || podSpecUsesHostNamespaces(&sts.Spec.Template.Spec) {
+		_, isNativeSingleLWS := workload.LWSMigrationNameForStatefulSetOrdinal(sts, 0)
+		if (!isNativeSingleLWS && !workload.IsStatefulSetAllowed(mergedLabels, mergedAnns)) || podSpecUsesHostNamespaces(&sts.Spec.Template.Spec) {
 			return false, nil
 		}
 		stsPodSynth := corev1.Pod{
@@ -745,9 +777,60 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 		}
 		replicas := int(ptr.Deref(sts.Spec.Replicas, 1))
 		for ord := 0; ord < replicas; ord++ {
-			if workload.FixedPodMigrationName(workload.KindStatefulSet, fmt.Sprintf("%s-%d", sts.Name, ord)) == smName {
+			candName := workload.FixedPodMigrationName(workload.KindStatefulSet, fmt.Sprintf("%s-%d", sts.Name, ord))
+			if isNativeSingleLWS {
+				if lwsMig, ok := workload.LWSMigrationNameForStatefulSetOrdinal(sts, ord); ok {
+					candName = lwsMig
+				}
+			}
+			if candName == smName {
 				return true, nil
 			}
+		}
+		return false, nil
+
+	case workload.KindDeployment:
+		if c.clientset == nil || wlName == "" {
+			return false, nil
+		}
+		dep, err := c.clientset.AppsV1().Deployments(ns).Get(ctx, wlName, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+				return false, nil
+			}
+			return true, err
+		}
+		if dep == nil || dep.DeletionTimestamp != nil {
+			return false, nil
+		}
+		if dep.Labels[labelEnabled] != "true" && dep.Spec.Template.Labels[labelEnabled] != "true" {
+			return false, nil
+		}
+		if eligible, _ := workload.IsEligibleHibernateDeployment(dep); !eligible || podSpecUsesHostNamespaces(&dep.Spec.Template.Spec) {
+			return false, nil
+		}
+		mergedLabels := mergeStringMaps(dep.Labels, dep.Spec.Template.Labels)
+		mergedAnns := mergeStringMaps(dep.Annotations, dep.Spec.Template.Annotations)
+		depPodSynth := corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Labels:          mergedLabels,
+				Annotations:     mergedAnns,
+				OwnerReferences: dep.OwnerReferences,
+			},
+			Spec: dep.Spec.Template.Spec,
+		}
+		if evReason, _ := c.detectSlurmOrPrivilegedBypass(&depPodSynth); evReason != "" {
+			return false, nil
+		}
+		if workload.DeploymentMigrationName(dep.Name) != smName {
+			return false, nil
+		}
+		replicas := int(ptr.Deref(dep.Spec.Replicas, 1))
+		if replicas == 1 {
+			return true, nil
+		}
+		if replicas == 0 && c.shouldRetainHibernatedDeploymentWithObj(ctx, sm, dep, c.now()) {
+			return true, nil
 		}
 		return false, nil
 
@@ -927,7 +1010,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 		"exhaustedSnapshotID",
 		"activeRestoreSnapshotID",
 	}
-	recordReferenced := func(sm *unstructured.Unstructured, into map[string]bool) {
+	recordReferenced := func(sm *unstructured.Unstructured, into map[string]bool, intoBuckets map[string]bool) {
 		for _, field := range statusSnapFields {
 			if id, _, _ := unstructured.NestedString(sm.Object, "status", field); strings.TrimSpace(id) != "" {
 				into[strings.TrimSpace(id)] = true
@@ -939,6 +1022,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 					into[rec.snapID] = true
 				}
 			}
+			collectHibernautReferencedBuckets(sm, now, intoBuckets)
 		}
 	}
 	if c.missingDesiredPasses == nil {
@@ -951,6 +1035,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 	seenGCUIDs := make(map[string]bool, len(smItems))
 	nsMigrationPods := make(map[string][]*corev1.Pod)
 	referencedSnapshots := make(map[string]bool)
+	referencedBuckets := make(map[string]bool)
 	phaseCounts := make(map[string]int64)
 	for _, sm := range smItems {
 		if ctx.Err() != nil {
@@ -979,7 +1064,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 		}
 		explicitDelete := sm.GetDeletionTimestamp() != nil
 		if explicitDelete && !slices.Contains(sm.GetFinalizers(), gcFinalizer) {
-			recordReferenced(sm, referencedSnapshots)
+			recordReferenced(sm, referencedSnapshots, referencedBuckets)
 			continue
 		}
 		deleting := explicitDelete || !activeMigrations[migKey]
@@ -1008,15 +1093,18 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 						}
 					}
 				}
+				if updatedSM := c.reconcileClusterWideABISkewGC(ctx, sm, nil); updatedSM != nil {
+					sm = updatedSM
+				}
 			}
 
 			// Protect Kueue-evicted / suspended KindPod Hibernaut CRs (or those with an active
 			// unfinished Kueue Workload) from the 60s standalone missing-desired orphan GC while
 			// waiting for quota to recreate the Pod, up to effectiveOrphanGracePeriod.
-			if !explicitDelete && !activeMigrations[migKey] && c.shouldRetainSuspendedKindPod(ctx, sm, now) {
+			if !explicitDelete && !activeMigrations[migKey] && (c.shouldRetainSuspendedKindPod(ctx, sm, now) || c.shouldRetainHibernatedDeployment(ctx, sm, now)) {
 				delete(c.missingDesiredPasses, migKey)
 				delete(c.missingDesiredSince, migKey)
-				recordReferenced(sm, referencedSnapshots)
+				recordReferenced(sm, referencedSnapshots, referencedBuckets)
 				continue
 			}
 
@@ -1029,7 +1117,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 				}
 				c.missingDesiredPasses[migKey]++
 				if c.missingDesiredPasses[migKey] < 2 || now.Sub(c.missingDesiredSince[migKey]) < 60*time.Second {
-					recordReferenced(sm, referencedSnapshots)
+					recordReferenced(sm, referencedSnapshots, referencedBuckets)
 					continue
 				}
 			}
@@ -1037,7 +1125,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 			// Respect per-UID exponential backoff after an owned-bucket GC error so a GCS
 			// outage cannot hammer GCS every 2s or stall the single-goroutine reconcile loop.
 			if c.shouldBackoffGCRetry(uidKey, now) {
-				recordReferenced(sm, referencedSnapshots)
+				recordReferenced(sm, referencedSnapshots, referencedBuckets)
 				continue
 			}
 
@@ -1049,7 +1137,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 			inProgSnap, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotID")
 			if strings.TrimSpace(inProgSnap) != "" && ph != "Completed" && ph != "Failed" {
 				if dl, hasDL := effectiveCaptureWatchdogDeadline(sm, 185*time.Second); !hasDL || now.Before(dl) {
-					recordReferenced(sm, referencedSnapshots)
+					recordReferenced(sm, referencedSnapshots, referencedBuckets)
 					continue
 				}
 			}
@@ -1057,7 +1145,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 			// reference, so deleting the parent never cascades to them; delete them here.
 			c.sweepDisownedStuckPendingPodsInPass(ctx, ns, name, sm, nsMigrationPods)
 			if c.hasTerminatingPodForMigration(ctx, ns, name) {
-				recordReferenced(sm, referencedSnapshots)
+				recordReferenced(sm, referencedSnapshots, referencedBuckets)
 				continue
 			}
 
@@ -1072,14 +1160,14 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 					c.pruneRateLimitedWarningsForHibernaut(ns, name)
 					continue
 				}
-				recordReferenced(sm, referencedSnapshots)
+				recordReferenced(sm, referencedSnapshots, referencedBuckets)
 				continue
 			}
 			if sm.GetUID() != "" && liveSM.GetUID() != "" && liveSM.GetUID() != sm.GetUID() {
 				delete(c.missingDesiredPasses, migKey)
 				delete(c.missingDesiredSince, migKey)
 				c.clearGCRetryBackoff(uidKey)
-				recordReferenced(liveSM, referencedSnapshots)
+				recordReferenced(liveSM, referencedSnapshots, referencedBuckets)
 				continue
 			}
 			liveUIDKey := gcRetryKey(liveSM)
@@ -1089,14 +1177,14 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 			c.recordFailedSnapshotProtection(liveSM, now)
 			liveExplicitDelete := liveSM.GetDeletionTimestamp() != nil
 			if liveExplicitDelete && !slices.Contains(liveSM.GetFinalizers(), gcFinalizer) {
-				recordReferenced(liveSM, referencedSnapshots)
+				recordReferenced(liveSM, referencedSnapshots, referencedBuckets)
 				continue
 			}
 			livePhase, _, _ := unstructured.NestedString(liveSM.Object, "status", "phase")
 			liveInProg, _, _ := unstructured.NestedString(liveSM.Object, "status", "inProgressSnapshotID")
 			if strings.TrimSpace(liveInProg) != "" && livePhase != "Completed" && livePhase != "Failed" {
 				if dl, hasDL := effectiveCaptureWatchdogDeadline(liveSM, 185*time.Second); !hasDL || now.Before(dl) {
-					recordReferenced(liveSM, referencedSnapshots)
+					recordReferenced(liveSM, referencedSnapshots, referencedBuckets)
 					continue
 				}
 			}
@@ -1107,12 +1195,12 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 						delete(c.missingDesiredSince, migKey)
 						c.clearGCRetryBackoff(liveUIDKey)
 					}
-					recordReferenced(liveSM, referencedSnapshots)
+					recordReferenced(liveSM, referencedSnapshots, referencedBuckets)
 					continue
 				}
 			}
 			if c.hasTerminatingPodForMigrationLive(ctx, ns, name) {
-				recordReferenced(liveSM, referencedSnapshots)
+				recordReferenced(liveSM, referencedSnapshots, referencedBuckets)
 				continue
 			}
 
@@ -1148,7 +1236,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 							c.log.Error(uErr, "Failed to persist completion before Hibernaut GC; retrying on the next reconcile",
 								"hibernaut", name, "namespace", ns)
 						}
-						recordReferenced(liveSM, referencedSnapshots)
+						recordReferenced(liveSM, referencedSnapshots, referencedBuckets)
 						continue
 					}
 					liveSM = updated
@@ -1201,7 +1289,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 					}
 				} else if protectFailed {
 					c.clearGCRetryBackoff(liveUIDKey)
-					recordReferenced(liveSM, referencedSnapshots)
+					recordReferenced(liveSM, referencedSnapshots, referencedBuckets)
 					c.log.Info("Retaining snapshots under failed-snapshot post-mortem TTL protection",
 						"hibernaut", name,
 						"namespace", ns,
@@ -1228,7 +1316,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 								"nextDelay", nextDelay.Round(time.Second).String(),
 							)
 						}
-						recordReferenced(liveSM, referencedSnapshots)
+						recordReferenced(liveSM, referencedSnapshots, referencedBuckets)
 						continue
 					}
 					pathsDesc := c.describeHibernautGCSPaths(gcs, liveSM, logicalKey, validKey)
@@ -1259,7 +1347,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 					if !apierrors.IsNotFound(uErr) {
 						c.log.Error(uErr, "Failed to remove GC finalizer from Hibernaut; retrying on next reconcile without deleting CR",
 							"hibernaut", name, "namespace", ns)
-						recordReferenced(liveSM, referencedSnapshots)
+						recordReferenced(liveSM, referencedSnapshots, referencedBuckets)
 					} else {
 						c.pruneRateLimitedWarningsForHibernaut(ns, name)
 					}
@@ -1279,7 +1367,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 			continue
 		}
 
-		recordReferenced(sm, referencedSnapshots)
+		recordReferenced(sm, referencedSnapshots, referencedBuckets)
 	}
 	for k := range c.missingDesiredPasses {
 		if !seenCRs[k] {
@@ -1291,78 +1379,116 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 	c.prunePendingRecreateBackoff(seenCRs)
 	metrics.Default().SetActiveMigrationsByPhase(phaseCounts)
 
-	if gcs := c.currentGCSClient(); gcs != nil && now.Sub(c.lastOrphanSweep) >= 60*time.Second {
-		c.lastOrphanSweep = now
-		// Protect every non-terminal Pod's hibernaut.gke.io/restore-from snapshot ID
-		// (stripping pending:) before running orphan sweep, and fail closed if Pod listing fails.
+	if gcs := c.currentGCSClient(); gcs != nil {
+		// Publish an immutable reference snapshot for the decoupled leader-only orphanSweeper
+		// goroutine. Protect every non-terminal Pod's hibernaut.gke.io/restore-from snapshot ID
+		// (stripping pending:) and referenced bucket annotations, failing closed (not publishing
+		// a new snapshot) if Pod listing fails.
 		refsComplete := true
 		for i := range c.lastManagedPods {
 			p := &c.lastManagedPods[i]
-			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || isPodDisowned(p) {
 				continue
 			}
-			if rf := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(p.Annotations[annRestoreFrom]), pendingRestorePrefix)); rf != "" {
+			rf := normalizeRestoreFromSnapshotID(p.Annotations[annRestoreFrom])
+			if rf != "" {
 				referencedSnapshots[rf] = true
+				if strings.TrimSpace(p.Annotations["hibernaut.gke.io/restored"]) != "true" {
+					if sb := strings.TrimSpace(p.Annotations[annSnapshotBucket]); sb != "" {
+						referencedBuckets[sb] = true
+					}
+				}
 			}
 		}
-		if liveRefs, rErr := c.collectAllLivePodRestoreRefs(ctx); rErr != nil {
+		if liveRefs, liveBuckets, rErr := c.collectAllLivePodRestoreRefsAndBuckets(ctx); rErr != nil {
 			metrics.RecordOrphanSweepError()
-			c.emitOrphanSweepFailedOnce(ctx, "pod-list", fmt.Sprintf("Skipping orphan snapshot sweep across all buckets due to Pod list error while collecting live restore-from references: %v", rErr), rErr)
+			c.emitOrphanSweepFailedOnce(ctx, "pod-list", fmt.Sprintf("Skipping orphan snapshot reference publication due to Pod list error while collecting live restore-from references: %v", rErr), rErr)
 			refsComplete = false
 		} else {
 			for snapID := range liveRefs {
 				referencedSnapshots[snapID] = true
 			}
+			for bkt := range liveBuckets {
+				referencedBuckets[bkt] = true
+			}
 		}
 		if refsComplete {
-			c.sweepOrphanSnapshots(ctx, referencedSnapshots)
+			passDur := c.now().Sub(now)
+			if passDur < 0 {
+				passDur = 0
+			}
+			c.publishOrphanRefSnapshotWithDuration(referencedSnapshots, referencedBuckets, now, passDur)
 		}
 	}
 }
 
 func (c *Controller) collectAllLivePodRestoreRefs(ctx context.Context) (map[string]bool, error) {
+	refs, _, err := c.collectAllLivePodRestoreRefsAndBuckets(ctx)
+	return refs, err
+}
+
+func (c *Controller) collectAllLivePodRestoreRefsAndBuckets(ctx context.Context) (map[string]bool, map[string]bool, error) {
 	refs := make(map[string]bool)
+	buckets := make(map[string]bool)
 	if c == nil {
-		return refs, nil
+		return refs, buckets, nil
+	}
+	collectPod := func(p *corev1.Pod) {
+		// Disowned Pods are excluded from orphan reference pinning (matching v0.2.0 parity)
+		// so stuck terminating disowned Pods cannot hold snapshots alive indefinitely.
+		if p == nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || isPodDisowned(p) {
+			return
+		}
+		rf := normalizeRestoreFromSnapshotID(p.Annotations[annRestoreFrom])
+		if rf != "" {
+			refs[rf] = true
+			if strings.TrimSpace(p.Annotations["hibernaut.gke.io/restored"]) != "true" {
+				if sb := strings.TrimSpace(p.Annotations[annSnapshotBucket]); sb != "" {
+					buckets[sb] = true
+				}
+			}
+		}
 	}
 	if c.listersReady() {
 		c.informersMu.RLock()
 		lister := c.podLister
 		synced := c.podInformerSynced
+		disLister := c.disownedPodLister
+		disSynced := c.disownedPodInformerSynced
 		c.informersMu.RUnlock()
 		if lister != nil && synced != nil && synced() {
 			ptrs, err := lister.List(labels.Everything())
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			for _, p := range ptrs {
-				if p == nil || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || isPodDisowned(p) {
-					continue
+				collectPod(p)
+			}
+			if disLister != nil && disSynced != nil && disSynced() {
+				disPtrs, dErr := disLister.List(labels.Everything())
+				if dErr != nil {
+					return nil, nil, dErr
 				}
-				if rf := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(p.Annotations[annRestoreFrom]), pendingRestorePrefix)); rf != "" {
-					refs[rf] = true
+				for _, p := range disPtrs {
+					collectPod(p)
 				}
 			}
-			return refs, nil
+			return refs, buckets, nil
 		}
 	}
 	if c.clientset == nil {
-		return refs, nil
+		return refs, buckets, nil
 	}
-	list, err := c.clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
+	list, err := c.clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{
+		LabelSelector: labelEnabled + "=true",
+	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for i := range list.Items {
-		p := &list.Items[i]
-		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || isPodDisowned(p) {
-			continue
-		}
-		if rf := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(p.Annotations[annRestoreFrom]), pendingRestorePrefix)); rf != "" {
-			refs[rf] = true
-		}
+		collectPod(&list.Items[i])
 	}
-	return refs, nil
+	return refs, buckets, nil
 }
 
 func (c *Controller) isSnapshotReferencedLiveInAPIServer(ctx context.Context, ns, snapID string) bool {
@@ -1371,28 +1497,25 @@ func (c *Controller) isSnapshotReferencedLiveInAPIServer(ctx context.Context, ns
 		return false
 	}
 	ns = strings.TrimSpace(ns)
+	now := c.now()
+	if c.isSnapshotReferencedInInformers(ns, snapID, now) {
+		return true
+	}
 	if c.dynClient != nil {
 		smList, err := c.dynClient.Resource(hibernautGVR).Namespace(ns).List(ctx, metav1.ListOptions{})
 		if err != nil {
 			return true
 		}
-		now := c.now()
 		for i := range smList.Items {
-			sm := &smList.Items[i]
-			for _, field := range []string{"lastSnapshotID", "previousSnapshotID", "inProgressSnapshotID", "restoreTargetSnapshotID", "exhaustedSnapshotID", "activeRestoreSnapshotID"} {
-				if id, _, _ := unstructured.NestedString(sm.Object, "status", field); strings.TrimSpace(id) == snapID {
-					return true
-				}
-			}
-			for _, rec := range parseAbandonedSnapshotsFromSM(sm) {
-				if now.Before(rec.expiry) && rec.snapID == snapID {
-					return true
-				}
+			if hibernautObjectReferencesSnapshot(&smList.Items[i], snapID, now) {
+				return true
 			}
 		}
 	}
 	if c.clientset != nil {
-		podList, err := c.clientset.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+		podList, err := c.clientset.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{
+			LabelSelector: labelEnabled + "=true",
+		})
 		if err != nil {
 			return true
 		}
@@ -1401,167 +1524,10 @@ func (c *Controller) isSnapshotReferencedLiveInAPIServer(ctx context.Context, ns
 			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || isPodDisowned(p) {
 				continue
 			}
-			if rf := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(p.Annotations[annRestoreFrom]), pendingRestorePrefix)); rf == snapID {
+			if normalizeRestoreFromSnapshotID(p.Annotations[annRestoreFrom]) == snapID {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-func (c *Controller) sweepOrphanSnapshots(ctx context.Context, baseReferenced map[string]bool) {
-	if !c.informersReadyForGC() {
-		c.log.Info("Skipping GCS orphan snapshot sweep until informer caches are synced")
-		return
-	}
-	gcs := c.currentGCSClient()
-	if gcs == nil {
-		return
-	}
-	sweepCtx, cancel := context.WithTimeout(ctx, c.effectiveOrphanSweepTimeout())
-	defer cancel()
-
-	referenced := make(map[string]bool, len(baseReferenced))
-	for k, v := range baseReferenced {
-		if v {
-			referenced[k] = true
-		}
-	}
-
-	// Per-bucket fail-closed orphan GC scoping with 10-minute rate limiting.
-	// If ReferencedWorkloadSnapshots fails on effectiveBucket, localBucket, or any peer regional bucket
-	// in GCS_ALLOWED_BUCKETS, abort sweeping all buckets so cross-cluster / MultiKueue checkpoints stay
-	// protected. Peer regional buckets in GCS_ALLOWED_BUCKETS are queried as reference sources only and
-	// are never swept or deleted by this cluster's orphan GC.
-	stateTTL := max(24*time.Hour, c.effectiveFailedSnapshotTTL())
-	refNow := c.now()
-	effectiveBucket := cmp.Or(strings.TrimSpace(gcs.Bucket), parseBucketFromStorageURI(c.storageURI))
-	localBucket := cmp.Or(strings.TrimSpace(c.localBucket), strings.TrimSpace(os.Getenv("GCS_LOCAL_BUCKET")))
-	buckets := c.candidateBuckets()
-
-	scheme := storageSchemeForClient(gcs)
-	if effectiveBucket != "" {
-		stateRefs, rErr := gcs.WithBucket(effectiveBucket).ReferencedWorkloadSnapshotsAt(sweepCtx, refNow, stateTTL)
-		if rErr != nil {
-			metrics.RecordOrphanSweepError()
-			c.emitOrphanSweepFailedOnce(ctx, "effective-bucket:"+effectiveBucket, fmt.Sprintf("Skipping orphan snapshot sweep across all buckets: ReferencedWorkloadSnapshots failed on authoritative state bucket %s://%s: %v", scheme, effectiveBucket, rErr), rErr)
-			return
-		}
-		for snapID := range stateRefs {
-			referenced[snapID] = true
-		}
-	}
-	if localBucket != "" && localBucket != effectiveBucket {
-		localRefs, rErr := gcs.WithBucket(localBucket).ReferencedWorkloadSnapshotsAt(sweepCtx, refNow, stateTTL)
-		if rErr != nil {
-			metrics.RecordOrphanSweepError()
-			c.emitOrphanSweepFailedOnce(ctx, "local-bucket:"+localBucket, fmt.Sprintf("Skipping orphan snapshot sweep across all buckets: ReferencedWorkloadSnapshots failed on local bucket %s://%s: %v", scheme, localBucket, rErr), rErr)
-			return
-		}
-		for snapID := range localRefs {
-			referenced[snapID] = true
-		}
-	}
-	for _, bkt := range buckets {
-		if bkt == "" || bkt == effectiveBucket || bkt == localBucket {
-			continue
-		}
-		peerRefs, rErr := gcs.WithBucket(bkt).ReferencedWorkloadSnapshotsAt(sweepCtx, refNow, stateTTL)
-		if rErr != nil {
-			metrics.RecordOrphanSweepError()
-			c.emitOrphanSweepFailedOnce(ctx, "peer-bucket:"+bkt, fmt.Sprintf("Skipping orphan snapshot sweep across all buckets: ReferencedWorkloadSnapshots failed on peer allowed bucket %s://%s: %v", scheme, bkt, rErr), rErr)
-			return
-		}
-		for snapID := range peerRefs {
-			referenced[snapID] = true
-		}
-	}
-
-	var sweepBuckets []string
-	if effectiveBucket != "" {
-		sweepBuckets = append(sweepBuckets, effectiveBucket)
-	}
-	if localBucket != "" && localBucket != effectiveBucket {
-		sweepBuckets = append(sweepBuckets, localBucket)
-	}
-
-	nowTime := c.now()
-	now := nowTime.Unix()
-	graceSec := c.orphanSweepGraceSec
-	if graceSec <= 0 {
-		graceSec = int64(defaultOrphanSweepGrace.Seconds())
-	}
-	if graceSec < minOrphanSweepGraceSec {
-		graceSec = minOrphanSweepGraceSec
-	}
-	maxSweepEnqueues := 0
-	if qCap := c.asyncDeleteQueueCap(); qCap > 0 {
-		maxSweepEnqueues = max(1, qCap/2)
-	}
-	enqueuedThisSweep := 0
-	stopSweep := false
-	for _, bkt := range sweepBuckets {
-		if sweepCtx.Err() != nil || stopSweep {
-			return
-		}
-		client := gcs.WithBucket(bkt)
-		refs, err := client.ListSnapshotRefs(sweepCtx)
-		if err != nil {
-			metrics.RecordOrphanSweepError()
-			c.emitOrphanSweepFailedOnce(ctx, "list-snapshots:"+bkt, fmt.Sprintf("Skipping orphan snapshot sweep on bucket %s://%s: ListSnapshotRefs failed: %v", scheme, bkt, err), err)
-			continue
-		}
-		for _, ref := range refs {
-			if sweepCtx.Err() != nil {
-				return
-			}
-			if maxSweepEnqueues > 0 && enqueuedThisSweep >= maxSweepEnqueues {
-				c.log.Info("Reached per-sweep async delete enqueue cap; deferring remaining orphan snapshots to next sweep",
-					"enqueued", enqueuedThisSweep,
-					"cap", maxSweepEnqueues,
-					"bucket", bkt,
-				)
-				stopSweep = true
-				break
-			}
-			snapID := ref.SnapshotID
-			if referenced[snapID] || c.isProtectedFailedSnapshot(snapID, nowTime) {
-				continue
-			}
-			// Fail closed on snapshot IDs without a valid trailing Unix-seconds timestamp
-			// instead of deleting custom/manual snapshot directories immediately at age 0s.
-			parts := strings.Split(snapID, "-")
-			if len(parts) < 2 {
-				c.log.V(1).Info("Skipping orphan sweep for snapshot ID without timestamp suffix", "snapshotID", snapID, "bucket", bkt)
-				continue
-			}
-			ts, pErr := strconv.ParseInt(parts[len(parts)-1], 10, 64)
-			if pErr != nil || ts <= 0 {
-				c.log.V(1).Info("Skipping orphan sweep for snapshot ID with unparsable timestamp suffix", "snapshotID", snapID, "bucket", bkt)
-				continue
-			}
-			if now-ts < graceSec {
-				continue
-			}
-			if c.isSnapshotReferencedLiveInAPIServer(sweepCtx, ref.Namespace, snapID) {
-				referenced[snapID] = true
-				continue
-			}
-			c.invalidateCommittedSnapshotCache(snapID)
-			c.log.Info("Garbage-collecting unreferenced orphan snapshot from GCS",
-				"snapshotID", snapID,
-				"namespace", ref.Namespace,
-				"bucket", bkt,
-				"graceSec", graceSec,
-			)
-			enqueued, queueFull := c.enqueueAsyncBucketSnapshotDeleteWithStatus(sweepCtx, bkt, ref.Namespace, snapID)
-			if queueFull {
-				stopSweep = true
-				break
-			}
-			if enqueued {
-				enqueuedThisSweep++
-			}
-		}
-	}
 }

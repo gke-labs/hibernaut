@@ -1738,9 +1738,12 @@ func TestFailedSnapshotTTLAndActiveRestoreLease(t *testing.T) {
 		t.Fatalf("failed snapshots were deleted before 24h HIBERNAUT_FAILED_SNAPSHOT_TTL_HOURS expired")
 	}
 
-	// Advance clock +25h past lastRestoreFailureTime -> orphan sweep now reclaims both failed snapshots.
+	// Advance clock +25h past lastRestoreFailureTime -> orphan sweeper now reclaims both failed snapshots.
 	curNow = baseNow.Add(25 * time.Hour)
 	ctrl.reconcileHibernautsAndGC(ctx, map[string]bool{"default/lease-job": true})
+	if !ctrl.runOrphanSweeperOnce(ctx, ctrl.leaderTerm.Load()) {
+		t.Fatalf("expected decoupled orphan sweeper to run against freshly published refSnapshot")
+	}
 	if gcsSrv.hasSnapshotIndex("test-bkt", "hibernaut", "default", snapFailedN, "trainer") ||
 		gcsSrv.hasSnapshotIndex("test-bkt", "hibernaut", "default", snapFailedPrev, "trainer") {
 		t.Fatalf("expected failed snapshots %s and %s to be reclaimed by orphan GC after 24h TTL expired", snapFailedN, snapFailedPrev)
@@ -2302,13 +2305,13 @@ func TestPodAnnotationLockdownAndBucketAllowlist(t *testing.T) {
 	evListBucket, _ := k8sClient.CoreV1().Events("default").List(ctx, metav1.ListOptions{})
 	sawBucketIgnoredEvent := false
 	for _, ev := range evListBucket.Items {
-		if ev.Reason == workload.EventReasonSnapshotBucketIgnored {
+		if ev.Reason == workload.EventReasonSnapshotBucketNotWritable {
 			sawBucketIgnoredEvent = true
 			break
 		}
 	}
 	if !sawBucketIgnoredEvent {
-		t.Fatalf("expected Warning Event %s when stripping user-supplied snapshot-bucket, events=%+v", workload.EventReasonSnapshotBucketIgnored, evListBucket.Items)
+		t.Fatalf("expected Warning Event %s when stripping non-writable user-supplied snapshot-bucket, events=%+v", workload.EventReasonSnapshotBucketNotWritable, evListBucket.Items)
 	}
 
 	smRestore := &unstructured.Unstructured{
@@ -2531,6 +2534,9 @@ func TestFailClosedGCAndOrphanSweep(t *testing.T) {
 	//    - smActiveTail (DeletionTimestamp!=nil, phase=Snapshotting within captureDeadline+30s) retains finalizer and snapInProg even though pod is PodFailed!
 	//    - Orphan sweep preserves snapCrossRegional (referenced via state.json in test-bkt-usc1) and snapUnparsable (no valid timestamp suffix), while deleting snapOldOrphan!
 	ctrl.reconcileHibernautsAndGC(ctx, map[string]bool{})
+	if !ctrl.runOrphanSweeperOnce(ctx, ctrl.leaderTerm.Load()) {
+		t.Fatal("expected decoupled orphan sweeper to run after reconcile published refSnapshot")
+	}
 	if _, err := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "transient-blip-job", metav1.GetOptions{}); err != nil {
 		t.Fatalf("expected 2-pass hysteresis to preserve unreferenced CR on first pass: %v", err)
 	}
@@ -2558,6 +2564,9 @@ func TestFailClosedGCAndOrphanSweep(t *testing.T) {
 	//    while smActiveTail is STILL deferred because curNow is still within captureDeadline+30s.
 	curNow = baseNow.Add(65 * time.Second)
 	ctrl.reconcileHibernautsAndGC(ctx, map[string]bool{})
+	if !ctrl.runOrphanSweeperOnce(ctx, ctrl.leaderTerm.Load()) {
+		t.Fatal("expected decoupled orphan sweeper to run after reconcile published refSnapshot")
+	}
 	if _, err := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "transient-blip-job", metav1.GetOptions{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected unreferenced CR to be deleted on hysteresis pass 2, got err=%v", err)
 	}
@@ -2756,6 +2765,327 @@ func TestWatchdogDeadlineCordonCASAndAsyncDelete(t *testing.T) {
 	gcsSrv.mu.RUnlock()
 	if existsAfterSuccess {
 		t.Fatalf("expected async delete worker to clean up interrupted partial snapshot objects")
+	}
+}
+
+func TestDeclarativeFallbackCordonFlexStartPlannedHandoff(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1797140000, 0).UTC()
+	scheme := runtime.NewScheme()
+	listKinds := map[schema.GroupVersionResource]string{
+		hibernautGVR: "HibernautList",
+	}
+
+	makeSM := func(name, node, msg string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": name, "namespace": "default"},
+				"spec": map[string]interface{}{
+					"workloadKind":   "Job",
+					"workloadName":   name,
+					"logicalKey":     "default/" + name,
+					"fallbackPolicy": "ColdRestart",
+				},
+				"status": map[string]interface{}{
+					"phase":                "Snapshotting",
+					"inProgressSnapshotID": "abcd-snap-" + name,
+					"currentNode":          node,
+					"preemptedNode":        node,
+					"lastTransitionTime":   now.Format(time.RFC3339),
+					"captureDeadline":      now.Add(180 * time.Second).Format(time.RFC3339),
+					"message":              msg,
+				},
+			},
+		}
+	}
+	makeDM := func(name string) desiredMigration {
+		return desiredMigration{
+			Namespace:      "default",
+			Name:           name,
+			LogicalKey:     "default/" + name,
+			WorkloadKind:   workload.KindJob,
+			WorkloadName:   name,
+			FallbackPolicy: workload.FallbackColdRestart,
+		}
+	}
+
+	flexNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-flex-planned"},
+		Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{BootID: "boot-flex"}},
+	}
+	spotNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-spot-real"},
+		Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{BootID: "boot-spot"}},
+	}
+	gnsNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-gns-real"},
+		Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{BootID: "boot-gns"}},
+	}
+	priorPreemptAt := "2026-12-13T05:50:00Z"
+	alreadyPreemptingNode := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "node-flex-already-preempting",
+			Labels: map[string]string{"hibernaut.gke.io/preempting": "true"},
+			Annotations: map[string]string{
+				"hibernaut.gke.io/preempted-at":      priorPreemptAt,
+				"hibernaut.gke.io/preempted-boot-id": "boot-concurrent",
+			},
+		},
+		Spec:   corev1.NodeSpec{Unschedulable: true},
+		Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{BootID: "boot-concurrent"}},
+	}
+
+	smFlex := makeSM("flex-a", flexNode.Name, "Eviction/preemption detected (FlexStartPlannedHandoff); snapshotting GPU + CPU state to abcd-snap-flex-a")
+	smSpot := makeSM("spot-a", spotNode.Name, "Eviction/preemption detected (GCESpotPreemption); snapshotting GPU + CPU state to abcd-snap-spot-a")
+	smGNS := makeSM("gns-a", gnsNode.Name, "Eviction/preemption detected (GracefulNodeShutdown); snapshotting GPU + CPU state to abcd-snap-gns-a")
+	smFlexEscalated := makeSM("flex-b-gns", flexNode.Name, "Eviction/preemption detected (GracefulNodeShutdown); snapshotting GPU + CPU state to abcd-snap-flex-b-gns")
+	smFlexOnPreempting := makeSM("flex-c", alreadyPreemptingNode.Name, "Eviction/preemption detected (FlexStartPlannedHandoff); snapshotting GPU + CPU state to abcd-snap-flex-c")
+
+	gcsClient, _ := newFakeControllerGCS(t, "test-bkt", "hibernaut")
+	k8sClient := k8sfake.NewSimpleClientset(flexNode, spotNode, gnsNode, alreadyPreemptingNode)
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, smFlex, smSpot, smGNS, smFlexEscalated, smFlexOnPreempting)
+	ctrl := &Controller{
+		clientset:   k8sClient,
+		dynClient:   dynClient,
+		gcsClient:   gcsClient,
+		localBucket: "test-bkt",
+		storageURI:  "gs://test-bkt/hibernaut",
+		nowFn:       func() time.Time { return now },
+		log:         logr.Discard(),
+	}
+
+	// 1. FlexStartPlannedHandoff cordons without stamping preempting or reboot-recovery metadata.
+	ctrl.reconcileInterruptedOrSupersededSnapshots(ctx, smFlex, makeDM("flex-a"))
+	gotFlex, err := k8sClient.CoreV1().Nodes().Get(ctx, flexNode.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get %s: %v", flexNode.Name, err)
+	}
+	if !gotFlex.Spec.Unschedulable {
+		t.Fatalf("expected %s to be cordoned for FlexStartPlannedHandoff", flexNode.Name)
+	}
+	if gotFlex.Labels["hibernaut.gke.io/preempting"] != "" ||
+		gotFlex.Annotations["hibernaut.gke.io/preempted-at"] != "" ||
+		gotFlex.Annotations["hibernaut.gke.io/preempted-boot-id"] != "" {
+		t.Fatalf("expected plain non-preempting cordon for FlexStartPlannedHandoff, got labels=%+v anns=%+v",
+			gotFlex.Labels, gotFlex.Annotations)
+	}
+
+	// 2. Real GCESpotPreemption and GracefulNodeShutdown stamp full preemption metadata.
+	for _, tc := range []struct {
+		name   string
+		node   string
+		bootID string
+		sm     *unstructured.Unstructured
+	}{
+		{name: "spot-a", node: spotNode.Name, bootID: "boot-spot", sm: smSpot},
+		{name: "gns-a", node: gnsNode.Name, bootID: "boot-gns", sm: smGNS},
+		{name: "flex-b-gns", node: flexNode.Name, bootID: "boot-flex", sm: smFlexEscalated},
+	} {
+		ctrl.reconcileInterruptedOrSupersededSnapshots(ctx, tc.sm, makeDM(tc.name))
+		got, gErr := k8sClient.CoreV1().Nodes().Get(ctx, tc.node, metav1.GetOptions{})
+		if gErr != nil {
+			t.Fatalf("get %s: %v", tc.node, gErr)
+		}
+		if !got.Spec.Unschedulable ||
+			got.Labels["hibernaut.gke.io/preempting"] != "true" ||
+			got.Annotations["hibernaut.gke.io/preempted-at"] == "" ||
+			got.Annotations["hibernaut.gke.io/preempted-boot-id"] != tc.bootID {
+			t.Fatalf("%s: expected preempting cordon with bootID=%s, got unsched=%v labels=%+v anns=%+v",
+				tc.name, tc.bootID, got.Spec.Unschedulable, got.Labels, got.Annotations)
+		}
+	}
+
+	// 3. FlexStartPlannedHandoff on a node already marked preempting preserves existing markers.
+	ctrl.reconcileInterruptedOrSupersededSnapshots(ctx, smFlexOnPreempting, makeDM("flex-c"))
+	gotPre, err := k8sClient.CoreV1().Nodes().Get(ctx, alreadyPreemptingNode.Name, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get %s: %v", alreadyPreemptingNode.Name, err)
+	}
+	if !gotPre.Spec.Unschedulable ||
+		gotPre.Labels["hibernaut.gke.io/preempting"] != "true" ||
+		gotPre.Annotations["hibernaut.gke.io/preempted-at"] != priorPreemptAt ||
+		gotPre.Annotations["hibernaut.gke.io/preempted-boot-id"] != "boot-concurrent" {
+		t.Fatalf("expected existing preemption markers to be preserved, got unsched=%v labels=%+v anns=%+v",
+			gotPre.Spec.Unschedulable, gotPre.Labels, gotPre.Annotations)
+	}
+
+	// 4. preservePlannedFlexStartHandoffPrefix retains the prefix across Snapshotting updates,
+	//    even when the appended note is long, and leaves non-planned messages untouched.
+	longNote := strings.Repeat("k", maxHibernautStatusMsgLen)
+	merged := preservePlannedFlexStartHandoffPrefix(smFlex, longNote)
+	if !strings.HasPrefix(merged, plannedFlexStartHandoffSnapshottingPrefix) {
+		t.Fatalf("expected planned handoff prefix preserved, got %q", merged[:min(len(merged), 80)])
+	}
+	if len(merged) > maxHibernautStatusMsgLen {
+		t.Fatalf("expected merged message <= %d bytes, got %d", maxHibernautStatusMsgLen, len(merged))
+	}
+	if got := preservePlannedFlexStartHandoffPrefix(smSpot, "Kueue eviction"); got != "Kueue eviction" {
+		t.Fatalf("expected non-planned message replaced directly, got %q", got)
+	}
+}
+
+func TestFlexStartPlannedHandoffAntiAffinityRelaxationOrdering(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(1797140000, 0).UTC()
+	scheme := runtime.NewScheme()
+	listKinds := map[schema.GroupVersionResource]string{
+		hibernautGVR: "HibernautList",
+	}
+
+	for _, tc := range []struct {
+		name            string
+		nodeName        string
+		hardAffinity    bool
+		wantPodDeleted  bool
+		wantMsgContains string
+	}{
+		{
+			name:            "flex-relax-pref",
+			nodeName:        "node-flex-relax-pref",
+			hardAffinity:    false,
+			wantPodDeleted:  false,
+			wantMsgContains: "only prefers to avoid those nodes",
+		},
+		{
+			name:            "flex-relax-hard",
+			nodeName:        "node-flex-relax-hard",
+			hardAffinity:    true,
+			wantPodDeleted:  true,
+			wantMsgContains: "recreating Pending pod",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{Name: tc.nodeName},
+				Status:     corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{BootID: "boot-" + tc.name}},
+			}
+			podName := tc.name + "-pending-0"
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      podName,
+					Namespace: "default",
+					UID:       types.UID("uid-" + podName),
+					Labels: map[string]string{
+						labelEnabled:                   "true",
+						"batch.kubernetes.io/job-name": tc.name,
+					},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion:         "batch/v1",
+						Kind:               "Job",
+						Name:               tc.name,
+						UID:                types.UID("uid-job-" + tc.name),
+						Controller:         ptr.To(true),
+						BlockOwnerDeletion: ptr.To(true),
+					}},
+				},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodPending,
+					Conditions: []corev1.PodCondition{{
+						Type:               corev1.PodScheduled,
+						Status:             corev1.ConditionFalse,
+						Reason:             corev1.PodReasonUnschedulable,
+						LastTransitionTime: metav1.NewTime(now.Add(-45 * time.Second)),
+					}},
+				},
+			}
+			if tc.hardAffinity {
+				pod.Spec.Affinity = &corev1.Affinity{
+					NodeAffinity: &corev1.NodeAffinity{
+						RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+							NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+								MatchExpressions: []corev1.NodeSelectorRequirement{{
+									Key:      "kubernetes.io/hostname",
+									Operator: corev1.NodeSelectorOpNotIn,
+									Values:   []string{tc.nodeName},
+								}},
+							}},
+						},
+					},
+				}
+			}
+			startMsg := workload.FormatCaptureDetectedMessage(workload.FlexStartPlannedHandoffReason, "GPU + CPU state", "abcd-snap-"+tc.name)
+			sm := &unstructured.Unstructured{
+				Object: map[string]interface{}{
+					"apiVersion": "hibernaut.gke.io/v1alpha1",
+					"kind":       "Hibernaut",
+					"metadata":   map[string]interface{}{"name": tc.name, "namespace": "default"},
+					"spec": map[string]interface{}{
+						"workloadKind":   "Job",
+						"workloadName":   tc.name,
+						"logicalKey":     "default/" + tc.name,
+						"fallbackPolicy": "ColdRestart",
+					},
+					"status": map[string]interface{}{
+						"phase":                "Snapshotting",
+						"inProgressSnapshotID": "abcd-snap-" + tc.name,
+						"currentNode":          tc.nodeName,
+						"preemptedNode":        tc.nodeName,
+						"lastTransitionTime":   now.Format(time.RFC3339),
+						"captureDeadline":      now.Add(180 * time.Second).Format(time.RFC3339),
+						"message":              startMsg,
+					},
+				},
+			}
+			dm := desiredMigration{
+				Namespace:      "default",
+				Name:           tc.name,
+				LogicalKey:     "default/" + tc.name,
+				WorkloadKind:   workload.KindJob,
+				WorkloadName:   tc.name,
+				FallbackPolicy: workload.FallbackColdRestart,
+			}
+
+			gcsClient, _ := newFakeControllerGCS(t, "test-bkt", "hibernaut")
+			k8sClient := k8sfake.NewSimpleClientset(node, pod)
+			dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, sm)
+			ctrl := &Controller{
+				clientset:              k8sClient,
+				dynClient:              dynClient,
+				gcsClient:              gcsClient,
+				localBucket:            "test-bkt",
+				storageURI:             "gs://test-bkt/hibernaut",
+				antiAffinityRelaxAfter: 30 * time.Second,
+				nowFn:                  func() time.Time { return now },
+				log:                    logr.Discard(),
+			}
+
+			sm = ctrl.checkPendingAntiAffinityRelaxation(ctx, sm, dm)
+			relaxed, _, _ := unstructured.NestedBool(sm.Object, "status", "antiAffinityRelaxed")
+			if !relaxed {
+				t.Fatalf("expected status.antiAffinityRelaxed=true")
+			}
+			gotMsg, _, _ := unstructured.NestedString(sm.Object, "status", "message")
+			if !strings.HasPrefix(gotMsg, workload.PlannedFlexStartHandoffSnapshottingPrefix) {
+				t.Fatalf("expected planned handoff prefix preserved after relaxation, got %q", gotMsg)
+			}
+			if !strings.Contains(gotMsg, tc.wantMsgContains) {
+				t.Fatalf("expected relaxation note %q in status.message, got %q", tc.wantMsgContains, gotMsg)
+			}
+			_, podErr := k8sClient.CoreV1().Pods("default").Get(ctx, podName, metav1.GetOptions{})
+			if tc.wantPodDeleted && !apierrors.IsNotFound(podErr) {
+				t.Fatalf("expected stuck Pending pod to be deleted, err=%v", podErr)
+			}
+			if !tc.wantPodDeleted && podErr != nil {
+				t.Fatalf("expected preferred-only Pending pod to remain, err=%v", podErr)
+			}
+
+			ctrl.reconcileInterruptedOrSupersededSnapshots(ctx, sm, dm)
+			gotNode, err := k8sClient.CoreV1().Nodes().Get(ctx, tc.nodeName, metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("get node %s: %v", tc.nodeName, err)
+			}
+			if !gotNode.Spec.Unschedulable {
+				t.Fatalf("expected node %s to be cordoned", tc.nodeName)
+			}
+			if gotNode.Labels["hibernaut.gke.io/preempting"] != "" ||
+				gotNode.Annotations["hibernaut.gke.io/preempted-at"] != "" ||
+				gotNode.Annotations["hibernaut.gke.io/preempted-boot-id"] != "" {
+				t.Fatalf("expected plain non-preempting cordon after relaxation, got labels=%+v anns=%+v",
+					gotNode.Labels, gotNode.Annotations)
+			}
+		})
 	}
 }
 

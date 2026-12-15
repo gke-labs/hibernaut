@@ -1,6 +1,6 @@
 # Workload integration guide
 
-Hibernaut checkpoints single-node GPU workloads (and Experimental single-node x86_64 CPU-only workloads on explicitly labeled non-GPU pools) without application changes. This guide lists the workload types that Hibernaut supports, the labels and annotations each one needs, and a runnable example for each type.
+Hibernaut checkpoints single-node GPU workloads and single-node x86_64 CPU-only workloads on explicitly labeled non-GPU pools (`n2d` and `n4` Supported; `c4d`, `n2`, `c3d`, `c4`, `c3`, and `e2` Experimental) without application changes. This guide lists the workload types that Hibernaut supports, the labels and annotations each one needs, and a runnable example for each type.
 
 ## Supported workload types
 
@@ -14,23 +14,26 @@ Each opted-in workload replica gets its own `Hibernaut` resource, which tracks s
 | [Kueue Pod and PodGroup](#kueue-pod-and-podgroup) | `kueue.x-k8s.io/pod-group-name`; a replica discriminator when the group has more than one Pod | `podgroup-<group>-<replica>` | Supported | [`kueue-pod-job.yaml`](../examples/kueue-pod-job.yaml) |
 | [Custom controller or standalone Pod](#custom-controllers-and-standalone-pods) | `hibernaut.gke.io/workload-key`; `hibernaut.gke.io/replica-index` for multiple replicas | `<key>-<replica>`, or `<key>` without a replica index | Supported | [`workload-key-pod.yaml`](../examples/workloads/workload-key-pod.yaml) |
 | [StatefulSet](#statefulset-experimental) | `hibernaut.gke.io/allow-statefulset: "true"`; `podManagementPolicy: Parallel` recommended | `sts-<pod>`, for example `sts-<statefulset>-0` | Experimental | [`statefulset-spot.yaml`](../examples/workloads/statefulset-spot.yaml) |
+| [Deployment (`replicas: 1`)](#deployment-replicas--1-hibernate-experimental) | `spec.replicas <= 1` and `Recreate` or `RollingUpdate` with `maxSurge: 0` (`"0%"`) | `deploy-<deployment>` | Experimental | [`deployment-hibernate.yaml`](../examples/deployment-hibernate.yaml) |
+| [LeaderWorkerSet (`size: 1`)](#leaderworkerset-size-1-experimental) | `leaderworkerset.sigs.k8s.io/name` and group size `1` (no `allow-statefulset` needed) | `lws-<name>-<groupIndex>` | Experimental | [`lws-single-node.yaml`](../examples/workloads/lws-single-node.yaml) |
+| [Kubeflow Trainer v2 TrainJob (`numNodes: 1`)](#kubeflow-trainer-v2-trainjob-numnodes-1-experimental) | `numNodes: 1`; opt in only the trainer `replicatedJob` via `runtimePatches` | `<trainjob>-node-0` | Experimental | [`trainjob-single-node.yaml`](../examples/trainjob-single-node.yaml) |
 | [Indexed Job or JobSet sweep](#indexed-job-and-jobset-sweeps) | `completionMode: Indexed` and `hibernaut.gke.io/independent-tasks: "true"` | Job: `<job>` / `<job>-<index>`; JobSet: `<jobset>-<replicatedJob>-<jobIndex>` (plus `-<index>` for completion index > 0) | Supported | [`indexed-sweep-job.yaml`](../examples/workloads/indexed-sweep-job.yaml), [`jobset-sweep.yaml`](../examples/workloads/jobset-sweep.yaml) |
 
-Multi-node gang workloads, such as multi-node DDP, multi-Pod PyTorchJobs, multi-node Ray clusters, and LeaderWorkerSet groups, are not supported. Hibernaut admits them unchanged and does not checkpoint them. See [Unsupported workloads and bypass](#unsupported-workloads-and-bypass).
+Multi-node gang workloads, such as multi-node DDP, multi-Pod PyTorchJobs, KubeRay clusters, and multi-worker LeaderWorkerSet groups (`size > 1`), are not supported. Hibernaut admits them unchanged and does not checkpoint them. See [Unsupported workloads and bypass](#unsupported-workloads-and-bypass).
 
 ## Before you begin
 
 - Install Hibernaut on a GKE Standard cluster. See the [quickstart](./quickstart.md).
 - Create a workload namespace with Pod Security Admission `baseline` pinned to `v1.33`, and export its name as `WORKLOAD_NS`. See [Preemption scenarios](./preemption.md#before-you-begin).
 - Install the controller for each workload type you plan to use: the [JobSet](https://jobset.sigs.k8s.io/) controller for JobSets, the Kubeflow Training Operator for `kubeflow.org/v1` PyTorchJobs, and [Kueue](https://kueue.sigs.k8s.io/) for Kueue Pods and PodGroups.
-- Run the commands in this guide from the root of a local clone of the repository (`git clone --branch v0.2.0 https://github.com/gke-labs/hibernaut.git`).
+- Run the commands in this guide from the root of a local clone of the repository (`git clone --branch v0.2.1 https://github.com/gke-labs/hibernaut.git`).
 
 ## Opt in a workload
 
 These rules apply to every workload type:
 
 - Add the label `hibernaut.gke.io/enabled: "true"` to the Pod template. The examples also put it on the workload object. The admission webhook only mutates Pods that carry this label.
-- Run each replica on a single node, with 1 to 8 GPUs per Pod (16 on `a2-megagpu-16g`), or 0 GPUs on an Experimental labeled x86_64 CPU pool (`hibernaut-enabled=true`, see [Spot VM preemption for CPU-only workloads](./preemption.md#spot-vm-preemption-for-cpu-only-workloads-experimental)). `cuda-checkpoint` restores onto the same GPU model and GPU count, so keep each GPU node pool or ComputeClass to one GPU architecture.
+- Run each replica on a single node, with 1 to 8 GPUs per Pod (16 on `a2-megagpu-16g`), or 0 GPUs on a labeled x86_64 CPU pool (`hibernaut-enabled=true`; `n2d` and `n4` Supported, other listed x86_64 families Experimental; see [Spot VM preemption for CPU-only workloads](./preemption.md#spot-vm-preemption-for-cpu-only-workloads)). `cuda-checkpoint` restores onto the same GPU model and GPU count, so keep each GPU node pool or ComputeClass to one GPU architecture.
 - Set `terminationGracePeriodSeconds` high enough for in-place captures. The examples use 180, which gives Kueue, PriorityClass, and simulated preemptions a 170 s budget (`min(300 s, terminationGracePeriodSeconds - 10 s)`).
 - Use `hibernaut.gke.io/fallback-policy` to choose what happens when a warm restore is not possible. The default, `ColdRestart`, starts the workload again from the beginning, or from its own application checkpoint if it writes one. `Fail` stops the workload instead.
 - **Multi-container Pods (`containers[0]` only):** Hibernaut checkpoints and warm-restores only the primary container (`spec.containers[0]`). Secondary application containers and sidecars (such as logging, metrics, or proxy sidecars, as well as native `initContainer` sidecars with `restartPolicy: Always`) are **not** checkpointed and always **cold-start** on the replacement Pod alongside the warm-restored `containers[0]`. Place the GPU workload you want checkpointed in `spec.containers[0]`, and ensure sidecars tolerate restarting cleanly after a preemption.
@@ -97,7 +100,19 @@ kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/pytorchjob-spot.yaml
 kubectl get hibernauts,pytorchjobs,pods -n "${WORKLOAD_NS}" -w
 ```
 
-Kubeflow Trainer v2 `TrainJob` is planned for a later release. Until then, use a PyTorchJob, a Job, a JobSet, or a custom controller with `hibernaut.gke.io/workload-key`.
+## Kubeflow Trainer v2 TrainJob (`numNodes: 1`) (Experimental)
+
+Hibernaut supports single-node Kubeflow Trainer v2 `TrainJob` workloads (`numNodes: 1`) backed by JobSet without adding `TrainJob` ClusterRole RBAC.
+
+- Use `spec.runtimePatches` to attach `hibernaut.gke.io/enabled: "true"`, `terminationGracePeriodSeconds`, and your `nodeSelector` strictly to the trainer `replicatedJob` Pod template (do not label the top-level JobSet or initializer jobs).
+- Non-opted-in initializer `replicatedJobs` (such as `dataset-initializer` and `model-initializer`) are excluded from the single-Pod JobSet count when every active opted-in `replicatedJob` reaches them strictly via JobSet `dependsOn` edges with `status: "Complete"` through uniquely named, acyclic, non-opted-in intermediates (supporting both direct edges and multi-hop chains such as `node -> model-initializer -> dataset-initializer`). Concurrent, `status: "Ready"`, reversed, cyclic, opted-in intermediate, and `numNodes > 1` jobs stay bypassed fail-open with `MultiNodeUnsupported`.
+- Kueue eviction detection walks up to two `ownerReferences` hops through cached JobSet objects (`JobSet -> TrainJob`), requiring no extra RBAC.
+- **Verification scope (`v0.2.1`):** Verified end to end with a non-opted-in `dataset-initializer` (`dependsOn` `Complete`), `runtimePatches`, real 2-hop Kueue preemption, `numNodes: 2` bypass, and zero `TrainJob` RBAC. Remains `Experimental` pending multi-day soak coverage.
+
+```bash
+kubectl apply -n "${WORKLOAD_NS}" -f ./examples/trainjob-single-node.yaml
+kubectl get hibernauts,jobsets,pods -n "${WORKLOAD_NS}" -w
+```
 
 ## Kueue Pod and PodGroup
 
@@ -119,7 +134,7 @@ Keep the default `controller.webhookName`. If you change it, choose a name that 
 
 ### Recreate bare Pods after preemption
 
-Kubernetes does not recreate a bare Pod with `restartPolicy: Never` after a Spot preemption or a Kueue eviction. Your launcher or controller must create the replacement Pod, with the same `kueue.x-k8s.io/pod-group-name` and the same replica discriminator. The Pod name can change. Hibernaut matches the replacement to the `Hibernaut` resource and warm-restores it. Create the replacement only after the preempted Pod is gone; a replacement created while the previous Pod is still terminating is bypassed with `WorkloadKeyCollision` and cold-starts.
+Kubernetes does not recreate a bare Pod with `restartPolicy: Never` after a Spot preemption or a Kueue eviction. Your launcher or controller must create the replacement Pod, with the same `kueue.x-k8s.io/pod-group-name` and the same replica discriminator. The Pod name can change. Hibernaut matches the replacement to the `Hibernaut` resource and warm-restores it. Prefer creating the replacement after the preempted Pod exits; in `v0.2.1`, a replacement admitted while the source Pod is still completing an active `Snapshotting` capture attaches via `pending:<snapID>` and warm-restores once committed, whereas a second concurrent active Pod outside that capture window is bypassed with `WorkloadKeyCollision` and cold-starts.
 
 Hibernaut keeps the snapshot of an evicted or suspended Pod for `controller.suspendedPodRetentionSeconds`, which is 24 hours by default. To set a different window for one workload, add the `hibernaut.gke.io/orphan-grace-period` annotation with a Go duration, such as `12h`. If you do not set that annotation and the workload has a shorter `maxSnapshotAge`, Hibernaut uses `maxSnapshotAge` as the window, unless `fallback-policy` is `Fail`.
 
@@ -139,7 +154,7 @@ Use `hibernaut.gke.io/workload-key` for Pods created by your own controller, a c
 - Set `hibernaut.gke.io/workload-key` as a Pod annotation or label. Use a plain key, such as `demo-standalone`. A `<namespace>/<key>` value is accepted only when the namespace equals the Pod namespace; Hibernaut rejects keys that point to another namespace.
 - For workloads with several replicas, set `hibernaut.gke.io/replica-index` on each Pod. The value can have up to 32 characters: letters, digits, and hyphens, without a leading or trailing hyphen. Hibernaut converts it to lowercase.
 - Set a controller owner reference on the Pods your controller creates. When a replacement Pod is stuck in `Pending` and must be recreated to pick up new scheduling constraints, Hibernaut deletes it and your controller recreates it. Without an owner, Hibernaut leaves the Pod in place and emits a `PendingPodNotRecreated` warning; delete and recreate the Pod yourself.
-- Pods owned by a Deployment, ReplicaSet, DaemonSet, a StatefulSet without opt-in, or a Slurm `NodeSet` are not supported, even with a workload key. Multi-worker LeaderWorkerSet gangs (`LWS_GROUP_SIZE > 1` or the `leaderworkerset.sigs.k8s.io/size > 1` annotation, with label compatibility fallback) are always bypassed fail-open with `MultiNodeUnsupported`, even when `allow-statefulset` or `workload-key` is set. Because LeaderWorkerSet Pods are owned by a `StatefulSet`, single-worker LeaderWorkerSet replicas (`size: 1`) require `hibernaut.gke.io/allow-statefulset: "true"`.
+- Pods owned by a Deployment with `replicas > 1` or `maxSurge > 0`, a standalone ReplicaSet, a DaemonSet, a StatefulSet without opt-in, or a Slurm `NodeSet` are not supported, even with a workload key. Multi-worker LeaderWorkerSet gangs (`LWS_GROUP_SIZE > 1` or the `leaderworkerset.sigs.k8s.io/size > 1` annotation, with label compatibility fallback) are always bypassed fail-open with `MultiNodeUnsupported`, even when `allow-statefulset` or `workload-key` is set. Single-worker LeaderWorkerSet groups (`size: 1`) are resolved natively without `hibernaut.gke.io/allow-statefulset: "true"`.
 
 [`workload-key-pod.yaml`](../examples/workloads/workload-key-pod.yaml) is a standalone Pod with `workload-key: demo-standalone` and `replica-index: "0"`. Its `Hibernaut` resource is named `demo-standalone-0`. The Pod uses `generateName`, so create it with `kubectl create` instead of `kubectl apply`:
 
@@ -170,6 +185,89 @@ Hibernaut can checkpoint each StatefulSet Pod as an independent single-node work
 kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/statefulset-spot.yaml
 kubectl get hibernauts,statefulsets,pods -n "${WORKLOAD_NS}" -w
 ```
+
+## Deployment (`replicas = 1`) hibernate (Experimental)
+
+Hibernaut can checkpoint and warm-restore a single-replica `apps/v1` `Deployment` on Spot preemption, Kueue or Pod disruption, and scale-to-zero hibernation (`1 -> 0 -> 1`).
+
+- **Eligibility:** `spec.replicas` must be `<= 1` (omitted defaults to `1` in Kubernetes), and `spec.strategy.type` must be `Recreate`, or `RollingUpdate` (or omitted default) with `maxSurge: 0` (or `"0%"`). Deployments with `replicas > 1` or `maxSurge > 0`, or whose lookup fails transiently, are admitted unchanged with an `UnsupportedWorkload` warning.
+- **Identity and rollout safety:** Hibernaut creates one CR named `deploy-<name>` (hash-truncated to 63 characters when long) and stamps `status.templateHash` with the Pod's `pod-template-hash` on first admission. A Pod warm-restores only when its `pod-template-hash` equals `status.templateHash`. On an image or template rollout (hash mismatch), admission abandons prior snapshots in status first (scheduling async deletion strictly in cluster-owned buckets), updates `status.templateHash`, and admits the new Pod in a clean `ColdRestart`.
+- **Zero rollout waste and scale-to-zero capture:** On an API delete without a disruption signal, `hibernaut-agent` captures only when `spec.replicas == 0`, the Deployment is not being deleted, and the Pod matches the Deployment's current ReplicaSet and template (simultaneous template edits plus scale-to-zero skip capture). Normal `replicas: 1` rollouts and `kubectl delete deployment` skip capture. Manually deleting a Pod (`kubectl delete pod`) while `replicas: 1` skips capture and the replacement Pod restores the last committed snapshot; run `kubectl rollout restart deployment/<name>` for a clean cold start. To disable capture on scale-to-zero while keeping preemption capture, add `hibernaut.gke.io/hibernate-on-scale-zero: "false"` to the Deployment or Pod template annotations.
+- **Retention and cross-cluster scope:** Scaled-to-zero snapshots stay retained in `Suspended` phase for `controller.suspendedPodRetentionSeconds` (86400 s / 24 h default), overridable via `hibernaut.gke.io/orphan-grace-period`. Deleting the Deployment or exceeding the retention window deletes the CR and removes its owned snapshots. In `v0.2.1`, `WorkloadState` hydration is skipped for all Deployments, so MultiKueue or cross-cluster Deployment continuation cold-starts cleanly.
+
+```bash
+kubectl apply -n "${WORKLOAD_NS}" -f ./examples/deployment-hibernate.yaml
+kubectl get hibernauts,deployments,pods -n "${WORKLOAD_NS}" -w
+# Hibernate (scale to zero) and wake back up (warm restore):
+kubectl scale deployment -n "${WORKLOAD_NS}" deployment-hibernate --replicas=0
+kubectl scale deployment -n "${WORKLOAD_NS}" deployment-hibernate --replicas=1
+```
+
+## LeaderWorkerSet (`size: 1`) (Experimental)
+
+Single-worker `LeaderWorkerSet` groups (`size: 1`) resolve natively to `lws-<name>-<groupIndex>` (`FixedPodIdentity: true`) without requiring `hibernaut.gke.io/allow-statefulset: "true"`. If `hibernaut.gke.io/allow-statefulset: "true"` is explicitly set, Hibernaut keeps the legacy `sts-<pod>` CR name for `v0.2.0` compatibility. Multi-worker groups (`size > 1` or `LWS_GROUP_SIZE > 1`) stay bypassed fail-open with `MultiNodeUnsupported`.
+
+- Kueue eviction tracking walks up to two `ownerReferences` hops using already-cached `StatefulSet` objects (`Pod -> StatefulSet -> LeaderWorkerSet`), with no extra `LeaderWorkerSet` ClusterRole RBAC.
+- Each group replica uses its own independent checkpoint stream.
+- **Verification scope (`v0.2.1`):** Verified end to end without `allow-statefulset` (including 2-hop Kueue preemption, `size: 2` bypass, and zero `LeaderWorkerSet` RBAC). During the 36.10 h soak, it captured 1 organic Spot preemption cleanly and stayed `Suspended` awaiting `us-central1` L4 Spot capacity; remains `Experimental` pending full organic-soak restore coverage.
+
+```bash
+kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/lws-single-node.yaml
+kubectl get hibernauts,statefulsets,pods -n "${WORKLOAD_NS}" -w
+```
+
+## KubeRay guidance
+
+KubeRay `RayCluster`, `RayJob`, and `RayService` Pods remain bypassed fail-open with `RayUnsupported`.
+
+### Collapse single-node Ray to a `batch/v1` Job
+
+For single-node or 1-worker Ray workflows (up to 8 GPUs on one host), collapse the workload into a `batch/v1` `Job` calling `ray.init()` locally instead of deploying a `RayCluster`:
+
+```yaml
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ray-single-node
+  labels:
+    hibernaut.gke.io/enabled: "true"
+spec:
+  backoffLimit: 6
+  podReplacementPolicy: Failed
+  template:
+    metadata:
+      labels:
+        hibernaut.gke.io/enabled: "true"
+    spec:
+      restartPolicy: Never
+      terminationGracePeriodSeconds: 180
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+      containers:
+      - name: ray-job
+        image: rayproject/ray-ml:2.40.0-py311-gpu
+        env:
+        - name: RAY_ENABLE_WINDOWS_OR_OSX_CLUSTER
+          value: "0"
+        command: ["python3", "-u", "-c"]
+        args:
+        - |
+          import ray
+          ray.init()
+          print("Cluster resources:", ray.cluster_resources(), flush=True)
+        resources:
+          limits:
+            nvidia.com/gpu: "1"
+```
+
+### Why 1-worker `RayCluster` is not supported
+
+Supporting a 1-worker `RayCluster` (CPU head Pod plus one GPU worker Pod) safely is not feasible without upstream Ray node re-registration support:
+
+- **Static IP-bound raylet sockets:** Restoring the GPU worker Pod on a new node changes its Pod IP, breaking live TCP connections and raylet endpoints bound to the old address.
+- **Rejected `DEAD` `NodeID` self-termination:** The GCS on the head Pod marks the paused worker's `NodeID` as `DEAD` once heartbeat timeouts expire across the migration window and rejects or forces self-termination if the restored raylet reconnects with that ID.
+- **`K8sJobMode` submitter breakage:** Disconnecting the worker or driver across capture/restore breaks job submission state tracked by the KubeRay `K8sJobMode` submitter Job.
+- **Kueue whole-cluster suspension:** Kueue suspends and evicts the entire `RayCluster` as one unit, so head and worker cannot migrate independently.
 
 ## Indexed Job and JobSet sweeps
 
@@ -235,7 +333,7 @@ When an opted-in Pod does not meet the requirements, Hibernaut admits it unchang
 | KubeRay `RayCluster` or `RayJob` Pods (including `K8sJobMode` submitter Jobs; run single-node `ray.init()` inside a `batch/v1` Job instead) | `RayUnsupported` |
 | 0-GPU / 0-TPU Pods when no Ready non-GPU/non-TPU node matching `HIBERNAUT_CPU_AGENT_NODE_SELECTOR` exists and no eligible CPU-only `ComputeClass` is selected (or when `hibernaut-agent-cpu` is skipped) | `CPUOnlyUnsupported` |
 | Cloud TPU Pods requesting `google.com/tpu` | `TPUUnsupported` |
-| Unsupported owners: Deployment, ReplicaSet, DaemonSet, StatefulSet without opt-in (including single-worker LeaderWorkerSet without `allow-statefulset`), or bare Pods without `workload-key` or `pod-group-name` | `UnsupportedWorkload` |
+| Unsupported owners: Deployment (`replicas > 1`, `maxSurge > 0`, or lookup error), standalone ReplicaSet, DaemonSet, StatefulSet without opt-in (multi-worker LWS hits `MultiNodeUnsupported`), or bare Pods without `workload-key` or `pod-group-name` | `UnsupportedWorkload` |
 | Slurm (Slinky `NodeSet` or `slurmd`) Pods | `SlurmUnsupported` |
 | Privileged containers | `PrivilegedUnsupported` |
 | `hostNetwork`, `hostPID`, or `hostIPC` | `HostNamespaceUnsupported` |

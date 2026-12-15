@@ -1223,12 +1223,18 @@ func (c *Controller) recordAntiAffinityRelaxed(ctx context.Context, sm *unstruct
 		status = map[string]interface{}{}
 	}
 	status["antiAffinityRelaxed"] = true
+	var msg string
 	if podUID != "" {
 		status["pendingRecreatePodUID"] = string(podUID)
 		status["pendingRecreateReason"] = pendingRecreateReasonAntiAffinity
-		status["message"] = fmt.Sprintf("Relaxed transient node anti-affinity after %s Unschedulable while keeping incompatible nodes/accelerators hard-avoided; recreating Pending pod %s", waited.Round(time.Second), podName)
+		msg = fmt.Sprintf("Relaxed transient node anti-affinity after %s Unschedulable while keeping incompatible nodes/accelerators hard-avoided; recreating Pending pod %s", waited.Round(time.Second), podName)
 	} else {
-		status["message"] = fmt.Sprintf("Relaxed transient node anti-affinity after %s Unschedulable; Pending pod %s only prefers to avoid those nodes, so it is not recreated", waited.Round(time.Second), podName)
+		msg = fmt.Sprintf("Relaxed transient node anti-affinity after %s Unschedulable; Pending pod %s only prefers to avoid those nodes, so it is not recreated", waited.Round(time.Second), podName)
+	}
+	if phase, _, _ := unstructured.NestedString(smCopy.Object, "status", "phase"); phase == "Snapshotting" {
+		status["message"] = preservePlannedFlexStartHandoffPrefix(smCopy, msg)
+	} else {
+		status["message"] = msg
 	}
 	_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
 	updated, err := c.dynClient.Resource(hibernautGVR).Namespace(sm.GetNamespace()).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{})

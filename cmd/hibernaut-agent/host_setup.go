@@ -26,6 +26,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -288,6 +289,11 @@ func (a *HibernautAgent) mintBoundWIToken(ctx context.Context, audience string) 
 	return tok, nil
 }
 
+func agentPprofEnabled() bool {
+	v := strings.TrimSpace(os.Getenv("HIBERNAUT_AGENT_PPROF"))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
 func buildAgentLoopbackMux(agent *HibernautAgent) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/prestop", agent.handlePreStop)
@@ -297,6 +303,13 @@ func buildAgentLoopbackMux(agent *HibernautAgent) *http.ServeMux {
 		_, _ = w.Write([]byte("ok"))
 	})
 	mux.HandleFunc("/readyz", agent.handleReadyz)
+	if agentPprofEnabled() {
+		mux.HandleFunc("/debug/pprof/", pprof.Index)
+		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	}
 	return mux
 }
 
@@ -309,7 +322,22 @@ func buildAgentMetricsMux() *http.ServeMux {
 	return metricsMux
 }
 
+func (a *HibernautAgent) effectiveSeccompDir() string {
+	if a != nil && strings.TrimSpace(a.seccompDirOverride) != "" {
+		return strings.TrimSpace(a.seccompDirOverride)
+	}
+	return hostSeccompDir
+}
+
 func (a *HibernautAgent) handleReadyz(w http.ResponseWriter, r *http.Request) {
+	if a != nil && a.requireSeccompReady && !a.seccompReady.Load() {
+		if err := installHostSeccompProfiles(a.effectiveSeccompDir(), a.log); err != nil {
+			a.log.Error(err, "Readiness check failed: host seccomp profile not installed")
+			http.Error(w, "seccomp profile not installed", http.StatusServiceUnavailable)
+			return
+		}
+		a.seccompReady.Store(true)
+	}
 	if a != nil && a.gcsClient != nil && !a.gcsClient.HasValidAccessToken() {
 		rCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 		err := a.gcsClient.RefreshAccessToken(rCtx)
@@ -560,6 +588,16 @@ func (a *HibernautAgent) recordKubeletGraceGauge(nonCrit time.Duration) bool {
 	return insufficient
 }
 
+func (a *HibernautAgent) canEmitKubeletGraceWarning(key string) bool {
+	if a == nil || a.clientset == nil {
+		return false
+	}
+	a.kubeletGraceEventMu.Lock()
+	defer a.kubeletGraceEventMu.Unlock()
+	lastAt := a.lastKubeletGraceEvAt[key]
+	return lastAt.IsZero() || time.Since(lastAt) >= kubeletGraceEventMinInterval
+}
+
 func (a *HibernautAgent) emitKubeletGraceWarning(ctx context.Context, key string, nonCrit time.Duration, refs ...events.ObjectRef) {
 	if a == nil || a.clientset == nil || len(refs) == 0 {
 		return
@@ -613,6 +651,13 @@ func (a *HibernautAgent) auditHostKubeletGracefulShutdown(ctx context.Context) {
 	}
 	if a.recordKubeletGraceGauge(nonCrit) {
 		nodeName := a.effectiveNodeName()
+		if a.isFlexStartHost(ctx) {
+			a.log.Info("Flex-Start node uses GKE's fixed kubelet non-critical shutdown grace (custom shutdownGracePeriodSeconds is rejected on Flex-Start); configure flexStart.nodeRecycling.leadTimeSeconds or rely on planned handoff / PENDING_STOP for large checkpoints",
+				"node", nodeName,
+				"nonCriticalGrace", nonCrit.String(),
+			)
+			return
+		}
 		if a.isCPUNodeClass() {
 			a.log.Info("CPU node kubelet non-critical shutdown grace is shorter than 100s; capture timeout clamps dynamically to the available Spot window (configure GKE 1.35+ preemptionNoticeDuration: 120s for larger CPU checkpoints)",
 				"node", nodeName,

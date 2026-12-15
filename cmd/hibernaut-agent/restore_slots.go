@@ -20,8 +20,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,9 +45,9 @@ import (
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
-func (a *HibernautAgent) markPodRestoreDone(ctx context.Context, pod *corev1.Pod, contentUID string) {
+func (a *HibernautAgent) markPodRestoreDone(ctx context.Context, pod *corev1.Pod, contentUID string) bool {
 	if pod == nil {
-		return
+		return false
 	}
 	var explicitCID string
 	if id := a.getRestoredContainerIdentity(string(pod.UID)); id != nil {
@@ -53,6 +55,7 @@ func (a *HibernautAgent) markPodRestoreDone(ctx context.Context, pod *corev1.Pod
 	}
 	if a.useControllerProxy() {
 		var lastErr error
+		var permErr *permanentControllerActionError
 		reqCID := ""
 		if workload.IsValidRestoredContainerID(explicitCID) {
 			reqCID = workload.StripContainerIDScheme(explicitCID)
@@ -66,9 +69,12 @@ func (a *HibernautAgent) markPodRestoreDone(ctx context.Context, pod *corev1.Pod
 				RestoredContainerID: reqCID,
 				SnapshotID:          strings.TrimSpace(contentUID),
 			}); err == nil {
-				return
+				return true
 			} else {
 				lastErr = err
+				if errors.As(err, &permErr) && permErr.statusCode == http.StatusForbidden {
+					break
+				}
 			}
 			delay := 250 * time.Millisecond
 			if attempt > 0 {
@@ -79,12 +85,21 @@ func (a *HibernautAgent) markPodRestoreDone(ctx context.Context, pod *corev1.Pod
 			}
 		}
 		if lastErr != nil {
-			a.log.Error(lastErr, "Controller proxy markPodRestoreDone failed after retries", "pod", pod.Name)
+			if permErr != nil && permErr.statusCode == http.StatusForbidden {
+				if uid := string(pod.UID); uid != "" && (permErr.denyReason == "snapshot_scope" || strings.Contains(lastErr.Error(), "snapshot_scope")) {
+					a.mu.Lock()
+					delete(a.restoredSnapshotID, uid)
+					a.mu.Unlock()
+				}
+				a.log.Error(lastErr, "Controller proxy markPodRestoreDone rejected with 403; skipping retries", "pod", pod.Name, "denyReason", permErr.denyReason)
+			} else {
+				a.log.Error(lastErr, "Controller proxy markPodRestoreDone failed after retries", "pod", pod.Name)
+			}
 		}
-		return
+		return false
 	}
 	if a.clientset == nil {
-		return
+		return false
 	}
 	anns := map[string]string{
 		annRestoreDone: "true",
@@ -105,11 +120,11 @@ func (a *HibernautAgent) markPodRestoreDone(ctx context.Context, pod *corev1.Pod
 	}
 	patchBytes, err := json.Marshal(patchPayload)
 	if err != nil {
-		return
+		return false
 	}
 	for attempt := 0; attempt < 4; attempt++ {
 		if _, pErr := a.clientset.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, k8stypes.MergePatchType, patchBytes, metav1.PatchOptions{}); pErr == nil {
-			return
+			return true
 		}
 		delay := 250 * time.Millisecond
 		if attempt > 0 {
@@ -119,6 +134,7 @@ func (a *HibernautAgent) markPodRestoreDone(ctx context.Context, pod *corev1.Pod
 			break
 		}
 	}
+	return false
 }
 
 func (a *HibernautAgent) resolvePendingRestore(ctx context.Context, pod *corev1.Pod, pendingRestoreID string) (resolvedID string, ready bool, shouldColdFallback bool) {
@@ -147,6 +163,7 @@ func (a *HibernautAgent) resolvePendingRestoreInfo(ctx context.Context, pod *cor
 	prevBkt, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotBucket")
 	restoreTarget, _, _ := unstructured.NestedString(sm.Object, "status", "restoreTargetSnapshotID")
 	exhaustedSnap, _, _ := unstructured.NestedString(sm.Object, "status", "exhaustedSnapshotID")
+	incompatSnapIDs, _, _ := unstructured.NestedStringSlice(sm.Object, "status", "incompatibleSnapshotIDs")
 	inProg = strings.TrimSpace(inProg)
 	inProgBkt = strings.TrimSpace(inProgBkt)
 	lastSnap = strings.TrimSpace(lastSnap)
@@ -232,15 +249,19 @@ func (a *HibernautAgent) resolvePendingRestoreInfo(ctx context.Context, pod *cor
 
 	effectiveSnap := lastSnap
 	effectiveBkt := lastBkt
-	if restoreTarget != "" && restoreTarget != exhaustedSnap {
+	if restoreTarget != "" && restoreTarget != exhaustedSnap && !slices.Contains(incompatSnapIDs, restoreTarget) {
 		effectiveSnap = restoreTarget
 		if restoreTarget == prevSnap {
 			effectiveBkt = prevBkt
 		}
+	} else if effectiveSnap != "" && effectiveSnap != exhaustedSnap && slices.Contains(incompatSnapIDs, effectiveSnap) &&
+		prevSnap != "" && prevSnap != exhaustedSnap && !slices.Contains(incompatSnapIDs, prevSnap) {
+		effectiveSnap = prevSnap
+		effectiveBkt = prevBkt
 	}
 
 	if (effectiveSnap == "" && lastSnap != "" && exhaustedSnap == lastSnap) ||
-		(effectiveSnap != "" && exhaustedSnap == effectiveSnap) {
+		(effectiveSnap != "" && (exhaustedSnap == effectiveSnap || slices.Contains(incompatSnapIDs, effectiveSnap))) {
 		abortExpectedPending()
 		return "", "", "", "", true, true
 	}

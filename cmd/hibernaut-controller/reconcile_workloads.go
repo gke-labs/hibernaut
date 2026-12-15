@@ -39,6 +39,7 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 		observeReconcilePassDuration(time.Since(start))
 	}(time.Now())
 	c.uncordonRecoveredNodes(ctx)
+	c.reconcileCPUStartupTaints(ctx)
 	desired, complete, err := c.collectDesiredMigrations(ctx)
 	if err != nil || !complete {
 		if err != nil {
@@ -389,6 +390,7 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 						"failureReason":             "",
 						"lastSnapshotID":            "",
 						"snapshotBucket":            "",
+						"uploadBucketOverride":      "",
 						"lastSnapshotCreatedAt":     "",
 						"previousSnapshotID":        "",
 						"previousSnapshotBucket":    "",
@@ -402,12 +404,15 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 						"activeRestoreStartedAt":    "",
 						"lastRestoreFailureTime":    "",
 						"lastColdRestartReason":     "",
+						"coldRestartCause":          "",
+						"incompatibleSnapshotIDs":   []interface{}{},
 						"lastSnapshotDuration":      "",
 						"lastRestoreDuration":       "",
 						"containerName":             "",
 						"hydratedStateUID":          "",
 						"gcFirstFailedAt":           "",
 						"abandonedSnapshots":        "",
+						"templateHash":              "",
 						"pendingRecreatePodUID":     "",
 						"pendingRecreateReason":     "",
 						"antiAffinityRelaxed":       false,
@@ -597,7 +602,11 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 				evReason = "Suspended"
 			}
 			evMsg := fmt.Sprintf("Kueue preemption/suspension detected (%s); preserving GPU + CPU state for re-admission", evReason)
-			status["message"] = evMsg
+			if status["phase"] == "Snapshotting" {
+				status["message"] = preservePlannedFlexStartHandoffPrefix(smCopy, evMsg)
+			} else {
+				status["message"] = evMsg
+			}
 			status["lastTransitionTime"] = c.now().UTC().Format(time.RFC3339)
 			_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
 			if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil {
@@ -638,7 +647,8 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 					status["kueueEvicted"] = false
 					if strings.TrimSpace(curInProg) != "" {
 						status["phase"] = "Snapshotting"
-						status["message"] = fmt.Sprintf("Workload re-admitted by Kueue while checkpoint %s is still capturing; streaming in parallel", strings.TrimSpace(curInProg))
+						readmitMsg := fmt.Sprintf("Workload re-admitted by Kueue while checkpoint %s is still capturing; streaming in parallel", strings.TrimSpace(curInProg))
+						status["message"] = preservePlannedFlexStartHandoffPrefix(smCopy, readmitMsg)
 					} else if curPhase == "Suspended" {
 						lastSnap, _, _ := unstructured.NestedString(smCopy.Object, "status", "lastSnapshotID")
 						if lastSnap != "" {
@@ -865,8 +875,12 @@ func (c *Controller) reconcileWorkloadKeyCollision(ctx context.Context, sm *unst
 
 	var activePods []*corev1.Pod
 	seenPods := make(map[string]bool)
+	now := c.now()
 	for _, p := range pods {
 		if !isActiveNonTerminalBoundPodForCollision(p, dm.Name) {
+			continue
+		}
+		if isDeferredKillCollisionExempt(p, sm, now) {
 			continue
 		}
 		dedupKey := string(p.UID)
@@ -924,7 +938,11 @@ func (c *Controller) reconcileWorkloadKeyCollision(ctx context.Context, sm *unst
 			}
 			status["collision"] = true
 			status["collisionPods"] = rawNames
-			status["message"] = colMsg
+			if colPhase, _, _ := unstructured.NestedString(smCopy.Object, "status", "phase"); colPhase == "Snapshotting" {
+				status["message"] = preservePlannedFlexStartHandoffPrefix(smCopy, colMsg)
+			} else {
+				status["message"] = colMsg
+			}
 			status["lastTransitionTime"] = c.now().UTC().Format(time.RFC3339)
 			_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
 			if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil && updated != nil {

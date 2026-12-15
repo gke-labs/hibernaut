@@ -25,6 +25,7 @@ import (
 	"time"
 
 	admissionv1 "k8s.io/api/admission/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -66,11 +67,61 @@ func (c *Controller) handleMutatePods(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(outReview)
 }
 
+func containerStatusTerminated(cs corev1.ContainerStatus) bool {
+	return cs.State.Terminated != nil && cs.State.Running == nil && cs.State.Waiting == nil
+}
+
+// podAllContainersTerminated reports whether every init and regular container on p has
+// reached a clean Terminated state (or the Pod itself is in terminal Succeeded/Failed phase).
+// Pods with empty ContainerStatuses (unstarted) or any Running/Waiting container return false.
+func podAllContainersTerminated(p *corev1.Pod) bool {
+	if p == nil {
+		return false
+	}
+	if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+		return true
+	}
+	if len(p.Status.ContainerStatuses) == 0 {
+		return false
+	}
+	regTerminated := make(map[string]bool, len(p.Status.ContainerStatuses))
+	for _, cs := range p.Status.ContainerStatuses {
+		if !containerStatusTerminated(cs) {
+			return false
+		}
+		regTerminated[cs.Name] = true
+	}
+	for _, specC := range p.Spec.Containers {
+		if !regTerminated[specC.Name] {
+			return false
+		}
+	}
+	initTerminated := make(map[string]bool, len(p.Status.InitContainerStatuses))
+	for _, cs := range p.Status.InitContainerStatuses {
+		if !containerStatusTerminated(cs) {
+			return false
+		}
+		initTerminated[cs.Name] = true
+	}
+	for _, specIC := range p.Spec.InitContainers {
+		if !initTerminated[specIC.Name] {
+			return false
+		}
+	}
+	return true
+}
+
 func podIsTerminatingOrActiveForMigration(p *corev1.Pod, smName string) bool {
 	if p == nil || !podMatchesMigration(p, smName) {
 		return false
 	}
-	if p.DeletionTimestamp != nil && p.Status.Phase != corev1.PodSucceeded && p.Status.Phase != corev1.PodFailed {
+	if p.DeletionTimestamp != nil {
+		// Treat deleting Pods whose containers have all terminated (or whose phase is
+		// already Succeeded/Failed) as non-blocking even while external finalizers such
+		// as Kueue WaitingForReplacementPods remain attached.
+		if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || podAllContainersTerminated(p) {
+			return false
+		}
 		return true
 	}
 	if p.Status.Phase == corev1.PodRunning && p.Annotations[workload.AnnotationDisownedOnPreemption] != "true" {
@@ -98,12 +149,70 @@ func isActiveNonTerminalBoundPodForCollision(p *corev1.Pod, smName string) bool 
 	return true
 }
 
+const (
+	deferredKillSnapshottingGrace = 30 * time.Second
+	deferredKillMigratingWindow   = 60 * time.Second
+)
+
+// isDeferredKillCollisionExempt reports whether an active Running source Pod should be
+// exempted from Layer 1 WorkloadKeyCollision bypass because the companion Hibernaut CR
+// proves it is in a bounded deferred-kill handoff window (active Snapshotting within
+// captureDeadline + 30s, or Migrating within 60s of both lastTransitionTime and
+// lastSnapshotCreatedAt) for that exact Pod UID. Suspended, Migrating (ColdRestart),
+// rollback-rearmed Migrating (stale lastSnapshotCreatedAt), and missing/unparseable
+// timestamps are never exempted and fall back to safe bypass.
+func isDeferredKillCollisionExempt(existing *corev1.Pod, sm *unstructured.Unstructured, now time.Time) bool {
+	if existing == nil || sm == nil || sm.GetDeletionTimestamp() != nil {
+		return false
+	}
+	existingUID := strings.TrimSpace(string(existing.UID))
+	if existingUID == "" {
+		return false
+	}
+	activePodUID, _, _ := unstructured.NestedString(sm.Object, "status", "activePodUID")
+	if strings.TrimSpace(activePodUID) != existingUID {
+		return false
+	}
+	phase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
+	phase = strings.TrimSpace(phase)
+	switch phase {
+	case "Snapshotting":
+		dlRaw, _, _ := unstructured.NestedString(sm.Object, "status", "captureDeadline")
+		dl, err := time.Parse(time.RFC3339, strings.TrimSpace(dlRaw))
+		if err != nil {
+			return false
+		}
+		return !now.After(dl.Add(deferredKillSnapshottingGrace))
+	case "Migrating":
+		lttRaw, _, _ := unstructured.NestedString(sm.Object, "status", "lastTransitionTime")
+		ltt, err := time.Parse(time.RFC3339, strings.TrimSpace(lttRaw))
+		if err != nil {
+			return false
+		}
+		createdRaw, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotCreatedAt")
+		createdAt, err := time.Parse(time.RFC3339, strings.TrimSpace(createdRaw))
+		if err != nil {
+			return false
+		}
+		lttElapsed := now.Sub(ltt)
+		createdElapsed := now.Sub(createdAt)
+		return lttElapsed <= deferredKillMigratingWindow && ltt.Sub(now) <= 30*time.Second &&
+			createdElapsed <= deferredKillMigratingWindow && createdAt.Sub(now) <= 30*time.Second
+	default:
+		return false
+	}
+}
+
 // detectWorkloadKeyCollisionAtAdmission implements Layer 1 of WorkloadKeyCollision protection:
 // it queries the synced leader or standby podByMigrationIndex (never issuing a live namespace-wide
 // Pods.List from admission) for any active non-terminal Pod bound to the same migrationName
 // without a distinct replica-index, and confirms any candidate with a single live Pods.Get to
 // eliminate informer watch-lag false positives on legitimate replacement Pods.
 func (c *Controller) detectWorkloadKeyCollisionAtAdmission(ctx context.Context, ns, smName string, incoming *corev1.Pod) (bool, string, string) {
+	return c.detectWorkloadKeyCollisionAtAdmissionWithSM(ctx, ns, smName, incoming, nil)
+}
+
+func (c *Controller) detectWorkloadKeyCollisionAtAdmissionWithSM(ctx context.Context, ns, smName string, incoming *corev1.Pod, preExistingSM *unstructured.Unstructured) (bool, string, string) {
 	smName = strings.TrimSpace(smName)
 	if c == nil || incoming == nil || ns == "" || smName == "" {
 		return false, "", ""
@@ -114,6 +223,7 @@ func (c *Controller) detectWorkloadKeyCollisionAtAdmission(ctx context.Context, 
 	}
 	incomingReplica := workload.ExtractReplicaIndex(incoming.Labels, incoming.Annotations)
 	kubeClient := c.webhookKubeClient()
+	now := c.now()
 	for _, existing := range pods {
 		if existing == nil || existing.Namespace != ns {
 			continue
@@ -156,6 +266,9 @@ func (c *Controller) detectWorkloadKeyCollisionAtAdmission(ctx context.Context, 
 				continue
 			}
 			confirmed = livePod
+		}
+		if isDeferredKillCollisionExempt(confirmed, preExistingSM, now) {
+			continue
 		}
 		msg := fmt.Sprintf(
 			"Pod %s/%s collides with active non-terminal Pod %s/%s already bound to Hibernaut migration %s without a distinct replica-index; bypassing newcomer to prevent cross-Pod snapshot corruption (set distinct %s or %s per Pod)",
@@ -225,11 +338,10 @@ func (c *Controller) resolveActiveHostFaultAvoidNodes(
 
 func (c *Controller) hasTerminatingPodForMigration(ctx context.Context, ns, smName string) bool {
 	smName = strings.TrimSpace(smName)
-	if c == nil || c.clientset == nil || smName == "" {
+	if c == nil || smName == "" {
 		return false
 	}
-	if c.listersReady() {
-		pods, err := c.listPodsForMigrationReadOnly(ctx, ns, smName)
+	if pods, cacheSynced, err := c.listPodsForMigrationFromCacheOnlyWithErr(ns, smName); cacheSynced {
 		if err != nil {
 			c.log.Error(err, "Pod index lookup failed in hasTerminatingPodForMigration; failing closed", "namespace", ns, "hibernaut", smName)
 			return true
@@ -239,6 +351,9 @@ func (c *Controller) hasTerminatingPodForMigration(ctx context.Context, ns, smNa
 				return true
 			}
 		}
+		return false
+	}
+	if c.clientset == nil {
 		return false
 	}
 	return c.hasTerminatingPodForMigrationLive(ctx, ns, smName)
@@ -474,6 +589,23 @@ func (c *Controller) lookupLiveDirectOwnerWithSpec(ctx context.Context, target w
 		}
 		spec := sts.Spec.Template.Spec
 		return sts.UID, &spec, true, true, "", nil
+	case workload.KindDeployment:
+		if cachedDep := c.getCachedDeploymentReadOnly(target.Namespace, target.WorkloadName); cachedDep != nil && (wantUID == "" || cachedDep.UID == wantUID) {
+			spec := cachedDep.Spec.Template.Spec
+			return cachedDep.UID, &spec, true, true, "", nil
+		}
+		if kubeClient == nil {
+			return "", nil, false, false, "", nil
+		}
+		dep, gErr := kubeClient.AppsV1().Deployments(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
+		if gErr != nil {
+			if apierrors.IsNotFound(gErr) {
+				return "", nil, false, true, "", nil
+			}
+			return "", nil, false, true, "", gErr
+		}
+		spec := dep.Spec.Template.Spec
+		return dep.UID, &spec, true, true, "", nil
 	}
 	return "", nil, false, false, "", nil
 }
@@ -484,6 +616,10 @@ func (c *Controller) lookupLiveDirectOwner(ctx context.Context, target workload.
 }
 
 func (c *Controller) verifyIncomingPodOwnerChain(ctx context.Context, target workload.Target, pod *corev1.Pod, existingSM *unstructured.Unstructured) (liveOwnerUID types.UID, spoofReason string, err error) {
+	return c.verifyIncomingPodOwnerChainWithDeploy(ctx, target, pod, existingSM, nil)
+}
+
+func (c *Controller) verifyIncomingPodOwnerChainWithDeploy(ctx context.Context, target workload.Target, pod *corev1.Pod, existingSM *unstructured.Unstructured, preloadedDeploy *appsv1.Deployment) (liveOwnerUID types.UID, spoofReason string, err error) {
 	if c == nil || pod == nil {
 		return "", "", nil
 	}
@@ -619,6 +755,99 @@ func (c *Controller) verifyIncomingPodOwnerChain(ctx context.Context, target wor
 		}
 		return podRef.UID, "", nil
 
+	case workload.KindDeployment:
+		podRSRef, ok := workload.FindControllerOwnerRef(pod, workload.KindReplicaSet)
+		if !ok {
+			return "", fmt.Sprintf("Deployment Pod is missing controller OwnerReference to ReplicaSet for Deployment %q", target.WorkloadName), nil
+		}
+		liveRS, rsErr := c.getReplicaSetReadOnly(ctx, kubeClient, target.Namespace, podRSRef.Name, string(podRSRef.UID))
+		if rsErr != nil {
+			return "", "", rsErr
+		}
+		if liveRS != nil {
+			if liveRS.UID != "" && liveRS.UID != podRSRef.UID {
+				return "", fmt.Sprintf("Pod controller ReplicaSet %s/%s UID %q does not match live ReplicaSet UID %q", target.Namespace, podRSRef.Name, podRSRef.UID, liveRS.UID), nil
+			}
+			if liveRS.Spec.Replicas != nil && *liveRS.Spec.Replicas > 1 {
+				return "", fmt.Sprintf("ReplicaSet %s/%s has spec.replicas=%d (>1); Hibernaut Deployment hibernate only supports replicas <= 1", target.Namespace, podRSRef.Name, *liveRS.Spec.Replicas), nil
+			}
+			depRef, hasDep := findControllerOwnerRefInSlice(liveRS.OwnerReferences, workload.KindDeployment)
+			if !hasDep || depRef.Name != target.WorkloadName {
+				return "", fmt.Sprintf("ReplicaSet %s/%s does not have controller OwnerReference to Deployment %q", target.Namespace, podRSRef.Name, target.WorkloadName), nil
+			}
+			var liveDeploy *appsv1.Deployment
+			if preloadedDeploy != nil && preloadedDeploy.Namespace == target.Namespace && preloadedDeploy.Name == target.WorkloadName && (depRef.UID == "" || preloadedDeploy.UID == depRef.UID) {
+				liveDeploy = preloadedDeploy
+			} else if kubeClient != nil {
+				fetched, depErr := kubeClient.AppsV1().Deployments(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
+				if depErr != nil {
+					if !apierrors.IsNotFound(depErr) {
+						return "", "", depErr
+					}
+					fetched = nil
+				}
+				liveDeploy = fetched
+			} else {
+				liveDeploy = c.getCachedDeploymentReadOnly(target.Namespace, target.WorkloadName)
+			}
+			if kubeClient != nil && liveDeploy == nil {
+				return "", fmt.Sprintf("Deployment %s/%s not found for ReplicaSet %q", target.Namespace, target.WorkloadName, podRSRef.Name), nil
+			}
+			if liveDeploy != nil {
+				if liveDeploy.UID != "" && liveDeploy.UID != depRef.UID {
+					return "", fmt.Sprintf("ReplicaSet %s/%s OwnerReference UID %q does not match live Deployment %s UID %q", target.Namespace, podRSRef.Name, depRef.UID, target.WorkloadName, liveDeploy.UID), nil
+				}
+				if eligible, reason := workload.IsEligibleHibernateDeployment(liveDeploy); !eligible {
+					return "", reason, nil
+				}
+			}
+			if existingSM != nil {
+				specKind, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadKind")
+				specName, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadName")
+				if (specKind != "" && specKind != workload.KindDeployment) || (specName != "" && specName != target.WorkloadName) {
+					return "", fmt.Sprintf("Pod collides with existing %s Hibernaut %s/%s", cmp.Or(specKind, "controller"), target.Namespace, existingSM.GetName()), nil
+				}
+			}
+			resolvedUID := depRef.UID
+			if liveDeploy != nil {
+				resolvedUID = cmp.Or(liveDeploy.UID, depRef.UID)
+			}
+			var ownerSpec *corev1.PodSpec
+			if len(liveRS.Spec.Template.Spec.Containers) > 0 || strings.TrimSpace(liveRS.Spec.Template.Spec.ServiceAccountName) != "" {
+				s := liveRS.Spec.Template.Spec
+				ownerSpec = &s
+			} else if liveDeploy != nil && (len(liveDeploy.Spec.Template.Spec.Containers) > 0 || strings.TrimSpace(liveDeploy.Spec.Template.Spec.ServiceAccountName) != "") {
+				s := liveDeploy.Spec.Template.Spec
+				ownerSpec = &s
+			} else if kubeClient != nil {
+				if fetchedRS, fErr := kubeClient.AppsV1().ReplicaSets(target.Namespace).Get(ctx, podRSRef.Name, metav1.GetOptions{}); fErr == nil && fetchedRS != nil && (fetchedRS.UID == "" || fetchedRS.UID == podRSRef.UID) {
+					s := fetchedRS.Spec.Template.Spec
+					ownerSpec = &s
+				}
+			}
+			// Pass checkExistingSMFP=false because spec.specFingerprint is write-once immutable
+			// while Deployment rollouts legitimately change container images and templates;
+			// rollout safety is enforced via status.templateHash against pod-template-hash.
+			if mismatch := verifyPodMatchesTemplateAndCR(target, pod, ownerSpec, existingSM, false); mismatch != "" {
+				return "", mismatch, nil
+			}
+			return resolvedUID, "", nil
+		}
+		if kubeClient != nil {
+			return "", fmt.Sprintf("ReplicaSet %s/%s not found for Deployment %q", target.Namespace, podRSRef.Name, target.WorkloadName), nil
+		}
+		if existingSM != nil {
+			specKind, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadKind")
+			specName, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadName")
+			if (specKind != "" && specKind != workload.KindDeployment) || (specName != "" && specName != target.WorkloadName) {
+				return "", fmt.Sprintf("Pod collides with existing %s Hibernaut %s/%s", cmp.Or(specKind, "controller"), target.Namespace, existingSM.GetName()), nil
+			}
+			if len(existingSM.GetOwnerReferences()) > 0 {
+				return "", fmt.Sprintf("ReplicaSet %s/%s not found for owned Hibernaut %s/%s", target.Namespace, podRSRef.Name, target.Namespace, existingSM.GetName()), nil
+			}
+		}
+		return "", "", nil
+
 	case workload.KindPod:
 		if len(pod.OwnerReferences) > 0 {
 			if unsup, _, _, unsupReason := workload.DetectUnsupportedPodOwner(pod); unsup {
@@ -659,6 +888,7 @@ func (c *Controller) verifyIncomingPodOwnerChain(ctx context.Context, target wor
 						otherPod.Status.Phase != corev1.PodSucceeded &&
 						otherPod.Status.Phase != corev1.PodFailed &&
 						otherPod.Annotations[workload.AnnotationDisownedOnPreemption] != "true" &&
+						!isDeferredKillCollisionExempt(otherPod, existingSM, c.now()) &&
 						c.isNodeReachableForRunningPod(ctx, otherPod.Spec.NodeName, 20*time.Second) {
 						return "", fmt.Sprintf("standalone workload-key %q is already bound to active Pod %s/%s", target.LogicalKey, target.Namespace, activePod), nil
 					}
@@ -704,7 +934,11 @@ func (c *Controller) resolveLiveWorkloadOwnerUID(ctx context.Context, target wor
 }
 
 func (c *Controller) evaluateHibernautWorkloadOwnerMatch(ctx context.Context, sm *unstructured.Unstructured, target workload.Target, pod *corev1.Pod) (matches bool, recreated bool, spoofReason string, err error) {
-	liveUID, reason, vErr := c.verifyIncomingPodOwnerChain(ctx, target, pod, sm)
+	return c.evaluateHibernautWorkloadOwnerMatchWithDeploy(ctx, sm, target, pod, nil)
+}
+
+func (c *Controller) evaluateHibernautWorkloadOwnerMatchWithDeploy(ctx context.Context, sm *unstructured.Unstructured, target workload.Target, pod *corev1.Pod, preloadedDeploy *appsv1.Deployment) (matches bool, recreated bool, spoofReason string, err error) {
+	liveUID, reason, vErr := c.verifyIncomingPodOwnerChainWithDeploy(ctx, target, pod, sm, preloadedDeploy)
 	if vErr != nil {
 		return false, false, "", vErr
 	}
@@ -770,6 +1004,10 @@ func (c *Controller) evaluateHibernautWorkloadOwnerMatch(ctx context.Context, sm
 }
 
 func (c *Controller) resetStaleHibernautForRecreatedWorkload(ctx context.Context, sm *unstructured.Unstructured, target workload.Target, pod *corev1.Pod, isDryRun bool) (*unstructured.Unstructured, error) {
+	return c.resetStaleHibernautForRecreatedWorkloadWithDeploy(ctx, sm, target, pod, isDryRun, nil)
+}
+
+func (c *Controller) resetStaleHibernautForRecreatedWorkloadWithDeploy(ctx context.Context, sm *unstructured.Unstructured, target workload.Target, pod *corev1.Pod, isDryRun bool, preloadedDeploy *appsv1.Deployment) (*unstructured.Unstructured, error) {
 	dynClient := c.webhookDynamicClient()
 	if c == nil || (dynClient == nil && !isDryRun) {
 		return nil, fmt.Errorf("missing dynamic client")
@@ -781,7 +1019,7 @@ func (c *Controller) resetStaleHibernautForRecreatedWorkload(ctx context.Context
 				skipStateHydration = true
 			}
 		}
-		return c.synthesizeHibernautFromPod(ctx, target, pod, skipStateHydration)
+		return c.synthesizeHibernautFromPodWithDeploy(ctx, target, pod, skipStateHydration, preloadedDeploy)
 	}
 	ns := strings.TrimSpace(target.Namespace)
 	if ns == "" && sm != nil {
@@ -887,10 +1125,14 @@ func (c *Controller) resetStaleHibernautForRecreatedWorkload(ctx context.Context
 		c.forgetKindPodCompletion(ns, sm.GetName(), kindPodEffectiveOwnerUID(pod))
 		c.pruneRateLimitedWarningsForHibernaut(ns, sm.GetName())
 	}
-	return c.ensureHibernautFromPodWithHydration(ctx, target, pod, false, skipStateHydration)
+	return c.ensureHibernautFromPodWithHydrationAndDeploy(ctx, target, pod, false, skipStateHydration, preloadedDeploy)
 }
 
 func (c *Controller) buildDesiredMigrationFromPod(ctx context.Context, target workload.Target, pod *corev1.Pod) (desiredMigration, error) {
+	return c.buildDesiredMigrationFromPodWithDeploy(ctx, target, pod, nil)
+}
+
+func (c *Controller) buildDesiredMigrationFromPodWithDeploy(ctx context.Context, target workload.Target, pod *corev1.Pod, preloadedDeploy *appsv1.Deployment) (desiredMigration, error) {
 	dynClient := c.webhookDynamicClient()
 	kubeClient := c.webhookKubeClient()
 	var ownerAPIVer string
@@ -1012,6 +1254,32 @@ func (c *Controller) buildDesiredMigrationFromPod(ctx context.Context, target wo
 			ownerTemplateLabels = sts.Spec.Template.Labels
 			ownerTemplateAnns = sts.Spec.Template.Annotations
 		}
+	case workload.KindDeployment:
+		var dep *appsv1.Deployment
+		if preloadedDeploy != nil && preloadedDeploy.Namespace == target.Namespace && preloadedDeploy.Name == target.WorkloadName {
+			dep = preloadedDeploy
+		} else {
+			resolved, _, _, depErr := c.resolveDeploymentForPod(ctx, pod, false)
+			if depErr != nil {
+				return desiredMigration{}, fmt.Errorf("get parent Deployment %s/%s: %w", target.Namespace, target.WorkloadName, depErr)
+			}
+			dep = resolved
+			if dep == nil {
+				fetched, gErr := c.getDeploymentReadOnly(ctx, kubeClient, target.Namespace, target.WorkloadName, nil)
+				if gErr != nil {
+					return desiredMigration{}, fmt.Errorf("get parent Deployment %s/%s: %w", target.Namespace, target.WorkloadName, gErr)
+				}
+				dep = fetched
+			}
+		}
+		if dep != nil {
+			ownerAPIVer = "apps/v1"
+			ownerUID = dep.UID
+			parentLabels = dep.Labels
+			parentAnns = dep.Annotations
+			ownerTemplateLabels = dep.Spec.Template.Labels
+			ownerTemplateAnns = dep.Spec.Template.Annotations
+		}
 	case workload.KindPod:
 		ownerAPIVer = "v1"
 		if pod != nil {
@@ -1053,6 +1321,11 @@ func (c *Controller) buildDesiredMigrationFromPod(ctx context.Context, target wo
 	}
 	fb := workload.NormalizeFallbackPolicy(mergedAnns[workload.AnnotationFallbackPolicy])
 
+	var templateHash string
+	if target.WorkloadKind == workload.KindDeployment && pod != nil && pod.Labels != nil {
+		templateHash = strings.TrimSpace(pod.Labels[workload.LabelPodTemplateHash])
+	}
+
 	return desiredMigration{
 		Namespace:            target.Namespace,
 		Name:                 target.HibernautName,
@@ -1067,6 +1340,7 @@ func (c *Controller) buildDesiredMigrationFromPod(ctx context.Context, target wo
 		PrebuiltWorkloadName: extractPrebuiltWorkloadName(mergedLabels, mergedAnns),
 		ExplicitWorkloadKey:  hasExplicitKey,
 		SpecFingerprint:      specFP,
+		TemplateHash:         templateHash,
 		CrossCluster:         hasCrossClusterMetadata(tLabels, tAnns),
 		Labels:               tLabels,
 		Annotations:          tAnns,
@@ -1075,7 +1349,11 @@ func (c *Controller) buildDesiredMigrationFromPod(ctx context.Context, target wo
 }
 
 func (c *Controller) synthesizeHibernautFromPod(ctx context.Context, target workload.Target, pod *corev1.Pod, skipStateHydration bool) (*unstructured.Unstructured, error) {
-	dm, dmErr := c.buildDesiredMigrationFromPod(ctx, target, pod)
+	return c.synthesizeHibernautFromPodWithDeploy(ctx, target, pod, skipStateHydration, nil)
+}
+
+func (c *Controller) synthesizeHibernautFromPodWithDeploy(ctx context.Context, target workload.Target, pod *corev1.Pod, skipStateHydration bool, preloadedDeploy *appsv1.Deployment) (*unstructured.Unstructured, error) {
+	dm, dmErr := c.buildDesiredMigrationFromPodWithDeploy(ctx, target, pod, preloadedDeploy)
 	if dmErr != nil {
 		return nil, dmErr
 	}
@@ -1093,10 +1371,18 @@ func (c *Controller) synthesizeHibernautFromPod(ctx context.Context, target work
 }
 
 func (c *Controller) ensureHibernautFromPod(ctx context.Context, target workload.Target, pod *corev1.Pod, isDryRun bool) (*unstructured.Unstructured, error) {
-	return c.ensureHibernautFromPodWithHydration(ctx, target, pod, isDryRun, false)
+	return c.ensureHibernautFromPodWithHydrationAndDeploy(ctx, target, pod, isDryRun, false, nil)
+}
+
+func (c *Controller) ensureHibernautFromPodWithDeploy(ctx context.Context, target workload.Target, pod *corev1.Pod, isDryRun bool, preloadedDeploy *appsv1.Deployment) (*unstructured.Unstructured, error) {
+	return c.ensureHibernautFromPodWithHydrationAndDeploy(ctx, target, pod, isDryRun, false, preloadedDeploy)
 }
 
 func (c *Controller) ensureHibernautFromPodWithHydration(ctx context.Context, target workload.Target, pod *corev1.Pod, isDryRun, skipStateHydration bool) (*unstructured.Unstructured, error) {
+	return c.ensureHibernautFromPodWithHydrationAndDeploy(ctx, target, pod, isDryRun, skipStateHydration, nil)
+}
+
+func (c *Controller) ensureHibernautFromPodWithHydrationAndDeploy(ctx context.Context, target workload.Target, pod *corev1.Pod, isDryRun, skipStateHydration bool, preloadedDeploy *appsv1.Deployment) (*unstructured.Unstructured, error) {
 	if !isDryRun {
 		c.clearHydrationBackoff(target.Namespace + "/" + target.HibernautName)
 	}
@@ -1113,9 +1399,9 @@ func (c *Controller) ensureHibernautFromPodWithHydration(ctx context.Context, ta
 		return nil, fmt.Errorf("missing webhook dynamic client")
 	}
 	if isDryRun {
-		return c.synthesizeHibernautFromPod(ctx, target, pod, skipStateHydration)
+		return c.synthesizeHibernautFromPodWithDeploy(ctx, target, pod, skipStateHydration, preloadedDeploy)
 	}
-	dm, dmErr := c.buildDesiredMigrationFromPod(ctx, target, pod)
+	dm, dmErr := c.buildDesiredMigrationFromPodWithDeploy(ctx, target, pod, preloadedDeploy)
 	if dmErr != nil {
 		return nil, dmErr
 	}

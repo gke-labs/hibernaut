@@ -1,6 +1,6 @@
 # Shared-Cluster Administration & Multi-Tenant Isolation Guide
 
-This guide explains how to install and operate GKE Hibernaut on a shared GKE cluster, where several cooperative teams, or non-Hibernaut GPU workloads, use the same cluster.
+This guide explains how to install and operate Hibernaut on a shared GKE cluster, where several cooperative teams, or non-Hibernaut GPU workloads, use the same cluster.
 
 One Hibernaut installation is one trust domain. Cooperative teams can share a cluster with the per-team isolation described here, but mutually untrusted tenants need separate clusters, snapshot buckets, and HMAC Secrets. For the reasoning, see [`security-model.md`](./security-model.md#1-blast-radius-trust-domains--node-iam-requirements).
 
@@ -44,7 +44,7 @@ Store your shared-cluster configuration in `my-values.yaml` so subsequent Helm u
 # my-values.yaml
 image:
   repository: "us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut"
-  tag: "v0.2.0"
+  tag: "v0.2.1"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 gcs:
   bucket: "<YOUR_GCS_SNAPSHOT_BUCKET>"
@@ -72,7 +72,7 @@ helm upgrade --install gke-hibernaut ./deploy/charts/gke-hibernaut \
 ### 2.2 How End-to-End Node Scoping Works Automatically
 
 Setting `agent.nodeSelector` (`hibernaut-enabled: "true"`) aligns all three layers without manual Pod spec boilerplate:
-1. **`hibernaut-agent` & `hibernaut-agent-cpu` DaemonSet Scoping:** `hibernaut-agent` schedules **only** onto GPU nodes carrying both a GPU node label (`cloud.google.com/gke-accelerator`, or `nvidia.com/gpu.present: "true"` on non-GKE clusters; `agent.gpuNodesOnly: true`) and `agent.nodeSelector` (for example `hibernaut-enabled: "true"`). For Experimental CPU-only pools, `hibernaut-agent-cpu` AND-composes `merge(agent.nodeSelector, {"hibernaut-enabled": "true"})` and excludes GPU and TPU nodes (`cloud.google.com/gke-accelerator: DoesNotExist`, `nvidia.com/gpu.present: NotIn ["true"]`, `cloud.google.com/gke-tpu-accelerator: DoesNotExist`), so `kube-system` and unlabeled or team-only CPU pools without `hibernaut-enabled=true` never receive privileged agent Pods, and enabling a CPU pool triggers zero GPU DaemonSet rollout. Neighbor GPU and unlabeled CPU nodes never receive `/checkpoints` `tmpfs` mounts, `/var/lib/kubelet/seccomp/profiles/hibernaut-*.json` files, or `/etc/systemd/logind.conf.d/99-zz-hibernaut.conf` (`InhibitDelayMaxSec=150s`).
+1. **`hibernaut-agent` & `hibernaut-agent-cpu` DaemonSet Scoping:** `hibernaut-agent` schedules **only** onto GPU nodes carrying both a GPU node label (`cloud.google.com/gke-accelerator`, or `nvidia.com/gpu.present: "true"` on non-GKE clusters; `agent.gpuNodesOnly: true`) and `agent.nodeSelector` (for example `hibernaut-enabled: "true"`). For x86_64 CPU-only pools (`n2d`/`n4` Supported; other families Experimental), `hibernaut-agent-cpu` AND-composes `merge(agent.nodeSelector, {"hibernaut-enabled": "true"})` and excludes GPU and TPU nodes (`cloud.google.com/gke-accelerator: DoesNotExist`, `nvidia.com/gpu.present: NotIn ["true"]`, `cloud.google.com/gke-tpu-accelerator: DoesNotExist`), so `kube-system` and unlabeled or team-only CPU pools without `hibernaut-enabled=true` never receive privileged agent Pods, and enabling a CPU pool triggers zero GPU DaemonSet rollout. Neighbor GPU and unlabeled CPU nodes never receive `/checkpoints` `tmpfs` mounts, `/var/lib/kubelet/seccomp/profiles/hibernaut-*.json` files, or `/etc/systemd/logind.conf.d/99-zz-hibernaut.conf` (`InhibitDelayMaxSec=150s`).
 2. **Automatic `ComputeClass` Node Pool Labeling, Bottom-Up `1g -> 2g -> 4g -> 8g` Priority Order & Zone Alignment:**
    - Helm automatically propagates non-reserved keys in `agent.nodeSelector` into `spec.nodePoolConfig.nodeLabels` on all chart-rendered `ComputeClass` objects (`hibernaut-spot-*` and optional `hibernaut-flex-start-*`), so any node auto-provisioned by a Hibernaut `ComputeClass` comes up pre-labeled with `hibernaut-enabled: "true"`.
    - Multi-shape `ComputeClass`es order priorities **bottom-up (`1g -> 2g -> 4g -> 8g`)** so sub-node `1-GPU`, `2-GPU`, and `4-GPU` workloads provision the smallest fitting VM shape rather than over-provisioning `8-GPU` hosts, while `8-GPU` pods match `8g` automatically.
@@ -110,7 +110,7 @@ For a 1-GPU walkthrough with a runnable Job, verification, and cleanup, see [Spo
 
 ### 2.5 Safe Helm Upgrade Recipe (`Avoid --reuse-values`)
 
-Follow [Upgrade GKE Hibernaut](./upgrading.md) for every upgrade. In short:
+Follow [Upgrade Hibernaut](./upgrading.md) for every upgrade. In short:
 
 - Apply the new CRD before `helm upgrade`.
 - Upgrade with `-f my-values.yaml`, never with `--reuse-values`, which keeps the old image running.
@@ -133,7 +133,7 @@ bash ./hack/setup-tester-namespace.sh --principal alice --iam-member alice@examp
 > **Shared-Cluster Kueue (`v1beta2`) & Plain `PriorityClass` Configuration Notes:**
 > - **Enable `"pod"` & `kubeflow.org/pytorchjob` in `kueue-manager-config`:** Ensure `"pod"` (for Kueue `Pod` / `PodGroup` workloads) and `kubeflow.org/pytorchjob` are enabled under `integrations.frameworks` in `ConfigMap/kueue-manager-config` (`kueue-system`, followed by `kubectl rollout restart deploy/kueue-controller-manager -n kueue-system`) so Kueue admits Kueue `Pod`s and single-Pod `PyTorchJob`s alongside `Job` and `JobSet`.
 > - **Set Kueue `waitForPodsReady.timeout >= 30m` for Large `8-GPU` Shapes:** When `waitForPodsReady` is enabled in `kueue-manager-config`, configure `waitForPodsReady.timeout >= 30m` so cold Spot VM provisioning plus Hibernaut's up to `30m` (`1800 s`) auto-scaled warm-restore budget never causes premature `PodsReadyTimeout` eviction.
-> - **Scheduler Preemption Support:** Kueue `WorkloadPriorityClass` preemption (`withinClusterQueue: LowerPriority`) is the **`Supported`** preemption path, while plain `kube-scheduler` `PriorityClass` (`scheduling.k8s.io/v1`) preemption is supported as **`Experimental`**.
+> - **Scheduler Preemption Support:** Both Kueue `WorkloadPriorityClass` preemption (`withinClusterQueue: LowerPriority`) and plain `kube-scheduler` `PriorityClass` (`scheduling.k8s.io/v1`) preemption (graduated in `v0.2.1`) are **`Supported`**.
 
 What `hack/setup-tester-namespace.sh` enforces:
 1. **Per-Team Namespace (`tester-<id>`) with Pod Security Admission `baseline` (`v1.33`) & `KEP-4940` Blind SSRF Residual:**

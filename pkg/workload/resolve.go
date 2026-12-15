@@ -28,9 +28,11 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"github.com/gke-labs/hibernaut/pkg/internalauth"
 )
@@ -63,6 +65,15 @@ const (
 	AnnotationReplicaIndex         = "hibernaut.gke.io/replica-index"
 	LabelReplicaIndex              = "hibernaut.gke.io/replica-index"
 	AnnotationOrphanGracePeriod    = "hibernaut.gke.io/orphan-grace-period"
+	AnnotationUploadBucket         = "hibernaut.gke.io/upload-bucket"
+	AnnotationHibernateOnScaleZero = "hibernaut.gke.io/hibernate-on-scale-zero"
+
+	// CPUStartupTaintKey is the opt-in startup taint placed on NAP-provisioned CPU
+	// ComputeClass nodes until the hibernaut-agent-cpu Pod on that node is Ready
+	// (confirming host seccomp profile installation).
+	CPUStartupTaintKey    = "startup-taint.cluster-autoscaler.kubernetes.io/hibernaut-agent-cpu"
+	CPUStartupTaintValue  = "pending"
+	CPUStartupTaintEffect = corev1.TaintEffectNoSchedule
 
 	// AnnotationDisownedReason records why hibernaut-controller disowned a Pod from its
 	// workload controller. Only DisownedReasonStuckPendingRecreate Pods are ever swept
@@ -95,10 +106,12 @@ const (
 
 	LabelStatefulSetPodName = "statefulset.kubernetes.io/pod-name"
 	LabelAppsPodIndex       = "apps.kubernetes.io/pod-index"
+	LabelPodTemplateHash    = "pod-template-hash"
 
-	LabelLWSSize     = "leaderworkerset.sigs.k8s.io/size"
-	LabelLWSName     = "leaderworkerset.sigs.k8s.io/name"
-	LabelRayNodeType = "ray.io/node-type"
+	LabelLWSSize       = "leaderworkerset.sigs.k8s.io/size"
+	LabelLWSName       = "leaderworkerset.sigs.k8s.io/name"
+	LabelLWSGroupIndex = "leaderworkerset.sigs.k8s.io/group-index"
+	LabelRayNodeType   = "ray.io/node-type"
 
 	LabelKueueQueueName          = "kueue.x-k8s.io/queue-name"
 	LabelKueuePrebuiltWorkload   = "kueue.x-k8s.io/prebuilt-workload-name"
@@ -107,14 +120,17 @@ const (
 	LabelKueuePodGroupTotalCount = "kueue.x-k8s.io/pod-group-total-count"
 	LabelKueuePodGroupPodIndex   = "kueue.x-k8s.io/pod-group-pod-index"
 
-	KindJob         = "Job"
-	KindJobSet      = "JobSet"
-	KindPyTorchJob  = "PyTorchJob"
-	KindStatefulSet = "StatefulSet"
-	KindPod         = "Pod"
-	KindRayCluster  = "RayCluster"
-	KindRayJob      = "RayJob"
-	KindRayService  = "RayService"
+	KindJob             = "Job"
+	KindJobSet          = "JobSet"
+	KindPyTorchJob      = "PyTorchJob"
+	KindStatefulSet     = "StatefulSet"
+	KindDeployment      = "Deployment"
+	KindReplicaSet      = "ReplicaSet"
+	KindLeaderWorkerSet = "LeaderWorkerSet"
+	KindPod             = "Pod"
+	KindRayCluster      = "RayCluster"
+	KindRayJob          = "RayJob"
+	KindRayService      = "RayService"
 
 	FallbackColdRestart = "ColdRestart"
 	FallbackFail        = "Fail"
@@ -228,6 +244,291 @@ func IsMultiWorkerLWSPod(pod *corev1.Pod) (bool, string) {
 		}
 	}
 	return false, ""
+}
+
+func lwsPodGroupSizeIsOne(labels, annotations map[string]string, containers, initContainers []corev1.Container) bool {
+	sawOne := false
+	for _, metaMap := range []map[string]string{annotations, labels} {
+		if metaMap == nil {
+			continue
+		}
+		if raw, exists := metaMap[LabelLWSSize]; exists && strings.TrimSpace(raw) != "" {
+			n, err := strconv.Atoi(strings.TrimSpace(raw))
+			if err != nil || n != 1 {
+				return false
+			}
+			sawOne = true
+		}
+	}
+	checkContainer := func(c corev1.Container) bool {
+		for _, e := range c.Env {
+			if e.Name != "LWS_GROUP_SIZE" {
+				continue
+			}
+			if e.ValueFrom != nil {
+				return false
+			}
+			n, err := strconv.Atoi(strings.TrimSpace(e.Value))
+			if err != nil || n != 1 {
+				return false
+			}
+			sawOne = true
+		}
+		return true
+	}
+	for _, c := range containers {
+		if !checkContainer(c) {
+			return false
+		}
+	}
+	for _, ic := range initContainers {
+		if ic.RestartPolicy != nil && *ic.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			if !checkContainer(ic) {
+				return false
+			}
+		}
+	}
+	return sawOne
+}
+
+// LWSMigrationName computes the deterministic Hibernaut CR name for a native
+// single-worker LeaderWorkerSet replica ("lws-<name>-<groupIndex>").
+func LWSMigrationName(lwsName, groupIdx string) string {
+	cleanName := strings.TrimSpace(lwsName)
+	cleanIdx := strings.TrimSpace(groupIdx)
+	if cleanName == "" || !IsValidReplicaIndex(cleanIdx) {
+		return ""
+	}
+	return sanitizeDNSNameWithReplicaSuffix("lws-"+cleanName, cleanIdx)
+}
+
+func lwsGroupIndexForStatefulSet(stsName, lwsName, podName string, podLabels map[string]string) string {
+	if podLabels != nil {
+		if idx := strings.TrimSpace(podLabels[LabelLWSGroupIndex]); IsValidReplicaIndex(idx) {
+			return idx
+		}
+	}
+	ord := ""
+	if podLabels != nil {
+		if idx := strings.TrimSpace(podLabels[LabelAppsPodIndex]); IsValidReplicaIndex(idx) {
+			ord = idx
+		}
+	}
+	if ord == "" && stsName != "" && strings.HasPrefix(podName, stsName+"-") {
+		suffix := strings.TrimPrefix(podName, stsName+"-")
+		if IsValidReplicaIndex(suffix) {
+			ord = suffix
+		}
+	}
+	if stsName == lwsName {
+		return ord
+	}
+	if strings.HasPrefix(stsName, lwsName+"-") {
+		stsSuffix := strings.TrimPrefix(stsName, lwsName+"-")
+		if !IsValidReplicaIndex(stsSuffix) {
+			return ""
+		}
+		if ord == "" || ord == "0" {
+			return stsSuffix
+		}
+		return stsSuffix + "-" + ord
+	}
+	return ""
+}
+
+// IsSingleWorkerLWSPod reports whether pod belongs to a native single-worker
+// LeaderWorkerSet group (leaderworkerset.sigs.k8s.io/name set and every declared
+// group size equal to 1).
+func IsSingleWorkerLWSPod(pod *corev1.Pod) (lwsName, groupIdx string, ok bool) {
+	if pod == nil || pod.Labels == nil {
+		return "", "", false
+	}
+	lwsName = strings.TrimSpace(pod.Labels[LabelLWSName])
+	if lwsName == "" {
+		return "", "", false
+	}
+	if isMulti, _ := IsMultiWorkerLWSPod(pod); isMulti {
+		return "", "", false
+	}
+	if !lwsPodGroupSizeIsOne(pod.Labels, pod.Annotations, pod.Spec.Containers, pod.Spec.InitContainers) {
+		return "", "", false
+	}
+	if stsOwner, hasSTS := findControllerOwnerRef(pod, KindStatefulSet); hasSTS {
+		stsName := strings.TrimSpace(stsOwner.Name)
+		if stsName != lwsName && !strings.HasPrefix(stsName, lwsName+"-") {
+			return "", "", false
+		}
+		podName := resolveFixedIdentityPodName(pod, stsName)
+		groupIdx = lwsGroupIndexForStatefulSet(stsName, lwsName, podName, pod.Labels)
+	} else if idx := strings.TrimSpace(pod.Labels[LabelLWSGroupIndex]); IsValidReplicaIndex(idx) {
+		groupIdx = idx
+	} else if idx := ExplicitReplicaIndex(pod.Labels, pod.Annotations); IsValidReplicaIndex(idx) {
+		groupIdx = idx
+	}
+	if !IsValidReplicaIndex(groupIdx) {
+		return "", "", false
+	}
+	return lwsName, groupIdx, true
+}
+
+// LWSMigrationNameForStatefulSetOrdinal returns the native Hibernaut CR name for
+// ordinal ord of a single-worker LeaderWorkerSet StatefulSet.
+func LWSMigrationNameForStatefulSetOrdinal(sts *appsv1.StatefulSet, ord int) (string, bool) {
+	if sts == nil || ord < 0 {
+		return "", false
+	}
+	mergedLabels := make(map[string]string, len(sts.Labels)+len(sts.Spec.Template.Labels))
+	for k, v := range sts.Labels {
+		mergedLabels[k] = v
+	}
+	for k, v := range sts.Spec.Template.Labels {
+		mergedLabels[k] = v
+	}
+	mergedAnns := make(map[string]string, len(sts.Annotations)+len(sts.Spec.Template.Annotations))
+	for k, v := range sts.Annotations {
+		mergedAnns[k] = v
+	}
+	for k, v := range sts.Spec.Template.Annotations {
+		mergedAnns[k] = v
+	}
+	if IsStatefulSetAllowed(mergedLabels, mergedAnns) {
+		return "", false
+	}
+	lwsName := strings.TrimSpace(mergedLabels[LabelLWSName])
+	if lwsName == "" {
+		return "", false
+	}
+	if sts.Name != lwsName && !strings.HasPrefix(sts.Name, lwsName+"-") {
+		return "", false
+	}
+	if !lwsPodGroupSizeIsOne(mergedLabels, mergedAnns, sts.Spec.Template.Spec.Containers, sts.Spec.Template.Spec.InitContainers) {
+		return "", false
+	}
+	ordStr := strconv.Itoa(ord)
+	var groupIdx string
+	if sts.Name == lwsName {
+		groupIdx = ordStr
+	} else {
+		stsSuffix := strings.TrimPrefix(sts.Name, lwsName+"-")
+		if !IsValidReplicaIndex(stsSuffix) {
+			return "", false
+		}
+		if ord == 0 {
+			groupIdx = stsSuffix
+		} else {
+			groupIdx = stsSuffix + "-" + ordStr
+		}
+	}
+	smName := LWSMigrationName(lwsName, groupIdx)
+	return smName, smName != ""
+}
+
+// DeploymentMigrationName computes the deterministic Hibernaut CR name for an
+// eligible single-replica Deployment ("deploy-<name>").
+func DeploymentMigrationName(deployName string) string {
+	clean := strings.TrimSpace(deployName)
+	if clean == "" {
+		return ""
+	}
+	return SanitizeDNSName("deploy-" + clean)
+}
+
+// IsDeploymentHibernateOptedOut reports whether annotations disable scale-to-zero
+// hibernation capture via hibernaut.gke.io/hibernate-on-scale-zero: "false".
+func IsDeploymentHibernateOptedOut(annotations map[string]string) bool {
+	return annotations != nil && strings.EqualFold(strings.TrimSpace(annotations[AnnotationHibernateOnScaleZero]), "false")
+}
+
+func isZeroIntOrString(v *intstr.IntOrString) bool {
+	if v == nil {
+		return false
+	}
+	if v.Type == intstr.Int {
+		return v.IntVal == 0
+	}
+	s := strings.TrimSpace(v.StrVal)
+	if strings.HasSuffix(s, "%") {
+		numStr := strings.TrimSpace(strings.TrimSuffix(s, "%"))
+		if numStr == "" {
+			return false
+		}
+		n, err := strconv.Atoi(numStr)
+		return err == nil && n == 0
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n == 0
+}
+
+// IsEligibleHibernateDeployment reports whether deploy qualifies for single-replica
+// Deployment hibernation: spec.replicas <= 1 (nil defaults to 1 in Kubernetes) and
+// strategy.type == Recreate or RollingUpdate (or omitted default) with maxSurge == 0
+// (integer 0 or percentage "0%").
+func IsEligibleHibernateDeployment(deploy *appsv1.Deployment) (bool, string) {
+	if deploy == nil {
+		return false, "Deployment is nil"
+	}
+	ns := deploy.Namespace
+	if ns == "" {
+		ns = "default"
+	}
+	replicas := int32(1)
+	if deploy.Spec.Replicas != nil {
+		replicas = *deploy.Spec.Replicas
+	}
+	if replicas < 0 {
+		return false, fmt.Sprintf("Deployment %s/%s has invalid negative spec.replicas=%d", ns, deploy.Name, replicas)
+	}
+	if replicas > 1 {
+		return false, fmt.Sprintf("Deployment %s/%s has spec.replicas=%d (>1); Hibernaut Deployment hibernate only supports replicas <= 1", ns, deploy.Name, replicas)
+	}
+	switch deploy.Spec.Strategy.Type {
+	case appsv1.RecreateDeploymentStrategyType:
+		return true, ""
+	case "", appsv1.RollingUpdateDeploymentStrategyType:
+		if deploy.Spec.Strategy.RollingUpdate != nil && isZeroIntOrString(deploy.Spec.Strategy.RollingUpdate.MaxSurge) {
+			return true, ""
+		}
+		return false, fmt.Sprintf("Deployment %s/%s requires strategy.type=Recreate or RollingUpdate with maxSurge=0 (or \"0%%\") for Hibernaut hibernate", ns, deploy.Name)
+	default:
+		return false, fmt.Sprintf("Deployment %s/%s has unsupported strategy.type=%q for Hibernaut hibernate", ns, deploy.Name, deploy.Spec.Strategy.Type)
+	}
+}
+
+// ResolveDeploymentPodTarget builds a Hibernaut Target for a ReplicaSet-owned Pod
+// whose owning Deployment has already been verified eligible via IsEligibleHibernateDeployment.
+func ResolveDeploymentPodTarget(pod *corev1.Pod, deployName string) (Target, bool) {
+	if pod == nil {
+		return Target{}, false
+	}
+	cleanDeploy := strings.TrimSpace(deployName)
+	if cleanDeploy == "" {
+		return Target{}, false
+	}
+	if isRay, _ := IsRayPod(pod); isRay {
+		return Target{}, false
+	}
+	if isMultiLWS, _ := IsMultiWorkerLWSPod(pod); isMultiLWS {
+		return Target{}, false
+	}
+	if _, hasRS := findControllerOwnerRef(pod, KindReplicaSet); !hasRS {
+		return Target{}, false
+	}
+	ns := pod.Namespace
+	if ns == "" {
+		ns = "default"
+	}
+	smName := DeploymentMigrationName(cleanDeploy)
+	if smName == "" {
+		return Target{}, false
+	}
+	explicitKey := ExplicitWorkloadKey(pod.Labels, pod.Annotations)
+	return Target{
+		Namespace:     ns,
+		HibernautName: smName,
+		LogicalKey:    BuildLogicalKey(ns, smName, "", explicitKey),
+		WorkloadKind:  KindDeployment,
+		WorkloadName:  cleanDeploy,
+	}, true
 }
 
 func parseNNodesArgValue(raw string) (int, bool) {
@@ -796,7 +1097,7 @@ func PodHasAnyTmpVolumeMount(pod *corev1.Pod) (bool, string) {
 	check := func(role, cname string, mounts []corev1.VolumeMount) (bool, string) {
 		for _, vm := range mounts {
 			if _, isTmp := isTmpOrBeneathTmpMountPath(vm.MountPath); isTmp {
-				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/tmp or beneath /tmp/), which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/tmp or beneath /tmp/), which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 			}
 		}
 		return false, ""
@@ -830,14 +1131,14 @@ func PodHasReservedHibernautMountOrVolume(pod *corev1.Pod) (bool, string) {
 	for i := range pod.Spec.Volumes {
 		vName := strings.TrimSpace(pod.Spec.Volumes[i].Name)
 		if IsReservedHibernautVolumeName(vName) {
-			return true, fmt.Sprintf("Pod declares reserved Hibernaut volume name %q, which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", vName)
+			return true, fmt.Sprintf("Pod declares reserved Hibernaut volume name %q, which is not supported in GKE Hibernaut; pod admitted unmutated", vName)
 		}
 	}
 	check := func(role, cname string, mounts []corev1.VolumeMount) (bool, string) {
 		for _, vm := range mounts {
 			vName := strings.TrimSpace(vm.Name)
 			if IsReservedHibernautVolumeName(vName) {
-				return true, fmt.Sprintf("%s %q references reserved Hibernaut volume name %q at %q, which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vName, vm.MountPath)
+				return true, fmt.Sprintf("%s %q references reserved Hibernaut volume name %q at %q, which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vName, vm.MountPath)
 			}
 			clean, ok := cleanContainerMountPath(vm.MountPath)
 			if !ok {
@@ -845,15 +1146,15 @@ func PodHasReservedHibernautMountOrVolume(pod *corev1.Pod) (bool, string) {
 			}
 			switch {
 			case clean == "/tmp" || strings.HasPrefix(clean, "/tmp/"):
-				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/tmp or beneath /tmp/), which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/tmp or beneath /tmp/), which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 			case clean == "/var":
-				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q covering /var/criu-work, which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q covering /var/criu-work, which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 			case clean == "/var/criu-work" || strings.HasPrefix(clean, "/var/criu-work/"):
-				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/var/criu-work or beneath /var/criu-work/), which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/var/criu-work or beneath /var/criu-work/), which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 			case clean == "/snapshot-control" || strings.HasPrefix(clean, "/snapshot-control/"):
-				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/snapshot-control or beneath /snapshot-control/), which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/snapshot-control or beneath /snapshot-control/), which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 			case clean == "/spot-bin" || strings.HasPrefix(clean, "/spot-bin/"):
-				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/spot-bin or beneath /spot-bin/), which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/spot-bin or beneath /spot-bin/), which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 			}
 		}
 		return false, ""
@@ -904,17 +1205,17 @@ func PodRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
 		return false, ""
 	}
 	if isPriv, cname := HasPrivilegedContainer(pod); isPriv {
-		return true, fmt.Sprintf("Privileged container %q (securityContext.privileged=true) is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", cname)
+		return true, fmt.Sprintf("Privileged container %q (securityContext.privileged=true) is not supported in GKE Hibernaut; pod admitted unmutated", cname)
 	}
 	if pod.Spec.ShareProcessNamespace != nil && *pod.Spec.ShareProcessNamespace {
-		return true, "Pod sets spec.shareProcessNamespace=true, which shares PID/procfs/preload state across containers and is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated"
+		return true, "Pod sets spec.shareProcessNamespace=true, which shares PID/procfs/preload state across containers and is not supported in GKE Hibernaut; pod admitted unmutated"
 	}
 	volumesByName := make(map[string]*corev1.Volume, len(pod.Spec.Volumes))
 	duplicateVolName := make(map[string]bool)
 	for i := range pod.Spec.Volumes {
 		v := &pod.Spec.Volumes[i]
 		if v.HostPath != nil {
-			return true, fmt.Sprintf("Volume %q uses hostPath (%q), which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", v.Name, v.HostPath.Path)
+			return true, fmt.Sprintf("Volume %q uses hostPath (%q), which is not supported in GKE Hibernaut; pod admitted unmutated", v.Name, v.HostPath.Path)
 		}
 		vName := strings.TrimSpace(v.Name)
 		if _, exists := volumesByName[vName]; exists {
@@ -934,7 +1235,7 @@ func PodRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
 		}
 		switch {
 		case vName == "hibernaut-cuinterpose" || vName == "spot-bin":
-			return true, fmt.Sprintf("Pod declares reserved Hibernaut volume name %q, which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", vName)
+			return true, fmt.Sprintf("Pod declares reserved Hibernaut volume name %q, which is not supported in GKE Hibernaut; pod admitted unmutated", vName)
 		case vName == "snapshot-cuda":
 			if !isPureEmptyDirVolumeWithMediums(v, corev1.StorageMediumMemory) {
 				return true, fmt.Sprintf("Reserved volume %q must be a memory-backed emptyDir (medium=Memory); pod admitted unmutated", vName)
@@ -956,7 +1257,7 @@ func PodRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
 	if pod.Spec.SecurityContext != nil && pod.Spec.SecurityContext.SeccompProfile != nil {
 		sp := pod.Spec.SecurityContext.SeccompProfile
 		if sp.Type == corev1.SeccompProfileTypeUnconfined {
-			return true, "Pod securityContext.seccompProfile.type=Unconfined is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated"
+			return true, "Pod securityContext.seccompProfile.type=Unconfined is not supported in GKE Hibernaut; pod admitted unmutated"
 		}
 		if sp.Type == corev1.SeccompProfileTypeLocalhost {
 			lp := ""
@@ -1083,16 +1384,16 @@ func PodRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
 		if sc.Capabilities != nil {
 			for _, capVal := range sc.Capabilities.Add {
 				if isBypassedLinuxCapability(capVal) {
-					return true, fmt.Sprintf("%s %q adds elevated Linux capability %q, which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, string(capVal))
+					return true, fmt.Sprintf("%s %q adds elevated Linux capability %q, which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, string(capVal))
 				}
 			}
 		}
 		if sc.ProcMount != nil && *sc.ProcMount == corev1.UnmaskedProcMount {
-			return true, fmt.Sprintf("%s %q sets securityContext.procMount=Unmasked, which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname)
+			return true, fmt.Sprintf("%s %q sets securityContext.procMount=Unmasked, which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname)
 		}
 		if sc.SeccompProfile != nil {
 			if sc.SeccompProfile.Type == corev1.SeccompProfileTypeUnconfined {
-				return true, fmt.Sprintf("%s %q sets securityContext.seccompProfile.type=Unconfined, which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname)
+				return true, fmt.Sprintf("%s %q sets securityContext.seccompProfile.type=Unconfined, which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname)
 			}
 			if sc.SeccompProfile.Type == corev1.SeccompProfileTypeLocalhost {
 				lp := ""
@@ -1100,7 +1401,7 @@ func PodRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
 					lp = strings.TrimSpace(*sc.SeccompProfile.LocalhostProfile)
 				}
 				if !IsHibernautLocalhostSeccompProfile(lp) {
-					return true, fmt.Sprintf("%s %q sets custom securityContext.seccompProfile.localhostProfile=%q, which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, lp)
+					return true, fmt.Sprintf("%s %q sets custom securityContext.seccompProfile.localhostProfile=%q, which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, lp)
 				}
 			}
 		}
@@ -1118,26 +1419,26 @@ func PodRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
 		for _, vm := range mounts {
 			vName := strings.TrimSpace(vm.Name)
 			if IsUnsafeLoaderConfigMountPath(vm.MountPath) {
-				return true, fmt.Sprintf("%s %q mounts volume %q at %q covering /etc or /etc/ld.so.*, which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+				return true, fmt.Sprintf("%s %q mounts volume %q at %q covering /etc or /etc/ld.so.*, which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 			}
 			cleanPath, hasPath := cleanContainerMountPath(vm.MountPath)
 			if hasPath {
 				switch {
 				case cleanPath == "/var":
-					return true, fmt.Sprintf("%s %q mounts volume %q at %q covering /var/criu-work, which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+					return true, fmt.Sprintf("%s %q mounts volume %q at %q covering /var/criu-work, which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 				case cleanPath == "/spot-bin" || strings.HasPrefix(cleanPath, "/spot-bin/"):
-					return true, fmt.Sprintf("%s %q mounts volume %q at %q (/spot-bin or beneath /spot-bin/), which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+					return true, fmt.Sprintf("%s %q mounts volume %q at %q (/spot-bin or beneath /spot-bin/), which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 				case cleanPath == "/tmp" || strings.HasPrefix(cleanPath, "/tmp/"):
 					if !isAllowedInternalTmpMount(role, cname, containerIdx, isSidecarInit, roRoot, vm, cleanPath) {
-						return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/tmp or beneath /tmp/), which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+						return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/tmp or beneath /tmp/), which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 					}
 				case cleanPath == "/var/criu-work" || strings.HasPrefix(cleanPath, "/var/criu-work/"):
 					if !isAllowedInternalCriuWorkMount(role, containerIdx, roRoot, vm, cleanPath) {
-						return true, fmt.Sprintf("%s %q mounts user-defined or shared volume %q at %q (/var/criu-work or beneath /var/criu-work/), which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+						return true, fmt.Sprintf("%s %q mounts user-defined or shared volume %q at %q (/var/criu-work or beneath /var/criu-work/), which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 					}
 				case cleanPath == "/snapshot-control" || strings.HasPrefix(cleanPath, "/snapshot-control/"):
 					if !isAllowedInternalControlMount(role, cname, containerIdx, isSidecarInit, vm, cleanPath) {
-						return true, fmt.Sprintf("%s %q mounts unauthorized volume %q at %q (/snapshot-control or beneath /snapshot-control/), which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+						return true, fmt.Sprintf("%s %q mounts unauthorized volume %q at %q (/snapshot-control or beneath /snapshot-control/), which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 					}
 				}
 			}
@@ -1158,7 +1459,7 @@ func PodRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
 						isAllowedInternalCriuWorkMount(role, containerIdx, roRoot, vm, cleanPath)
 				}
 				if !allowedReserved {
-					return true, fmt.Sprintf("%s %q mounts reserved Hibernaut volume %q at %q, which is not supported in GKE Hibernaut v0.1.0; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+					return true, fmt.Sprintf("%s %q mounts reserved Hibernaut volume %q at %q, which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 				}
 			}
 		}
@@ -1413,6 +1714,8 @@ func ReplicaMigrationName(workloadKind, workloadName, replicaType string, jobIdx
 			return FixedPodMigrationName(KindStatefulSet, replicaType)
 		}
 		return FixedPodMigrationName(KindStatefulSet, fmt.Sprintf("%s-%d", workloadName, jobIdx))
+	case KindDeployment:
+		return DeploymentMigrationName(workloadName)
 	default:
 		if completionIdx > 0 {
 			return SanitizeDNSName(fmt.Sprintf("%s-%d", workloadName, completionIdx))
@@ -1640,6 +1943,27 @@ func ResolvePodTarget(pod *corev1.Pod) (Target, bool) {
 		return Target{}, false
 	}
 
+	// 3c. Native single-worker LeaderWorkerSet Pod (size == 1) without allow-statefulset.
+	// When hibernaut.gke.io/allow-statefulset: "true" is set explicitly, fall through to step 4
+	// to preserve legacy sts-<pod> naming across upgrades.
+	if stsOwner, hasSTSOwner := findControllerOwnerRef(pod, KindStatefulSet); hasSTSOwner && !IsStatefulSetAllowed(pod.Labels, pod.Annotations) {
+		stsName := strings.TrimSpace(stsOwner.Name)
+		if lwsName, groupIdx, isSingleLWS := IsSingleWorkerLWSPod(pod); isSingleLWS && (stsName == lwsName || strings.HasPrefix(stsName, lwsName+"-")) {
+			if smName := LWSMigrationName(lwsName, groupIdx); smName != "" {
+				return Target{
+					Namespace:        ns,
+					HibernautName:    smName,
+					LogicalKey:       BuildLogicalKey(ns, smName, groupIdx, explicitKey),
+					WorkloadKind:     KindStatefulSet,
+					WorkloadName:     stsName,
+					ReplicaKey:       groupIdx,
+					FixedPodIdentity: true,
+				}, true
+			}
+			return Target{}, false
+		}
+	}
+
 	// 4. Explicit opt-in apps/v1 StatefulSet Pod (requires hibernaut.gke.io/allow-statefulset: "true").
 	if stsOwner, hasSTSOwner := findControllerOwnerRef(pod, KindStatefulSet); hasSTSOwner {
 		stsName := strings.TrimSpace(stsOwner.Name)
@@ -1849,16 +2173,26 @@ func hasBlockedOwnerForCustomPod(pod *corev1.Pod, explicitKey string) bool {
 		switch kind {
 		case "ReplicaSet", "Deployment", "DaemonSet", "ReplicationController", KindStatefulSet, KindJob, KindJobSet, KindPyTorchJob, "NodeSet", KindRayCluster, KindRayJob, KindRayService:
 			return true
-		case "LeaderWorkerSet":
-			if explicitKey == "" || ExplicitReplicaIndex(pod.Labels, pod.Annotations) == "" {
+		case KindLeaderWorkerSet:
+			if isMulti, _ := IsMultiWorkerLWSPod(pod); isMulti {
+				return true
+			}
+			_, _, isSingle := IsSingleWorkerLWSPod(pod)
+			if !isSingle && (explicitKey == "" || ExplicitReplicaIndex(pod.Labels, pod.Annotations) == "") {
 				return true
 			}
 		}
 		if strings.Contains(apiVer, "slinky.slurm.net") || isRayAPIGroup(apiVer) {
 			return true
 		}
-		if strings.Contains(apiVer, "leaderworkerset.x-k8s.io") && (explicitKey == "" || ExplicitReplicaIndex(pod.Labels, pod.Annotations) == "") {
-			return true
+		if strings.Contains(apiVer, "leaderworkerset.x-k8s.io") {
+			if isMulti, _ := IsMultiWorkerLWSPod(pod); isMulti {
+				return true
+			}
+			_, _, isSingle := IsSingleWorkerLWSPod(pod)
+			if !isSingle && (explicitKey == "" || ExplicitReplicaIndex(pod.Labels, pod.Annotations) == "") {
+				return true
+			}
 		}
 	}
 	return false
@@ -1927,9 +2261,9 @@ func DetectUnsupportedPodOwner(pod *corev1.Pod) (unsupported bool, ownerKind, ow
 			continue
 		}
 		switch kind {
-		case "ReplicaSet", "Deployment", "ReplicationController":
+		case KindReplicaSet, KindDeployment, "ReplicationController":
 			return true, kind, name, fmt.Sprintf(
-				"Pod is owned by %s/%s (%s), which uses fungible stateless replicas without deterministic per-replica identity; use batch/v1 Job, JobSet, PyTorchJob, or opt-in StatefulSet instead",
+				"Pod is owned by %s/%s (%s), which uses fungible stateless replicas without deterministic per-replica identity; use batch/v1 Job, JobSet, PyTorchJob, opt-in StatefulSet, or a Deployment with replicas <= 1 and strategy Recreate or maxSurge 0 instead",
 				ns, name, kind,
 			)
 		case "DaemonSet":
@@ -2127,6 +2461,7 @@ func StripControllerOwnershipKeepFinalizers(pod *corev1.Pod) (changed bool, hadJ
 			LabelPyTorchReplicaType,
 			LabelPyTorchReplicaIndex,
 			"training.kubeflow.org/operator-name",
+			LabelPodTemplateHash,
 			LabelEnabled,
 		} {
 			if _, exists := pod.Labels[key]; exists {
@@ -2233,6 +2568,9 @@ func ShouldPreserveSnapshotOnDelete(sm *unstructured.Unstructured) bool {
 	}
 	if crossCluster, _, _ := unstructured.NestedBool(sm.Object, "status", "crossCluster"); crossCluster {
 		return true
+	}
+	if strings.TrimSpace(wlKind) == KindDeployment {
+		return false
 	}
 	kueueEvicted, _, _ := unstructured.NestedBool(sm.Object, "status", "kueueEvicted")
 	prebuiltWL, _, _ := unstructured.NestedString(sm.Object, "spec", "prebuiltWorkloadName")

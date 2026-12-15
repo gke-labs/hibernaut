@@ -598,7 +598,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
         self.assertIn('name: HIBERNAUT_RESTORE_TIMEOUT_STRICT\n          value: "false"', null_ok.stdout)
 
         # 2. Verify security docs and values.yaml stay synced with hibernaut-spec-guard's 2nd CEL rule
-        # and preserve the exact 113 leaf keys in values.yaml.
+        # and preserve the exact 117 leaf keys in values.yaml.
         repo_root = CHART_DIR.parents[2]
         sec_doc = (repo_root / "docs" / "security-model.md").read_text(encoding="utf-8")
         shared_doc = (repo_root / "docs" / "shared-cluster.md").read_text(encoding="utf-8")
@@ -611,7 +611,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
         self.assertNotIn("live exclusively in status subresource fields", sec_doc)
         self.assertIn("controller-owned hibernaut.gke.io/* or kueue.x-k8s.io/*", values_text)
 
-        # Count leaf keys in values.yaml (must remain exactly 114).
+        # Count leaf keys in values.yaml (must remain exactly 117).
         leaf_count = 0
         non_empty = [
             ln for ln in values_text.splitlines()
@@ -632,7 +632,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
                     next_indent = len(non_empty[idx + 1]) - len(non_empty[idx + 1].lstrip(" "))
                 if next_indent <= indent:
                     leaf_count += 1
-        self.assertEqual(leaf_count, 114, msg=f"expected 114 leaf keys in values.yaml, got {leaf_count}")
+        self.assertEqual(leaf_count, 117, msg=f"expected 117 leaf keys in values.yaml, got {leaf_count}")
 
     def test_helm_max_snapshot_age_stockout_zero_and_agent_failed_ttl(self) -> None:
         # D1: validateMaxSnapshotAge fails closed on false, [], {} instead of Sprig `| default ""`
@@ -1264,6 +1264,243 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             skip_conflict_notes = render_notes("--set-string", "agent.nodeSelector.hibernaut-enabled=yes")
             self.assertIn("WARNING: hibernaut-agent-cpu DaemonSet was skipped because agent.nodeSelector sets", skip_conflict_notes)
             self.assertIn('hibernaut-enabled="yes"', skip_conflict_notes)
+
+    def test_basic_install_byte_identical_and_multizone_bucket_routing_validation(self) -> None:
+        # 1. Automated Helm byte-identical basic-install snapshot test:
+        #    (a) Compare rendered default single-cluster GPU templates directly against frozen
+        #        v0.2.0 golden renders from git commit 726d22f (normalizing Chart.Version,
+        #        AppVersion, and image.tag so version bumps do not churn goldens).
+        #    (b) Confirm omitted vs explicit {} / [] / null produce 100% byte-identical output
+        #        with zero new GCS_BUCKETS_BY_ZONE / GCS_RETIRED_BUCKETS env vars.
+        base_templates = (
+            "templates/controller.yaml",
+            "templates/agent-daemonset.yaml",
+            "templates/agent-cpu-daemonset.yaml",
+            "templates/rbac.yaml",
+            "templates/computeclass.yaml",
+        )
+        golden_dir = REPO_ROOT / "hack" / "testdata" / "basic-install-v0.2.0"
+        cur_ver = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        cur_tag = f"v{cur_ver}"
+
+        def normalize_version(rendered: str) -> str:
+            rendered = rendered.replace(
+                f"helm.sh/chart: gke-hibernaut-{cur_ver.replace('+', '_')}",
+                "helm.sh/chart: gke-hibernaut-__CHART_VERSION__",
+            )
+            rendered = rendered.replace(
+                f'app.kubernetes.io/version: "{cur_tag}"',
+                'app.kubernetes.io/version: "__IMAGE_TAG__"',
+            )
+            rendered = rendered.replace(
+                f"example.pkg.dev/project/repo/gke-hibernaut:{cur_tag}@{DUMMY_DIGEST}",
+                f"example.pkg.dev/project/repo/gke-hibernaut:__IMAGE_TAG__@{DUMMY_DIGEST}",
+            )
+            return rendered
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            explicit_empty = pathlib.Path(tmpdir) / "explicit-empty.yaml"
+            explicit_empty.write_text("gcs:\n  bucketsByZone: {}\n  retiredBuckets: []\n", encoding="utf-8")
+            explicit_null = pathlib.Path(tmpdir) / "explicit-null.yaml"
+            explicit_null.write_text("gcs:\n  bucketsByZone: null\n  retiredBuckets: null\n", encoding="utf-8")
+
+            for tmpl in base_templates:
+                with self.subTest(byte_identical_template=tmpl):
+                    r_default = helm_template("-s", tmpl)
+                    r_empty = helm_template("-s", tmpl, "-f", str(explicit_empty))
+                    r_null = helm_template("-s", tmpl, "-f", str(explicit_null))
+                    self.assertEqual(r_default.returncode, 0, msg=r_default.stderr)
+                    self.assertEqual(r_empty.returncode, 0, msg=r_empty.stderr)
+                    self.assertEqual(r_null.returncode, 0, msg=r_null.stderr)
+                    golden_path = golden_dir / pathlib.Path(tmpl).name
+                    self.assertTrue(golden_path.is_file(), msg=f"missing frozen v0.2.0 golden snapshot {golden_path}")
+                    expected_text = golden_path.read_text(encoding="utf-8")
+                    if tmpl == "templates/rbac.yaml":
+                        # v0.2.1 adds strictly read-only apps deployments/replicasets rules to controller and agent ClusterRoles.
+                        ctrl_anchor = '- apiGroups: ["apps"]\n  resources: ["statefulsets"]\n  verbs: ["get", "list", "watch"]\n'
+                        agent_anchor = '- apiGroups: ["apps"]\n  resources: ["statefulsets"]\n  verbs: ["get"]\n'
+                        deploy_rule = '- apiGroups: ["apps"]\n  resources: ["deployments", "replicasets"]\n  verbs: ["get", "list", "watch"]\n'
+                        self.assertEqual(expected_text.count(ctrl_anchor), 1)
+                        self.assertEqual(expected_text.count(agent_anchor), 1)
+                        expected_text = expected_text.replace(ctrl_anchor, ctrl_anchor + deploy_rule, 1)
+                        expected_text = expected_text.replace(agent_anchor, agent_anchor + deploy_rule, 1)
+                    self.assertEqual(
+                        normalize_version(r_default.stdout),
+                        expected_text,
+                        msg=f"{tmpl} drifted from frozen v0.2.0 basic-install golden snapshot {golden_path}",
+                    )
+                    self.assertEqual(r_default.stdout, r_empty.stdout, msg=f"{tmpl} differed between omitted and empty values")
+                    self.assertEqual(r_default.stdout, r_null.stdout, msg=f"{tmpl} differed between omitted and null values")
+                    self.assertNotIn("GCS_BUCKETS_BY_ZONE", r_default.stdout)
+                    self.assertNotIn("GCS_RETIRED_BUCKETS", r_default.stdout)
+
+            # 2. Valid single-region multi-zone routing (including GCE AI zone us-central1-ai1a)
+            #    + retiredBuckets renders deterministically sorted env vars on controller, GPU agent,
+            #    and CPU agent DaemonSets.
+            valid_multi = pathlib.Path(tmpdir) / "valid-multizone.yaml"
+            valid_multi.write_text(
+                "gcs:\n"
+                "  bucket: primary-state-bkt\n"
+                "  localBucket: local-fallback-bkt\n"
+                "  allowedBuckets:\n"
+                "    - peer-ro-bkt\n"
+                "  bucketsByZone:\n"
+                "    us-central1-b: zonal-uc1b-bkt\n"
+                "    us-central1-a: zonal-uc1a-bkt\n"
+                "    us-central1-ai1a: zonal-uc1ai1a-bkt\n"
+                "  retiredBuckets:\n"
+                "    - old-zonal-bkt\n",
+                encoding="utf-8",
+            )
+            r_valid = helm_template("-f", str(valid_multi))
+            self.assertEqual(r_valid.returncode, 0, msg=r_valid.stderr)
+            want_by_zone = 'name: GCS_BUCKETS_BY_ZONE\n          value: "us-central1-a=zonal-uc1a-bkt,us-central1-ai1a=zonal-uc1ai1a-bkt,us-central1-b=zonal-uc1b-bkt"'
+            want_retired = 'name: GCS_RETIRED_BUCKETS\n          value: "old-zonal-bkt"'
+            self.assertEqual(r_valid.stdout.count(want_by_zone), 3, msg="expected GCS_BUCKETS_BY_ZONE on controller, GPU agent, and CPU agent")
+            self.assertEqual(r_valid.stdout.count(want_retired), 3, msg="expected GCS_RETIRED_BUCKETS on controller, GPU agent, and CPU agent")
+
+            # 3. VAP allows controller-stamped hibernaut.gke.io/upload-bucket on injected Pods only.
+            vap_res = helm_template("-s", "templates/validatingadmissionpolicy.yaml")
+            self.assertEqual(vap_res.returncode, 0, msg=vap_res.stderr)
+            self.assertEqual(
+                vap_res.stdout.count('"hibernaut.gke.io/upload-bucket"'),
+                1,
+                msg="hibernaut.gke.io/upload-bucket must appear ONLY in the injected Pod CREATE allowlist",
+            )
+
+            # 4. Strict negative validation cases must fail render cleanly.
+            bad_cases = [
+                ("invalid-zone-region-only", "gcs:\n  bucketsByZone:\n    us-central1: zonal-bkt\n"),
+                ("invalid-zone-uppercase", "gcs:\n  bucketsByZone:\n    US-CENTRAL1-A: zonal-bkt\n"),
+                ("invalid-zone-ai-missing-suffix", "gcs:\n  bucketsByZone:\n    us-central1-ai: zonal-bkt\n"),
+                ("multi-region-byzone", "gcs:\n  bucketsByZone:\n    us-central1-a: zonal-us-bkt\n    europe-west4-b: zonal-eu-bkt\n"),
+                ("invalid-bucket-uri", "gcs:\n  bucketsByZone:\n    us-central1-a: gs://zonal-bkt\n"),
+                ("invalid-bucket-dots", "gcs:\n  bucketsByZone:\n    us-central1-a: bad..bucket\n"),
+                ("invalid-retired-bucket", "gcs:\n  retiredBuckets:\n    - UPPER_BAD\n"),
+                (
+                    "byzone-overlaps-allowed",
+                    "gcs:\n  allowedBuckets:\n    - shared-bkt\n  bucketsByZone:\n    us-central1-a: shared-bkt\n",
+                ),
+                (
+                    "retired-overlaps-allowed",
+                    "gcs:\n  allowedBuckets:\n    - peer-ro-bkt\n  retiredBuckets:\n    - peer-ro-bkt\n",
+                ),
+                (
+                    "retired-overlaps-primary",
+                    "gcs:\n  retiredBuckets:\n    - example-snapshots-bucket\n",
+                ),
+                (
+                    "retired-overlaps-local",
+                    "gcs:\n  localBucket: local-bkt\n  retiredBuckets:\n    - local-bkt\n",
+                ),
+                (
+                    "retired-overlaps-byzone",
+                    "gcs:\n  bucketsByZone:\n    us-central1-a: zonal-bkt\n  retiredBuckets:\n    - zonal-bkt\n",
+                ),
+                (
+                    "s3-with-byzone",
+                    "storage:\n  provider: s3\n  s3:\n    bucket: s3-bkt\n    credentialsSecretRef:\n      name: s3-creds\ngcs:\n  bucketsByZone:\n    us-central1-a: zonal-bkt\n",
+                ),
+                (
+                    "s3-with-retired",
+                    "storage:\n  provider: s3\n  s3:\n    bucket: s3-bkt\n    credentialsSecretRef:\n      name: s3-creds\ngcs:\n  retiredBuckets:\n    - old-bkt\n",
+                ),
+            ]
+            for name, yaml_body in bad_cases:
+                with self.subTest(bad_case=name):
+                    vf = pathlib.Path(tmpdir) / f"bad-{name}.yaml"
+                    vf.write_text(yaml_body, encoding="utf-8")
+                    res = helm_template("-f", str(vf))
+                    self.assertNotEqual(res.returncode, 0, msg=f"expected chart render failure for {name}")
+
+        # 5. extraEnv rejects reserved GCS_BUCKETS_BY_ZONE and GCS_RETIRED_BUCKETS on both controller and agent.
+        for scope in ("controller", "agent"):
+            for env_name in ("GCS_BUCKETS_BY_ZONE", "GCS_RETIRED_BUCKETS"):
+                with self.subTest(scope=scope, reserved_env=env_name):
+                    bad = helm_template(
+                        "--set", f"{scope}.extraEnv[0].name={env_name}",
+                        "--set", f"{scope}.extraEnv[0].value=override",
+                    )
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertIn(env_name, bad.stderr)
+
+    def test_flex_start_recycle_lead_seconds(self) -> None:
+        # Default 3600 applies only to opt-in Flex-Start priorities, never to Spot priorities,
+        # and never emits shutdownGracePeriodSeconds / nodeSystemConfig on Flex priorities.
+        r_spot = helm_template("-s", "templates/computeclass.yaml")
+        self.assertEqual(r_spot.returncode, 0, msg=r_spot.stderr)
+        self.assertNotIn("nodeRecycling", r_spot.stdout)
+        self.assertNotIn("leadTimeSeconds", r_spot.stdout)
+
+        for flag in ("computeClasses.flexStartClasses=true", "computeClasses.flexStartFallback=true"):
+            with self.subTest(mode=flag, case="default-3600"):
+                r_def = helm_template("-s", "templates/computeclass.yaml", "--set", flag)
+                self.assertEqual(r_def.returncode, 0, msg=r_def.stderr)
+                self.assertIn("nodeRecycling:\n        leadTimeSeconds: 3600\n", r_def.stdout)
+                self._assert_no_shutdown_grace_on_flex_rules(r_def.stdout)
+            with self.subTest(mode=flag, case="zero-disables"):
+                r_zero = helm_template(
+                    "-s", "templates/computeclass.yaml",
+                    "--set", flag,
+                    "--set", "computeClasses.flexStartRecycleLeadSeconds=0",
+                )
+                self.assertEqual(r_zero.returncode, 0, msg=r_zero.stderr)
+                self.assertNotIn("nodeRecycling", r_zero.stdout)
+                self.assertNotIn("leadTimeSeconds", r_zero.stdout)
+            with self.subTest(mode=flag, case="custom-1800"):
+                r_custom = helm_template(
+                    "-s", "templates/computeclass.yaml",
+                    "--set", flag,
+                    "--set", "computeClasses.flexStartRecycleLeadSeconds=1800",
+                )
+                self.assertEqual(r_custom.returncode, 0, msg=r_custom.stderr)
+                self.assertIn("nodeRecycling:\n        leadTimeSeconds: 1800\n", r_custom.stdout)
+                self._assert_no_shutdown_grace_on_flex_rules(r_custom.stdout)
+            with self.subTest(mode=flag, case="string-normalized"):
+                r_str = helm_template(
+                    "-s", "templates/computeclass.yaml",
+                    "--set", flag,
+                    "--set-string", "computeClasses.flexStartRecycleLeadSeconds=001800",
+                )
+                self.assertEqual(r_str.returncode, 0, msg=r_str.stderr)
+                self.assertIn("nodeRecycling:\n        leadTimeSeconds: 1800\n", r_str.stdout)
+            with self.subTest(mode=flag, case="max-604800"):
+                r_max = helm_template(
+                    "-s", "templates/computeclass.yaml",
+                    "--set", flag,
+                    "--set", "computeClasses.flexStartRecycleLeadSeconds=604800",
+                )
+                self.assertEqual(r_max.returncode, 0, msg=r_max.stderr)
+                self.assertIn("nodeRecycling:\n        leadTimeSeconds: 604800\n", r_max.stdout)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name, raw_val in (
+                ("negative", "-1"),
+                ("above-max-int", "604801"),
+                ("above-max-str", '"604801"'),
+                ("above-max-padded-str", '"00604801"'),
+                ("float", "12.5"),
+                ("bool-true", "true"),
+                ("bool-false", "false"),
+                ("empty-string", '""'),
+                ("alpha", '"abc"'),
+                ("overflow", "99999999999999999999"),
+            ):
+                with self.subTest(invalid_flex_lead=name):
+                    vf = pathlib.Path(tmpdir) / f"bad-flex-{name}.yaml"
+                    vf.write_text(f"computeClasses:\n  flexStartRecycleLeadSeconds: {raw_val}\n", encoding="utf-8")
+                    res = helm_template("-s", "templates/computeclass.yaml", "-f", str(vf))
+                    self.assertNotEqual(res.returncode, 0, msg=f"expected failure for flexStartRecycleLeadSeconds={raw_val}")
+
+    def _assert_no_shutdown_grace_on_flex_rules(self, rendered: str) -> None:
+        docs = [d for d in rendered.split("\n---") if "kind: ComputeClass" in d]
+        self.assertTrue(docs, "expected at least one ComputeClass doc")
+        for doc in docs:
+            rules = doc.split("\n  - ")
+            for rule in rules[1:]:
+                if "flexStart:" in rule and "enabled: true" in rule:
+                    self.assertNotIn("shutdownGracePeriodSeconds", rule, msg=f"Flex-Start rule emitted shutdownGracePeriodSeconds:\n{rule}")
+                    self.assertNotIn("nodeSystemConfig", rule, msg=f"Flex-Start rule emitted nodeSystemConfig:\n{rule}")
 
 
 if __name__ == "__main__":

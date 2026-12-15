@@ -923,7 +923,11 @@ func (a *HibernautAgent) callControllerAgentAction(ctx context.Context, req inte
 		errMsg := cmp.Or(strings.TrimSpace(out.Error), strings.TrimSpace(string(body)), resp.Status)
 		lastErr = fmt.Errorf("controller agent-action %s returned %d: %s", req.Action, resp.StatusCode, errMsg)
 		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
-			return out, &permanentControllerActionError{statusCode: resp.StatusCode, err: lastErr}
+			return out, &permanentControllerActionError{
+				statusCode: resp.StatusCode,
+				denyReason: strings.TrimSpace(resp.Header.Get("X-Hibernaut-Deny-Reason")),
+				err:        lastErr,
+			}
 		}
 		if attempt < 2 {
 			_ = a.refreshInternalAuthMaterial(ctx, true)
@@ -941,6 +945,8 @@ func (a *HibernautAgent) markPodColdRestarted(ctx context.Context, pod *corev1.P
 		if uid := string(pod.UID); uid != "" {
 			a.mu.Lock()
 			delete(a.restoredContainers, uid)
+			delete(a.restoredSnapshotID, uid)
+			delete(a.restoreDoneInFlight, uid)
 			a.mu.Unlock()
 		}
 	}
@@ -1102,6 +1108,7 @@ func (a *HibernautAgent) clearHibernautTriggerAnnotationsForPod(ctx context.Cont
 
 type permanentControllerActionError struct {
 	statusCode int
+	denyReason string
 	err        error
 }
 
@@ -1198,7 +1205,11 @@ func (a *HibernautAgent) callControllerRestoreSlotAction(ctx context.Context, re
 		errMsg := cmp.Or(strings.TrimSpace(out.Error), strings.TrimSpace(string(body)), resp.Status)
 		lastErr = fmt.Errorf("controller agent-action %s returned %d: %s", req.Action, resp.StatusCode, errMsg)
 		if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
-			return out, &permanentControllerActionError{statusCode: resp.StatusCode, err: lastErr}
+			return out, &permanentControllerActionError{
+				statusCode: resp.StatusCode,
+				denyReason: strings.TrimSpace(resp.Header.Get("X-Hibernaut-Deny-Reason")),
+				err:        lastErr,
+			}
 		}
 		if ctx.Err() != nil {
 			return out, ctx.Err()

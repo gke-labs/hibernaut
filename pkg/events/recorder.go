@@ -78,6 +78,8 @@ const (
 	ReasonStaleHibernautCRDSchema      = "StaleHibernautCRDSchema"
 	ReasonStockoutHoldReleaseFailed    = "StockoutHoldReleaseFailed"
 	ReasonSnapshotExpired              = "SnapshotExpired"
+	ReasonRetiredBucketDrained         = "RetiredBucketDrained"
+	ReasonCPUStartupTaintStuck         = "CPUStartupTaintStuck"
 )
 
 // ObjectRef identifies a Kubernetes object to attach an Event to.
