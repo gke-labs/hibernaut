@@ -231,7 +231,7 @@ func (c *Controller) disownPodMetadataOnlyIf(
 			livePod.Annotations = map[string]string{}
 		}
 		annChanged := false
-		if t, ok, _, _, _ := c.resolvePodTarget(ctx, livePod); ok && t.HibernautName != "" {
+		if t, ok, _, _, _ := c.resolvePodTargetDetailed(ctx, livePod); ok && t.HibernautName != "" {
 			if livePod.Annotations[workload.AnnotationOriginalMigration] != t.HibernautName {
 				livePod.Annotations[workload.AnnotationOriginalMigration] = t.HibernautName
 				annChanged = true
@@ -835,6 +835,11 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 		return false, nil
 
 	case workload.KindJobSet:
+		if c.listersReady() {
+			if st := c.optionalCRDStateForGVR(jobSetGVR); st == optionalCRDStateUnsynced || st == optionalCRDStateForbidden {
+				return true, nil
+			}
+		}
 		if c.dynClient == nil || wlName == "" {
 			return false, nil
 		}
@@ -895,6 +900,11 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 		return false, nil
 
 	case workload.KindPyTorchJob:
+		if c.listersReady() {
+			if st := c.optionalCRDStateForGVR(pyTorchJobGVR); st == optionalCRDStateUnsynced || st == optionalCRDStateForbidden {
+				return true, nil
+			}
+		}
 		if c.dynClient == nil || wlName == "" {
 			return false, nil
 		}
@@ -1037,6 +1047,7 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 	referencedSnapshots := make(map[string]bool)
 	referencedBuckets := make(map[string]bool)
 	phaseCounts := make(map[string]int64)
+	lastSnapshotAges := make(map[metrics.HibernautKey]float64)
 	for _, sm := range smItems {
 		if ctx.Err() != nil {
 			return
@@ -1074,8 +1085,38 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 				ph = "Pending"
 			}
 			phaseCounts[ph]++
+			if ph != "Completed" && ph != "Failed" {
+				if lastSnapID, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID"); strings.TrimSpace(lastSnapID) != "" {
+					if rawCreated, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotCreatedAt"); strings.TrimSpace(rawCreated) != "" {
+						if ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(rawCreated)); err == nil {
+							age := now.Sub(ts).Seconds()
+							if age < 0 {
+								age = 0
+							}
+							lastSnapshotAges[metrics.HibernautKey{Namespace: ns, Name: name}] = age
+						}
+					}
+				}
+			}
 		}
 		if deleting {
+			if !explicitDelete && !activeMigrations[migKey] && c.listersReady() {
+				specKind, _, _ := unstructured.NestedString(sm.Object, "spec", "workloadKind")
+				if st := c.optionalCRDStateForWorkloadKind(specKind); st == optionalCRDStateUnsynced || st == optionalCRDStateForbidden {
+					delete(c.missingDesiredPasses, migKey)
+					delete(c.missingDesiredSince, migKey)
+					recordReferenced(sm, referencedSnapshots, referencedBuckets)
+					continue
+				}
+				if specKind == workload.KindPod {
+					if kwSt := c.kueueWorkloadCRDState(); kwSt == optionalCRDStateUnsynced || kwSt == optionalCRDStateForbidden {
+						delete(c.missingDesiredPasses, migKey)
+						delete(c.missingDesiredSince, migKey)
+						recordReferenced(sm, referencedSnapshots, referencedBuckets)
+						continue
+					}
+				}
+			}
 			// Expire stale snapshots on suspended/migrating/pending CRs before retention or
 			// missing-desired orphan GC runs so a KindPod whose maxSnapshotAge has elapsed
 			// always emits SnapshotExpired, clears WorkloadState, and deletes the expired
@@ -1378,6 +1419,9 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 	c.pruneGCRetryBackoff(seenGCUIDs)
 	c.prunePendingRecreateBackoff(seenCRs)
 	metrics.Default().SetActiveMigrationsByPhase(phaseCounts)
+	if ctx.Err() == nil {
+		metrics.Default().ReplaceLastSnapshotAges(lastSnapshotAges)
+	}
 
 	if gcs := c.currentGCSClient(); gcs != nil {
 		// Publish an immutable reference snapshot for the decoupled leader-only orphanSweeper

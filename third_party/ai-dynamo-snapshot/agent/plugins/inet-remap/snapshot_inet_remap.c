@@ -1,4 +1,5 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// Modifications Copyright 2026 Google LLC
 // SPDX-License-Identifier: Apache-2.0
 
 #include <arpa/inet.h>
@@ -17,10 +18,15 @@
 #define log_error(fmt, ...) fprintf(stderr, "snapshot inet remap: " fmt, ##__VA_ARGS__)
 #define log_info(fmt, ...) fprintf(stderr, "snapshot inet remap: " fmt, ##__VA_ARGS__)
 
+_Static_assert(INET6_ADDRSTRLEN >= 46, "INET6_ADDRSTRLEN must hold 45-char IPv6 address plus NUL");
+
 struct inet_remap_entry {
-  uint32_t old_addr;
-  uint32_t new_addr;
+  int family;
+  uint8_t old_addr[16];
+  uint8_t new_addr[16];
 };
+
+static const uint8_t v4_mapped_v6_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
 
 static struct inet_remap_entry remaps[SNAPSHOT_INET_REMAP_MAX];
 static size_t remap_count;
@@ -41,21 +47,51 @@ trim(char* s)
 }
 
 static int
+parse_ip_addr(const char* text, int* family_out, uint8_t addr_out[16])
+{
+  memset(addr_out, 0, 16);
+  if (inet_pton(AF_INET, text, addr_out) == 1) {
+    *family_out = AF_INET;
+    return 0;
+  }
+  if (inet_pton(AF_INET6, text, addr_out) == 1) {
+    if (memcmp(addr_out, v4_mapped_v6_prefix, sizeof(v4_mapped_v6_prefix)) == 0) {
+      memmove(addr_out, addr_out + 12, 4);
+      memset(addr_out + 4, 0, 12);
+      *family_out = AF_INET;
+    } else {
+      *family_out = AF_INET6;
+    }
+    return 0;
+  }
+  return -1;
+}
+
+static int
 parse_mapping_line(const char* path, unsigned int line_no, char* line)
 {
-  char old_ip[INET_ADDRSTRLEN];
-  char new_ip[INET_ADDRSTRLEN];
-  struct in_addr old_addr;
-  struct in_addr new_addr;
-  char extra;
+  char old_ip[INET6_ADDRSTRLEN];
+  char new_ip[INET6_ADDRSTRLEN];
+  uint8_t old_addr[16];
+  uint8_t new_addr[16];
+  int old_family = AF_UNSPEC;
+  int new_family = AF_UNSPEC;
+  int old_end = 0;
+  int new_end = 0;
+  char extra = '\0';
   int matched;
 
   line = trim(line);
   if (line[0] == '\0' || line[0] == '#')
     return 0;
 
-  matched = sscanf(line, "%15s %15s %c", old_ip, new_ip, &extra);
-  if (matched != 2) {
+  memset(old_ip, 0, sizeof(old_ip));
+  memset(new_ip, 0, sizeof(new_ip));
+  matched = sscanf(line, "%45s%n %45s%n %c", old_ip, &old_end, new_ip, &new_end, &extra);
+  old_ip[sizeof(old_ip) - 1] = '\0';
+  new_ip[sizeof(new_ip) - 1] = '\0';
+  if (matched != 2 || old_end <= 0 || new_end <= old_end ||
+      (line[old_end] != ' ' && line[old_end] != '\t') || line[new_end] != '\0') {
     log_error("invalid line %u in %s\n", line_no, path);
     return -1;
   }
@@ -65,17 +101,22 @@ parse_mapping_line(const char* path, unsigned int line_no, char* line)
     return -1;
   }
 
-  if (inet_pton(AF_INET, old_ip, &old_addr) != 1) {
-    log_error("invalid old IPv4 address %s in %s:%u\n", old_ip, path, line_no);
+  if (parse_ip_addr(old_ip, &old_family, old_addr) != 0) {
+    log_error("invalid old IP address %s in %s:%u\n", old_ip, path, line_no);
     return -1;
   }
-  if (inet_pton(AF_INET, new_ip, &new_addr) != 1) {
-    log_error("invalid new IPv4 address %s in %s:%u\n", new_ip, path, line_no);
+  if (parse_ip_addr(new_ip, &new_family, new_addr) != 0) {
+    log_error("invalid new IP address %s in %s:%u\n", new_ip, path, line_no);
+    return -1;
+  }
+  if (old_family != new_family) {
+    log_error("address family mismatch between %s and %s in %s:%u\n", old_ip, new_ip, path, line_no);
     return -1;
   }
 
-  remaps[remap_count].old_addr = old_addr.s_addr;
-  remaps[remap_count].new_addr = new_addr.s_addr;
+  remaps[remap_count].family = old_family;
+  memcpy(remaps[remap_count].old_addr, old_addr, sizeof(old_addr));
+  memcpy(remaps[remap_count].new_addr, new_addr, sizeof(new_addr));
   remap_count++;
   return 0;
 }
@@ -142,15 +183,17 @@ snapshot_inet_remap_exit(int stage, int ret)
 }
 
 static bool
-rewrite_addr(uint32_t* addr)
+rewrite_addr(int family, uint8_t* addr, size_t addr_len)
 {
   size_t i;
 
   for (i = 0; i < remap_count; i++) {
-    if (*addr != remaps[i].old_addr)
+    if (remaps[i].family != family)
+      continue;
+    if (memcmp(addr, remaps[i].old_addr, addr_len) != 0)
       continue;
 
-    *addr = remaps[i].new_addr;
+    memcpy(addr, remaps[i].new_addr, addr_len);
     return true;
   }
 
@@ -158,12 +201,14 @@ rewrite_addr(uint32_t* addr)
 }
 
 static bool
-rewrite_v4_mapped_v6_addr(uint32_t* addr)
+rewrite_v6_addr(uint32_t* addr)
 {
-  if (addr[0] != 0 || addr[1] != 0 || addr[2] != htonl(0xffff))
-    return false;
+  uint8_t* bytes = (uint8_t*)addr;
 
-  return rewrite_addr(&addr[3]);
+  if (memcmp(bytes, v4_mapped_v6_prefix, sizeof(v4_mapped_v6_prefix)) == 0)
+    return rewrite_addr(AF_INET, bytes + 12, 4);
+
+  return rewrite_addr(AF_INET6, bytes, 16);
 }
 
 static int
@@ -177,11 +222,11 @@ snapshot_update_inetsk(uint32_t family, uint32_t state, uint32_t* src_ip, uint32
     return -ENOTSUP;
 
   if (family == AF_INET) {
-    changed |= rewrite_addr(&src_ip[0]);
-    changed |= rewrite_addr(&dst_ip[0]);
+    changed |= rewrite_addr(AF_INET, (uint8_t*)src_ip, 4);
+    changed |= rewrite_addr(AF_INET, (uint8_t*)dst_ip, 4);
   } else if (family == AF_INET6) {
-    changed |= rewrite_v4_mapped_v6_addr(src_ip);
-    changed |= rewrite_v4_mapped_v6_addr(dst_ip);
+    changed |= rewrite_v6_addr(src_ip);
+    changed |= rewrite_v6_addr(dst_ip);
   } else {
     return -ENOTSUP;
   }

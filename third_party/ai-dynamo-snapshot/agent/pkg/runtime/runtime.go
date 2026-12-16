@@ -29,6 +29,10 @@ const (
 	RuntimeContainerd = "containerd"
 	RuntimeCRIO       = "crio"
 
+	// ExpectedContainerdRuntimeName is the only containerd OCI shim supported for
+	// CRIU checkpoint and restore.
+	ExpectedContainerdRuntimeName = "io.containerd.runc.v2"
+
 	criConnectTimeout = 2 * time.Second
 	criCallTimeout    = 10 * time.Second
 )
@@ -64,6 +68,13 @@ type PodUIDRuntime interface {
 // source-compatible.
 type ContainerExitStatusRuntime interface {
 	ResolveContainerExitStatus(ctx context.Context, id string) (exited bool, exitCode int32, err error)
+}
+
+// ContainerRuntimeNameRuntime reports the container runtime shim name (for
+// example "io.containerd.runc.v2") via container.Info(ctx). Implemented as an
+// optional extension interface so existing Runtime mocks remain compatible.
+type ContainerRuntimeNameRuntime interface {
+	ResolveContainerRuntimeName(ctx context.Context, id string) (string, error)
 }
 
 // criSchemes are the ContainerStatus.ContainerID prefixes kubelet emits across

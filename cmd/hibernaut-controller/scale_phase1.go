@@ -279,6 +279,22 @@ func (idx *kueueEvictionIndex) EvictedWorkloadCount() int {
 	return n
 }
 
+func (idx *kueueEvictionIndex) EvictedWorkloadKeys() []string {
+	if idx == nil {
+		return nil
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if len(idx.byWorkload) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(idx.byWorkload))
+	for k := range idx.byWorkload {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
 func informerAndHandlerSynced(inf cache.SharedInformer, reg cache.ResourceEventHandlerRegistration) cache.InformerSynced {
 	if inf == nil {
 		return func() bool { return false }
@@ -524,8 +540,8 @@ func slimPodSpecForCache(spec corev1.PodSpec) corev1.PodSpec {
 	spec.TopologySpreadConstraints = nil
 	spec.ReadinessGates = nil
 	spec.Overhead = nil
-	spec.SchedulingGates = nil
-	spec.ResourceClaims = nil
+	// Keep SchedulingGates so podLister retains scheduling gates on cached Pods, and keep
+	// ResourceClaims so desired_migrations retains DRA claim and template names for RDMA checks.
 	return spec
 }
 
@@ -657,8 +673,9 @@ func slimReplicaSetForCache(v *appsv1.ReplicaSet) *appsv1.ReplicaSet {
 }
 
 // slimKueueWorkloadForCache retains only the fields read by Hibernaut from cached Kueue
-// Workloads (metadata without managedFields/last-applied, spec.queueName, status.conditions),
-// stripping heavy spec.podSets and status.admission payloads that dominate memory at 50k+ Workloads.
+// Workloads (metadata without managedFields/last-applied, spec.queueName, status.conditions,
+// and status.requeueState), stripping heavy spec.podSets and status.admission payloads that
+// dominate memory at 50k+ Workloads.
 func slimKueueWorkloadForCache(wl *unstructured.Unstructured) *unstructured.Unstructured {
 	rawMeta, _ := wl.Object["metadata"].(map[string]interface{})
 	metaCopy := make(map[string]interface{}, len(rawMeta))
@@ -678,8 +695,22 @@ func slimKueueWorkloadForCache(wl *unstructured.Unstructured) *unstructured.Unst
 	if qName, found, _ := unstructured.NestedString(wl.Object, "spec", "queueName"); found && qName != "" {
 		out["spec"] = map[string]interface{}{"queueName": qName}
 	}
+	var statusMap map[string]interface{}
 	if conds, found, _ := unstructured.NestedSlice(wl.Object, "status", "conditions"); found && len(conds) > 0 {
-		out["status"] = map[string]interface{}{"conditions": conds}
+		statusMap = map[string]interface{}{"conditions": conds}
+	}
+	if rq, found, _ := unstructured.NestedMap(wl.Object, "status", "requeueState"); found && len(rq) > 0 {
+		rqCopy := make(map[string]interface{}, len(rq))
+		for k, val := range rq {
+			rqCopy[k] = val
+		}
+		if statusMap == nil {
+			statusMap = make(map[string]interface{}, 1)
+		}
+		statusMap["requeueState"] = rqCopy
+	}
+	if len(statusMap) > 0 {
+		out["status"] = statusMap
 	}
 	cp := &unstructured.Unstructured{Object: out}
 	if cleaned, changed := stripLastAppliedAnnotationMap(cp.GetAnnotations()); changed {

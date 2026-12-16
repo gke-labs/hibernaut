@@ -39,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	fakediscovery "k8s.io/client-go/discovery/fake"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -1147,6 +1148,20 @@ func TestInformerSetTransformAnd30mResync(t *testing.T) {
 
 	scheme, listKinds := newAdmissionFencingDynamicScheme(t)
 	k8sClient := k8sfake.NewSimpleClientset(node, unrelatedPod, managedPod, systemPod, job, sts)
+	k8sClient.Discovery().(*fakediscovery.FakeDiscovery).Resources = []*metav1.APIResourceList{
+		{
+			GroupVersion: jobSetGVR.GroupVersion().String(),
+			APIResources: []metav1.APIResource{{Name: jobSetGVR.Resource, Namespaced: true, Kind: "JobSet"}},
+		},
+		{
+			GroupVersion: pyTorchJobGVR.GroupVersion().String(),
+			APIResources: []metav1.APIResource{{Name: pyTorchJobGVR.Resource, Namespaced: true, Kind: "PyTorchJob"}},
+		},
+		{
+			GroupVersion: computeClassGVR.GroupVersion().String(),
+			APIResources: []metav1.APIResource{{Name: computeClassGVR.Resource, Namespaced: false, Kind: "ComputeClass"}},
+		},
+	}
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, hibCR, jsCR, ptjCR, ccCR)
 
 	ctrl := &Controller{
@@ -1160,6 +1175,22 @@ func TestInformerSetTransformAnd30mResync(t *testing.T) {
 	defer cancel()
 	ctrl.startLeaderInformers(infCtx)
 	waitForInformersReadyForTest(t, ctrl)
+	var jsOK, ptjOK, ccOK bool
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		ctrl.informersMu.RLock()
+		jsOK = ctrl.jobSetInformerSynced != nil && ctrl.jobSetInformerSynced()
+		ptjOK = ctrl.pyTorchJobInformerSynced != nil && ctrl.pyTorchJobInformerSynced()
+		ccOK = ctrl.computeClassInformerSynced != nil && ctrl.computeClassInformerSynced()
+		ctrl.informersMu.RUnlock()
+		if jsOK && ptjOK && ccOK {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !jsOK || !ptjOK || !ccOK {
+		t.Fatalf("timed out waiting for optional informers to sync: jobSet=%v pyTorchJob=%v computeClass=%v", jsOK, ptjOK, ccOK)
+	}
 
 	// 1. Verify Node transform: Images == nil, ManagedFields == nil, last-applied stripped, while Labels/Annotations/Conditions/Allocatable/Capacity preserved.
 	cachedNode := ctrl.getCachedNodeReadOnly("gpu-node-transform")

@@ -80,6 +80,7 @@ const (
 	ReasonSnapshotExpired              = "SnapshotExpired"
 	ReasonRetiredBucketDrained         = "RetiredBucketDrained"
 	ReasonCPUStartupTaintStuck         = "CPUStartupTaintStuck"
+	ReasonLiveMigrationIgnored         = "LiveMigrationIgnored"
 )
 
 // ObjectRef identifies a Kubernetes object to attach an Event to.

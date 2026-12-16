@@ -571,7 +571,7 @@ func (a *HibernautAgent) hasActiveManagedPodsOnNode(ctx context.Context) ([]stri
 		if p.Spec.NodeName != nodeName {
 			continue
 		}
-		if !isPodNonTerminal(p) || !isHibernautManagedPod(p) || isUnsupportedAgentPod(p) {
+		if !isPodNonTerminal(p) || !isHibernautManagedPod(p) || a.isUnsupportedPod(p) {
 			continue
 		}
 		active = append(active, fmt.Sprintf("%s/%s(%s)", p.Namespace, p.Name, cmp.Or(string(p.Status.Phase), "Pending")))

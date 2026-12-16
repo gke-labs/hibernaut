@@ -27,7 +27,7 @@ flowchart LR
 - Install Hibernaut on every worker with the same image digest. Hibernaut runs where the workload Pods run, so the manager only needs Kueue.
 - Keep GKE node patch versions aligned across workers. See [Keep node versions aligned](#keep-node-versions-aligned).
 - On the manager, enable only the Kueue frameworks whose CRDs exist on every worker. If the manager enables `kubeflow.org/pytorchjob` and a worker lacks the PyTorchJob CRD, Kueue marks that worker inactive and stops dispatching to it.
-- Run the commands from the root of a local clone of the repository (`git clone --branch v0.2.1 https://github.com/gke-labs/hibernaut.git`), with kubectl contexts for the manager and for each worker.
+- Run the commands from the root of a local clone of the repository (`git clone --branch v0.2.2 https://github.com/gke-labs/hibernaut.git`), with kubectl contexts for the manager and for each worker.
 
 The commands in this guide use the following variables. Set the worker variables again for each worker:
 
@@ -50,13 +50,13 @@ Each worker uses three kinds of buckets. The following table shows the Helm valu
 
 | Bucket | Helm value | Purpose | Role for the worker |
 | :--- | :--- | :--- | :--- |
-| Shared state bucket | `gcs.bucket`, same value on every worker | Small `state.json` pointers under `hibernaut/workloads/` | `roles/storage.objectAdmin` |
-| This worker's regional bucket | `gcs.localBucket` | Snapshot chunks, in the same region as the worker's GPU nodes | `roles/storage.objectAdmin` |
+| Shared state bucket | `gcs.bucket`, same value on every worker | Small `state.json` pointers under `hibernaut/workloads/` | `roles/storage.objectUser` + `roles/storage.bucketViewer` |
+| This worker's regional bucket | `gcs.localBucket` | Snapshot chunks, in the same region as the worker's GPU nodes | `roles/storage.objectUser` + `roles/storage.bucketViewer` |
 | Peer workers' regional buckets | `gcs.allowedBuckets` | Snapshots to restore after a move from another region | `roles/storage.objectViewer` |
 
-All garbage collection paths (per-snapshot completion, N-1 retention, expiry, purge, ABI-skew prompt GC, and decoupled periodic orphan sweeps) delete objects strictly within a worker's own buckets `O` (`gcs.bucket`, `gcs.localBucket`, `gcs.bucketsByZone`, and `gcs.retiredBuckets`). List only this cluster's zones in `gcs.bucketsByZone` (all keys must belong to a single GCE region, and both `gcs.bucketsByZone` values and `gcs.retiredBuckets` must be disjoint from `gcs.allowedBuckets`). Peer buckets listed in `gcs.allowedBuckets` (`A \ O`) are strictly read-only: a worker never uploads to or issues delete calls against peer buckets, relying on each owning worker's orphan sweep and the 30-day lifecycle rule in [`deploy/gcs-lifecycle.json`](../deploy/gcs-lifecycle.json) to reclaim snapshots stored in that peer's buckets.
+All garbage collection paths (per-snapshot completion, N-1 retention, expiry, purge, ABI-skew prompt GC, and decoupled periodic orphan sweeps) delete objects strictly within a worker's own buckets `O` (`gcs.bucket`, `gcs.localBucket`, `gcs.bucketsByZone`, `gcs.bucketsByQueue`, and `gcs.retiredBuckets`). List only this cluster's zones in `gcs.bucketsByZone` (all keys must belong to a single GCE region, and both `gcs.bucketsByZone` values and `gcs.retiredBuckets` must be disjoint from `gcs.allowedBuckets`). Peer buckets listed in `gcs.allowedBuckets` (`A \ O`) are strictly read-only: a worker never uploads to or issues delete calls against peer buckets, relying on each owning worker's orphan sweep and the 30-day lifecycle rule in [`deploy/gcs-lifecycle.json`](../deploy/gcs-lifecycle.json) to reclaim snapshots stored in that peer's buckets.
 
-Workload Identity Federation treats a Kubernetes service account with the same namespace and name as one identity across all clusters in a project. When all workers run in one project, every worker therefore uses the same principals, so granting `roles/storage.objectAdmin` on each regional bucket gives every worker IAM write access across all regional buckets (while Hibernaut still enforces strict owned-only uploads and deletions in software). To enforce IAM-level read-only isolation on peer buckets, run workers in separate projects and grant only `roles/storage.objectViewer` on peer buckets.
+Workload Identity Federation treats a Kubernetes service account with the same namespace and name as one identity across all clusters in a project. When all workers run in one project, every worker therefore uses the same principals, so granting `roles/storage.objectUser` (and `roles/storage.bucketViewer`) on each regional bucket gives every worker IAM write access across all regional buckets (while Hibernaut still enforces strict owned-only uploads and deletions in software). To enforce IAM-level read-only isolation on peer buckets, run workers in separate projects and grant only `roles/storage.objectViewer` on peer buckets.
 
 Include only MultiKueue peer buckets that share the same `gcs.manifestHmacSecretRef` HMAC key in `gcs.allowedBuckets`. Exclude standalone single-cluster buckets signed with a distinct HMAC key; otherwise periodic reference scans verify manifests fail-closed against the local key and emit repeated sweep warnings.
 
@@ -91,9 +91,11 @@ Include only MultiKueue peer buckets that share the same `gcs.manifestHmacSecret
    ```bash
    for BUCKET in "${SHARED_BUCKET}" "<YOUR_GCS_SNAPSHOT_BUCKET_1>" "<YOUR_GCS_SNAPSHOT_BUCKET_2>"; do
      for KSA in hibernaut-controller-sa hibernaut-agent-sa; do
-       gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
-         --member="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/hibernaut-system/sa/${KSA}" \
-         --role="roles/storage.objectAdmin"
+       for ROLE in roles/storage.objectUser roles/storage.bucketViewer; do
+         gcloud storage buckets add-iam-policy-binding "gs://${BUCKET}" \
+           --member="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/hibernaut-system/sa/${KSA}" \
+           --role="${ROLE}"
+       done
      done
    done
    ```
@@ -326,7 +328,14 @@ The following table lists the settings that control how fast a workload leaves a
 
 For fleets with three or more workers and long regional stockouts, increase `holdDuration` and `maxHoldDuration`. Use a separate `LocalQueue` for each GPU flavor on the workers, so that a hold for one flavor does not pause the others. Within a region, list each verified GPU zone as its own entry in custom ComputeClass priorities, and set the cluster `--autoprovisioning-locations` to the same zones, so that a single-zone stockout moves to a sibling zone before the cross-region timer runs out.
 
-To drain a worker on purpose, for example before maintenance, first verify that no `Hibernaut` resources on the source worker are actively `Snapshotting` (`kubectl --context="${WORKER_CONTEXT}" get hibernauts -A` and wait for any in-flight capture to finish). Next, set `stopPolicy: Hold` on the matching `LocalQueue` of the peer workers, then set `stopPolicy: HoldAndDrain` on the source worker, and release the peers only after all drained `Hibernaut` resources on the source worker emit a `SnapshotSaved` event (and transition out of `Snapshotting` to `Migrating` or `Suspended`). Otherwise the manager can dispatch the workload to a peer within seconds, before the checkpoint finishes uploading. Hibernaut never overrides a `stopPolicy` that you set.
+Manual `HoldAndDrain` coordination is not yet automated across MultiKueue peers. To drain a worker on purpose, for example before maintenance, follow this exact order so the manager cannot dispatch a workload to a peer before its checkpoint finishes uploading:
+
+1. Verify that no `Hibernaut` resources on the source worker are actively `Snapshotting` (`kubectl --context="${WORKER_CONTEXT}" get hibernauts -A` and wait for any in-flight capture to finish).
+2. Set `stopPolicy: Hold` on the matching `LocalQueue` of every peer worker cluster (`kubectl --context="${PEER_CONTEXT}" patch localqueue -n "${WORKLOAD_NS}" <QUEUE> --type=merge -p '{"spec":{"stopPolicy":"Hold"}}'`).
+3. Set `stopPolicy: HoldAndDrain` on the source worker's `LocalQueue` (`kubectl --context="${WORKER_CONTEXT}" patch localqueue -n "${WORKLOAD_NS}" <QUEUE> --type=merge -p '{"spec":{"stopPolicy":"HoldAndDrain"}}'`).
+4. Wait until every drained `Hibernaut` resource on the source worker emits a `SnapshotSaved` event and transitions out of `Snapshotting` to `Migrating` or `Suspended`, then reset `stopPolicy: None` on the peer workers.
+
+Otherwise the manager can dispatch the workload to a peer within seconds, before the checkpoint finishes uploading, causing a cold restart instead of a warm restore. Hibernaut never overrides a `stopPolicy` that you set.
 
 ## Keep node versions aligned
 

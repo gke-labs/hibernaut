@@ -40,6 +40,34 @@ const (
 	// EventReasonTPUUnsupported is emitted when a Pod requests google.com/tpu resources.
 	EventReasonTPUUnsupported = "TPUUnsupported"
 
+	// EventReasonRuntimeClassUnsupported is emitted when a Pod requests a spec.runtimeClassName
+	// outside the allowed list or runs under a containerd runtime other than io.containerd.runc.v2.
+	EventReasonRuntimeClassUnsupported = "RuntimeClassUnsupported"
+
+	// EventReasonLegacySnapshotSecurityFingerprint is emitted once when accepting a legacy
+	// checkpoint manifest that predates securityFingerprint recording.
+	EventReasonLegacySnapshotSecurityFingerprint = "LegacySnapshotSecurityFingerprint"
+
+	// EventReasonSecurityFingerprintMismatch is emitted when a warm-restore destination Pod's
+	// security context fingerprint differs from the HMAC-verified checkpoint manifest.
+	EventReasonSecurityFingerprintMismatch = "SecurityFingerprintMismatch"
+
+	// EventReasonSecurityContextDrift is emitted as a warning when advisory security profiles
+	// (seccomp, AppArmor, or SELinux) differ between capture and restore.
+	EventReasonSecurityContextDrift = "SecurityContextDrift"
+
+	// EventReasonDNSResolverChanged is emitted as a warning when the target container's
+	// /etc/resolv.conf nameserver list differs from the list recorded at capture time.
+	EventReasonDNSResolverChanged = "DNSResolverChanged"
+
+	// EventReasonWritableFUSEMount is emitted (at most once per Hibernaut per 24h) as a
+	// warning when a container process holds an open writable descriptor on an rw FUSE mount.
+	EventReasonWritableFUSEMount = "WritableFUSEMount"
+
+	// EnvAllowedRuntimeClasses is the optional comma-separated env var listing additional
+	// spec.runtimeClassName values permitted beyond unset and "runc".
+	EnvAllowedRuntimeClasses = "HIBERNAUT_ALLOWED_RUNTIME_CLASSES"
+
 	// EventReasonSnapshotQuotaExhausted is emitted when GCS rejects snapshot writes due to
 	// storage-class byte quota exhaustion.
 	EventReasonSnapshotQuotaExhausted = "SnapshotQuotaExhausted"
@@ -60,6 +88,10 @@ const (
 	// FailureReasonRepeatSameNodeRestoreFailure marks a node that failed restore repeatedly for
 	// the same migration and was promoted to TTL-bounded hard avoidance.
 	FailureReasonRepeatSameNodeRestoreFailure = "RepeatSameNodeRestoreFailure"
+
+	// FailureReasonAgentShutdownRestoreInterrupted marks a pre-CRIU restore that was interrupted
+	// by a healthy agent SIGTERM/SIGINT rollout and kept its Pod in place for the successor agent.
+	FailureReasonAgentShutdownRestoreInterrupted = "AgentShutdownRestoreInterrupted"
 
 	// ColdRestartCauseClusterWideABISkew records that a ColdRestart was triggered because all
 	// matching Ready nodes had an incompatible kernel or GPU driver ABI for the snapshot.

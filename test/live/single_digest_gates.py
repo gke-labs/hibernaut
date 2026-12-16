@@ -211,6 +211,7 @@ _DEFAULT_INTERNAL_PATTERNS_PATH = REPO_ROOT / "docs/internal/internal-compliance
 @dataclass(frozen=True)
 class SanitizeProfile:
     internal_project_id: str = ""
+    internal_team_bucket: str = ""
     internal_cluster_base: str = ""
     internal_spot_training_base: str = ""
     internal_owner_ldap: str = ""
@@ -230,6 +231,7 @@ def load_default_sanitize_profile() -> SanitizeProfile:
     raw = json.loads(cfg_path.read_text(encoding="utf-8"))
     return SanitizeProfile(
         internal_project_id=str(raw.get("internal_project_id", "")),
+        internal_team_bucket=str(raw.get("internal_team_bucket", "")),
         internal_cluster_base=str(raw.get("internal_cluster_base", "")),
         internal_spot_training_base=str(raw.get("internal_spot_training_base", "")),
         internal_owner_ldap=str(raw.get("internal_owner_ldap", "")),
@@ -250,6 +252,24 @@ def _home_path_re(profile: SanitizeProfile) -> re.Pattern[str]:
     if profile.internal_home_prefix:
         prefixes.insert(0, re.escape(profile.internal_home_prefix.strip("/")))
     return re.compile(rf"/(?:{'|'.join(prefixes)})/[^\s\"']+")
+
+
+def _sep_variant_pat(value: str) -> str:
+    """Escapes `value` so hyphen and underscore separators match interchangeably."""
+    return r"[-_]".join(re.escape(part) for part in re.split(r"[-_]", str(value)))
+
+
+def _truncated_prefix_re(values: tuple[str, ...], min_len: int = 8) -> re.Pattern[str] | None:
+    """Builds a regex matching truncated proper prefixes (>= min_len chars) of configured internal bases."""
+    prefixes: set[str] = set()
+    for raw in values:
+        val = str(raw).strip()
+        for n in range(min_len, len(val)):
+            prefixes.add(val[:n])
+    if not prefixes:
+        return None
+    alts = "|".join(_sep_variant_pat(p) for p in sorted(prefixes, key=len, reverse=True))
+    return re.compile(rf"(?<![A-Za-z0-9_-])(?:{alts})(?=$|[\"'\\]|\\[nr])", re.IGNORECASE)
 
 
 def now_iso() -> str:
@@ -284,30 +304,38 @@ def sanitize_text(
         sso_re = re.compile(rf"{re.escape(prof.internal_sso_scheme)}[^\s\"']+", re.IGNORECASE)
         s = sso_re.sub("<REDACTED_INTERNAL_URI>", s)
     if prof.internal_gke_repo:
-        repo_re = re.compile(rf"(?<![A-Za-z0-9]){re.escape(prof.internal_gke_repo)}(?![A-Za-z0-9])", re.IGNORECASE)
+        repo_re = re.compile(rf"(?<![A-Za-z0-9]){_sep_variant_pat(prof.internal_gke_repo)}(?![A-Za-z0-9])", re.IGNORECASE)
         s = repo_re.sub("<REDACTED_INTERNAL_REPO>", s)
     if prof.internal_cluster_base:
+        cb_pat = _sep_variant_pat(prof.internal_cluster_base)
         bkt_re = re.compile(
-            rf"(?<![A-Za-z0-9-])(?:{re.escape(prof.internal_cluster_base)}-test-snapshots(?:-[a-z0-9-]+)?|"
-            rf"[a-z0-9-]+-(?:spot|test)-snapshots(?:-[a-z0-9-]+)?)(?![A-Za-z0-9-])"
+            rf"(?<![A-Za-z0-9_-])(?:{cb_pat}[-_]test[-_]snapshots(?:[-_][a-z0-9_-]+)?|"
+            rf"[a-z0-9-]+-(?:spot|test)-snapshots(?:-[a-z0-9-]+)?)(?![A-Za-z0-9_-])"
         )
         s = bkt_re.sub("<REDACTED_SNAPSHOT_BUCKET>", s)
     else:
         s = _GENERIC_SNAPSHOT_BUCKET_RE.sub("<REDACTED_SNAPSHOT_BUCKET>", s)
     if prof.internal_project_id:
-        proj_re = re.compile(rf"(?<![A-Za-z0-9]){re.escape(prof.internal_project_id)}(?![A-Za-z0-9])")
+        proj_re = re.compile(rf"(?<![A-Za-z0-9]){_sep_variant_pat(prof.internal_project_id)}(?![A-Za-z0-9])")
         s = proj_re.sub("<REDACTED_GCP_PROJECT>", s)
     if prof.internal_spot_training_base:
         spot_re = re.compile(
-            rf"(?<![A-Za-z0-9]){re.escape(prof.internal_spot_training_base)}[a-z0-9-]*(?![A-Za-z0-9])",
+            rf"(?<![A-Za-z0-9]){_sep_variant_pat(prof.internal_spot_training_base)}[a-z0-9-]*(?![A-Za-z0-9])",
             re.IGNORECASE,
         )
         s = spot_re.sub("hibernaut-eval-cluster", s)
     if prof.internal_cluster_base:
-        cl_hyph_re = re.compile(rf"(?<![A-Za-z0-9]){re.escape(prof.internal_cluster_base)}(?:-t(?:e(?:s(?:t)?)?)?)?(?=-[a-z0-9-])")
-        cl_bare_re = re.compile(rf"(?<![A-Za-z0-9]){re.escape(prof.internal_cluster_base)}(?:-t(?:e(?:s(?:t)?)?)?)?(?![A-Za-z0-9])")
-        s = cl_hyph_re.sub("hibernaut-eval", s)
-        s = cl_bare_re.sub("hibernaut-eval", s)
+        cb_pat = _sep_variant_pat(prof.internal_cluster_base)
+        cl_hyph_re = re.compile(rf"(?<![A-Za-z0-9]){cb_pat}(?:[-_]t(?:e(?:s(?:t)?)?)?)?(?=[-_][a-z0-9_-])")
+        cl_bare_re = re.compile(rf"(?<![A-Za-z0-9]){cb_pat}(?:[-_]t(?:e(?:s(?:t)?)?)?)?(?![A-Za-z0-9])")
+        s = cl_hyph_re.sub(
+            lambda m: "hibernaut_eval" if "_" in m.group(0) and "-" not in m.group(0) else "hibernaut-eval",
+            s,
+        )
+        s = cl_bare_re.sub(
+            lambda m: "hibernaut_eval" if "_" in m.group(0) and "-" not in m.group(0) else "hibernaut-eval",
+            s,
+        )
     if prof.legacy_codename_word:
         lw = re.escape(prof.legacy_codename_word)
         s = re.sub(rf"\s*\((?:pod[-_ ]?)?{lw}\)", "", s, flags=re.IGNORECASE)
@@ -323,6 +351,19 @@ def sanitize_text(
     return _RFC1918_RE.sub(_replace_ip, s)
 
 
+def sanitize_and_truncate_line(
+    line: str,
+    max_chars: int,
+    extra_project_numbers: tuple[str, ...] = (),
+    profile: SanitizeProfile | None = None,
+) -> str:
+    """Sanitizes a full log line before truncating so internal tokens are never cut into partial prefixes."""
+    cleaned = sanitize_text(line, extra_project_numbers=extra_project_numbers, profile=profile)
+    if max_chars < 0:
+        return cleaned
+    return cleaned[:max_chars]
+
+
 def sanitize_obj(
     obj: Any,
     extra_project_numbers: tuple[str, ...] = (),
@@ -334,12 +375,27 @@ def sanitize_obj(
     if isinstance(obj, list):
         return [sanitize_obj(item, extra_project_numbers=extra_project_numbers, profile=profile) for item in obj]
     if isinstance(obj, dict):
-        return {
-            sanitize_obj(k, extra_project_numbers=extra_project_numbers, profile=profile): sanitize_obj(
-                v, extra_project_numbers=extra_project_numbers, profile=profile
-            )
-            for k, v in obj.items()
-        }
+        out: dict[Any, Any] = {}
+        seen_json_keys: set[str] = set()
+        for k, v in obj.items():
+            new_k = sanitize_obj(k, extra_project_numbers=extra_project_numbers, profile=profile)
+            if isinstance(new_k, str):
+                json_k = new_k
+            elif new_k is None:
+                json_k = "null"
+            elif new_k is True:
+                json_k = "true"
+            elif new_k is False:
+                json_k = "false"
+            else:
+                json_k = str(new_k)
+            if new_k in out or json_k in seen_json_keys:
+                raise ValueError(
+                    f"Sanitization dict-key collision: multiple distinct keys mapped to {json_k!r}"
+                )
+            seen_json_keys.add(json_k)
+            out[new_k] = sanitize_obj(v, extra_project_numbers=extra_project_numbers, profile=profile)
+        return out
     return obj
 
 
@@ -383,33 +439,44 @@ def validate_sanitized_json_text(
         and re.search(rf"{re.escape(prof.internal_sso_scheme)}[^\s\"']+", text, re.IGNORECASE)
     ) or (
         prof.internal_gke_repo
-        and re.search(rf"(?<![A-Za-z0-9]){re.escape(prof.internal_gke_repo)}(?![A-Za-z0-9])", text, re.IGNORECASE)
+        and re.search(rf"(?<![A-Za-z0-9]){_sep_variant_pat(prof.internal_gke_repo)}(?![A-Za-z0-9])", text, re.IGNORECASE)
     ):
         errors.append(f"{source_label}: contains unredacted internal repository URI")
     bkt_check_re = (
         re.compile(
-            rf"(?<![A-Za-z0-9-])(?:{re.escape(prof.internal_cluster_base)}-test-snapshots(?:-[a-z0-9-]+)?|"
-            rf"[a-z0-9-]+-(?:spot|test)-snapshots(?:-[a-z0-9-]+)?)(?![A-Za-z0-9-])"
+            rf"(?<![A-Za-z0-9_-])(?:{_sep_variant_pat(prof.internal_cluster_base)}[-_]test[-_]snapshots(?:[-_][a-z0-9_-]+)?|"
+            rf"[a-z0-9-]+-(?:spot|test)-snapshots(?:-[a-z0-9-]+)?)(?![A-Za-z0-9_-])"
         )
         if prof.internal_cluster_base
         else _GENERIC_SNAPSHOT_BUCKET_RE
     )
     if bkt_check_re.search(text):
         errors.append(f"{source_label}: contains unredacted snapshot bucket identifier")
-    if prof.internal_project_id and re.search(rf"(?<![A-Za-z0-9]){re.escape(prof.internal_project_id)}(?![A-Za-z0-9])", text):
+    if prof.internal_project_id and re.search(rf"(?<![A-Za-z0-9]){_sep_variant_pat(prof.internal_project_id)}(?![A-Za-z0-9])", text):
         errors.append(f"{source_label}: contains unredacted internal GCP project ID")
     if (
         prof.internal_cluster_base
-        and re.search(rf"(?<![A-Za-z0-9]){re.escape(prof.internal_cluster_base)}[a-z0-9-]*", text)
+        and re.search(rf"(?<![A-Za-z0-9]){_sep_variant_pat(prof.internal_cluster_base)}[a-z0-9_-]*", text)
     ) or (
         prof.internal_spot_training_base
-        and re.search(rf"(?<![A-Za-z0-9]){re.escape(prof.internal_spot_training_base)}[a-z0-9-]*(?![A-Za-z0-9])", text, re.IGNORECASE)
+        and re.search(rf"(?<![A-Za-z0-9]){_sep_variant_pat(prof.internal_spot_training_base)}[a-z0-9_-]*(?![A-Za-z0-9])", text, re.IGNORECASE)
     ):
         errors.append(f"{source_label}: contains unredacted internal test cluster/node prefix")
     if prof.legacy_codename_word and re.search(
         rf"(?<![A-Za-z0-9])(?:pod[-_ ]?)?{re.escape(prof.legacy_codename_word)}(?![A-Za-z0-9])", text, re.IGNORECASE
     ):
         errors.append(f"{source_label}: contains legacy internal codename")
+    trunc_re = _truncated_prefix_re(
+        (
+            prof.internal_cluster_base,
+            prof.internal_spot_training_base,
+            prof.internal_project_id,
+            prof.internal_team_bucket,
+            prof.internal_gke_repo,
+        )
+    )
+    if trunc_re is not None and trunc_re.search(text):
+        errors.append(f"{source_label}: contains truncated internal identifier prefix")
     if _home_path_re(prof).search(text):
         errors.append(f"{source_label}: contains unredacted workstation path")
     for match in _RFC1918_RE.finditer(text):
@@ -423,15 +490,16 @@ def save_sanitized_json(
     path: pathlib.Path | str,
     obj: Any,
     extra_project_numbers: tuple[str, ...] = (),
+    profile: SanitizeProfile | None = None,
 ) -> None:
     """Sanitizes `obj`, validates zero compliance leaks, and writes formatted JSON."""
     target = pathlib.Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    cleaned = sanitize_obj(obj, extra_project_numbers=extra_project_numbers)
+    cleaned = sanitize_obj(obj, extra_project_numbers=extra_project_numbers, profile=profile)
     rendered = json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n"
-    errs = validate_sanitized_json_text(rendered, str(target))
+    errs = validate_sanitized_json_text(rendered, str(target), profile=profile)
     if errs:
         raise ValueError("Refusing to write unsanitized JSON:\n  " + "\n  ".join(errs))
+    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(rendered, encoding="utf-8")
 
 

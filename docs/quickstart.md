@@ -1,9 +1,9 @@
-# Quickstart Guide (`v0.2.1`)
+# Quickstart Guide (`v0.2.2`)
 
 This guide installs Hibernaut on a GKE Standard cluster with Cloud Storage so you can protect single-node GPU workloads across Spot VM preemptions, Kueue priority preemptions and workload mixing, and MultiKueue cross-region failover. Sections 1 to 4 walk through the fastest end-to-end verification using a 1-GPU Spot training Job: enabling APIs and IAM bindings, building the runtime image in your project, installing the Helm chart, and triggering a preemption to confirm warm restore. Sections 5 to 8 cover Kueue priority preemption, MultiKueue cross-region setup, secondary boot disk image caching, workload types, and tuning.
 
 > [!NOTE]
-> **Experimental Open-Source Project (`v0.2.1`, `v1alpha1` API):** The `hibernaut.gke.io/v1alpha1` API can change between releases. Before you upgrade an existing installation, read [Upgrade Hibernaut](./upgrading.md).
+> **Experimental Open-Source Project (`v0.2.2`, `v1alpha1` API):** The `hibernaut.gke.io/v1alpha1` API can change between releases. Before you upgrade an existing installation, read [Upgrade Hibernaut](./upgrading.md).
 
 ---
 
@@ -33,7 +33,7 @@ This guide installs Hibernaut on a GKE Standard cluster with Cloud Storage so yo
 Clone the repository and run every command in this guide from the root of the clone:
 
 ```bash
-git clone --branch v0.2.1 https://github.com/gke-labs/hibernaut.git
+git clone --branch v0.2.2 https://github.com/gke-labs/hibernaut.git
 cd hibernaut
 ```
 
@@ -158,11 +158,15 @@ gcloud storage buckets create "gs://${SNAPSHOT_BUCKET}" \
 gcloud storage buckets update "gs://${SNAPSHOT_BUCKET}" \
   --lifecycle-file=./deploy/gcs-lifecycle.json
 
-# Grant bucket-scoped storage.objectAdmin to Hibernaut controller & agent KSAs:
+# Grant bucket-scoped least-privilege roles (objectUser + bucketViewer) to Hibernaut controller & agent KSAs
+# (roles/storage.objectUser includes storage.folders.* for HNS/Rapid buckets while omitting object ACL and
+# retention admin permissions; roles/storage.bucketViewer lets startup verify bucket location without 403):
 for KSA in hibernaut-controller-sa hibernaut-agent-sa; do
-  gcloud storage buckets add-iam-policy-binding "gs://${SNAPSHOT_BUCKET}" \
-    --member="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/hibernaut-system/sa/${KSA}" \
-    --role="roles/storage.objectAdmin"
+  for ROLE in roles/storage.objectUser roles/storage.bucketViewer; do
+    gcloud storage buckets add-iam-policy-binding "gs://${SNAPSHOT_BUCKET}" \
+      --member="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/hibernaut-system/sa/${KSA}" \
+      --role="${ROLE}"
+  done
 done
 
 # Grant compute.advice.capacity so GCE Spot Capacity Advisor can score zones by obtainability
@@ -252,17 +256,17 @@ gcloud storage buckets add-iam-policy-binding "gs://${CB_STAGE_BUCKET}" \
 #   --role="roles/iam.serviceAccountUser"
 ```
 
-### 2.2 Build & Push `gke-hibernaut:v0.2.1` (Cloud Build or Local Docker BuildKit)
+### 2.2 Build & Push `gke-hibernaut:v0.2.2` (Cloud Build or Local Docker BuildKit)
 
 1. **Start from the root of your clone.** If you have not cloned the repository yet (see [Get the source](#get-the-source)), run:
    ```bash
-   git clone --branch v0.2.1 https://github.com/gke-labs/hibernaut.git
+   git clone --branch v0.2.2 https://github.com/gke-labs/hibernaut.git
    cd hibernaut
    ```
    `cloudbuild.yaml` and the `Makefile` stamp `VERSION` and `GIT_COMMIT` into the binaries. Because `.gcloudignore` keeps the `.git` directory out of the source uploaded by manual `gcloud builds submit`, Option 1 passes the commit in `_GIT_COMMIT` (Cloud Build Git triggers supply `${SHORT_SHA}` automatically, and `.git`-free release archives include a stamped `SOURCE_COMMIT` file).
 
 2. **Build and push the image with Cloud Build (Option 1, recommended) or local Docker BuildKit (Option 2):**
-   - **Option 1 - Google Cloud Build (`cloudbuild.yaml`):** The build runs `go vet` and `go test` across workspace modules before building the image, using `E2_HIGHCPU_32` with a 2400 s timeout. On a new project with the default 10-vCPU Cloud Build quota, add `--machine-type=e2-highcpu-8` to the command; no file edits are needed. The build stamps `VERSION` (`0.2.1`) and `GIT_COMMIT` (from `_GIT_COMMIT`, `${SHORT_SHA}`, or `SOURCE_COMMIT`), records verified SLSA provenance (`options.requestedVerifyOption: VERIFIED`), and uses `syft` to generate SPDX (`gke-hibernaut-v0.2.1.spdx.json`) and CycloneDX (`gke-hibernaut-v0.2.1.cdx.json`) SBOMs, which it uploads under `<_SBOM_GCS_URI>/<BUILD_ID>/` when you set `_SBOM_GCS_URI`:
+   - **Option 1 - Google Cloud Build (`cloudbuild.yaml`):** The build runs `go vet` and `go test` across workspace modules before building the image, using `E2_HIGHCPU_32` with a 2400 s timeout. On a new project with the default 10-vCPU Cloud Build quota, add `--machine-type=e2-highcpu-8` to the command; no file edits are needed. The build stamps `VERSION` (`0.2.2`) and `GIT_COMMIT` (from `_GIT_COMMIT`, `${SHORT_SHA}`, or `SOURCE_COMMIT`), records verified SLSA provenance (`options.requestedVerifyOption: VERIFIED`), and uses `syft` to generate SPDX (`gke-hibernaut-v0.2.2.spdx.json`) and CycloneDX (`gke-hibernaut-v0.2.2.cdx.json`) SBOMs, which it uploads under `<_SBOM_GCS_URI>/<BUILD_ID>/` when you set `_SBOM_GCS_URI`:
      ```bash
      # Tip: add `--machine-type=e2-highcpu-8` below if your new GCP project has a 10-vCPU Cloud Build quota.
      gcloud builds submit \
@@ -270,7 +274,7 @@ gcloud storage buckets add-iam-policy-binding "gs://${CB_STAGE_BUCKET}" \
        --config=cloudbuild.yaml \
        --gcs-source-staging-dir="gs://${CB_STAGE_BUCKET}/source" \
        --service-account="projects/${PROJECT_ID}/serviceAccounts/${BUILDER_SA}" \
-       --substitutions="_IMAGE_REPO=${IMAGE_REPO},_GIT_COMMIT=$(git rev-parse --short=12 HEAD),_SBOM_GCS_URI=gs://${CB_STAGE_BUCKET}/sbom/v0.2.1" \
+       --substitutions="_IMAGE_REPO=${IMAGE_REPO},_GIT_COMMIT=$(git rev-parse --short=12 HEAD),_SBOM_GCS_URI=gs://${CB_STAGE_BUCKET}/sbom/v0.2.2" \
        .
      ```
      SBOM scope: `syft` inventories the `ubuntu:24.04` packages and Go modules in the final image. Components compiled from source in the builder stages (the upstream CRIU snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b`, the `CuInterpose` Rust crates from `Cargo.lock`, and static C helpers) are listed in [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) and in `/legal/CRIU/` inside the image.
@@ -278,14 +282,14 @@ gcloud storage buckets add-iam-policy-binding "gs://${CB_STAGE_BUCKET}" \
      ```bash
      gcloud auth configure-docker "${REGION}-docker.pkg.dev"
      make docker-build IMAGE_REPO="${IMAGE_REPO}"
-     docker push "${IMAGE_REPO}:v0.2.1"
+     docker push "${IMAGE_REPO}:v0.2.2"
      ```
-   - **Build network access:** The [`Dockerfile`](../Dockerfile) needs internet access during the build to pull digest-pinned builder images (`golang:1.27.5`, `ubuntu:24.04`, `gcc:15.2.0-bookworm`, `rust:1.100.0-slim-bookworm`, and `nvcr.io/nvidia/cuda-dl-base`, which supplies CUDA headers and driver link stubs at compile time only), Ubuntu, Go, and Cargo packages, and the SHA-256-pinned archive `https://github.com/checkpoint-restore/criu/archive/f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b.tar.gz` (upstream CRIU development snapshot after `v4.2.1`). If your Cloud Build private pool has no internet access, mirror these inputs or use Option 2 on a workstation with internet access.
+   - **Build network access:** The [`Dockerfile`](../Dockerfile) needs internet access during the build to pull digest-pinned builder images (`golang:1.27.5`, `ubuntu:24.04`, `gcc:15.2.0-bookworm`, `rust:1.100.0-slim-bookworm`, and `nvcr.io/nvidia/cuda-dl-base`, which supplies CUDA headers and driver link stubs at compile time only), Ubuntu, Go, and Cargo packages, the SHA-256-pinned archive `https://github.com/checkpoint-restore/criu/archive/f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b.tar.gz` (upstream CRIU development snapshot after `v4.2.1`), and SHA-256-pinned `rust-lang/rust` notice files (`COPYRIGHT`, `LICENSE-APACHE`, `LICENSE-MIT`) from `raw.githubusercontent.com`. If your Cloud Build private pool has no internet access, mirror these inputs or use Option 2 on a workstation with internet access.
 
 3. **Retrieve the immutable `@sha256:...` image digest and (for Cloud Build) verify SLSA provenance:**
    ```bash
    export HIBERNAUT_DIGEST="$(gcloud artifacts docker images describe \
-     "${IMAGE_REPO}:v0.2.1" \
+     "${IMAGE_REPO}:v0.2.2" \
      --format='value(image_summary.digest)')"
    echo "HIBERNAUT_DIGEST=${HIBERNAUT_DIGEST}"
 
@@ -309,7 +313,7 @@ Create `my-values.yaml` holding your cluster-specific settings so future upgrade
 # my-values.yaml
 image:
   repository: "us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut"
-  tag: "v0.2.1"
+  tag: "v0.2.2"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 gcs:
   bucket: "<YOUR_GCS_SNAPSHOT_BUCKET>"
@@ -354,7 +358,7 @@ kubectl get validatingadmissionpolicies | grep hibernaut
 Use the same values file for every upgrade. [Upgrade Hibernaut](./upgrading.md) has the full procedure, version-specific notes, and rollback steps. The essentials are:
 
 - **Apply the CRD first.** Helm does not upgrade CRDs in the chart's `crds/` directory, so run `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml` before every `helm upgrade`. If you skip this step, `hibernaut-controller` emits `Warning StaleHibernautCRDSchema`.
-- **Upgrade from `my-values.yaml`, not with `--reuse-values`.** Set `image.repository`, `image.tag` (`v0.2.1`), and `image.digest` in `my-values.yaml`, then run `helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut -n hibernaut-system -f my-values.yaml`. `--reuse-values` keeps the previous image tag and digest, so the old controller and agent keep running. If you manage values on the command line, use `--reset-then-reuse-values` (Helm 3.14 or later) with `--set image.repository="${IMAGE_REPO}" --set image.tag="v0.2.1" --set image.digest="${HIBERNAUT_DIGEST}"`.
+- **Upgrade from `my-values.yaml`, not with `--reuse-values`.** Set `image.repository`, `image.tag` (`v0.2.2`), and `image.digest` in `my-values.yaml`, then run `helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut -n hibernaut-system -f my-values.yaml`. `--reuse-values` keeps the previous image tag and digest, so the old controller and agent keep running. If you manage values on the command line, use `--reset-then-reuse-values` (Helm 3.14 or later) with `--set image.repository="${IMAGE_REPO}" --set image.tag="v0.2.2" --set image.digest="${HIBERNAUT_DIGEST}"`.
 - **Verify the running image digests** after every upgrade:
 
   ```bash
@@ -605,7 +609,7 @@ Hibernaut supports the following workload types. Each one needs the `hibernaut.g
 
 These notes apply to all workload types:
 
-- **Multi-process launchers:** `torchrun`, `torch.multiprocessing.spawn` (`mp.spawn`), and single-node Ray need no extra configuration. Hibernaut discovers up to 64 GPU processes per Pod. Do not set `LOCAL_WORLD_SIZE` or `NPROC_PER_NODE` below the number of GPU processes.
+- **Multi-process launchers:** `torchrun` and `torch.multiprocessing.spawn` (`mp.spawn`) need no extra configuration. Hibernaut discovers up to 64 GPU processes per Pod. Do not set `LOCAL_WORLD_SIZE` or `NPROC_PER_NODE` below the number of GPU processes. Single-Pod `ray.init()` is also supported when `RAY_ENABLE_WINDOWS_OR_OSX_CLUSTER=0` is set before `ray.init()` and `runtime_env` is not used (see [`workloads.md`](./workloads.md#multi-process-launchers-and-cuda-graphs)).
 - **CUDA Graphs:** When you combine CUDA Graphs with NCCL on multi-GPU H100, H200, or B200 nodes, set `NCCL_NVLS_ENABLE: "0"` in the container environment.
 - **Read-only root filesystems:** GPU Pods with `securityContext.readOnlyRootFilesystem: true` are supported.
 - **DWS Flex-Start (Experimental):** To use the Flex-Start ComputeClasses, set `computeClasses.flexStartClasses=true` or `computeClasses.flexStartFallback=true`.

@@ -16,7 +16,7 @@ image:
   # Required container image repository in your Artifact Registry (for example:
   # "us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut").
   repository: ""
-  tag: v0.2.1
+  tag: v0.2.2
   # Required immutable image digest (for example: "sha256:abcdef..."). Renders <repo>:<tag>@<digest>.
   # Set allowTagOnly=true only when intentionally deploying by mutable tag without a digest.
   digest: ""
@@ -51,8 +51,13 @@ gcs:
   # Optional experimental map of GCE zone (for example "us-central1-a") to GCS bucket for zone-local
   # snapshot uploads. Bucket values must be disjoint from gcs.allowedBuckets.
   bucketsByZone: {}
+  # Optional map of Kueue LocalQueue name ("train-lq") or namespace-qualified key ("team-a/train-lq")
+  # to GCS bucket for per-queue snapshot upload routing (precedence: queue -> zone -> local -> bucket).
+  # Bucket values must be disjoint from gcs.allowedBuckets and gcs.retiredBuckets.
+  bucketsByQueue: {}
   # Optional list of owned GCS buckets being drained (read-only for restores, eligible for orphan sweep,
-  # never selected for new uploads). Must be disjoint from gcs.bucket, gcs.localBucket, and gcs.bucketsByZone.
+  # never selected for new uploads). Must be disjoint from gcs.bucket, gcs.localBucket, gcs.bucketsByZone,
+  # and gcs.bucketsByQueue.
   retiredBuckets: []
   prefix: "hibernaut"
   # GCS wire protocol: "auto" (JSON for Regional/Multi-Regional buckets with transparent XML API
@@ -90,7 +95,7 @@ workloadIdentity:
   # GKE node default Compute Engine service account when gcpServiceAccount is unset.
   requireWorkloadIdentity: true
   # Optional Google Cloud IAM Service Account email (<name>@<project>.iam.gserviceaccount.com)
-  # bound via GKE Workload Identity with roles/storage.objectAdmin on gcs.bucket.
+  # bound via GKE Workload Identity with roles/storage.objectUser and roles/storage.bucketViewer on gcs.bucket.
   # Leave empty when using direct IAM bindings on principal://iam.googleapis.com/projects/.../hibernaut-agent-sa,
   # or set requireWorkloadIdentity=false in dev/test clusters that intentionally use node metadata tokens.
   gcpServiceAccount: ""
@@ -141,6 +146,9 @@ controller:
   cuInterposeCarriersForAll: true
   capacityAdvisor:
     enabled: true
+  # Optional extra spec.runtimeClassName values permitted in addition to the default allowlist
+  # (unset and "runc"). Empty omits HIBERNAUT_ALLOWED_RUNTIME_CLASSES from rendered manifests.
+  allowedRuntimeClasses: []
   # Optional additional environment variables appended to hibernaut-controller (for example:
   # HIBERNAUT_ORPHAN_SWEEP_TIMEOUT, HIBERNAUT_INCOMPATIBLE_ACCEL_PENDING_TIMEOUT,
   # HIBERNAUT_INCOMPATIBLE_ACCEL_RETRY_MAX_RUNNING_AGE, HIBERNAUT_ANTIAFFINITY_RELAX_AFTER,
@@ -159,9 +167,10 @@ controller:
 agent:
   # Restrict hibernaut-agent DaemonSet scheduling to GPU nodes (GKE cloud.google.com/gke-accelerator
   # or generic Kubernetes NVIDIA GPU Operator / NFD nvidia.com/gpu.present=true).
-  # Keep gpuNodesOnly set to true: Experimental CPU-only workloads are served by the separate
-  # hibernaut-agent-cpu DaemonSet (which requires gpuNodesOnly: true and schedules only on
-  # amd64/linux non-GPU/non-TPU nodes carrying hibernaut-enabled=true).
+  # Keep gpuNodesOnly set to true: x86_64 CPU-only workloads (n2d/n4 Supported; see docs
+  # for Experimental families) are served by the separate hibernaut-agent-cpu DaemonSet
+  # (which requires gpuNodesOnly: true and schedules only on amd64/linux non-GPU/non-TPU
+  # nodes carrying hibernaut-enabled=true).
   gpuNodesOnly: true
   # Optional nodeSelector scoping hibernaut-agent to dedicated Hibernaut GPU node pools on shared clusters
   # (for example: {"hibernaut-enabled": "true"}). Propagates to ComputeClass spec.nodePoolConfig.nodeLabels

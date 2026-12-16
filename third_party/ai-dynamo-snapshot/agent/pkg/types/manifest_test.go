@@ -437,3 +437,34 @@ func TestCUDAManifestPreservesGPUNUMANodesIncludingZero(t *testing.T) {
 		t.Fatalf("loaded.SourceGPUDevices() = %#v, want NUMANode [0, 1]", got)
 	}
 }
+
+func TestSourcePodManifestPodIPsAndDNSNameserversRoundTripAndLegacy(t *testing.T) {
+	dir := t.TempDir()
+	k8s := NewSourcePodManifest("ctr-1", 10, "node-a", "pod-a", "default", "10.0.0.2", nil)
+	k8s.PodIPs = []string{"10.0.0.2", "fd00::2"}
+	k8s.DNSNameservers = []string{"169.254.20.10", "10.96.0.10"}
+	original := NewCheckpointManifest("content-ds", "main", CRIUDumpManifest{}, k8s, OverlayManifest{}, NewHostManifest("6.6.0-gke"))
+	if err := WriteManifest(dir, original); err != nil {
+		t.Fatalf("WriteManifest: %v", err)
+	}
+	loaded, err := ReadManifest(dir)
+	if err != nil {
+		t.Fatalf("ReadManifest: %v", err)
+	}
+	if loaded.K8s.PodIP != "10.0.0.2" || len(loaded.K8s.PodIPs) != 2 || loaded.K8s.PodIPs[1] != "fd00::2" {
+		t.Fatalf("unexpected PodIP/PodIPs: %+v", loaded.K8s)
+	}
+	if len(loaded.K8s.DNSNameservers) != 2 || loaded.K8s.DNSNameservers[0] != "169.254.20.10" {
+		t.Fatalf("unexpected DNSNameservers: %+v", loaded.K8s.DNSNameservers)
+	}
+
+	// Legacy manifest omitting podIPs and dnsNameservers parses cleanly.
+	legacyYAML := []byte("artifact:\n  contentUID: legacy-1\n  containerName: main\nk8s:\n  containerId: c1\n  pid: 1\n  sourceNode: n1\n  podName: p1\n  podNamespace: default\n  podIP: 10.0.0.5\n")
+	legacy, err := ParseManifest(legacyYAML)
+	if err != nil {
+		t.Fatalf("ParseManifest legacy: %v", err)
+	}
+	if legacy.K8s.PodIP != "10.0.0.5" || len(legacy.K8s.PodIPs) != 0 || len(legacy.K8s.DNSNameservers) != 0 {
+		t.Fatalf("unexpected legacy manifest: %+v", legacy.K8s)
+	}
+}

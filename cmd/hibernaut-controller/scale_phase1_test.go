@@ -296,8 +296,11 @@ func TestScalePhase1SlimTransformsPreserveAllRequiredFields(t *testing.T) {
 	}
 	if slimPod.Spec.ImagePullSecrets != nil || slimPod.Spec.DNSConfig != nil || slimPod.Spec.HostAliases != nil ||
 		slimPod.Spec.TopologySpreadConstraints != nil || slimPod.Spec.ReadinessGates != nil ||
-		slimPod.Spec.Overhead != nil || slimPod.Spec.SchedulingGates != nil {
+		slimPod.Spec.Overhead != nil {
 		t.Fatalf("expected unused PodSpec fields stripped")
+	}
+	if len(slimPod.Spec.SchedulingGates) != 1 || slimPod.Spec.SchedulingGates[0].Name != "gate-1" {
+		t.Fatalf("expected SchedulingGates preserved on cached Pod, got %+v", slimPod.Spec.SchedulingGates)
 	}
 	if slimPod.Spec.Containers[0].LivenessProbe != nil || slimPod.Spec.Containers[0].ReadinessProbe != nil ||
 		slimPod.Spec.Containers[0].StartupProbe != nil || slimPod.Spec.Containers[0].EnvFrom != nil ||
@@ -1186,5 +1189,20 @@ func TestScalePhase1DisownedPodInformerUnsyncedAndErrorFailClosed(t *testing.T) 
 	ctrl.disownedPodInformerSynced = func() bool { return false }
 	if !ctrl.podNonceAlreadyPersisted(ctx, "ml", "other-pod", "nonce-in-disowned-pod") {
 		t.Fatal("expected podNonceAlreadyPersisted to fall through to live API when disownedPodLister is unsynced")
+	}
+}
+
+func TestSlimPodSpecForCachePreservesResourceClaims(t *testing.T) {
+	tmpl := "mrdma-nic-tmpl"
+	spec := corev1.PodSpec{
+		ResourceClaims: []corev1.PodResourceClaim{
+			{Name: "nic-0", ResourceClaimTemplateName: &tmpl},
+		},
+	}
+	slimmed := slimPodSpecForCache(spec)
+	if len(slimmed.ResourceClaims) != 1 || slimmed.ResourceClaims[0].Name != "nic-0" ||
+		slimmed.ResourceClaims[0].ResourceClaimTemplateName == nil ||
+		*slimmed.ResourceClaims[0].ResourceClaimTemplateName != tmpl {
+		t.Fatalf("expected slimPodSpecForCache to preserve ResourceClaims, got %+v", slimmed.ResourceClaims)
 	}
 }

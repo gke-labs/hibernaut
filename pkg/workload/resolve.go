@@ -127,6 +127,7 @@ const (
 	KindDeployment      = "Deployment"
 	KindReplicaSet      = "ReplicaSet"
 	KindLeaderWorkerSet = "LeaderWorkerSet"
+	KindLWS             = KindLeaderWorkerSet
 	KindPod             = "Pod"
 	KindRayCluster      = "RayCluster"
 	KindRayJob          = "RayJob"
@@ -746,23 +747,105 @@ func containsRDMAToken(raw string) bool {
 		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
 	})
 	for _, part := range parts {
-		if part == "ib" {
+		if isInfiniBandToken(part) {
 			return true
-		}
-		if strings.HasPrefix(part, "ib") && len(part) > 2 {
-			allDigits := true
-			for i := 2; i < len(part); i++ {
-				if part[i] < '0' || part[i] > '9' {
-					allDigits = false
-					break
-				}
-			}
-			if allDigits {
-				return true
-			}
 		}
 	}
 	return false
+}
+
+func isInfiniBandToken(part string) bool {
+	if part == "ib" {
+		return true
+	}
+	if strings.HasPrefix(part, "ib") && len(part) > 2 {
+		for i := 2; i < len(part); i++ {
+			if part[i] < '0' || part[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isRoCEToken(part string) bool {
+	if part == "roce" {
+		return true
+	}
+	rest, ok := strings.CutPrefix(part, "roce")
+	if !ok || rest == "" {
+		return false
+	}
+	rest = strings.TrimPrefix(rest, "v")
+	if rest == "" {
+		return false
+	}
+	for i := 0; i < len(rest); i++ {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func containsRDMAClaimToken(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return false
+	}
+	if strings.Contains(lower, "rdma") || strings.Contains(lower, "infiniband") {
+		return true
+	}
+	// Match RoCE ("roce", "roce0", "rocev1", "rocev2") and InfiniBand ("ib", "ib0") only as whole
+	// alphanumeric tokens so DRA names like "data-processing" or "preprocessor" do not match.
+	parts := strings.FieldsFunc(lower, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	})
+	for _, part := range parts {
+		if isRoCEToken(part) || isInfiniBandToken(part) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSingleNodeRDMAPath(raw string) bool {
+	if isInfinibandPath(raw) {
+		return true
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	clean := filepath.Clean("/" + trimmed)
+	if strings.HasPrefix(clean, "/dev/aperture_devices") ||
+		clean == "/dev/dmabuf_import_helper" || strings.HasPrefix(clean, "/dev/dmabuf_import_helper/") ||
+		clean == "/usr/local/gib" || strings.HasPrefix(clean, "/usr/local/gib/") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(clean), "nccl-gib")
+}
+
+func isSingleNodeRDMATransportNCCLNet(raw string) bool {
+	tokens := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	for _, tok := range tokens {
+		low := strings.ToLower(tok)
+		if low == "" || low == "socket" || strings.HasPrefix(low, "^") {
+			continue
+		}
+		if containsRDMAToken(low) || strings.Contains(low, "tcpx") || strings.Contains(low, "fastrak") || low == "gib" {
+			return true
+		}
+	}
+	return false
+}
+
+func isRDMATransportSidecarName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return low == "tcpxo-daemon" || low == "rxdm"
 }
 
 // PodUsesRDMA reports whether pod explicitly requests RDMA / InfiniBand devices or GKE RDMA
@@ -777,7 +860,9 @@ func PodUsesRDMA(pod *corev1.Pod) (bool, string) {
 				continue
 			}
 			lower := strings.ToLower(strings.TrimSpace(string(resName)))
-			if strings.HasPrefix(lower, "rdma/") {
+			if strings.HasPrefix(lower, "rdma/") ||
+				strings.HasPrefix(lower, "nvidia.com/rdma") ||
+				strings.HasPrefix(lower, "mellanox.com/") {
 				return true, fmt.Sprintf("container %s requests RDMA resource %s=%s", ctrName, resName, qty.String())
 			}
 			if suffix, ok := strings.CutPrefix(lower, "networking.gke.io.networks/"); ok && containsRDMAToken(suffix) {
@@ -786,53 +871,80 @@ func PodUsesRDMA(pod *corev1.Pod) (bool, string) {
 		}
 		return false, ""
 	}
-	checkMounts := func(ctrName string, mounts []corev1.VolumeMount) (bool, string) {
-		for _, m := range mounts {
-			if isInfinibandPath(m.MountPath) {
-				return true, fmt.Sprintf("container %s mounts InfiniBand device path %q", ctrName, m.MountPath)
+	checkEnv := func(ctrName string, envs []corev1.EnvVar) (bool, string) {
+		for _, e := range envs {
+			name := strings.TrimSpace(e.Name)
+			val := strings.TrimSpace(e.Value)
+			hasVal := val != "" || e.ValueFrom != nil
+			if hasVal && (strings.HasPrefix(name, "NCCL_FASTRAK_") || strings.HasPrefix(name, "NCCL_GPUDIRECTTCPX")) {
+				return true, fmt.Sprintf("container %s sets %s", ctrName, name)
+			}
+			if name == "NCCL_NET" && e.ValueFrom == nil && isSingleNodeRDMATransportNCCLNet(val) {
+				return true, fmt.Sprintf("container %s sets NCCL_NET=%q", ctrName, val)
 			}
 		}
 		return false, ""
 	}
+	checkMounts := func(ctrName string, mounts []corev1.VolumeMount) (bool, string) {
+		for _, m := range mounts {
+			if isSingleNodeRDMAPath(m.MountPath) {
+				return true, fmt.Sprintf("container %s mounts RDMA or GPUDirect path %q", ctrName, m.MountPath)
+			}
+		}
+		return false, ""
+	}
+	checkContainer := func(name string, res corev1.ResourceRequirements, envs []corev1.EnvVar, mounts []corev1.VolumeMount) (bool, string) {
+		if isRDMATransportSidecarName(name) {
+			return true, fmt.Sprintf("pod defines GPUDirect transport sidecar container %q", name)
+		}
+		if ok, reason := checkResourceList(name, res.Limits); ok {
+			return true, reason
+		}
+		if ok, reason := checkResourceList(name, res.Requests); ok {
+			return true, reason
+		}
+		for _, cl := range res.Claims {
+			if containsRDMAClaimToken(cl.Name) || containsRDMAClaimToken(cl.Request) {
+				return true, fmt.Sprintf("container %s references RDMA resource claim %q", name, cl.Name)
+			}
+		}
+		if ok, reason := checkEnv(name, envs); ok {
+			return true, reason
+		}
+		return checkMounts(name, mounts)
+	}
 	for i := range pod.Spec.Containers {
 		c := &pod.Spec.Containers[i]
-		if ok, reason := checkResourceList(c.Name, c.Resources.Limits); ok {
-			return true, reason
-		}
-		if ok, reason := checkResourceList(c.Name, c.Resources.Requests); ok {
-			return true, reason
-		}
-		if ok, reason := checkMounts(c.Name, c.VolumeMounts); ok {
+		if ok, reason := checkContainer(c.Name, c.Resources, c.Env, c.VolumeMounts); ok {
 			return true, reason
 		}
 	}
 	for i := range pod.Spec.InitContainers {
 		c := &pod.Spec.InitContainers[i]
-		if ok, reason := checkResourceList(c.Name, c.Resources.Limits); ok {
-			return true, reason
-		}
-		if ok, reason := checkResourceList(c.Name, c.Resources.Requests); ok {
-			return true, reason
-		}
-		if ok, reason := checkMounts(c.Name, c.VolumeMounts); ok {
+		if ok, reason := checkContainer(c.Name, c.Resources, c.Env, c.VolumeMounts); ok {
 			return true, reason
 		}
 	}
 	for i := range pod.Spec.EphemeralContainers {
 		c := &pod.Spec.EphemeralContainers[i]
-		if ok, reason := checkResourceList(c.Name, c.Resources.Limits); ok {
-			return true, reason
-		}
-		if ok, reason := checkResourceList(c.Name, c.Resources.Requests); ok {
-			return true, reason
-		}
-		if ok, reason := checkMounts(c.Name, c.VolumeMounts); ok {
+		if ok, reason := checkContainer(c.Name, c.Resources, c.Env, c.VolumeMounts); ok {
 			return true, reason
 		}
 	}
+	for _, rc := range pod.Spec.ResourceClaims {
+		if containsRDMAClaimToken(rc.Name) {
+			return true, fmt.Sprintf("pod declares RDMA resource claim %q", rc.Name)
+		}
+		if rc.ResourceClaimName != nil && containsRDMAClaimToken(*rc.ResourceClaimName) {
+			return true, fmt.Sprintf("pod resource claim %q references RDMA claim %q", rc.Name, *rc.ResourceClaimName)
+		}
+		if rc.ResourceClaimTemplateName != nil && containsRDMAClaimToken(*rc.ResourceClaimTemplateName) {
+			return true, fmt.Sprintf("pod resource claim %q references RDMA template %q", rc.Name, *rc.ResourceClaimTemplateName)
+		}
+	}
 	for _, v := range pod.Spec.Volumes {
-		if v.HostPath != nil && isInfinibandPath(v.HostPath.Path) {
-			return true, fmt.Sprintf("volume %q mounts InfiniBand hostPath %q", v.Name, v.HostPath.Path)
+		if v.HostPath != nil && isSingleNodeRDMAPath(v.HostPath.Path) {
+			return true, fmt.Sprintf("volume %q mounts RDMA or GPUDirect hostPath %q", v.Name, v.HostPath.Path)
 		}
 	}
 	for k, v := range pod.Annotations {
@@ -1190,6 +1302,88 @@ func isPureEmptyDirVolumeWithMediums(v *corev1.Volume, allowed ...corev1.Storage
 		return true
 	}
 	return slices.Contains(allowed, v.EmptyDir.Medium)
+}
+
+// ParseAllowedRuntimeClasses parses a comma- or whitespace-separated list of
+// opt-in spec.runtimeClassName values (in addition to unset and "runc"). It
+// returns the deduplicated allowlist entries and any entries matching known
+// sandbox/microVM runtime names (gvisor, runsc, kata, firecracker) so callers
+// can emit a startup warning.
+func ParseAllowedRuntimeClasses(raw string) (allowed []string, suspicious []string) {
+	tokens := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	})
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(tokens))
+	for _, tok := range tokens {
+		name := strings.TrimSpace(tok)
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		allowed = append(allowed, name)
+		low := strings.ToLower(name)
+		if strings.Contains(low, "gvisor") ||
+			strings.Contains(low, "runsc") ||
+			strings.Contains(low, "kata") ||
+			strings.Contains(low, "firecracker") {
+			suspicious = append(suspicious, name)
+		}
+	}
+	return allowed, suspicious
+}
+
+// IsRuntimeClassAllowed reports whether runtimeClassName is permitted for
+// Hibernaut checkpoint/restore. By default only nil, "", and exact "runc" are
+// allowed ("nvidia" is intentionally excluded unless opted in via extraAllowed).
+func IsRuntimeClassAllowed(runtimeClassName *string, extraAllowed []string) bool {
+	if runtimeClassName == nil {
+		return true
+	}
+	rc := strings.TrimSpace(*runtimeClassName)
+	if rc == "" || rc == "runc" {
+		return true
+	}
+	for _, entry := range extraAllowed {
+		if strings.TrimSpace(entry) == rc {
+			return true
+		}
+	}
+	return false
+}
+
+// IsCustomAllowedRuntimeClass reports whether runtimeClassName is a non-empty
+// entry outside the default allowlist ("runc") that was explicitly permitted by
+// extraAllowed.
+func IsCustomAllowedRuntimeClass(runtimeClassName *string, extraAllowed []string) bool {
+	if runtimeClassName == nil {
+		return false
+	}
+	rc := strings.TrimSpace(*runtimeClassName)
+	if rc == "" || rc == "runc" {
+		return false
+	}
+	for _, entry := range extraAllowed {
+		if strings.TrimSpace(entry) == rc {
+			return true
+		}
+	}
+	return false
+}
+
+// PodHasUnsupportedRuntimeClass reports whether pod sets spec.runtimeClassName
+// to a value outside the default allowlist (unset, "", or "runc") and extraAllowed.
+func PodHasUnsupportedRuntimeClass(pod *corev1.Pod, extraAllowed []string) (bool, string) {
+	if pod == nil || IsRuntimeClassAllowed(pod.Spec.RuntimeClassName, extraAllowed) {
+		return false, ""
+	}
+	rc := strings.TrimSpace(*pod.Spec.RuntimeClassName)
+	return true, fmt.Sprintf("Pod specifies spec.runtimeClassName=%q, which is outside the allowed runtimeClassName list (default: unset or \"runc\"); bypassing Hibernaut mutation", rc)
 }
 
 // PodRequiresSecurityBypass reports whether pod requests elevated host access,

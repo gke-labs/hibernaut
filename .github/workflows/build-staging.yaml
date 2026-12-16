@@ -1,0 +1,129 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Build Staging Image
+
+on:
+  push:
+    branches:
+      - release-ci-staging
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-staging:
+    name: Build, Push by Digest, and Attest Staging Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: staging
+    permissions:
+      contents: read # Checkout repository sources and read VERSION.
+      packages: write # Push the staging image strictly by digest to GHCR.
+      id-token: write # Mint OIDC token for Sigstore/GitHub attestations.
+      attestations: write # Publish build provenance and SBOM attestations.
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install Python PyYAML and SHA256-verified Helm 3.21.2
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml
+          HELM_VER="v3.21.2"
+          HELM_SHA256="0a745198de24545d0055cd8414bc8d2ba10363ef5f5d38369ea1b399671cc083"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+          curl -fsSL "https://get.helm.sh/helm-${HELM_VER}-linux-amd64.tar.gz" -o "${tmp}/helm.tar.gz"
+          echo "${HELM_SHA256}  ${tmp}/helm.tar.gz" | sha256sum -c -
+          tar -xzf "${tmp}/helm.tar.gz" -C "${tmp}"
+          sudo install -m 0755 "${tmp}/linux-amd64/helm" /usr/local/bin/helm
+          helm version --short
+
+      - name: Verify repository compliance
+        run: |
+          set -euo pipefail
+          HELM=/usr/local/bin/helm bash hack/verify-compliance.sh
+
+      - name: Reclaim runner disk and relocate Docker data-root
+        run: |
+          set -euo pipefail
+          bash hack/release/free-disk-and-relocate-docker.sh
+
+      - name: Log in to GitHub Container Registry
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
+
+      - name: Build runtime image, push by digest, verify legal bundle, and generate SBOMs
+        id: build
+        env:
+          STAGING_IMAGE: ghcr.io/gke-labs/hibernaut-staging
+        run: |
+          set -euo pipefail
+          bash hack/release/build-and-push-staging.sh
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/gke-labs/hibernaut-staging
+          subject-digest: ${{ steps.build.outputs.image_digest }}
+          push-to-registry: false
+
+      - name: Attest SPDX SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ghcr.io/gke-labs/hibernaut-staging
+          subject-digest: ${{ steps.build.outputs.image_digest }}
+          sbom-path: ${{ steps.build.outputs.spdx_path }}
+          push-to-registry: false
+
+      - name: Attest CycloneDX SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ghcr.io/gke-labs/hibernaut-staging
+          subject-digest: ${{ steps.build.outputs.image_digest }}
+          sbom-path: ${{ steps.build.outputs.cdx_path }}
+          push-to-registry: false
+
+      - name: Upload staging metadata, SBOMs, and legal source bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hibernaut-staging-${{ steps.build.outputs.version }}-${{ steps.build.outputs.git_commit }}
+          path: |
+            ${{ steps.build.outputs.artifact_dir }}/digests.txt
+            ${{ steps.build.outputs.artifact_dir }}/dpkg-manifest.txt
+            ${{ steps.build.outputs.artifact_dir }}/snapshot-binaries-dpkg-manifest.txt
+            ${{ steps.build.outputs.artifact_dir }}/build-metadata.json
+            ${{ steps.build.outputs.artifact_dir }}/*.spdx.json
+            ${{ steps.build.outputs.artifact_dir }}/*.cdx.json
+            ${{ steps.build.outputs.artifact_dir }}/hibernaut-v*-legal-and-gpl-source.tar.gz
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Log out from GitHub Container Registry
+        if: always()
+        run: |
+          docker logout ghcr.io || true

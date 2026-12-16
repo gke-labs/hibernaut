@@ -159,7 +159,7 @@ spec:
                 type: string
               uploadBucketOverride:
                 type: string
-                maxLength: 63
+                maxLength: 222
               lastSnapshotCreatedAt:
                 type: string
               previousSnapshotID:

@@ -296,6 +296,134 @@ func TestPodUsesRDMAAndNonRDMACoexistence(t *testing.T) {
 				p.Annotations["networking.gke.io/rdma"] = "true"
 			},
 		},
+		{
+			name: "nccl_fastrak_env",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NCCL_FASTRAK_USE_SNAP", Value: "1"}}
+			},
+		},
+		{
+			name: "nccl_gpudirecttcpx_env_valuefrom",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NCCL_GPUDIRECTTCPX_SOCKET_IFNAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}}
+			},
+		},
+		{
+			name: "nccl_net_ib",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NCCL_NET", Value: "IB"}}
+			},
+		},
+		{
+			name: "nccl_net_fastrak",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NCCL_NET", Value: "FasTrak"}}
+			},
+		},
+		{
+			name: "nccl_net_gib_exact",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NCCL_NET", Value: "gIB"}}
+			},
+		},
+		{
+			name: "aperture_devices_mount",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "ap", MountPath: "/dev/aperture_devices"}}
+			},
+		},
+		{
+			name: "dmabuf_import_helper_mount",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "dma", MountPath: "/dev/dmabuf_import_helper"}}
+			},
+		},
+		{
+			name: "usr_local_gib_mount",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "gib", MountPath: "/usr/local/gib/lib64"}}
+			},
+		},
+		{
+			name: "nccl_gib_mount",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "gib", MountPath: "/opt/nccl-gib"}}
+			},
+		},
+		{
+			name: "nvidia_rdma_resource",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].Resources.Limits["nvidia.com/rdma_hca"] = resource.MustParse("1")
+			},
+		},
+		{
+			name: "mellanox_resource",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].Resources.Limits["mellanox.com/cx7"] = resource.MustParse("1")
+			},
+		},
+		{
+			name: "tcpxo_daemon_sidecar",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers = append(p.Spec.Containers, corev1.Container{Name: "tcpxo-daemon", Image: "busybox"})
+			},
+		},
+		{
+			name: "rxdm_sidecar_init",
+			mod: func(p *corev1.Pod) {
+				p.Spec.InitContainers = append(p.Spec.InitContainers, corev1.Container{Name: "rxdm", Image: "busybox"})
+			},
+		},
+		{
+			name: "pod_resource_claim_mrdma",
+			mod: func(p *corev1.Pod) {
+				tmpl := "mrdma-nic-tmpl"
+				p.Spec.ResourceClaims = []corev1.PodResourceClaim{{Name: "nic-0", ResourceClaimTemplateName: &tmpl}}
+			},
+		},
+		{
+			name: "pod_resource_claim_irdma_name",
+			mod: func(p *corev1.Pod) {
+				p.Spec.ResourceClaims = []corev1.PodResourceClaim{{Name: "irdma-0"}}
+			},
+		},
+		{
+			name: "container_resource_claim_roce",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].Resources.Claims = []corev1.ResourceClaim{{Name: "roce-vf"}}
+			},
+		},
+		{
+			name: "pod_resource_claim_rocev2_token",
+			mod: func(p *corev1.Pod) {
+				p.Spec.ResourceClaims = []corev1.PodResourceClaim{{Name: "rocev2-nic"}}
+			},
+		},
+		{
+			name: "pod_resource_claim_rocev1_template_token",
+			mod: func(p *corev1.Pod) {
+				tmpl := "rocev1"
+				p.Spec.ResourceClaims = []corev1.PodResourceClaim{{Name: "net-0", ResourceClaimTemplateName: &tmpl}}
+			},
+		},
+		{
+			name: "pod_resource_claim_roce0_token",
+			mod: func(p *corev1.Pod) {
+				p.Spec.ResourceClaims = []corev1.PodResourceClaim{{Name: "roce0"}}
+			},
+		},
+		{
+			name: "pod_resource_claim_roce2_nic_token",
+			mod: func(p *corev1.Pod) {
+				p.Spec.ResourceClaims = []corev1.PodResourceClaim{{Name: "roce2-nic"}}
+			},
+		},
+		{
+			name: "pod_resource_claim_roce1_suffix_token",
+			mod: func(p *corev1.Pod) {
+				p.Spec.ResourceClaims = []corev1.PodResourceClaim{{Name: "gpu-roce1"}}
+			},
+		},
 	}
 	for _, tc := range rdmaCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -303,6 +431,65 @@ func TestPodUsesRDMAAndNonRDMACoexistence(t *testing.T) {
 			tc.mod(p)
 			if ok, _ := PodUsesRDMA(p); !ok {
 				t.Fatalf("expected PodUsesRDMA=true for %s", tc.name)
+			}
+		})
+	}
+
+	safeCases := []struct {
+		name string
+		mod  func(*corev1.Pod)
+	}{
+		{
+			name: "nccl_net_socket",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NCCL_NET", Value: "Socket"}}
+			},
+		},
+		{
+			name: "nccl_net_exclude_ib",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "NCCL_NET", Value: "^IB"}}
+			},
+		},
+		{
+			name: "bare_gib_in_path_not_matched",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "d", MountPath: "/usr/local/gibberish"}}
+			},
+		},
+		{
+			name: "generic_devices_gke_io_not_matched",
+			mod: func(p *corev1.Pod) {
+				p.Spec.Containers[0].Resources.Limits["devices.gke.io/custom-accel"] = resource.MustParse("1")
+			},
+		},
+		{
+			name: "generic_resource_claim_not_matched",
+			mod: func(p *corev1.Pod) {
+				tmpl := "mig-gpu-tmpl"
+				p.Spec.ResourceClaims = []corev1.PodResourceClaim{{Name: "gpu-0", ResourceClaimTemplateName: &tmpl}}
+				p.Spec.Containers[0].Resources.Claims = []corev1.ResourceClaim{{Name: "gpu-0"}}
+			},
+		},
+		{
+			name: "roce_substring_in_processing_claims_not_matched",
+			mod: func(p *corev1.Pod) {
+				tmpl := "gpu-processing-tmpl"
+				claim := "preprocessor"
+				p.Spec.ResourceClaims = []corev1.PodResourceClaim{
+					{Name: "data-processing", ResourceClaimTemplateName: &tmpl},
+					{Name: "worker", ResourceClaimName: &claim},
+				}
+				p.Spec.Containers[0].Resources.Claims = []corev1.ResourceClaim{{Name: "data-processing"}}
+			},
+		},
+	}
+	for _, tc := range safeCases {
+		t.Run("safe_"+tc.name, func(t *testing.T) {
+			p := nonRDMAPodOnA3Ultra.DeepCopy()
+			tc.mod(p)
+			if ok, reason := PodUsesRDMA(p); ok {
+				t.Fatalf("expected PodUsesRDMA=false for %s, got %q", tc.name, reason)
 			}
 		})
 	}

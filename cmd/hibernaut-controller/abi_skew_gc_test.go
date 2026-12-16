@@ -309,6 +309,7 @@ func TestReconcileClusterWideABISkewGC(t *testing.T) {
 			nowFn:       func() time.Time { return baseNow },
 			log:         logr.Discard(),
 		}
+		wireSyncedTestInformersForExplicitDelete(t, ctrl)
 		ctrl.startAsyncDeleteWorkers(ctx, 1)
 		ctrl.reconcileClusterWideABISkewGC(ctx, sm, &desiredMigration{
 			Namespace:      "ml",
@@ -368,6 +369,7 @@ func TestReconcileClusterWideABISkewGC(t *testing.T) {
 			nowFn:       func() time.Time { return baseNow },
 			log:         logr.Discard(),
 		}
+		wireSyncedTestInformersForExplicitDelete(t, ctrl)
 		ctrl.startAsyncDeleteWorkers(ctx, 1)
 		ctrl.reconcileClusterWideABISkewGC(ctx, sm, &desiredMigration{
 			Namespace:      "ml",

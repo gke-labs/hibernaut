@@ -416,6 +416,114 @@ class SingleDigestGatesTest(unittest.TestCase):
         self.assertTrue(drivers_gate1.has_security_violation(real_violation))
         self.assertFalse(drivers_gate1.is_tripwire_restore_clean(real_violation))
 
+    def test_sanitize_obj_fails_closed_on_dict_key_collision(self) -> None:
+        prof = sdg.SanitizeProfile(
+            internal_project_id="acme-internal-proj",
+            internal_cluster_base="acme-hibernaut",
+            internal_spot_training_base="acme-spot-training",
+            internal_owner_ldap="jdoe_internal",
+            internal_gke_repo="acme-internal-git",
+            internal_sso_scheme="git-internal://",
+            corp_email_domain="acme-corp.example",
+            legacy_codename_word="oldcodename",
+            internal_home_prefix="/work/users",
+            internal_project_numbers=("111222333444",),
+        )
+        # Distinct IPs collapse to the same sanitized key.
+        with self.assertRaises(ValueError) as ctx:
+            sdg.sanitize_obj({"10.0.0.1": "a", "10.0.0.2": "b"}, profile=prof)
+        self.assertNotIn("10.0.0.1", str(ctx.exception))
+        self.assertNotIn("10.0.0.2", str(ctx.exception))
+
+        # Nested collision via cluster prefix variants.
+        with self.assertRaises(ValueError):
+            sdg.sanitize_obj({"nested": {"acme-hibernaut-test-a": 1, "acme-hibernaut-a": 2}}, profile=prof)
+
+        # JSON stringification collision (int vs str).
+        with self.assertRaises(ValueError):
+            sdg.sanitize_obj({1: "a", "1": "b"}, profile=prof)
+
+        # save_sanitized_json refuses to write a partial file on collision.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_path = pathlib.Path(tmpdir) / "out.json"
+            with self.assertRaises(ValueError):
+                sdg.save_sanitized_json(out_path, {"10.1.2.3": 1, "10.1.2.4": 2}, profile=prof)
+            self.assertFalse(out_path.exists())
+
+    def test_sanitize_and_validate_underscore_internal_identifiers(self) -> None:
+        prof = sdg.SanitizeProfile(
+            internal_project_id="acme-internal-proj",
+            internal_cluster_base="acme-hibernaut",
+            internal_spot_training_base="acme-spot-training",
+            internal_owner_ldap="jdoe_internal",
+            internal_gke_repo="acme-internal-git",
+            internal_sso_scheme="git-internal://",
+            corp_email_domain="acme-corp.example",
+            legacy_codename_word="oldcodename",
+            internal_home_prefix="/work/users",
+            internal_project_numbers=("111222333444",),
+        )
+        raw_obj = {
+            "standing_acme_hibernaut_clusters_count": 3,
+            "cluster_underscore": "acme_hibernaut_test_usc1",
+            "project_underscore": "acme_internal_proj",
+            "spot_underscore": "acme_spot_training_c1",
+            "repo_underscore": "acme_internal_git",
+            "bucket_underscore": "acme_hibernaut_test_snapshots_eun1",
+        }
+        # Raw form must be rejected by validator.
+        raw_errs = sdg.validate_sanitized_json_text(json.dumps(raw_obj), "raw.json", profile=prof)
+        self.assertGreaterEqual(len(raw_errs), 4, msg=raw_errs)
+
+        # Sanitized form must replace all underscore variants and pass validation.
+        cleaned = sdg.sanitize_obj(raw_obj, profile=prof)
+        self.assertIn("standing_hibernaut_eval_clusters_count", cleaned)
+        rendered = json.dumps(cleaned)
+        self.assertNotIn("acme_hibernaut", rendered)
+        self.assertNotIn("acme_internal_proj", rendered)
+        self.assertNotIn("acme_spot_training", rendered)
+        self.assertNotIn("acme_internal_git", rendered)
+        self.assertEqual(sdg.validate_sanitized_json_text(rendered, "clean.json", profile=prof), [])
+
+    def test_underscore_configured_profile_and_alnum_suffix_and_truncated_prefix_guard(self) -> None:
+        prof = sdg.SanitizeProfile(
+            internal_project_id="acme_internal_proj",
+            internal_team_bucket="acme-team-spot-snapshots",
+            internal_cluster_base="acme_hibernaut",
+            internal_spot_training_base="acme_spot_training",
+            internal_gke_repo="acme-internal-git",
+        )
+        # Underscore-configured base matches both hyphen and underscore variants, plus alphanumeric suffix without _zone swallowing.
+        sample = {
+            "proj": "acme-internal-proj",
+            "spot_alnum": "acme_spot_training1",
+            "spot_ctx": "ctx_acme-spot-training-c1_zone",
+            "cluster_hyphen": "acme-hibernaut-test-usc1",
+        }
+        cleaned = sdg.sanitize_obj(sample, profile=prof)
+        self.assertEqual(cleaned["proj"], "<REDACTED_GCP_PROJECT>")
+        self.assertEqual(cleaned["spot_alnum"], "hibernaut-eval-cluster")
+        self.assertEqual(cleaned["spot_ctx"], "ctx_hibernaut-eval-cluster_zone")
+        self.assertEqual(cleaned["cluster_hyphen"], "hibernaut-eval-usc1")
+        self.assertEqual(sdg.validate_sanitized_json_text(json.dumps(cleaned), "clean.json", profile=prof), [])
+
+        # Truncated >=8-char prefix at end-of-string or before quote is rejected; shorter prefix is allowed.
+        for bad in (
+            json.dumps({"line": 'bucket "acme-hiberna'}),
+            json.dumps({"line": "acme_hiberna"}),
+            json.dumps({"line": "acme-intern"}),
+        ):
+            errs = sdg.validate_sanitized_json_text(bad, "trunc.json", profile=prof)
+            self.assertTrue(any("truncated internal identifier prefix" in e for e in errs), (bad, errs))
+        self.assertEqual(sdg.validate_sanitized_json_text(json.dumps({"line": "acme-hi"}), "ok.json", profile=prof), [])
+
+        # sanitize_and_truncate_line redacts the full line before slicing across the token boundary.
+        raw_line = 'prefix "uploadBucket": "acme-hibernaut-test-snapshots-usc1"'
+        cut = sdg.sanitize_and_truncate_line(raw_line, max_chars=36, profile=prof)
+        self.assertEqual(len(cut), 36)
+        self.assertNotIn("acme", cut)
+        self.assertEqual(sdg.validate_sanitized_json_text(json.dumps({"line": cut}), "cut.json", profile=prof), [])
+
 
 if __name__ == "__main__":
     unittest.main()

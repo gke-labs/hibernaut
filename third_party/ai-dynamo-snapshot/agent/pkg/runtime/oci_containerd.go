@@ -54,6 +54,27 @@ func (r *ContainerdRuntime) ResolveContainerExitStatus(ctx context.Context, cont
 	return resolveContainerExitStatus(ctx, r.cri, containerID)
 }
 
+func (r *ContainerdRuntime) ResolveContainerRuntimeName(ctx context.Context, containerID string) (string, error) {
+	if r == nil || r.client == nil {
+		return "", errors.New("containerd client is not initialized")
+	}
+	id := StripCRIScheme(strings.TrimSpace(containerID))
+	if id == "" {
+		return "", errors.New("container ID is empty")
+	}
+	infoCtx, cancel := context.WithTimeout(namespaces.WithNamespace(ctx, k8sNamespace), criCallTimeout)
+	defer cancel()
+	container, err := r.client.LoadContainer(infoCtx, id)
+	if err != nil {
+		return "", fmt.Errorf("failed to load container %s: %w", id, err)
+	}
+	info, err := container.Info(infoCtx, containerd.WithoutRefreshedMetadata)
+	if err != nil {
+		return "", fmt.Errorf("failed to inspect container %s info: %w", id, err)
+	}
+	return strings.TrimSpace(info.Runtime.Name), nil
+}
+
 func (r *ContainerdRuntime) TerminateContainer(ctx context.Context, containerID string) error {
 	id, err := containerIDForRuntime(containerID, "containerd://")
 	if err != nil {

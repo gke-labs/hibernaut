@@ -7,8 +7,8 @@ This runbook upgrades an existing Hibernaut installation in place with Helm, ver
 - Read the upgrade notes for the target version in [`CHANGELOG.md`](../CHANGELOG.md) and in [Version-specific notes](#version-specific-notes).
 - Keep your Helm values in a file, such as `my-values.yaml`, under version control. Every upgrade starts from that file.
 - Build or mirror the image for the new version and note its digest. See [quickstart section 2](./quickstart.md#2-build-the-runtime-image-in-your-gcp-project).
-- Check out the new release in your local clone of the repository (`git clone --branch v0.2.1 https://github.com/gke-labs/hibernaut.git`), so that the chart and the CRD match the image.
-- Plan the upgrade between restore waves. Running GPU workloads keep training while Hibernaut upgrades. However, when `hibernaut-agent` restarts on a node during the DaemonSet rollout, it cancels any warm restore in progress on that node, and the cancellation counts as one of the `agent.maxRestoreAttemptsPerSnapshot` attempts (2 by default).
+- Check out the new release in your local clone of the repository (`git clone --branch v0.2.2 https://github.com/gke-labs/hibernaut.git`), so that the chart and the CRD match the image.
+- Plan `v0.2.1 -> v0.2.2` upgrades between restore waves. Running GPU workloads keep training while Hibernaut upgrades. Starting with `v0.2.2 -> v0.2.3+` upgrades (once the terminating agent runs `v0.2.2` or newer), a healthy `hibernaut-agent` `SIGTERM` rollout preserves `restoreAttempts` by counting `status.restoreInterruptions` (cap 6, clearing `status.preemptedNode`), keeps pre-CRIU Pods in place (`Migrating`, `failureReason: AgentShutdownRestoreInterrupted`) for the replacement agent, and deletes post-CRIU Pods (unless controllerless). Upgrading from `v0.2.1` still terminates the `v0.2.1` agent, which counts a canceled in-flight restore toward `agent.maxRestoreAttemptsPerSnapshot` (2 by default).
 
 ## Upgrade Hibernaut
 
@@ -25,7 +25,7 @@ This runbook upgrades an existing Hibernaut installation in place with Helm, ver
    ```yaml
    image:
      repository: "<YOUR_IMAGE_REPO>"
-     tag: "v0.2.1"
+     tag: "v0.2.2"
      digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
    ```
 
@@ -49,7 +49,7 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
   --namespace hibernaut-system \
   --reset-then-reuse-values \
   --set image.repository="<YOUR_IMAGE_REPO>" \
-  --set image.tag=v0.2.1 \
+  --set image.tag=v0.2.2 \
   --set image.digest="sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 ```
 
@@ -84,6 +84,19 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
    ```
 
 ## Version-specific notes
+
+### From v0.2.1 to v0.2.2
+
+- **CRD update (`kubectl apply` required before `helm upgrade`)**: `status.uploadBucketOverride` `maxLength` is widened from `63` to `222` characters to support domain-named dotted Cloud Storage buckets (each dot-separated label remains 1 to 63 characters; `status.templateHash` stays at `63`). Apply `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml` before running `helm upgrade`.
+- **Set `controller.allowedRuntimeClasses` before upgrading**: By default, only Pods with `spec.runtimeClassName` unset, `""`, or exact `"runc"` are admitted (including `"nvidia"` excluded by default). If existing opted-in workloads use another `runc`-compatible `spec.runtimeClassName`, add it to `controller.allowedRuntimeClasses` in your Helm values *before* upgrading; otherwise the controller's first garbage-collection pass after upgrade treats those workloads as undesired and deletes their snapshots. Do not add `gvisor` (GKE Sandbox), whose `warden-validating` webhook rejects Hibernaut's `Localhost` seccomp profile and whose runtime shim is refused by `hibernaut-agent`.
+- **Recovering a non-Spot node latched by `v0.2.1` GCE live migration**: In `v0.2.1`, GCE `MIGRATE_ON_HOST_MAINTENANCE` events could cordon and latch a node. `v0.2.2` ignores `MIGRATE_ON_HOST_MAINTENANCE` (counting it in `hibernaut_gce_live_migration_events_ignored_total`) without cordoning or capturing. If a node is already stuck from `v0.2.1`, verify it is healthy and not actually undergoing `TERMINATE_ON_HOST_MAINTENANCE`, then clear the latch and uncordon it with one command:
+
+  ```bash
+  kubectl label node <NODE> hibernaut.gke.io/preempting- && kubectl annotate node <NODE> hibernaut.gke.io/preempted-at- hibernaut.gke.io/preempted-boot-id- && kubectl uncordon <NODE>
+  ```
+
+- **Agent `SIGTERM` rollout protection timing and legacy snapshots**: Because the `v0.2.1 -> v0.2.2` rollout terminates the older `v0.2.1` agent binary, in-flight restore preservation during `SIGTERM` protects subsequent `v0.2.2 -> v0.2.3+` upgrades (not `v0.2.1 -> v0.2.2` itself). Existing `v0.2.1` snapshots created before `securityFingerprint` recording remain restorable and emit a one-time `LegacySnapshotSecurityFingerprint` warning.
+- **Two-step staged enable for `gcs.bucketsByQueue`**: Keep `gcs.bucketsByQueue` unset while first upgrading to `v0.2.2` so mixed-version nodes never see unknown queue upload buckets. After all controller and agent Pods finish rolling out to `v0.2.2`, enable `gcs.bucketsByQueue` in a second `helm upgrade`. If you stage new queue buckets in `gcs.allowedBuckets` first for zero-disruption live restores across a rolling update, move those buckets back out of `gcs.allowedBuckets` when adding them to `gcs.bucketsByQueue` (Helm enforces disjointness between `gcs.bucketsByQueue` and `gcs.allowedBuckets`, matching `gcs.bucketsByZone` below).
 
 ### From v0.2.0 to v0.2.1
 

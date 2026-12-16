@@ -1,15 +1,20 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// Modifications Copyright 2026 Google LLC
 // SPDX-License-Identifier: Apache-2.0
 
 package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os/exec"
 	"strings"
 	"testing"
+
+	"github.com/ai-dynamo/snapshot/agent/pkg/criu"
+	"github.com/ai-dynamo/snapshot/api/compat"
 )
 
 func exitStatusError(t *testing.T, script string) error {
@@ -164,5 +169,28 @@ func TestNSRestoreOutputResult(t *testing.T) {
 	}
 	if _, err := nsrestoreOutputOf(t, `{"restoredPID":0}`, "").result(); err == nil || err.Error() != "nsrestore returned invalid PID 0" {
 		t.Fatalf("result(no pid) = %v", err)
+	}
+}
+
+func TestNSRestoreOutputPreservesIncompatibleError(t *testing.T) {
+	orig := compat.NewIncompatibleError(compat.GateInspect, []compat.Mismatch{{
+		Check:  criu.CheckPodIPStack,
+		Source: "10.0.0.1,fd00::1",
+		Target: "10.0.0.2",
+	}})
+	payload, err := json.Marshal(RestoreInNamespaceResult{
+		Error:        orig.Error(),
+		Incompatible: orig,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := nsrestoreOutputOf(t, string(payload)+"\n", "").failure(exitStatusError(t, "exit 1"), nil)
+	var incompatErr *compat.IncompatibleError
+	if !errors.As(got, &incompatErr) {
+		t.Fatalf("expected *compat.IncompatibleError preserved across nsrestore boundary, got %T: %v", got, got)
+	}
+	if incompatErr.Gate != compat.GateInspect || len(incompatErr.Mismatches) != 1 || incompatErr.Mismatches[0].Check != criu.CheckPodIPStack {
+		t.Fatalf("unexpected mismatch metadata: %+v", incompatErr)
 	}
 }

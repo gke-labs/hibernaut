@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -27,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -71,6 +73,9 @@ func (c *Controller) listKueueWorkloadsReadOnly(ctx context.Context, ns string) 
 			return out
 		}
 		if lister == nil && pendingBoth {
+			return nil
+		}
+		if kwSt := c.kueueWorkloadCRDState(); kwSt == optionalCRDStateUnsynced || kwSt == optionalCRDStateForbidden {
 			return nil
 		}
 	}
@@ -610,6 +615,26 @@ func (c *Controller) effectiveBucketsByZone() map[string]string {
 	return parsed
 }
 
+func (c *Controller) effectiveBucketsByQueue() map[string]string {
+	if c != nil {
+		if gcs := c.currentGCSClient(); gcs != nil && gcs.IsS3() {
+			return nil
+		}
+		if len(c.bucketsByQueue) > 0 {
+			return c.bucketsByQueue
+		}
+	}
+	raw := strings.TrimSpace(os.Getenv("GCS_BUCKETS_BY_QUEUE"))
+	if raw == "" {
+		return nil
+	}
+	parsed, err := gcsstore.ParseBucketsByQueue(raw)
+	if err != nil {
+		return nil
+	}
+	return parsed
+}
+
 func (c *Controller) effectiveRetiredBuckets() []string {
 	if c != nil && len(c.retiredBuckets) > 0 {
 		return c.retiredBuckets
@@ -671,7 +696,7 @@ func (c *Controller) workloadStateOwnedBucketList() []string {
 }
 
 // writableBucketList returns the deduplicated writable upload bucket set W:
-// {effective state bucket, regional localBucket} U values(gcs.bucketsByZone).
+// {effective state bucket, regional localBucket} U values(gcs.bucketsByZone) U values(gcs.bucketsByQueue).
 // Retired buckets and peer allowedBuckets are never writable upload targets.
 func (c *Controller) writableBucketList() []string {
 	out := c.primaryAndLocalBucketList()
@@ -680,6 +705,12 @@ func (c *Controller) writableBucketList() []string {
 		seen[b] = true
 	}
 	for _, b := range gcsstore.SortedBucketsByZoneValues(c.effectiveBucketsByZone()) {
+		if b != "" && !seen[b] {
+			seen[b] = true
+			out = append(out, b)
+		}
+	}
+	for _, b := range gcsstore.SortedBucketMapValues(c.effectiveBucketsByQueue()) {
 		if b != "" && !seen[b] {
 			seen[b] = true
 			out = append(out, b)
@@ -956,6 +987,143 @@ func (c *Controller) asyncDeleteQueueCap() int {
 	return cap(c.asyncDeleteCh)
 }
 
+var asyncDeleteExplicitRetryBackoffs = []time.Duration{
+	250 * time.Millisecond,
+	1 * time.Second,
+	3 * time.Second,
+}
+
+type informerRestoreCheckResult uint8
+
+const (
+	informerRestoreNotActive informerRestoreCheckResult = iota
+	informerRestoreActive
+	informerRestoreUnavailable
+)
+
+func (c *Controller) isSnapshotActivelyRestoringInInformers(ns, snapID string, now time.Time) (informerRestoreCheckResult, string) {
+	if c == nil || snapID == "" {
+		return informerRestoreNotActive, ""
+	}
+	ref, podSynced := c.hasInformerPodRestoringFrom(ns, snapID)
+	if ref {
+		return informerRestoreActive, "pod-informer"
+	}
+	if !podSynced {
+		return informerRestoreUnavailable, "pod-informer-unsynced"
+	}
+	c.informersMu.RLock()
+	hibLister := c.hibernautLister
+	hibSynced := c.hibernautInformerSynced
+	c.informersMu.RUnlock()
+	if hibLister == nil || hibSynced == nil || !hibSynced() {
+		return informerRestoreUnavailable, "hibernaut-informer-unsynced"
+	}
+	var (
+		list []runtime.Object
+		err  error
+	)
+	if ns != "" {
+		list, err = hibLister.ByNamespace(ns).List(labels.Everything())
+	} else {
+		list, err = hibLister.List(labels.Everything())
+	}
+	if err != nil {
+		return informerRestoreUnavailable, fmt.Sprintf("hibernaut-lister-error: %v", err)
+	}
+	for _, o := range list {
+		if u, ok := o.(*unstructured.Unstructured); ok && u != nil && isSnapshotActivelyRestoring(u, snapID, now) {
+			return informerRestoreActive, "hibernaut-informer"
+		}
+	}
+	return informerRestoreNotActive, ""
+}
+
+func (c *Controller) executeExplicitStatusFirstBucketDelete(ctx context.Context, gcs *gcsstore.Client, bucket, ns, snapID string, expectedLeaderTerm uint64, enforceLeaderTerm bool) {
+	if c == nil || gcs == nil || bucket == "" || snapID == "" {
+		return
+	}
+	if !c.isOwnedBucket(bucket) {
+		c.log.V(1).Info("Refusing explicit status-first snapshot deletion against non-owned peer bucket",
+			"bucket", bucket,
+			"namespace", ns,
+			"snapshotID", snapID,
+		)
+		return
+	}
+	var lastErr error
+	for attempt := 0; attempt <= len(asyncDeleteExplicitRetryBackoffs); attempt++ {
+		if ctx.Err() != nil || !c.isOwnedBucket(bucket) {
+			return
+		}
+		if enforceLeaderTerm && c.leaderTerm.Load() != expectedLeaderTerm {
+			c.log.Info("Aborted explicit status-first snapshot deletion after leadership term changed; leaving tombstone for orphan sweep",
+				"bucket", bucket,
+				"namespace", ns,
+				"snapshotID", snapID,
+				"attempt", attempt+1,
+				"expectedLeaderTerm", expectedLeaderTerm,
+				"currentLeaderTerm", c.leaderTerm.Load(),
+			)
+			return
+		}
+		switch restoreState, detail := c.isSnapshotActivelyRestoringInInformers(ns, snapID, c.now()); restoreState {
+		case informerRestoreActive:
+			c.log.Info("Aborted explicit status-first snapshot deletion because snapshot is actively restoring; leaving tombstone for orphan sweep",
+				"bucket", bucket,
+				"namespace", ns,
+				"snapshotID", snapID,
+				"attempt", attempt+1,
+				"source", detail,
+			)
+			return
+		case informerRestoreUnavailable:
+			c.log.Info("Aborted explicit status-first snapshot deletion: informers unavailable/unsynced; tombstone left",
+				"bucket", bucket,
+				"namespace", ns,
+				"snapshotID", snapID,
+				"attempt", attempt+1,
+				"reason", detail,
+			)
+			return
+		}
+		_, err := gcs.WithBucket(bucket).DeleteSnapshotInNamespace(ctx, ns, snapID, c.log)
+		if err == nil {
+			return
+		}
+		lastErr = err
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return
+		}
+		if attempt == len(asyncDeleteExplicitRetryBackoffs) {
+			break
+		}
+		delay := asyncDeleteExplicitRetryBackoffs[attempt]
+		c.log.Info("Transient error during explicit status-first snapshot deletion; retrying",
+			"bucket", bucket,
+			"namespace", ns,
+			"snapshotID", snapID,
+			"attempt", attempt+1,
+			"maxAttempts", len(asyncDeleteExplicitRetryBackoffs)+1,
+			"delay", delay.String(),
+			"error", err.Error(),
+		)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+	c.log.Error(lastErr, "Explicit status-first snapshot deletion exhausted retries; leaving abandonedSnapshots tombstone for orphan sweep",
+		"bucket", bucket,
+		"namespace", ns,
+		"snapshotID", snapID,
+		"attempts", len(asyncDeleteExplicitRetryBackoffs)+1,
+	)
+}
+
 func (c *Controller) runAsyncDeleteTask(parentCtx context.Context, task asyncDeleteTask) {
 	defer c.finishAsyncDeleteTask(task.dedupKey)
 	delCtx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
@@ -1005,6 +1173,10 @@ func (c *Controller) runAsyncDeleteTask(parentCtx context.Context, task asyncDel
 		}
 	}
 	if task.bucket != "" {
+		if task.explicitStatusFirst {
+			c.executeExplicitStatusFirstBucketDelete(delCtx, c.currentGCSClient(), task.bucket, task.ns, task.snapID, task.expectedLeaderTerm, task.enforceLeaderTerm)
+			return
+		}
 		if !c.isOwnedBucket(task.bucket) {
 			c.log.V(1).Info("Refusing async snapshot deletion against non-owned peer bucket",
 				"bucket", task.bucket,
@@ -1036,7 +1208,7 @@ func (c *Controller) asyncDeleteDedupKey(bucket, ns, snapID string) string {
 }
 
 func (c *Controller) enqueueAsyncDeleteTaskWithStatus(ctx context.Context, bucket, ns, snapID string, orphanSweep bool, extraBuckets ...string) (enqueued bool, queueFull bool) {
-	return c.enqueueAsyncDeleteTaskInternal(ctx, bucket, ns, snapID, orphanSweep, nil, 0, false, extraBuckets...)
+	return c.enqueueAsyncDeleteTaskInternal(ctx, bucket, ns, snapID, orphanSweep, false, false, nil, 0, false, extraBuckets...)
 }
 
 func (c *Controller) enqueueAsyncOrphanSweepDeleteWithStatus(
@@ -1046,13 +1218,15 @@ func (c *Controller) enqueueAsyncOrphanSweepDeleteWithStatus(
 	expectedLeaderTerm uint64,
 	enforceLeaderTerm bool,
 ) (enqueued bool, queueFull bool) {
-	return c.enqueueAsyncDeleteTaskInternal(ctx, bucket, ns, snapID, true, liveConfirm, expectedLeaderTerm, enforceLeaderTerm)
+	return c.enqueueAsyncDeleteTaskInternal(ctx, bucket, ns, snapID, true, false, false, liveConfirm, expectedLeaderTerm, enforceLeaderTerm)
 }
 
 func (c *Controller) enqueueAsyncDeleteTaskInternal(
 	ctx context.Context,
 	bucket, ns, snapID string,
 	orphanSweep bool,
+	explicitStatusFirst bool,
+	dropOnFull bool,
 	liveConfirm *sweepLiveConfirmCache,
 	expectedLeaderTerm uint64,
 	enforceLeaderTerm bool,
@@ -1077,16 +1251,20 @@ func (c *Controller) enqueueAsyncDeleteTaskInternal(
 		return false, false
 	}
 	dedupKey := c.asyncDeleteDedupKey(bucket, ns, snapID)
+	if explicitStatusFirst {
+		dedupKey = "exp|" + dedupKey
+	}
 	task := asyncDeleteTask{
-		dedupKey:           dedupKey,
-		bucket:             bucket,
-		ns:                 ns,
-		snapID:             snapID,
-		extraBuckets:       slices.Clone(extraBuckets),
-		orphanSweep:        orphanSweep,
-		liveConfirm:        liveConfirm,
-		expectedLeaderTerm: expectedLeaderTerm,
-		enforceLeaderTerm:  enforceLeaderTerm,
+		dedupKey:            dedupKey,
+		bucket:              bucket,
+		ns:                  ns,
+		snapID:              snapID,
+		extraBuckets:        slices.Clone(extraBuckets),
+		orphanSweep:         orphanSweep,
+		explicitStatusFirst: explicitStatusFirst,
+		liveConfirm:         liveConfirm,
+		expectedLeaderTerm:  expectedLeaderTerm,
+		enforceLeaderTerm:   enforceLeaderTerm,
 	}
 
 	tryEnqueue := func() (sent bool, stop bool, qCap int) {
@@ -1095,7 +1273,11 @@ func (c *Controller) enqueueAsyncDeleteTaskInternal(
 		if ch == nil {
 			c.asyncDeleteMu.Unlock()
 			if bucket != "" {
-				_, _ = gcs.WithBucket(bucket).DeleteSnapshotInNamespace(ctx, ns, snapID, c.log)
+				if explicitStatusFirst {
+					c.executeExplicitStatusFirstBucketDelete(ctx, gcs, bucket, ns, snapID, expectedLeaderTerm, enforceLeaderTerm)
+				} else {
+					_, _ = gcs.WithBucket(bucket).DeleteSnapshotInNamespace(ctx, ns, snapID, c.log)
+				}
 			} else {
 				_, _ = c.deleteSnapshotAcrossBucketsWithNS(ctx, ns, snapID, extraBuckets...)
 			}
@@ -1127,12 +1309,18 @@ func (c *Controller) enqueueAsyncDeleteTaskInternal(
 		return sent, false
 	}
 
-	// Only orphan-sweep ("bkt|") tasks apply non-blocking drop-on-full backpressure.
-	// Explicit retention/expiry ("all|") deletes perform a brief bounded wait and then
-	// fall back synchronously so caller-cleared references are never silently leaked.
-	if orphanSweep {
+	// Orphan-sweep ("bkt|") and explicitly drop-on-full tasks (for example leader-term-fenced
+	// ABI-skew explicit deletes that already recorded a tombstone) apply non-blocking
+	// backpressure without falling back to inline synchronous deletion.
+	// Other explicit retention/expiry deletes perform a brief bounded wait and then fall
+	// back synchronously so caller-cleared references are never silently leaked.
+	if orphanSweep || dropOnFull {
 		if c.allowRateLimitedWarning("async-delete-queue-full", time.Minute) {
-			c.log.Info("Async GCS snapshot delete queue full; deferring orphan deletion to next sweep",
+			msg := "Async GCS snapshot delete queue full; deferring orphan deletion to next sweep"
+			if explicitStatusFirst {
+				msg = "Async GCS snapshot delete queue full; deferring explicit status-first deletion to orphan sweep (tombstone left)"
+			}
+			c.log.Info(msg,
 				"bucket", bucket,
 				"namespace", ns,
 				"snapshotID", snapID,
@@ -1167,6 +1355,7 @@ func (c *Controller) enqueueAsyncDeleteTaskInternal(
 			}()
 			if c.allowRateLimitedWarning("async-delete-explicit-sync-fallback", time.Minute) {
 				c.log.Info("Async GCS snapshot delete queue full; executing explicit snapshot deletion synchronously",
+					"bucket", bucket,
 					"namespace", ns,
 					"snapshotID", snapID,
 					"queueCapacity", qCap,
@@ -1174,7 +1363,15 @@ func (c *Controller) enqueueAsyncDeleteTaskInternal(
 			}
 			syncCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			_, _ = c.deleteSnapshotAcrossBucketsWithNS(syncCtx, ns, snapID, extraBuckets...)
+			if bucket != "" {
+				if explicitStatusFirst {
+					c.executeExplicitStatusFirstBucketDelete(syncCtx, gcs, bucket, ns, snapID, expectedLeaderTerm, enforceLeaderTerm)
+				} else {
+					_, _ = gcs.WithBucket(bucket).DeleteSnapshotInNamespace(syncCtx, ns, snapID, c.log)
+				}
+			} else {
+				_, _ = c.deleteSnapshotAcrossBucketsWithNS(syncCtx, ns, snapID, extraBuckets...)
+			}
 			return true, false
 		case <-ticker.C:
 			if sent, stop, _ := tryEnqueue(); stop {
@@ -1186,6 +1383,15 @@ func (c *Controller) enqueueAsyncDeleteTaskInternal(
 
 func (c *Controller) enqueueAsyncSnapshotDelete(ctx context.Context, ns, snapID string, extraBuckets ...string) {
 	_, _ = c.enqueueAsyncDeleteTaskWithStatus(ctx, "", ns, snapID, false, extraBuckets...)
+}
+
+func (c *Controller) enqueueAsyncExplicitBucketSnapshotDelete(ctx context.Context, bucket, ns, snapID string) bool {
+	enqueued, _ := c.enqueueAsyncDeleteTaskInternal(ctx, bucket, ns, snapID, false, true, false, nil, 0, false)
+	return enqueued
+}
+
+func (c *Controller) enqueueAsyncExplicitBucketSnapshotDeleteFenced(ctx context.Context, bucket, ns, snapID string, expectedLeaderTerm uint64, enforceLeaderTerm bool) (enqueued bool, queueFull bool) {
+	return c.enqueueAsyncDeleteTaskInternal(ctx, bucket, ns, snapID, false, true, true, nil, expectedLeaderTerm, enforceLeaderTerm)
 }
 
 func (c *Controller) enqueueAsyncBucketSnapshotDelete(ctx context.Context, bucket, ns, snapID string) bool {

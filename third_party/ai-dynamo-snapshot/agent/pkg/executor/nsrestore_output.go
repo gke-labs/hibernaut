@@ -59,6 +59,12 @@ func (o *nsrestoreOutput) failure(runErr, ctxErr error) error {
 func (o *nsrestoreOutput) cause(runErr error) error {
 	var result RestoreInNamespaceResult
 	if err := json.Unmarshal(o.Stdout(), &result); err == nil && result.Error != "" {
+		if result.Incompatible != nil && len(result.Incompatible.Mismatches) > 0 {
+			if result.Error == result.Incompatible.Error() {
+				return result.Incompatible
+			}
+			return fmt.Errorf("%s: %w", result.Error, result.Incompatible)
+		}
 		return errors.New(result.Error)
 	}
 	detail := o.detail()

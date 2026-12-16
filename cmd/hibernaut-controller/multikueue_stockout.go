@@ -17,6 +17,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
 	"github.com/gke-labs/hibernaut/pkg/events"
@@ -89,7 +91,7 @@ func (c *Controller) reconcileDeadNodePods(ctx context.Context, desired map[stri
 				continue
 			}
 		}
-		target, ok, _, _, _ := c.resolvePodTarget(ctx, p)
+		target, ok, _, _, _ := c.resolvePodTargetDetailed(ctx, p)
 		if !ok {
 			continue
 		}
@@ -258,6 +260,29 @@ func (c *Controller) hasMatchingKueueWorkload(ctx context.Context, dm desiredMig
 	return false
 }
 
+func (c *Controller) hasMultiKueueOriginWorkload(ctx context.Context, dm desiredMigration) bool {
+	if c == nil || c.dynClient == nil {
+		return false
+	}
+	for _, wl := range c.listKueueWorkloadsReadOnly(ctx, dm.Namespace) {
+		if wl != nil && wl.GetNamespace() == dm.Namespace && matchesKueueWorkload(wl, dm) &&
+			strings.TrimSpace(wl.GetLabels()[workload.LabelKueueMultiKueueOrigin]) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func smIsCrossCluster(sm *unstructured.Unstructured) bool {
+	if sm == nil {
+		return false
+	}
+	if cc, _, _ := unstructured.NestedBool(sm.Object, "status", "crossCluster"); cc {
+		return true
+	}
+	return hasCrossClusterMetadata(sm.GetLabels(), sm.GetAnnotations())
+}
+
 func (c *Controller) emitStockoutAnnotationIgnoredOnce(ctx context.Context, sm *unstructured.Unstructured, dm desiredMigration, pod *corev1.Pod) {
 	if c == nil {
 		return
@@ -322,7 +347,7 @@ func (c *Controller) checkStockoutFailover(ctx context.Context, sm *unstructured
 		if p == nil {
 			continue
 		}
-		t, ok, _, _, _ := c.resolvePodTarget(ctx, p)
+		t, ok, _, _, _ := c.resolvePodTargetDetailed(ctx, p)
 		if !ok || t.HibernautName != dm.Name {
 			continue
 		}
@@ -346,7 +371,12 @@ func (c *Controller) evictWorkloadOnStockout(ctx context.Context, sm *unstructur
 	// Only evict workloads managed by a Kueue Workload CR. Never fall back to raw
 	// spec.suspend=true on non-Kueue workloads because nothing would ever resume them,
 	// which would permanently wedge plain annotated Jobs/JobSets/PyTorchJobs in Suspended.
-	if !c.evictKueueWorkloadForMigration(ctx, dm, stockoutMsg) {
+	// Omit status.requeueState.requeueAt for single-cluster Kueue workloads and when the
+	// LocalQueue stopPolicy=Hold mechanism is enabled, so UpdateStatus does not assign
+	// field-manager ownership of requeueAt to hibernaut-controller against Kueue SSA.
+	includeRequeueBackoff := c != nil && !c.multiKueueStockoutHoldEnabled &&
+		(isCrossClusterOrMultiKueueMigration(dm) || c.hasMultiKueueOriginWorkload(ctx, dm) || smIsCrossCluster(sm))
+	if !c.evictKueueWorkloadForMigrationWithBackoff(ctx, dm, stockoutMsg, includeRequeueBackoff) {
 		c.emitStockoutAnnotationIgnoredOnce(ctx, sm, dm, pod)
 		if sm != nil && c.dynClient != nil {
 			curPhase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
@@ -553,10 +583,14 @@ func matchesKueueWorkload(wl *unstructured.Unstructured, dm desiredMigration) bo
 }
 
 func (c *Controller) evictKueueWorkloadForMigration(ctx context.Context, dm desiredMigration, stockoutMsg string) bool {
-	if c.dynClient == nil {
+	return c.evictKueueWorkloadForMigrationWithBackoff(ctx, dm, stockoutMsg, true)
+}
+
+func (c *Controller) evictKueueWorkloadForMigrationWithBackoff(ctx context.Context, dm desiredMigration, stockoutMsg string, includeRequeueBackoff bool) bool {
+	if c == nil || c.dynClient == nil {
 		return false
 	}
-	nowTime := time.Now().UTC()
+	nowTime := c.now().UTC()
 	now := nowTime.Format(time.RFC3339)
 	requeueAt := nowTime.Add(90 * time.Second).Format(time.RFC3339)
 	for _, gvr := range []schema.GroupVersionResource{kueueWorkloadV1Beta2GVR, kueueWorkloadV1Beta1GVR} {
@@ -604,27 +638,42 @@ func (c *Controller) evictKueueWorkloadForMigration(ctx context.Context, dm desi
 			}
 			_ = unstructured.SetNestedSlice(wl.Object, conds, "status", "conditions")
 
-			// Set status.requeueState.requeueAt in the future (matching Kueue's own
-			// WaitForPodsReady eviction path) so the local worker Kueue scheduler holds
-			// Evicted=True in backoff long enough for MultiKueue Manager to observe it
-			// across cross-region WAN links and reset AdmissionCheck to Retry.
-			// Preserve existing requeueState.count (capped at max(prevCount, 1)) instead of
-			// incrementing on every stockout probe cycle so Kueue backoffLimitCount never permanently
-			// deactivates long-running Spot waits.
-			prevCount, _, _ := unstructured.NestedInt64(wl.Object, "status", "requeueState", "count")
-			nextCount := max(prevCount, int64(1))
-			_ = unstructured.SetNestedMap(wl.Object, map[string]interface{}{
-				"count":     nextCount,
-				"requeueAt": requeueAt,
-			}, "status", "requeueState")
+			// Set status.requeueState.requeueAt in the future ONLY when includeRequeueBackoff is
+			// true (matching Kueue's own WaitForPodsReady eviction path) so the local worker Kueue
+			// scheduler holds Evicted=True in backoff long enough for MultiKueue Manager to observe
+			// it across cross-region WAN links and reset AdmissionCheck to Retry.
+			// Single-cluster and held-LocalQueue workloads omit status.requeueState entirely and
+			// leave any existing Kueue-managed entry untouched: writing requeueAt via UpdateStatus
+			// assigns field-manager ownership to hibernaut-controller, preventing Kueue's SSA
+			// PatchAdmissionStatus from clearing it via omitempty once elapsed.
+			if includeRequeueBackoff {
+				// Preserve existing requeueState.count (capped at max(prevCount, 1)) instead of
+				// incrementing on every stockout probe cycle so Kueue backoffLimitCount never permanently
+				// deactivates long-running Spot waits.
+				prevCount, _, _ := unstructured.NestedInt64(wl.Object, "status", "requeueState", "count")
+				nextCount := max(prevCount, int64(1))
+				_ = unstructured.SetNestedMap(wl.Object, map[string]interface{}{
+					"count":     nextCount,
+					"requeueAt": requeueAt,
+				}, "status", "requeueState")
+			}
 
 			if _, uErr := c.dynClient.Resource(gvr).Namespace(dm.Namespace).UpdateStatus(ctx, wl, metav1.UpdateOptions{}); uErr == nil {
-				c.log.Info("Evicted Kueue Workload on stockout for MultiKueue failover",
-					"workload", wl.GetName(),
-					"namespace", dm.Namespace,
-					"gvr", gvr.Version,
-					"requeueAt", requeueAt,
-				)
+				if includeRequeueBackoff {
+					c.log.Info("Evicted Kueue Workload on stockout for MultiKueue failover",
+						"workload", wl.GetName(),
+						"namespace", dm.Namespace,
+						"gvr", gvr.Version,
+						"requeueAt", requeueAt,
+					)
+				} else {
+					c.log.Info("Evicted Kueue Workload on stockout for MultiKueue failover",
+						"workload", wl.GetName(),
+						"namespace", dm.Namespace,
+						"gvr", gvr.Version,
+						"includeRequeueBackoff", false,
+					)
+				}
 				return true
 			} else {
 				if rollbackHold != nil {
@@ -922,6 +971,325 @@ func (c *Controller) releaseExpiredLocalQueueStockoutHolds(ctx context.Context) 
 		}
 		c.stockoutHoldIdleScanMu.Unlock()
 	}
+}
+
+const (
+	hibernautControllerFieldManager = "hibernaut-controller"
+	maxRequeueAtClearAttempts       = 3
+)
+
+func parseRFC3339Timestamp(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+func kueueWorkloadGVRForObject(wl *unstructured.Unstructured) schema.GroupVersionResource {
+	if wl != nil && strings.TrimSpace(wl.GetAPIVersion()) == "kueue.x-k8s.io/v1beta1" {
+		return kueueWorkloadV1Beta1GVR
+	}
+	return kueueWorkloadV1Beta2GVR
+}
+
+// managedFieldsOwnsRequeueAt reports whether the given manager holds ownership of
+// status.requeueState.requeueAt in Kubernetes server-side apply managedFields.
+func managedFieldsOwnsRequeueAt(entries []metav1.ManagedFieldsEntry, manager string) bool {
+	if manager == "" || len(entries) == 0 {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.Manager != manager {
+			continue
+		}
+		if entry.Subresource != "status" {
+			continue
+		}
+		if entry.FieldsV1 == nil || len(entry.FieldsV1.Raw) == 0 {
+			continue
+		}
+		var fields map[string]interface{}
+		if err := json.Unmarshal(entry.FieldsV1.Raw, &fields); err != nil {
+			continue
+		}
+		statusFields, ok := fields["f:status"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		requeueFields, ok := statusFields["f:requeueState"].(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if _, owned := requeueFields["f:requeueAt"]; owned {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	kueueRequeueAtCallTimeout = 5 * time.Second
+	maxRequeueAtMemoEntries   = 4096
+)
+
+type requeueAtBackoffEntry struct {
+	until time.Time
+	step  int
+}
+
+var requeueAtErrorBackoffSchedule = []time.Duration{
+	5 * time.Second,
+	15 * time.Second,
+	60 * time.Second,
+	5 * time.Minute,
+}
+
+func requeueAtErrorBackoff(step int) time.Duration {
+	if step <= 0 {
+		return requeueAtErrorBackoffSchedule[0]
+	}
+	if step >= len(requeueAtErrorBackoffSchedule) {
+		return requeueAtErrorBackoffSchedule[len(requeueAtErrorBackoffSchedule)-1]
+	}
+	return requeueAtErrorBackoffSchedule[step]
+}
+
+func withDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if _, hasDeadline := ctx.Deadline(); hasDeadline {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
+
+func (c *Controller) resetRequeueAtMemo() {
+	if c == nil {
+		return
+	}
+	c.requeueAtSkipMu.Lock()
+	c.requeueAtForeignRV = nil
+	c.requeueAtErrBackoff = nil
+	c.requeueAtSkipMu.Unlock()
+}
+
+func (c *Controller) shouldSkipRequeueAtClear(uid types.UID, rv string, now time.Time) bool {
+	if c == nil || uid == "" {
+		return false
+	}
+	c.requeueAtSkipMu.Lock()
+	defer c.requeueAtSkipMu.Unlock()
+	if rv != "" && c.requeueAtForeignRV != nil && c.requeueAtForeignRV[uid] == rv {
+		return true
+	}
+	if c.requeueAtErrBackoff != nil {
+		if be, ok := c.requeueAtErrBackoff[uid]; ok && now.Before(be.until) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Controller) recordRequeueAtForeignRV(uid types.UID, rv string) {
+	if c == nil || uid == "" || rv == "" {
+		return
+	}
+	c.requeueAtSkipMu.Lock()
+	if c.requeueAtForeignRV == nil {
+		c.requeueAtForeignRV = make(map[types.UID]string)
+	}
+	if _, exists := c.requeueAtForeignRV[uid]; !exists && len(c.requeueAtForeignRV) >= maxRequeueAtMemoEntries {
+		clear(c.requeueAtForeignRV)
+	}
+	c.requeueAtForeignRV[uid] = rv
+	if c.requeueAtErrBackoff != nil {
+		delete(c.requeueAtErrBackoff, uid)
+	}
+	c.requeueAtSkipMu.Unlock()
+}
+
+func (c *Controller) recordRequeueAtErrorBackoff(uid types.UID, now time.Time) {
+	if c == nil || uid == "" {
+		return
+	}
+	c.requeueAtSkipMu.Lock()
+	if c.requeueAtErrBackoff == nil {
+		c.requeueAtErrBackoff = make(map[types.UID]requeueAtBackoffEntry)
+	}
+	if _, exists := c.requeueAtErrBackoff[uid]; !exists && len(c.requeueAtErrBackoff) >= maxRequeueAtMemoEntries {
+		clear(c.requeueAtErrBackoff)
+	}
+	cur := c.requeueAtErrBackoff[uid]
+	c.requeueAtErrBackoff[uid] = requeueAtBackoffEntry{
+		until: now.Add(requeueAtErrorBackoff(cur.step)),
+		step:  cur.step + 1,
+	}
+	c.requeueAtSkipMu.Unlock()
+}
+
+func (c *Controller) clearRequeueAtMemoForUID(uid types.UID) {
+	if c == nil || uid == "" {
+		return
+	}
+	c.requeueAtSkipMu.Lock()
+	if c.requeueAtForeignRV != nil {
+		delete(c.requeueAtForeignRV, uid)
+	}
+	if c.requeueAtErrBackoff != nil {
+		delete(c.requeueAtErrBackoff, uid)
+	}
+	c.requeueAtSkipMu.Unlock()
+}
+
+func (c *Controller) candidateEvictedKueueWorkloads(ctx context.Context) []*unstructured.Unstructured {
+	if c.listersReady() && c.kueueEvictionIdxReady.Load() {
+		c.informersMu.RLock()
+		evIdx := c.kueueEvictionIdx
+		lister := c.kueueWorkloadLister
+		synced := c.kueueWorkloadInformerSynced
+		c.informersMu.RUnlock()
+		if evIdx != nil && lister != nil && synced != nil && synced() {
+			keys := evIdx.EvictedWorkloadKeys()
+			if len(keys) == 0 {
+				return nil
+			}
+			out := make([]*unstructured.Unstructured, 0, len(keys))
+			for _, key := range keys {
+				ns, name, ok := strings.Cut(key, "/")
+				if !ok || name == "" {
+					continue
+				}
+				obj, err := lister.ByNamespace(ns).Get(name)
+				if err != nil || obj == nil {
+					continue
+				}
+				if u, ok := obj.(*unstructured.Unstructured); ok && u != nil {
+					out = append(out, u)
+				}
+			}
+			return out
+		}
+	}
+	return c.listKueueWorkloadsReadOnly(ctx, "")
+}
+
+// reconcileExpiredControllerRequeueAt clears expired status.requeueState.requeueAt values
+// that were written by hibernaut-controller during unheld MultiKueue stockout eviction.
+// Kueue's SSA PatchAdmissionStatus cannot clear a field owned by a different manager via
+// omitempty, so this path reads the live Workload (retaining managedFields stripped from
+// the informer cache) and removes requeueAt via conflict-retried UpdateStatus only when
+// managedFields attributes it to hibernaut-controller.
+func (c *Controller) reconcileExpiredControllerRequeueAt(ctx context.Context) {
+	if c == nil || c.dynClient == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if c.informerGen.Load() > 0 && !c.listersReady() {
+		return
+	}
+	if c.listersReady() && c.kueueWorkloadCRDState() != optionalCRDStateSynced {
+		return
+	}
+	workloads := c.candidateEvictedKueueWorkloads(ctx)
+	if len(workloads) == 0 {
+		return
+	}
+	now := c.now().UTC()
+	for _, wl := range workloads {
+		if ctx.Err() != nil {
+			return
+		}
+		if wl == nil || !isUnstructuredConditionTrue(wl, "Evicted") {
+			continue
+		}
+		rawRQ, _, _ := unstructured.NestedString(wl.Object, "status", "requeueState", "requeueAt")
+		rqTime, ok := parseRFC3339Timestamp(rawRQ)
+		if !ok || !now.After(rqTime) {
+			continue
+		}
+		uid := wl.GetUID()
+		rv := wl.GetResourceVersion()
+		if c.shouldSkipRequeueAtClear(uid, rv, now) {
+			continue
+		}
+		c.clearExpiredControllerRequeueAt(ctx, kueueWorkloadGVRForObject(wl), wl.GetNamespace(), wl.GetName(), uid)
+	}
+}
+
+func (c *Controller) clearExpiredControllerRequeueAt(ctx context.Context, gvr schema.GroupVersionResource, ns, name string, cachedUID types.UID) {
+	for attempt := 0; attempt < maxRequeueAtClearAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return
+		}
+		getCtx, cancelGet := withDefaultTimeout(ctx, kueueRequeueAtCallTimeout)
+		wl, err := c.dynClient.Resource(gvr).Namespace(ns).Get(getCtx, name, metav1.GetOptions{})
+		cancelGet()
+		if err != nil {
+			if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+				c.clearRequeueAtMemoForUID(cachedUID)
+				return
+			}
+			c.recordRequeueAtErrorBackoff(cachedUID, c.now().UTC())
+			c.log.V(1).Info("Failed to read live Kueue Workload while checking expired requeueAt",
+				"workload", name, "namespace", ns, "gvr", gvr.Version, "error", err.Error())
+			return
+		}
+		if wl == nil {
+			c.clearRequeueAtMemoForUID(cachedUID)
+			return
+		}
+		wlUID := cmp.Or(wl.GetUID(), cachedUID)
+		if !isUnstructuredConditionTrue(wl, "Evicted") {
+			c.clearRequeueAtMemoForUID(wlUID)
+			return
+		}
+		rawRQ, _, _ := unstructured.NestedString(wl.Object, "status", "requeueState", "requeueAt")
+		rqTime, ok := parseRFC3339Timestamp(rawRQ)
+		if !ok || !c.now().UTC().After(rqTime) {
+			c.clearRequeueAtMemoForUID(wlUID)
+			return
+		}
+		if !managedFieldsOwnsRequeueAt(wl.GetManagedFields(), hibernautControllerFieldManager) {
+			c.recordRequeueAtForeignRV(wlUID, wl.GetResourceVersion())
+			return
+		}
+		wl = wl.DeepCopy()
+		unstructured.RemoveNestedField(wl.Object, "status", "requeueState", "requeueAt")
+		if rqMap, found, _ := unstructured.NestedMap(wl.Object, "status", "requeueState"); found && len(rqMap) == 0 {
+			unstructured.RemoveNestedField(wl.Object, "status", "requeueState")
+		}
+		updCtx, cancelUpd := withDefaultTimeout(ctx, kueueRequeueAtCallTimeout)
+		_, uErr := c.dynClient.Resource(gvr).Namespace(ns).UpdateStatus(updCtx, wl, metav1.UpdateOptions{})
+		cancelUpd()
+		if uErr == nil {
+			c.clearRequeueAtMemoForUID(wlUID)
+			c.log.Info("Cleared expired controller-owned Kueue Workload requeueAt",
+				"workload", name, "namespace", ns, "gvr", gvr.Version, "expiredRequeueAt", rawRQ)
+			return
+		} else if apierrors.IsConflict(uErr) {
+			continue
+		} else if apierrors.IsNotFound(uErr) {
+			c.clearRequeueAtMemoForUID(wlUID)
+			return
+		} else {
+			c.recordRequeueAtErrorBackoff(wlUID, c.now().UTC())
+			c.log.Error(uErr, "Failed to clear expired controller-owned Kueue Workload requeueAt",
+				"workload", name, "namespace", ns, "gvr", gvr.Version)
+			return
+		}
+	}
+	c.log.V(1).Info("Exhausted conflict retries clearing expired controller-owned Kueue Workload requeueAt",
+		"workload", name, "namespace", ns, "gvr", gvr.Version)
 }
 
 func (c *Controller) deactivateKueueWorkloadForMigration(ctx context.Context, dm desiredMigration) (matched bool, deactivated bool) {

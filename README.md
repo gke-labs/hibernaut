@@ -2,7 +2,7 @@
 
 Hibernaut checkpoints single-node GPU (and supported x86_64 CPU-only) training and batch workloads on Google Kubernetes Engine (GKE) and warm-restores them on replacement capacity, with no application code changes. It preserves training progress across Spot VM preemption, Kueue and plain kube-scheduler `PriorityClass` priority preemption, and regional GPU capacity stockouts in MultiKueue setups.
 
-> This is not an officially supported Google product. Eligibility for the [Google Open Source Software Vulnerability Rewards Program](https://bughunters.google.com/open-source-security) is determined by the [Google Open Source Software Vulnerability Reward Program Rules](https://bughunters.google.com/about/rules/open-source/google-open-source-software-vulnerability-reward-program-rules). GKE Hibernaut (`v0.2.1`, `hibernaut.gke.io/v1alpha1`) is open-source software licensed under the [Apache License 2.0](./LICENSE).
+> This is not an officially supported Google product. Eligibility for the [Google Open Source Software Vulnerability Rewards Program](https://bughunters.google.com/open-source-security) is determined by the [Google Open Source Software Vulnerability Reward Program Rules](https://bughunters.google.com/about/rules/open-source/google-open-source-software-vulnerability-reward-program-rules). Hibernaut (`v0.2.2`, `hibernaut.gke.io/v1alpha1`) is open-source software licensed under the [Apache License 2.0](./LICENSE).
 
 ---
 
@@ -59,9 +59,9 @@ Hibernaut uses NVIDIA `cuda-checkpoint`, `CuInterpose`, and CRIU to checkpoint a
 
 ---
 
-## Quickstart (`v0.2.1`)
+## Quickstart (`v0.2.2`)
 
-These steps summarize the fastest walkthrough: installing Hibernaut on GKE Standard with a regional Cloud Storage bucket and testing a 1-GPU Spot Job. The [quickstart guide](./docs/quickstart.md) has every command, including IAM setup, verification, cleanup, and optional Kueue and MultiKueue setup. To use manual node pools without ComputeClasses, see [Preemption scenarios](./docs/preemption.md#spot-vm-preemption-on-manual-node-pools).
+These steps summarize the fastest walkthrough: building the image from source, installing Hibernaut on GKE Standard with a regional Cloud Storage bucket, and testing a 1-GPU Spot Job. Prebuilt signed container images are published separately once image-publishing review completes; until then, build from source using the steps below or the [quickstart guide](./docs/quickstart.md), which has every command including IAM setup, verification, cleanup, and optional Kueue and MultiKueue setup. To use manual node pools without ComputeClasses, see [Preemption scenarios](./docs/preemption.md#spot-vm-preemption-on-manual-node-pools).
 
 Before you install, check that Hibernaut is not already installed. Install one release per cluster, and never apply `deploy/manifests/install.yaml` to a Helm-managed cluster:
 
@@ -73,7 +73,7 @@ kubectl get mutatingwebhookconfigurations,crd | grep hibernaut
 1. **Get the source and set variables:**
 
    ```bash
-   git clone --branch v0.2.1 https://github.com/gke-labs/hibernaut.git
+   git clone --branch v0.2.2 https://github.com/gke-labs/hibernaut.git
    cd hibernaut
 
    export PROJECT_ID="<YOUR_GCP_PROJECT_ID>"
@@ -86,7 +86,7 @@ kubectl get mutatingwebhookconfigurations,crd | grep hibernaut
 
 2. **Create the cluster, bucket, and IAM bindings.** Follow [quickstart Section 1](./docs/quickstart.md#1-enable-google-cloud-apis-bootstrap-gke--bind-workload-identity-iam) to enable the APIs, create a minimal node service account and a GKE Standard cluster with Workload Identity Federation, create the snapshot bucket with its lifecycle rule, grant the bucket and Capacity Advisor roles, and create the Artifact Registry repository.
 
-3. **Build and push `gke-hibernaut:v0.2.1`** with Cloud Build. First create the build service account as described in [quickstart Section 2.1](./docs/quickstart.md#21-create-a-dedicated-least-privilege-cloud-build-service-account-recommended-for-cloud-build), which also sets `BUILDER_SA` and `CB_STAGE_BUCKET`. On a new project with the default 10-vCPU Cloud Build quota, add `--machine-type=e2-highcpu-8`. Because `.gcloudignore` keeps the `.git` directory out of the uploaded source, the command passes the commit SHA in `_GIT_COMMIT`:
+3. **Build and push `gke-hibernaut:v0.2.2`** with Cloud Build. First create the build service account as described in [quickstart Section 2.1](./docs/quickstart.md#21-create-a-dedicated-least-privilege-cloud-build-service-account-recommended-for-cloud-build), which also sets `BUILDER_SA` and `CB_STAGE_BUCKET`. On a new project with the default 10-vCPU Cloud Build quota, add `--machine-type=e2-highcpu-8`. Because `.gcloudignore` keeps the `.git` directory out of the uploaded source, the command passes the commit SHA in `_GIT_COMMIT`:
 
    ```bash
    gcloud builds submit \
@@ -94,23 +94,23 @@ kubectl get mutatingwebhookconfigurations,crd | grep hibernaut
      --config=cloudbuild.yaml \
      --gcs-source-staging-dir="gs://${CB_STAGE_BUCKET}/source" \
      --service-account="projects/${PROJECT_ID}/serviceAccounts/${BUILDER_SA}" \
-     --substitutions="_IMAGE_REPO=${IMAGE_REPO},_GIT_COMMIT=$(git rev-parse --short=12 HEAD),_SBOM_GCS_URI=gs://${CB_STAGE_BUCKET}/sbom/v0.2.1" \
+     --substitutions="_IMAGE_REPO=${IMAGE_REPO},_GIT_COMMIT=$(git rev-parse --short=12 HEAD),_SBOM_GCS_URI=gs://${CB_STAGE_BUCKET}/sbom/v0.2.2" \
      .
    ```
 
-   To build locally instead, run `make docker-build IMAGE_REPO="${IMAGE_REPO}"`, then `docker push "${IMAGE_REPO}:v0.2.1"`.
+   To build locally instead, run `make docker-build IMAGE_REPO="${IMAGE_REPO}"`, then `docker push "${IMAGE_REPO}:v0.2.2"`.
 
 4. **Install Hibernaut, pinned to the image digest:**
 
    ```bash
    export HIBERNAUT_DIGEST="$(gcloud artifacts docker images describe \
-     "${IMAGE_REPO}:v0.2.1" \
+     "${IMAGE_REPO}:v0.2.2" \
      --format='value(image_summary.digest)')"
 
    cat <<EOF > my-values.yaml
    image:
      repository: "${IMAGE_REPO}"
-     tag: "v0.2.1"
+     tag: "v0.2.2"
      digest: "${HIBERNAUT_DIGEST}"
    gcs:
      bucket: "${SNAPSHOT_BUCKET}"
@@ -284,7 +284,7 @@ Operational guardrails: keep `/dev/shm` dense and under 512 MiB on Spot workload
 
 | Path | Purpose |
 | :--- | :--- |
-| [`VERSION`](./VERSION) | Canonical Semantic Version (`0.2.1`) synchronized across Helm, Go binaries, and container builds |
+| [`VERSION`](./VERSION) | Canonical Semantic Version (`0.2.2`) synchronized across Helm, Go binaries, and container builds |
 | [`cmd/hibernaut-controller/`](./cmd/hibernaut-controller) | Control plane: mutating webhook, `Hibernaut` reconciler, leader election, Kueue and MultiKueue stockout handling, and Spot Capacity Advisor |
 | [`cmd/hibernaut-agent/`](./cmd/hibernaut-agent) | Node agent: preemption detection, `preStop` checkpoints, warm restores, NVML collector pause, and `tmpfs` staging |
 | [`pkg/`](./pkg) | Shared Go packages, including [`gcsstore`](./pkg/gcsstore) (Cloud Storage JSON and XML, S3 SigV4, LiveTail, CRIU page server), [`workload`](./pkg/workload), [`internalauth`](./pkg/internalauth), [`events`](./pkg/events), [`metrics`](./pkg/metrics), and [`buildinfo`](./pkg/buildinfo) |
@@ -315,6 +315,14 @@ make docker-build IMAGE_REPO="us-central1-docker.pkg.dev/${PROJECT_ID}/gke-hiber
 ```
 
 See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for the development environment and contribution process.
+
+---
+
+## Releases and Contributions
+
+Each release is published on the [Releases](https://github.com/gke-labs/hibernaut/releases) page as an annotated `vX.Y.Z` tag with GitHub-generated source archives (`Hibernaut vX.Y.Z`, exported as one squashed linear commit on `main` with `SOURCE_COMMIT` provenance, never force-pushed). Prebuilt signed container images and 7 image release assets (digest list, Sigstore signature bundle, SPDX and CycloneDX SBOMs, dpkg manifest, legal and GPL source tarball, and a prebuilt-image install manifest) are added separately when the container image is promoted after image-publishing review completes; until then, build the runtime image from source per [`docs/quickstart.md`](./docs/quickstart.md).
+
+External pull requests are reviewed on GitHub after CLA verification, applied upstream with `Co-authored-by:`, and closed with a link to the release that ships them; Dependabot pull requests (monthly with a 7-day cooldown for Go, Cargo, and Docker; weekly with a 7-day cooldown for GitHub Actions) are batched upstream and shipped in the next release. See [`CONTRIBUTING.md`](./CONTRIBUTING.md#how-changes-reach-this-repository) and [`MAINTAINERS.md`](./MAINTAINERS.md).
 
 ---
 

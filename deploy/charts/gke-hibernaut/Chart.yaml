@@ -13,17 +13,16 @@
 # limitations under the License.
 apiVersion: v2
 name: gke-hibernaut
-description: Zero-code state-preserving checkpoint and restore for preemptible batch and AI workloads on GKE - GKE Hibernaut
+description: Zero-code state-preserving checkpoint and restore for preemptible batch and AI workloads on GKE
 type: application
-version: 0.2.1
-appVersion: "v0.2.1"
+version: 0.2.2
+appVersion: "v0.2.2"
 home: https://github.com/gke-labs/hibernaut
 sources:
   - https://github.com/gke-labs/hibernaut
 keywords:
   - gke
   - hibernaut
-  - pod-migration
   - spot
   - gpu
   - criu

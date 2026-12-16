@@ -66,15 +66,17 @@ func CheckpointNeedsSourceKill(err error) bool {
 
 // CheckpointRequest holds the content-owned inputs for a checkpoint operation.
 type CheckpointRequest struct {
-	ContainerID   string
-	ContainerName string
-	ContentUID    string
-	StartedAt     time.Time
-	NodeName      string
-	PodName       string
-	PodNamespace  string
-	PodIP         string
-	Clientset     kubernetes.Interface
+	ContainerID    string
+	ContainerName  string
+	ContentUID     string
+	StartedAt      time.Time
+	NodeName       string
+	PodName        string
+	PodNamespace   string
+	PodIP          string
+	PodIPs         []string
+	DNSNameservers []string
+	Clientset      kubernetes.Interface
 
 	// StoreID binds this capture to a configured store; empty means legacy.
 	StoreID string
@@ -144,6 +146,14 @@ type CheckpointRequest struct {
 
 	// OnPhaseTimings, when non-nil, receives recorded checkpoint sub-phase durations.
 	OnPhaseTimings func(CheckpointPhaseTimings)
+
+	// SecurityFingerprint is an optional caller-computed digest over enforced
+	// Pod security context fields, persisted in manifest.yaml when non-empty.
+	SecurityFingerprint string
+
+	// SecurityAdvisory is an optional caller-computed canonical summary of
+	// warn-only seccomp, AppArmor, and SELinux profiles, persisted in manifest.yaml.
+	SecurityAdvisory string
 }
 
 // CheckpointPhaseTimings reports sub-phase durations for a checkpoint capture.
@@ -849,6 +859,12 @@ func configureCheckpoint(
 		overlayManifest,
 		types.NewHostManifest(cfg.HostKernelVersion).WithCPUFeatures(ReadHostCPUFeatures()),
 	)
+	if len(req.PodIPs) > 0 {
+		m.K8s.PodIPs = slices.Clone(req.PodIPs)
+	}
+	if len(req.DNSNameservers) > 0 {
+		m.K8s.DNSNameservers = slices.Clone(req.DNSNameservers)
+	}
 	if len(state.ProcessCgroups) > 0 {
 		m.K8s.PodCgroupSlices = slices.Clone(state.PodCgroupSlices)
 		m.K8s.ProcessCgroups = slices.Clone(state.ProcessCgroups)
@@ -862,6 +878,8 @@ func configureCheckpoint(
 		}
 	}
 	m.CuInterpose = state.CuInterpose
+	m.SecurityFingerprint = strings.TrimSpace(req.SecurityFingerprint)
+	m.SecurityAdvisory = strings.TrimSpace(req.SecurityAdvisory)
 
 	if err := types.WriteManifest(checkpointDir, m); err != nil {
 		return nil, nil, fmt.Errorf("failed to write checkpoint manifest: %w", err)

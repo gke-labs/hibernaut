@@ -91,7 +91,22 @@ func podHostNamespacesDetail(pod *corev1.Pod) string {
 	return strings.Join(shared, ", ")
 }
 
+func (a *HibernautAgent) effectiveAllowedRuntimeClasses() []string {
+	if a == nil {
+		return nil
+	}
+	return a.allowedRuntimeClasses
+}
+
+func (a *HibernautAgent) isUnsupportedPod(pod *corev1.Pod) bool {
+	return isUnsupportedAgentPodWithAllowedRuntimes(pod, a.effectiveAllowedRuntimeClasses())
+}
+
 func isUnsupportedAgentPod(pod *corev1.Pod) bool {
+	return isUnsupportedAgentPodWithAllowedRuntimes(pod, nil)
+}
+
+func isUnsupportedAgentPodWithAllowedRuntimes(pod *corev1.Pod, allowedRuntimeClasses []string) bool {
 	if pod == nil {
 		return false
 	}
@@ -105,6 +120,9 @@ func isUnsupportedAgentPod(pod *corev1.Pod) bool {
 		return true
 	}
 	if bypass, _ := workload.PodRequiresSecurityBypass(pod); bypass {
+		return true
+	}
+	if unsupRC, _ := workload.PodHasUnsupportedRuntimeClass(pod, allowedRuntimeClasses); unsupRC {
 		return true
 	}
 	return false
@@ -213,6 +231,19 @@ func (a *HibernautAgent) refuseUnsupportedAgentPod(pod *corev1.Pod, phase string
 			)
 		}
 		a.emitUnsupportedPodWarningEventOnce(pod, events.ReasonUnsupportedWorkload,
+			fmt.Sprintf("Refused Hibernaut checkpoint/restore for pod %s/%s: %s", pod.Namespace, pod.Name, reason))
+		return true
+	}
+	if unsupRC, reason := workload.PodHasUnsupportedRuntimeClass(pod, a.effectiveAllowedRuntimeClasses()); unsupRC {
+		if a.shouldLogUnsupportedAgentPod(pod, phase) {
+			a.log.Info("Skipping unsupported runtimeClassName pod in defense-in-depth preflight",
+				"pod", pod.Name,
+				"namespace", pod.Namespace,
+				"phase", phase,
+				"reason", reason,
+			)
+		}
+		a.emitUnsupportedPodWarningEventOnce(pod, workload.EventReasonRuntimeClassUnsupported,
 			fmt.Sprintf("Refused Hibernaut checkpoint/restore for pod %s/%s: %s", pod.Namespace, pod.Name, reason))
 		return true
 	}

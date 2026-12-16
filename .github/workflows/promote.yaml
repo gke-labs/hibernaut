@@ -1,0 +1,107 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Promote Release Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release semantic version without leading v (for example 1.2.3)
+        required: true
+        type: string
+      staging_digest:
+        description: Staging image digest to promote (sha256:<64 lowercase hex>)
+        required: true
+        type: string
+      staging_run_id:
+        description: Numeric GitHub Actions run ID of a successful Build Staging Image run
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-promote
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    name: Promote, Sign, and Attach Release Image Assets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: promote
+    permissions:
+      contents: write # Upload promoted image release assets to the GitHub Release.
+      packages: write # Copy image by digest to ghcr.io and push cosign signature.
+      id-token: write # Mint OIDC token for keyless cosign signing.
+      actions: read # Verify and download artifacts from the build-staging run.
+    steps:
+      - name: Validate workflow inputs
+        id: validate
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_STAGING_DIGEST: ${{ inputs.staging_digest }}
+          INPUT_STAGING_RUN_ID: ${{ inputs.staging_run_id }}
+          GITHUB_WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${INPUT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: invalid version '${INPUT_VERSION}' (expected X.Y.Z without leading 'v')" >&2
+            exit 1
+          fi
+          VER_ESCAPED="${INPUT_VERSION//./\\.}"
+          WANT_WF_REF_RE="^gke-labs/hibernaut/\\.github/workflows/promote\\.yaml@(refs/heads/main|refs/tags/v${VER_ESCAPED})$"
+          if [[ ! "${GITHUB_WORKFLOW_REF:-}" =~ ${WANT_WF_REF_RE} ]]; then
+            echo "ERROR: promote workflow must run from refs/heads/main or refs/tags/v${INPUT_VERSION} (got '${GITHUB_WORKFLOW_REF:-unset}')" >&2
+            exit 1
+          fi
+          if [[ ! "${INPUT_STAGING_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "ERROR: invalid staging_digest '${INPUT_STAGING_DIGEST}' (expected sha256:<64 lowercase hex>)" >&2
+            exit 1
+          fi
+          if [[ ! "${INPUT_STAGING_RUN_ID}" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: invalid staging_run_id '${INPUT_STAGING_RUN_ID}' (expected numeric workflow run ID)" >&2
+            exit 1
+          fi
+          printf 'tag=v%s\n' "${INPUT_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Checkout exact release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.validate.outputs.tag }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Install Python PyYAML
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml
+
+      - name: Promote image by digest, sign with cosign, and upload release assets
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_STAGING_DIGEST: ${{ inputs.staging_digest }}
+          INPUT_STAGING_RUN_ID: ${{ inputs.staging_run_id }}
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_WORKFLOW_REF: ${{ github.workflow_ref }}
+          GH_TOKEN: ${{ github.token }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ github.token }}
+          STAGING_IMAGE: ghcr.io/gke-labs/hibernaut-staging
+          PUBLIC_IMAGE: ghcr.io/gke-labs/hibernaut
+        run: |
+          set -euo pipefail
+          bash hack/release/promote-release.sh

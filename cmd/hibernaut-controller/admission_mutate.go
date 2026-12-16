@@ -178,6 +178,30 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, secWarn)
 	}
 
+	if unsupRC, rcWarn := workload.PodHasUnsupportedRuntimeClass(&pod, c.allowedRuntimeClasses); unsupRC {
+		if !isDryRun {
+			recordWebhookBypassed(workload.EventReasonRuntimeClassUnsupported)
+			if c.canEmitEvents() {
+				ownerRef := resolvePodPrimaryOwnerObjectRef(&pod, ns)
+				warnKey := fmt.Sprintf("rc-unsup:%s/%s/%s", ns, cmp.Or(ownerRef.Kind, "Pod"), cmp.Or(ownerRef.Name, pod.Name, pod.GenerateName, "pod"))
+				if c.allowRateLimitedWarning(warnKey, 10*time.Minute) {
+					var refs []events.ObjectRef
+					if pod.Name != "" {
+						refs = append(refs, events.RefFromPod(&pod))
+					}
+					if ownerRef.Name != "" {
+						refs = append(refs, ownerRef)
+					}
+					c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonRuntimeClassUnsupported, rcWarn, refs...)
+				}
+			}
+		}
+		if isDryRun && !wasInjectedPass1 {
+			return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{rcWarn}}
+		}
+		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, rcWarn)
+	}
+
 	if workload.PodRequestsTPUs(&pod) {
 		tpuWarn := "Pod requests google.com/tpu accelerator resources, which are not supported by Hibernaut; bypassing Hibernaut mutation"
 		if !isDryRun {
@@ -349,12 +373,9 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		}
 	}
 
-	// Layer 1 WorkloadKeyCollision guard: query podByMigrationIndex for any active non-terminal
-	// Pod already bound to target.HibernautName without a distinct replica-index, exempting
-	// only the source Pod of preExistingSM during a bounded deferred-kill handoff window.
-	if colliding, collidingPodName, colReason := c.detectWorkloadKeyCollisionAtAdmissionWithSM(ctx, ns, target.HibernautName, &pod, preExistingSM); colliding {
+	respondCollision := func(p *corev1.Pod, collidingPodName, colReason string) *admissionv1.AdmissionResponse {
 		if target.WorkloadKind == workload.KindDeployment && deployObj != nil && deployObj.UID != "" {
-			if incomingHash := strings.TrimSpace(pod.Labels[workload.LabelPodTemplateHash]); incomingHash != "" {
+			if incomingHash := strings.TrimSpace(p.Labels[workload.LabelPodTemplateHash]); incomingHash != "" {
 				var cp *corev1.Pod
 				if collidingPodName != "" {
 					cp = c.getCachedOrLivePodForCollision(ctx, ns, collidingPodName)
@@ -374,7 +395,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 							Allowed: false,
 							Result: &metav1.Status{
 								Status:  metav1.StatusFailure,
-								Message: fmt.Sprintf("Deployment rollout Pod %s/%s (templateHash=%s) is waiting for prior revision Pod %s/%s to terminate; retry admission", ns, cmp.Or(pod.Name, pod.GenerateName), incomingHash, ns, collidingPodName),
+								Message: fmt.Sprintf("Deployment rollout Pod %s/%s (templateHash=%s) is waiting for prior revision Pod %s/%s to terminate; retry admission", ns, cmp.Or(p.Name, p.GenerateName), incomingHash, ns, collidingPodName),
 								Reason:  metav1.StatusReasonInternalError,
 								Code:    http.StatusInternalServerError,
 							},
@@ -386,15 +407,15 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		if !isDryRun {
 			recordWebhookBypassed(workload.EventReasonWorkloadKeyCollision)
 			if c.canEmitEvents() {
-				warnKey := fmt.Sprintf("key-collision:%s/%s/%s", ns, target.HibernautName, cmp.Or(pod.Name, pod.GenerateName, collidingPodName))
+				warnKey := fmt.Sprintf("key-collision:%s/%s/%s", ns, target.HibernautName, cmp.Or(p.Name, p.GenerateName, collidingPodName))
 				if c.allowRateLimitedWarning(warnKey, 5*time.Minute) {
 					refs := []events.ObjectRef{
 						{APIVersion: "hibernaut.gke.io/v1alpha1", Kind: "Hibernaut", Namespace: ns, Name: target.HibernautName},
 					}
-					if pod.Name != "" {
-						refs = append(refs, events.RefFromPod(&pod))
+					if p.Name != "" {
+						refs = append(refs, events.RefFromPod(p))
 					}
-					if ownerRef := resolvePodPrimaryOwnerObjectRef(&pod, ns); ownerRef.Name != "" {
+					if ownerRef := resolvePodPrimaryOwnerObjectRef(p, ns); ownerRef.Name != "" {
 						refs = append(refs, ownerRef)
 					}
 					c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonWorkloadKeyCollision, colReason, refs...)
@@ -404,7 +425,19 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		if isDryRun && !wasInjectedPass1 {
 			return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{colReason}}
 		}
-		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, colReason)
+		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(p, hadIncomingAnnotations, wasInjectedPass1, colReason)
+	}
+
+	// Layer 1 WorkloadKeyCollision guard: query podByMigrationIndex for any active non-terminal
+	// Pod already bound to target.HibernautName without a distinct replica-index, exempting
+	// only the source Pod of preExistingSM during a bounded deferred-kill handoff window.
+	colliding, collidingPodName, colReason, exemptedCollisionPods := c.detectWorkloadKeyCollisionAtAdmissionDetailed(ctx, ns, target.HibernautName, &pod, preExistingSM)
+	if colliding {
+		return respondCollision(&pod, collidingPodName, colReason)
+	}
+	var bypassPod *corev1.Pod
+	if len(exemptedCollisionPods) > 0 {
+		bypassPod = pod.DeepCopy()
 	}
 
 	var restoreTarget, restoreBucket, uploadBucketOverride, preemptedNode, currentNode, fallbackPolicy string
@@ -663,6 +696,9 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 								Code:    http.StatusInternalServerError,
 							},
 						}
+					}
+					if len(exemptedCollisionPods) > 0 {
+						return respondCollision(bypassPod, exemptedCollisionPods[0].name, formatWorkloadKeyCollisionMessage(ns, bypassPod, exemptedCollisionPods[0].name, target.HibernautName))
 					}
 					if !isDryRun {
 						updatedSM, abandonErr := c.abandonDeploymentSnapshotsOnRollout(ctx, ns, sm, storedHash, incomingHash)
@@ -1086,7 +1122,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 			}
 		} else {
 			bktMsg := fmt.Sprintf(
-				"User-supplied annotation %s=%q is not in the controller's writable bucket set and was stripped on first-launch Pod admission; configure gcs.bucket, gcs.localBucket, or gcs.bucketsByZone to allow uploads to this bucket",
+				"User-supplied annotation %s=%q is not in the controller's writable bucket set and was stripped on first-launch Pod admission; configure gcs.bucket, gcs.localBucket, gcs.bucketsByQueue, or gcs.bucketsByZone to allow uploads to this bucket",
 				annSnapshotBucket, userSuppliedSnapshotBucket,
 			)
 			admissionWarnings = append(admissionWarnings, bktMsg)
@@ -1897,6 +1933,24 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		ops = append(ops, patchOp{Op: affOp, Path: "/spec/affinity", Value: affinity})
 	}
 
+	if len(exemptedCollisionPods) > 0 {
+		reColliding, rePodName, reReason, reErr := c.recheckDeferredKillCollisionExemptions(ctx, ns, target.HibernautName, bypassPod, exemptedCollisionPods)
+		if reErr != nil {
+			return &admissionv1.AdmissionResponse{
+				Allowed: false,
+				Result: &metav1.Status{
+					Status:  metav1.StatusFailure,
+					Message: fmt.Sprintf("failed to inspect companion Pod or Hibernaut %s/%s: %v", ns, target.HibernautName, reErr),
+					Reason:  metav1.StatusReasonInternalError,
+					Code:    http.StatusInternalServerError,
+				},
+			}
+		}
+		if reColliding {
+			return respondCollision(bypassPod, rePodName, reReason)
+		}
+	}
+
 	patchBytes, err := json.Marshal(ops)
 	if err != nil {
 		c.log.Error(err, "Failed to marshal webhook patch")
@@ -2067,8 +2121,12 @@ func (c *Controller) lookupComputeClassObjectWithErr(ctx context.Context, ccName
 	if c == nil || ccName == "" {
 		return nil, nil
 	}
-	if cached := c.getCachedComputeClass(ccName); cached != nil {
+	cached, st := c.getCachedOptionalGVRWithState(computeClassGVR, "", ccName)
+	if cached != nil {
 		return cached, nil
+	}
+	if st == optionalCRDStateForbidden {
+		return nil, apierrors.NewForbidden(computeClassGVR.GroupResource(), ccName, errors.New("ComputeClass access forbidden by RBAC"))
 	}
 	whDyn := c.webhookDynamicClient()
 	if whDyn == nil {
@@ -2354,8 +2412,25 @@ func stripPass1HibernautSpecMutations(pod *corev1.Pod, wasEntrypointOnly bool) {
 		pod.Spec.SecurityContext.SeccompProfile.Type == corev1.SeccompProfileTypeLocalhost &&
 		pod.Spec.SecurityContext.SeccompProfile.LocalhostProfile != nil &&
 		*pod.Spec.SecurityContext.SeccompProfile.LocalhostProfile == internalauth.SeccompProfileRelPath {
-		pod.Spec.SecurityContext.SeccompProfile = nil
+		scCopy := pod.Spec.SecurityContext.DeepCopy()
+		scCopy.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
+		pod.Spec.SecurityContext = scCopy
 	}
+	restoreContainerSeccomp := func(cs []corev1.Container) {
+		for i := range cs {
+			if cs[i].SecurityContext != nil &&
+				cs[i].SecurityContext.SeccompProfile != nil &&
+				cs[i].SecurityContext.SeccompProfile.Type == corev1.SeccompProfileTypeLocalhost &&
+				cs[i].SecurityContext.SeccompProfile.LocalhostProfile != nil &&
+				*cs[i].SecurityContext.SeccompProfile.LocalhostProfile == internalauth.SeccompProfileRelPath {
+				scCopy := cs[i].SecurityContext.DeepCopy()
+				scCopy.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
+				cs[i].SecurityContext = scCopy
+			}
+		}
+	}
+	restoreContainerSeccomp(pod.Spec.Containers)
+	restoreContainerSeccomp(pod.Spec.InitContainers)
 }
 
 func (c *Controller) buildSanitizedBypassAdmissionResponse(pod *corev1.Pod, hadIncomingAnnotations bool, reason string) *admissionv1.AdmissionResponse {
@@ -2647,11 +2722,11 @@ func (c *Controller) runDetachedDeploymentGCTail(
 		c.syncWorkloadStateToGCSAllowEmpty(bgCtx, curSM, strings.TrimSpace(logicalKey), true, idsCopy...)
 		for _, d := range deletesCopy {
 			if d.bucket != "" && ownedCopy[d.bucket] {
-				c.enqueueAsyncBucketSnapshotDelete(bgCtx, d.bucket, ns, d.id)
+				c.enqueueAsyncExplicitBucketSnapshotDelete(bgCtx, d.bucket, ns, d.id)
 				continue
 			}
 			for _, ob := range ownedListCopy {
-				c.enqueueAsyncBucketSnapshotDelete(bgCtx, ob, ns, d.id)
+				c.enqueueAsyncExplicitBucketSnapshotDelete(bgCtx, ob, ns, d.id)
 			}
 		}
 	}()

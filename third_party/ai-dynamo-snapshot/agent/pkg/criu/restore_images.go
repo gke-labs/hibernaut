@@ -34,8 +34,14 @@ const (
 	linuxUnixSocketStateListen    = 10
 	linuxUnixSocketStateClose     = 7
 	linuxTCPStateEstablished      = 1
+	linuxTCPStateSynSent          = 2
+	linuxTCPStateFinWait1         = 4
+	linuxTCPStateFinWait2         = 5
 	linuxTCPStateClose            = 7
+	linuxTCPStateCloseWait        = 8
+	linuxTCPStateLastAck          = 9
 	linuxTCPStateListen           = 10
+	linuxTCPStateClosing          = 11
 )
 
 type tcpPortRewrite struct {
@@ -236,6 +242,25 @@ func decodeImage(checkpointPath, filename string, entryType proto.Message) (*cri
 // rewriteSocketMetadata gives each clone private socket identities while
 // preserving listeners. The caller owns the returned reservation descriptors.
 func rewriteSocketMetadata(image *crit.CriuImage, restoreID uint64) ([]int, bool, error) {
+	for i, entry := range image.Entries {
+		fileEntry, ok := entry.Message.(*fdinfo.FileEntry)
+		if !ok {
+			return nil, false, fmt.Errorf("unexpected %s entry %d type %T", filesImageFilename, i, entry.Message)
+		}
+		if fileEntry.GetType() == fdinfo.FdTypes_INETSK && fileEntry.Isk != nil {
+			switch fileEntry.Isk.GetFamily() {
+			case uint32(unix.AF_INET6):
+				if len(fileEntry.Isk.SrcAddr) != 4 || len(fileEntry.Isk.DstAddr) != 4 {
+					return nil, false, fmt.Errorf("INET6 socket entry %d has invalid address length (src=%d, dst=%d; want 4)", i, len(fileEntry.Isk.SrcAddr), len(fileEntry.Isk.DstAddr))
+				}
+			case uint32(unix.AF_INET):
+				if len(fileEntry.Isk.SrcAddr) < 1 || len(fileEntry.Isk.DstAddr) < 1 {
+					return nil, false, fmt.Errorf("INET socket entry %d has invalid address length (src=%d, dst=%d; want >= 1)", i, len(fileEntry.Isk.SrcAddr), len(fileEntry.Isk.DstAddr))
+				}
+			}
+		}
+	}
+
 	tcpRewrites, tcpDisconnects, forbiddenPorts := planTCPPortRewrites(image)
 	var reservationFDs []int
 	for i := range tcpRewrites {
@@ -557,8 +582,10 @@ func planTCPPortRewrites(image *crit.CriuImage) (
 	var disconnects []*sk_inet.InetSkEntry
 	// Keep listener ports stable. Only rewrite connections whose reciprocal
 	// endpoint is also in the image, so both halves retain a valid TCP tuple.
+	// Also disconnect unpaired transient/half-closed TCP sockets dumped under
+	// tcpEstablished=true so CRIU restores them as unconnected TCP_CLOSE (7).
 	for _, socket := range sockets {
-		if !isEstablishedTCP(socket) || !hasSupportedTCPAddresses(socket) {
+		if !isConnectedTCP(socket) || !hasSupportedTCPAddresses(socket) {
 			continue
 		}
 		rewrite := tcpPortRewrite{socket: socket}
@@ -569,7 +596,10 @@ func planTCPPortRewrites(image *crit.CriuImage) (
 		}
 		if len(rewrite.peers) == 0 {
 			disconnects = append(disconnects, socket)
-		} else if len(rewrite.peers) == 1 && !hasTCPListener(socket, sockets) {
+		} else if len(rewrite.peers) == 1 &&
+			isEstablishedTCP(socket) &&
+			isEstablishedTCP(rewrite.peers[0]) &&
+			!hasTCPListener(socket, sockets) {
 			rewrites = append(rewrites, rewrite)
 		}
 	}
@@ -589,9 +619,36 @@ func isTCPSocket(socket *sk_inet.InetSkEntry) bool {
 
 func isEstablishedTCP(socket *sk_inet.InetSkEntry) bool {
 	return isTCPSocket(socket) &&
+		socket.State != nil &&
 		socket.GetState() == linuxTCPStateEstablished &&
 		socket.GetSrcPort() > 0 &&
 		socket.GetDstPort() > 0
+}
+
+func isTransientConnectedTCP(socket *sk_inet.InetSkEntry) bool {
+	if !isTCPSocket(socket) || socket.State == nil || socket.GetDstPort() == 0 {
+		return false
+	}
+	state := socket.GetState()
+	if socket.GetSrcPort() == 0 && state != linuxTCPStateClose {
+		return false
+	}
+	switch state {
+	case linuxTCPStateSynSent,
+		linuxTCPStateFinWait1,
+		linuxTCPStateFinWait2,
+		linuxTCPStateClose,
+		linuxTCPStateCloseWait,
+		linuxTCPStateLastAck,
+		linuxTCPStateClosing:
+		return true
+	default:
+		return false
+	}
+}
+
+func isConnectedTCP(socket *sk_inet.InetSkEntry) bool {
+	return isEstablishedTCP(socket) || isTransientConnectedTCP(socket)
 }
 
 func reciprocalTCPPair(a, b *sk_inet.InetSkEntry) bool {
@@ -600,8 +657,8 @@ func reciprocalTCPPair(a, b *sk_inet.InetSkEntry) bool {
 	bSrc, bSrcOK := normalizedIPAddress(b.GetFamily(), b.SrcAddr)
 	bDst, bDstOK := normalizedIPAddress(b.GetFamily(), b.DstAddr)
 	return a != b &&
-		isEstablishedTCP(a) &&
-		isEstablishedTCP(b) &&
+		isConnectedTCP(a) &&
+		isConnectedTCP(b) &&
 		aSrcOK && aDstOK && bSrcOK && bDstOK &&
 		a.GetNsId() == b.GetNsId() &&
 		a.GetSrcPort() == b.GetDstPort() &&

@@ -704,6 +704,14 @@ func ValidateBucketName(bucket string) error {
 	if !isAlnumLower(b[0]) || !isAlnumLower(b[len(b)-1]) {
 		return newPermanentStorageConfigError(fmt.Errorf("GCS bucket name %q must start and end with a lowercase letter or digit", b))
 	}
+	if strings.Contains(b, "..") {
+		return newPermanentStorageConfigError(fmt.Errorf("GCS bucket name %q must not contain consecutive dots", b))
+	}
+	for _, label := range strings.Split(b, ".") {
+		if len(label) < 1 || len(label) > 63 {
+			return newPermanentStorageConfigError(fmt.Errorf("GCS bucket name %q has dot-separated label outside 1 to 63 characters", b))
+		}
+	}
 	for i := 0; i < len(b); i++ {
 		ch := b[i]
 		if !isAlnumLower(ch) && ch != '-' && ch != '_' && ch != '.' {

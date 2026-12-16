@@ -172,6 +172,9 @@ func TestCRDStructuralPruningAndWriteOnceCEL(t *testing.T) {
 			t.Fatalf("status.%s missing from hibernauts.yaml openAPIV3Schema", mustStatus)
 		}
 	}
+	if maxLen, found, err := unstructured.NestedInt64(statusProps, "uploadBucketOverride", "maxLength"); err != nil || !found || maxLen != 222 {
+		t.Fatalf("status.uploadBucketOverride.maxLength = %d (found=%t err=%v), want 222", maxLen, found, err)
+	}
 	if maxLen, found, err := unstructured.NestedInt64(statusProps, "templateHash", "maxLength"); err != nil || !found || maxLen != 63 {
 		t.Fatalf("status.templateHash.maxLength = %d (found=%t err=%v), want 63", maxLen, found, err)
 	}

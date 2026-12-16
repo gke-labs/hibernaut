@@ -91,8 +91,13 @@ true
 {{- define "gke-hibernaut.validateBucketName" -}}
 {{- $field := .field -}}
 {{- $b := trim (toString .bucket) -}}
-{{- if or (eq $b "") (not (regexMatch "^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$" $b)) (contains ".." $b) -}}
-{{- fail (printf "%s contains invalid GCS bucket name %q (must match ^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$ without consecutive dots)" $field $b) -}}
+{{- if or (eq $b "") (not (regexMatch "^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$" $b)) (contains ".." $b) -}}
+{{- fail (printf "%s contains invalid GCS bucket name %q (must match ^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$ without consecutive dots)" $field $b) -}}
+{{- end -}}
+{{- range $label := splitList "." $b -}}
+{{- if or (lt (len $label) 1) (gt (len $label) 63) -}}
+{{- fail (printf "%s contains invalid GCS bucket name %q (each dot-separated label must be 1 to 63 characters)" $field $b) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
@@ -133,6 +138,46 @@ true
 {{- $_ := set $byZoneVals $bt true -}}
 {{- end -}}
 {{- end -}}
+{{- $byQueueVals := dict -}}
+{{- if and (hasKey $gcs "bucketsByQueue") (not (kindIs "invalid" (index $gcs "bucketsByQueue"))) -}}
+{{- $rawByQueue := index $gcs "bucketsByQueue" -}}
+{{- if not (kindIs "map" $rawByQueue) -}}
+{{- fail (printf "gcs.bucketsByQueue must be a map of LocalQueue (or namespace/queue) to GCS bucket name, got %s" (kindOf $rawByQueue)) -}}
+{{- end -}}
+{{- range $q := (keys $rawByQueue | sortAlpha) -}}
+{{- $qs := toString $q -}}
+{{- if or (eq $qs "") (ne $qs (trim $qs)) -}}
+{{- fail (printf "gcs.bucketsByQueue contains invalid queue key %q (must be a non-empty LocalQueue name or namespace/queue without whitespace)" $qs) -}}
+{{- end -}}
+{{- $parts := splitList "/" $qs -}}
+{{- if gt (len $parts) 2 -}}
+{{- fail (printf "gcs.bucketsByQueue contains invalid queue key %q (expected LocalQueue name or namespace/queue)" $qs) -}}
+{{- end -}}
+{{- $qName := index $parts 0 -}}
+{{- if eq (len $parts) 2 -}}
+{{- $qNS := index $parts 0 -}}
+{{- $qName = index $parts 1 -}}
+{{- if or (eq $qNS "") (gt (len $qNS) 63) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" $qNS)) -}}
+{{- fail (printf "gcs.bucketsByQueue contains invalid namespace %q in queue key %q (must be a lowercase RFC 1123 DNS label <= 63 chars)" $qNS $qs) -}}
+{{- end -}}
+{{- end -}}
+{{- if or (eq $qName "") (gt (len $qName) 253) (not (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$" $qName)) -}}
+{{- fail (printf "gcs.bucketsByQueue contains invalid LocalQueue name %q in queue key %q (must be a lowercase RFC 1123 DNS subdomain <= 253 chars)" $qName $qs) -}}
+{{- end -}}
+{{- range $lbl := splitList "." $qName -}}
+{{- if or (lt (len $lbl) 1) (gt (len $lbl) 63) -}}
+{{- fail (printf "gcs.bucketsByQueue contains invalid LocalQueue name %q in queue key %q (each dot-separated label must be 1 to 63 chars)" $qName $qs) -}}
+{{- end -}}
+{{- end -}}
+{{- $rawVal := index $rawByQueue $q -}}
+{{- if or (kindIs "invalid" $rawVal) (not (kindIs "string" $rawVal)) -}}
+{{- fail (printf "gcs.bucketsByQueue[%q] must be a non-empty GCS bucket name string" $qs) -}}
+{{- end -}}
+{{- $bt := trim $rawVal -}}
+{{- $_ := include "gke-hibernaut.validateBucketName" (dict "field" (printf "gcs.bucketsByQueue[%q]" $qs) "bucket" $bt) -}}
+{{- $_ := set $byQueueVals $bt true -}}
+{{- end -}}
+{{- end -}}
 {{- $retiredSet := dict -}}
 {{- if and (hasKey $gcs "retiredBuckets") (not (kindIs "invalid" (index $gcs "retiredBuckets"))) -}}
 {{- $rawRetired := index $gcs "retiredBuckets" -}}
@@ -157,8 +202,8 @@ true
 {{- fail (printf "gcs.retiredBuckets must be a list of GCS bucket names, got %s" (kindOf $rawRetired)) -}}
 {{- end -}}
 {{- end -}}
-{{- if and (eq $provider "s3") (or (gt (len $byZoneVals) 0) (gt (len $retiredSet) 0)) -}}
-{{- fail "gcs.bucketsByZone and gcs.retiredBuckets are only supported when storage.provider=gcs (cannot be set with storage.provider=s3)" -}}
+{{- if and (eq $provider "s3") (or (gt (len $byZoneVals) 0) (gt (len $byQueueVals) 0) (gt (len $retiredSet) 0)) -}}
+{{- fail "gcs.bucketsByZone, gcs.bucketsByQueue, and gcs.retiredBuckets are only supported when storage.provider=gcs (cannot be set with storage.provider=s3)" -}}
 {{- end -}}
 {{- $allowedSet := dict -}}
 {{- if and (hasKey $gcs "allowedBuckets") (not (kindIs "invalid" (index $gcs "allowedBuckets"))) -}}
@@ -186,13 +231,19 @@ true
 {{- fail (printf "gcs.bucketsByZone bucket %q must be disjoint from gcs.allowedBuckets (allowedBuckets is reserved for read-only peer buckets)" $b) -}}
 {{- end -}}
 {{- end -}}
+{{- range $b := (keys $byQueueVals | sortAlpha) -}}
+{{- if hasKey $allowedSet $b -}}
+{{- fail (printf "gcs.bucketsByQueue bucket %q must be disjoint from gcs.allowedBuckets (allowedBuckets is reserved for read-only peer buckets)" $b) -}}
+{{- end -}}
+{{- end -}}
 {{- $writableSet := dict -}}
 {{- if ne $explicitBucket "" -}}{{- $_ := set $writableSet $explicitBucket true -}}{{- end -}}
 {{- if ne $localBucket "" -}}{{- $_ := set $writableSet $localBucket true -}}{{- end -}}
 {{- range $b := (keys $byZoneVals | sortAlpha) -}}{{- $_ := set $writableSet $b true -}}{{- end -}}
+{{- range $b := (keys $byQueueVals | sortAlpha) -}}{{- $_ := set $writableSet $b true -}}{{- end -}}
 {{- range $b := (keys $retiredSet | sortAlpha) -}}
 {{- if hasKey $writableSet $b -}}
-{{- fail (printf "gcs.retiredBuckets bucket %q must be disjoint from writable buckets (gcs.bucket, gcs.localBucket, gcs.bucketsByZone)" $b) -}}
+{{- fail (printf "gcs.retiredBuckets bucket %q must be disjoint from writable buckets (gcs.bucket, gcs.localBucket, gcs.bucketsByZone, gcs.bucketsByQueue)" $b) -}}
 {{- end -}}
 {{- if hasKey $allowedSet $b -}}
 {{- fail (printf "gcs.retiredBuckets bucket %q must be disjoint from gcs.allowedBuckets (allowedBuckets is reserved for read-only peer buckets)" $b) -}}
@@ -205,6 +256,16 @@ true
 {{- $pairs := list -}}
 {{- range $z := (keys .Values.gcs.bucketsByZone | sortAlpha) -}}
 {{- $pairs = append $pairs (printf "%s=%s" (trim (toString $z)) (trim (toString (index $.Values.gcs.bucketsByZone $z)))) -}}
+{{- end -}}
+{{- join "," $pairs -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.gcsBucketsByQueueEnvValue" -}}
+{{- if and (hasKey .Values "gcs") (kindIs "map" .Values.gcs) (hasKey .Values.gcs "bucketsByQueue") (kindIs "map" .Values.gcs.bucketsByQueue) (gt (len .Values.gcs.bucketsByQueue) 0) -}}
+{{- $pairs := list -}}
+{{- range $q := (keys .Values.gcs.bucketsByQueue | sortAlpha) -}}
+{{- $pairs = append $pairs (printf "%s=%s" (trim (toString $q)) (trim (toString (index $.Values.gcs.bucketsByQueue $q)))) -}}
 {{- end -}}
 {{- join "," $pairs -}}
 {{- end -}}
@@ -652,6 +713,8 @@ spec:
   "HIBERNAUT_AGENT_SA"
   "HIBERNAUT_AGENT_NODE_SELECTOR"
   "HIBERNAUT_CPU_AGENT_NODE_SELECTOR"
+  "HIBERNAUT_ALLOWED_RUNTIME_CLASSES"
+  "HIBERNAUT_EXTRA_RUNTIME_CLASSES"
   "HIBERNAUT_NODE_CLASS"
   "HIBERNAUT_ORPHAN_SWEEP_GRACE"
   "HIBERNAUT_FAILED_SNAPSHOT_TTL_HOURS"
@@ -688,6 +751,8 @@ spec:
   "GCS_LOCAL_BUCKET"
   "GCS_ALLOWED_BUCKETS"
   "GCS_BUCKETS_BY_ZONE"
+  "GCS_BUCKETS_BY_QUEUE"
+  "HIBERNAUT_GCS_BUCKETS_BY_QUEUE"
   "GCS_RETIRED_BUCKETS"
   "GCS_PREFIX"
   "GCS_NAMESPACE_ISOLATION"
@@ -776,6 +841,30 @@ spec:
 {{- $_ := set $seen $envName true -}}
 {{- if has $envName $reserved -}}
 {{- fail (printf "%s.extraEnv must not set reserved chart-managed, proxy, or security-sensitive environment variable %q" $scope $envName) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.allowedRuntimeClassesEnvValue" -}}
+{{- $raw := .Values.controller.allowedRuntimeClasses -}}
+{{- if not (kindIs "invalid" $raw) -}}
+{{- if not (kindIs "slice" $raw) -}}
+{{- fail "controller.allowedRuntimeClasses must be a list of non-empty runtimeClassName strings" -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- $out := list -}}
+{{- range $item := $raw -}}
+{{- $val := trim (toString $item) -}}
+{{- if eq $val "" -}}
+{{- fail "controller.allowedRuntimeClasses entries must be non-empty strings" -}}
+{{- end -}}
+{{- if not (hasKey $seen $val) -}}
+{{- $_ := set $seen $val true -}}
+{{- $out = append $out $val -}}
+{{- end -}}
+{{- end -}}
+{{- if gt (len $out) 0 -}}
+{{- join "," $out -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

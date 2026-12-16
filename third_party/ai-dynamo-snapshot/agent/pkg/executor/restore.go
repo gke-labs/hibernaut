@@ -349,6 +349,7 @@ type RestoreRequest struct {
 	PodName                     string
 	PodNamespace                string
 	TargetPodIP                 string
+	TargetPodIPs                []string
 	ArtifactContainerName       string
 	DestinationContainerName    string
 	PodEmptyDirMounts           []types.PodEmptyDirMountSpec
@@ -1448,6 +1449,9 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	}
 	if req.TargetPodIP != "" {
 		args = append(args, "--target-pod-ip", req.TargetPodIP)
+	}
+	if len(req.TargetPodIPs) > 0 {
+		args = append(args, "--target-pod-ips", strings.Join(req.TargetPodIPs, ","))
 	}
 	if req.AutoDedup {
 		args = append(args, "--auto-dedup")

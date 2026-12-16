@@ -285,6 +285,11 @@ spec:
         - name: GCS_BUCKETS_BY_ZONE
           value: {{ $gcsBucketsByZone | quote }}
         {{- end }}
+        {{- $gcsBucketsByQueue := include "gke-hibernaut.gcsBucketsByQueueEnvValue" . }}
+        {{- if $gcsBucketsByQueue }}
+        - name: GCS_BUCKETS_BY_QUEUE
+          value: {{ $gcsBucketsByQueue | quote }}
+        {{- end }}
         {{- $gcsRetiredBuckets := include "gke-hibernaut.gcsRetiredBucketsEnvValue" . }}
         {{- if $gcsRetiredBuckets }}
         - name: GCS_RETIRED_BUCKETS
@@ -297,6 +302,11 @@ spec:
           value: {{ include "gke-hibernaut.boolStr" .Values.gcs.namespaceIsolation }}
         - name: GCS_REQUIRE_SIGNED_MANIFESTS
           value: {{ include "gke-hibernaut.boolStr" .Values.gcs.requireSignedManifests }}
+        {{- $allowedRuntimeClasses := include "gke-hibernaut.allowedRuntimeClassesEnvValue" . }}
+        {{- if $allowedRuntimeClasses }}
+        - name: HIBERNAUT_ALLOWED_RUNTIME_CLASSES
+          value: {{ $allowedRuntimeClasses | quote }}
+        {{- end }}
         {{- if gt (int (.Values.gcs.httpTransports | default 0)) 0 }}
         - name: GCS_HTTP_TRANSPORTS
           value: {{ int .Values.gcs.httpTransports | quote }}

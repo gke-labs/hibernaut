@@ -35,6 +35,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/pkg/executor"
 	"github.com/ai-dynamo/snapshot/agent/pkg/nsmount"
+	"github.com/ai-dynamo/snapshot/agent/pkg/restoreproxy"
 	"github.com/ai-dynamo/snapshot/agent/pkg/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/gke-labs/hibernaut/pkg/events"
@@ -304,6 +305,10 @@ func (a *HibernautAgent) casPromoteCommittedCaptureWithEarlyStatus(
 }
 
 func (a *HibernautAgent) verifyRestoreCompatibility(ctx context.Context, pod *corev1.Pod, contentUID, containerName string, skipCompat bool) error {
+	return a.verifyRestoreCompatibilityWithSM(ctx, pod, contentUID, containerName, skipCompat, nil)
+}
+
+func (a *HibernautAgent) verifyRestoreCompatibilityWithSM(ctx context.Context, pod *corev1.Pod, contentUID, containerName string, skipCompat bool, sm *unstructured.Unstructured) error {
 	artifactPath, err := nsmount.ResolveArtifact(a.cfg.Storage.BasePath, contentUID, containerName)
 	if err != nil {
 		return fmt.Errorf("resolve checkpoint artifact: %w", err)
@@ -312,12 +317,91 @@ func (a *HibernautAgent) verifyRestoreCompatibility(ctx context.Context, pod *co
 	if err != nil {
 		return fmt.Errorf("read checkpoint manifest: %w", err)
 	}
-	return a.verifyManifestCompatibility(ctx, pod, manifest, skipCompat)
+	return a.verifyManifestCompatibilityWithSM(ctx, pod, manifest, skipCompat, sm)
+}
+
+func (a *HibernautAgent) verifyManifestSecurityFingerprint(pod *corev1.Pod, manifest *types.CheckpointManifest) error {
+	return a.verifyManifestSecurityFingerprintWithSM(pod, manifest, nil)
+}
+
+func (a *HibernautAgent) verifyManifestSecurityFingerprintWithSM(pod *corev1.Pod, manifest *types.CheckpointManifest, sm *unstructured.Unstructured) error {
+	if pod == nil || manifest == nil {
+		return nil
+	}
+	snapID := strings.TrimSpace(manifest.Artifact.ContentUID)
+	srcFP := strings.TrimSpace(manifest.SecurityFingerprint)
+	if srcFP == "" {
+		// Accept legacy pre-v0.2.2 snapshots without securityFingerprint with a one-time Warning Event.
+		msg := fmt.Sprintf("Accepting legacy checkpoint snapshot %s for pod %s/%s without securityFingerprint; capture a fresh checkpoint under the current version to enforce security-context matching", snapID, pod.Namespace, pod.Name)
+		a.emitLegacySecurityFingerprintWarningOnce(pod, sm, snapID, msg)
+	} else {
+		dstFP := workload.ComputePodSecurityFingerprint(&pod.Spec)
+		if dstFP != srcFP {
+			err := &securityFingerprintMismatchError{
+				snapshotID: snapID,
+				sourceFP:   srcFP,
+				targetFP:   dstFP,
+			}
+			a.emitUnsupportedPodWarningEventOnce(pod, workload.EventReasonSecurityFingerprintMismatch, err.Error())
+			return err
+		}
+	}
+	if srcAdv := strings.TrimSpace(manifest.SecurityAdvisory); srcAdv != "" {
+		dstAdv := workload.FormatSecurityAdvisoryProfiles(&pod.Spec)
+		if diffs := workload.DiffSecurityAdvisoryStrings(srcAdv, dstAdv); len(diffs) > 0 {
+			msg := fmt.Sprintf("Advisory security profile drift detected restoring snapshot %s into pod %s/%s: %s (warn-only; restore continues)", snapID, pod.Namespace, pod.Name, strings.Join(diffs, ", "))
+			a.emitUnsupportedPodWarningEventOnce(pod, workload.EventReasonSecurityContextDrift, msg)
+		}
+	}
+	return nil
+}
+
+func (a *HibernautAgent) emitLegacySecurityFingerprintWarningOnce(pod *corev1.Pod, sm *unstructured.Unstructured, snapID, message string) {
+	if a == nil || pod == nil {
+		return
+	}
+	key := "legacy-secfp|" + strings.TrimSpace(snapID) + "|" + cmp.Or(strings.TrimSpace(string(pod.UID)), pod.Namespace+"/"+pod.Name)
+	a.mu.Lock()
+	if a.loggedUnsupportedPods == nil {
+		a.loggedUnsupportedPods = make(map[string]time.Time)
+	}
+	if _, seen := a.loggedUnsupportedPods[key]; seen {
+		a.mu.Unlock()
+		return
+	}
+	if len(a.loggedUnsupportedPods) > 512 {
+		clear(a.loggedUnsupportedPods)
+	}
+	a.loggedUnsupportedPods[key] = time.Now()
+	a.mu.Unlock()
+	a.log.Info(message, "pod", pod.Name, "namespace", pod.Namespace, "snapshotID", snapID)
+	if a.clientset != nil {
+		cs := a.clientset
+		nodeName := a.effectiveNodeName()
+		podCopy := pod.DeepCopy()
+		var smCopy *unstructured.Unstructured
+		if sm != nil {
+			smCopy = sm.DeepCopy()
+		}
+		go func() {
+			evCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			events.Emit(evCtx, cs, "hibernaut-agent", nodeName, corev1.EventTypeWarning, workload.EventReasonLegacySnapshotSecurityFingerprint, message,
+				a.eventRefsForPod(evCtx, podCopy, smCopy)...)
+		}()
+	}
 }
 
 func (a *HibernautAgent) verifyManifestCompatibility(ctx context.Context, pod *corev1.Pod, manifest *types.CheckpointManifest, skipCompat bool) error {
+	return a.verifyManifestCompatibilityWithSM(ctx, pod, manifest, skipCompat, nil)
+}
+
+func (a *HibernautAgent) verifyManifestCompatibilityWithSM(ctx context.Context, pod *corev1.Pod, manifest *types.CheckpointManifest, skipCompat bool, sm *unstructured.Unstructured) error {
 	if manifest == nil {
 		return fmt.Errorf("checkpoint manifest is nil")
+	}
+	if secErr := a.verifyManifestSecurityFingerprintWithSM(pod, manifest, sm); secErr != nil {
+		return secErr
 	}
 	if skipCompat {
 		return nil
@@ -690,7 +774,8 @@ func isIncompatibleOrStuckRestoreError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if executor.IsHardwareIncompatible(err) || executor.IsStuckRestoreError(err) {
+	if executor.IsHardwareIncompatible(err) || executor.IsStuckRestoreError(err) ||
+		isSecurityFingerprintMismatchError(err) || isUnsupportedRuntimeError(err) {
 		return true
 	}
 	var incompatErr *compat.IncompatibleError
@@ -870,6 +955,161 @@ func pruneHostFaultRestoreNodesOnSuccess(raw []interface{}, succeededNode string
 //     back to snapshot N-1 (status.previousSnapshotID) if committed, and finally triggers ColdRestart
 //     (status.exhaustedSnapshotID = lastSnapshotID) or Failed while keeping N and N-1 intact.
 //   - Persists Hibernaut.status and sleeps bounded exponential backoff BEFORE disowning/deleting the Pod.
+func (a *HibernautAgent) isAgentShutdownRestoreInterruption(ctx context.Context, err error) bool {
+	if a == nil || !a.agentShuttingDown.Load() || ctx == nil {
+		return false
+	}
+	ctxErr := ctx.Err()
+	if ctxErr == nil || errors.Is(ctxErr, context.DeadlineExceeded) {
+		return false
+	}
+	if err != nil && (isIncompatibleOrStuckRestoreError(err) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		isCuInterposeIncompatibleError(err) ||
+		isSecurityFingerprintMismatchError(err) ||
+		isUnsupportedRuntimeError(err)) {
+		return false
+	}
+	return true
+}
+
+func isAgentShutdownHandoffForPod(sm *unstructured.Unstructured, pod *corev1.Pod) bool {
+	if sm == nil || pod == nil || pod.UID == "" {
+		return false
+	}
+	phase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
+	reason, _, _ := unstructured.NestedString(sm.Object, "status", "failureReason")
+	activeUID, _, _ := unstructured.NestedString(sm.Object, "status", "activePodUID")
+	trimmedPhase := strings.TrimSpace(phase)
+	return (trimmedPhase == "Migrating" || trimmedPhase == "Restoring") &&
+		strings.TrimSpace(reason) == workload.FailureReasonAgentShutdownRestoreInterrupted &&
+		strings.TrimSpace(activeUID) == string(pod.UID)
+}
+
+func restoreStartupWindowForPod(pod *corev1.Pod, containerName string) time.Duration {
+	window := restoreproxy.DefaultRestoreWaitTimeout
+	if pod == nil {
+		return window
+	}
+	for i := range pod.Spec.Containers {
+		c := &pod.Spec.Containers[i]
+		if c.Name != containerName && (containerName != "" || i != 0) {
+			continue
+		}
+		for _, env := range c.Env {
+			if env.Name != restoreproxy.RestoreWaitTimeoutSecondsEnv {
+				continue
+			}
+			raw := strings.TrimSpace(env.Value)
+			if raw == "0" {
+				window = 0
+			} else if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+				window = time.Duration(secs) * time.Second
+			}
+		}
+		if c.StartupProbe != nil {
+			initial := max(int32(0), c.StartupProbe.InitialDelaySeconds)
+			period := c.StartupProbe.PeriodSeconds
+			if period <= 0 {
+				period = 10
+			}
+			threshold := c.StartupProbe.FailureThreshold
+			if threshold <= 0 {
+				threshold = 3
+			}
+			timeout := c.StartupProbe.TimeoutSeconds
+			if timeout <= 0 {
+				timeout = 1
+			}
+			probeWindow := time.Duration(initial+period*threshold+timeout) * time.Second
+			if probeWindow > 0 && (window <= 0 || probeWindow < window) {
+				window = probeWindow
+			}
+		}
+		break
+	}
+	return window
+}
+
+func hasHandoffPodOutlivedStartupWindow(pod *corev1.Pod, containerName string, now time.Time) (bool, string) {
+	if pod == nil {
+		return false, ""
+	}
+	if pod.Status.Phase == corev1.PodFailed {
+		return true, fmt.Sprintf("kept restore pod %s failed during agent rollout (%s)",
+			pod.Name, cmp.Or(strings.TrimSpace(pod.Status.Reason), "PodFailed"))
+	}
+	var startedAt time.Time
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name != containerName && (containerName != "" || i != 0) {
+			continue
+		}
+		if cs.State.Terminated != nil {
+			return true, fmt.Sprintf("kept restore pod %s container %s terminated during agent rollout (exit=%d reason=%s)",
+				pod.Name, cs.Name, cs.State.Terminated.ExitCode, cmp.Or(strings.TrimSpace(cs.State.Terminated.Reason), "Terminated"))
+		}
+		if cs.RestartCount > 0 {
+			return true, fmt.Sprintf("kept restore pod %s container %s restarted during agent rollout (restarts=%d)",
+				pod.Name, cs.Name, cs.RestartCount)
+		}
+		if cs.State.Running != nil && !cs.State.Running.StartedAt.IsZero() {
+			startedAt = cs.State.Running.StartedAt.Time
+		}
+		break
+	}
+	if startedAt.IsZero() && pod.Status.StartTime != nil && !pod.Status.StartTime.IsZero() {
+		startedAt = pod.Status.StartTime.Time
+	}
+	if startedAt.IsZero() && !pod.CreationTimestamp.IsZero() {
+		startedAt = pod.CreationTimestamp.Time
+	}
+	window := restoreStartupWindowForPod(pod, containerName)
+	if window > 0 && !startedAt.IsZero() {
+		if elapsed := now.Sub(startedAt); elapsed >= window {
+			return true, fmt.Sprintf("kept restore pod %s outlived restore startup window %s during agent rollout (elapsed %s)",
+				pod.Name, window, elapsed.Round(time.Second))
+		}
+	}
+	return false, ""
+}
+
+func (a *HibernautAgent) classifyRestoreFailure(
+	ctx context.Context,
+	pod *corev1.Pod,
+	containerName string,
+	isShutdownHandoff bool,
+	err error,
+	allowKeepPod bool,
+) (preemptActive, agentShutdown, countAttempt, keepPod bool) {
+	if err != nil && (isIncompatibleOrStuckRestoreError(err) ||
+		isCuInterposeIncompatibleError(err) ||
+		isSecurityFingerprintMismatchError(err) ||
+		isUnsupportedRuntimeError(err)) {
+		return false, false, true, false
+	}
+	if a.isPreemptionOrShutdownActive(ctx) {
+		return true, false, false, false
+	}
+	if a.isAgentShutdownRestoreInterruption(ctx, err) {
+		return false, true, false, allowKeepPod
+	}
+	if isShutdownHandoff && pod != nil {
+		checkPod := pod
+		if a.clientset != nil && pod.Name != "" {
+			checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			if live, gErr := a.clientset.CoreV1().Pods(pod.Namespace).Get(checkCtx, pod.Name, metav1.GetOptions{}); gErr == nil && live != nil {
+				checkPod = live
+			}
+			cancel()
+		}
+		if expired, _ := hasHandoffPodOutlivedStartupWindow(checkPod, containerName, time.Now()); expired {
+			return false, true, false, false
+		}
+	}
+	return false, false, true, false
+}
+
 func (a *HibernautAgent) handleRestoreAttemptFailure(
 	ctx context.Context,
 	pod *corev1.Pod,
@@ -879,6 +1119,20 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 	preempted bool,
 	countAttempt bool,
 ) {
+	a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, failErr, isPostRestoreCrash, preempted, countAttempt, false, false)
+}
+
+func (a *HibernautAgent) handleRestoreAttemptFailureWithShutdown(
+	ctx context.Context,
+	pod *corev1.Pod,
+	containerID, contentUID, containerName, duration string,
+	failErr error,
+	isPostRestoreCrash bool,
+	preempted bool,
+	countAttempt bool,
+	agentShutdown bool,
+	keepPod bool,
+) (keptPod bool) {
 	if pod == nil {
 		return
 	}
@@ -1045,29 +1299,52 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 		}
 	}
 
-	// When node preemption or host shutdown interrupts an in-flight restore
-	// (or terminates a newly restored Pod within 60s), record restoreInterruptions without
-	// charging restoreAttempts while interruptions <= maxPreemptionRestoreInterruptions (6).
+	// When node preemption, host shutdown, or a healthy agent SIGTERM rollout interrupts
+	// an in-flight restore (or terminates a newly restored Pod within 60s), record
+	// restoreInterruptions without charging restoreAttempts while interruptions <= 6.
 	nextInterruptions := prevInterruptions
-	if !countAttempt && preempted {
+	isRolloutInterruption := agentShutdown && !preempted
+	if !countAttempt && (preempted || isRolloutInterruption) {
 		nextInterruptions = prevInterruptions + 1
 		if nextInterruptions <= maxPreemptionRestoreInterruptions {
 			interruptMsg := fmt.Sprintf("Restore of snapshot %s on node %s was interrupted by Spot node preemption (%d/%d; %v); recreating pod on a healthy node without charging restoreAttempts",
 				attemptedSnapID, nodeName, nextInterruptions, maxPreemptionRestoreInterruptions, failErr)
-			if controllerlessPod {
-				interruptMsg = fmt.Sprintf("Restore of snapshot %s on node %s was interrupted by Spot node preemption (%d/%d; %v); controllerless pod %s left intact while retaining snapshot without charging restoreAttempts",
-					attemptedSnapID, nodeName, nextInterruptions, maxPreemptionRestoreInterruptions, failErr, pod.Name)
+			failureReason := ""
+			if isRolloutInterruption {
+				if keepPod {
+					failureReason = workload.FailureReasonAgentShutdownRestoreInterrupted
+					interruptMsg = fmt.Sprintf("Restore of snapshot %s on node %s was interrupted before CRIU by agent shutdown (%d/%d; %v); keeping pod %s in place for replacement agent without charging restoreAttempts",
+						attemptedSnapID, nodeName, nextInterruptions, maxPreemptionRestoreInterruptions, failErr, pod.Name)
+				} else if controllerlessPod {
+					interruptMsg = fmt.Sprintf("Restore of snapshot %s on node %s was interrupted by agent shutdown (%d/%d; %v); controllerless pod %s left intact while retaining snapshot without charging restoreAttempts",
+						attemptedSnapID, nodeName, nextInterruptions, maxPreemptionRestoreInterruptions, failErr, pod.Name)
+				} else {
+					interruptMsg = fmt.Sprintf("Restore of snapshot %s on node %s was interrupted by agent shutdown (%d/%d; %v); recreating pod without charging restoreAttempts",
+						attemptedSnapID, nodeName, nextInterruptions, maxPreemptionRestoreInterruptions, failErr)
+				}
+				a.log.Info("Restore interrupted by agent shutdown; preserving restoreAttempts",
+					"pod", pod.Name,
+					"snapshotID", attemptedSnapID,
+					"restoreAttempts", prevAttempts,
+					"restoreInterruptions", nextInterruptions,
+					"keepPod", keepPod,
+				)
+			} else {
+				if controllerlessPod {
+					interruptMsg = fmt.Sprintf("Restore of snapshot %s on node %s was interrupted by Spot node preemption (%d/%d; %v); controllerless pod %s left intact while retaining snapshot without charging restoreAttempts",
+						attemptedSnapID, nodeName, nextInterruptions, maxPreemptionRestoreInterruptions, failErr, pod.Name)
+				}
+				a.log.Info("Restore interrupted by active node preemption; preserving restoreAttempts and rescheduling onto healthy node",
+					"pod", pod.Name,
+					"snapshotID", attemptedSnapID,
+					"restoreAttempts", prevAttempts,
+					"restoreInterruptions", nextInterruptions,
+					"avoidNode", avoidNode,
+				)
 			}
-			a.log.Info("Restore interrupted by active node preemption; preserving restoreAttempts and rescheduling onto healthy node",
-				"pod", pod.Name,
-				"snapshotID", attemptedSnapID,
-				"restoreAttempts", prevAttempts,
-				"restoreInterruptions", nextInterruptions,
-				"avoidNode", avoidNode,
-			)
 			interruptFields := map[string]interface{}{
 				"phase":                    "Migrating",
-				"failureReason":            "",
+				"failureReason":            failureReason,
 				"lastSnapshotID":           lastSnapID,
 				"snapshotBucket":           lastSnapBucket,
 				"previousSnapshotID":       prevSnapID,
@@ -1089,15 +1366,32 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 				"preemptedNode":            avoidNode,
 				"message":                  interruptMsg,
 			}
+			if isRolloutInterruption {
+				if keepPod {
+					interruptFields["activePod"] = pod.Name
+					interruptFields["activePodUID"] = string(pod.UID)
+				} else {
+					interruptFields["activePod"] = ""
+					interruptFields["activePodUID"] = ""
+				}
+			}
 			if targetAccel != "" {
 				interruptFields["targetAccelerator"] = targetAccel
 			}
-			sm := a.updateHibernaut(opCtx, pod, interruptFields, true)
+			sm := a.updateHibernaut(opCtx, pod, interruptFields, preempted)
 			a.persistWorkloadState(opCtx, pod, sm, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, "Migrating")
-			if controllerlessPod {
+			if isRolloutInterruption && keepPod {
+				keptPod = true
 				return
 			}
-			if (avoidNode != "" && avoidNode == prevPreemptedNode) || nextInterruptions > 1 || a.isHostShuttingDown(opCtx) {
+			if controllerlessPod {
+				if isRolloutInterruption && !keepPod {
+					a.killPlaceholderChildrenBestEffort(opCtx, pod, containerID, containerName)
+					a.clearPodControlSentinelsBestEffort(opCtx, pod, containerID, containerName, true)
+				}
+				return
+			}
+			if !isRolloutInterruption && ((avoidNode != "" && avoidNode == prevPreemptedNode) || nextInterruptions > 1 || a.isHostShuttingDown(opCtx)) {
 				floorBackoff := computeRestoreBackoffDuration(1)
 				a.log.Info("Applying floor backoff before recreating preempted restore pod to avoid tight reschedule loop",
 					"pod", pod.Name,
@@ -1115,29 +1409,33 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 			a.disownAndDeletePod(postCtx, pod)
 			return
 		}
-		a.log.Info("WARNING: Preemption restore interruptions exceeded cap; falling back to normal restoreAttempts accounting",
+		a.log.Info("WARNING: Restore interruptions exceeded cap; falling back to normal restoreAttempts accounting",
 			"pod", pod.Name,
 			"snapshotID", attemptedSnapID,
 			"restoreInterruptions", nextInterruptions,
 			"cap", maxPreemptionRestoreInterruptions,
+			"agentShutdown", isRolloutInterruption,
 		)
 	}
 
-	// Cluster-wide CuInterpose library SHA-256 mismatch (for example after an
-	// in-place hibernaut-agent DaemonSet upgrade) cannot succeed by retrying the same
-	// checkpoint on another node. Skip node tainting and retry backoffs so ColdRestartFallback
-	// completes in < 0.5s with zero chunk downloads.
-	if !isPostRestoreCrash && isCuInterposeIncompatibleError(failErr) {
-		if prevSnapID != "" && prevSnapID != attemptedSnapID && !slices.Contains(incompatSnapIDs, prevSnapID) {
+	// Cluster-wide CuInterpose library SHA-256 mismatch, securityFingerprint mismatch, or
+	// unsupported containerd runtime cannot succeed by retrying the same checkpoint on another
+	// node with identical Pod spec. Skip node tainting and retry backoffs.
+	isCuInterpose := isCuInterposeIncompatibleError(failErr)
+	isSecFP := isSecurityFingerprintMismatchError(failErr)
+	isUnsupRT := isUnsupportedRuntimeError(failErr)
+	if !isPostRestoreCrash && (isCuInterpose || isSecFP || isUnsupRT) {
+		if !isUnsupRT && !isSecFP && prevSnapID != "" && prevSnapID != attemptedSnapID && !slices.Contains(incompatSnapIDs, prevSnapID) {
 			if verifiedPrevBkt, ok, prevExpired, prevExpReason := a.evaluatePreviousSnapshotForFallback(opCtx, pod, prevSnapID, prevSnapBucket, containerName); ok {
 				if verifiedPrevBkt != "" {
 					prevSnapBucket = verifiedPrevBkt
 				}
-				fbMsg := fmt.Sprintf("Snapshot %s CuInterpose SHA-256 differs from upgraded agent bundle (%v); falling back immediately to previous snapshot %s",
-					attemptedSnapID, failErr, prevSnapID)
+				fbPrefix := fmt.Sprintf("Snapshot %s CuInterpose SHA-256 differs from upgraded agent bundle", attemptedSnapID)
+				fbMsg := fmt.Sprintf("%s (%v); falling back immediately to previous snapshot %s",
+					fbPrefix, failErr, prevSnapID)
 				if controllerlessPod {
-					fbMsg = fmt.Sprintf("Snapshot %s CuInterpose SHA-256 differs from upgraded agent bundle (%v); falling back in-place on controllerless pod %s to previous snapshot %s",
-						attemptedSnapID, failErr, pod.Name, prevSnapID)
+					fbMsg = fmt.Sprintf("%s (%v); falling back in-place on controllerless pod %s to previous snapshot %s",
+						fbPrefix, failErr, pod.Name, prevSnapID)
 				}
 				sm := a.updateHibernaut(opCtx, pod, map[string]interface{}{
 					"phase":                    "Migrating",
@@ -1176,13 +1474,22 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 				recordExpiredPrevious(prevSnapID, verifiedPrevBkt, prevExpReason)
 			}
 		}
+		failPrefix := fmt.Sprintf("Snapshot %s CuInterpose SHA-256 differs from local agent bundle", attemptedSnapID)
+		failReasonCode := ""
+		if isSecFP {
+			failPrefix = fmt.Sprintf("Snapshot %s securityFingerprint differs from destination Pod", attemptedSnapID)
+			failReasonCode = workload.EventReasonSecurityFingerprintMismatch
+		} else if isUnsupRT {
+			failPrefix = fmt.Sprintf("Pod container runtime refused warm restore of snapshot %s", attemptedSnapID)
+			failReasonCode = workload.EventReasonRuntimeClassUnsupported
+		}
 		if getFallbackPolicy(pod) != workload.FallbackColdRestart {
-			failMsg := fmt.Sprintf("Snapshot %s CuInterpose SHA-256 differs from local agent bundle (%v); fallbackPolicy=Fail preserving snapshots in %s",
-				attemptedSnapID, failErr, storageLabelForClient(a.gcsClient))
+			failMsg := fmt.Sprintf("%s (%v); fallbackPolicy=Fail preserving snapshots in %s",
+				failPrefix, failErr, storageLabelForClient(a.gcsClient))
 			a.writeRestoreFailedSentinelBestEffort(opCtx, pod, containerID, containerName, failMsg)
 			failFields := map[string]interface{}{
 				"phase":                    "Failed",
-				"failureReason":            "",
+				"failureReason":            failReasonCode,
 				"lastSnapshotID":           lastSnapID,
 				"snapshotBucket":           lastSnapBucket,
 				"previousSnapshotID":       prevSnapID,
@@ -1234,8 +1541,8 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 			if prepErr == nil {
 				postCtx, cancelPost := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 				defer cancelPost()
-				coldMsg := fmt.Sprintf("Snapshot %s CuInterpose SHA-256 differs from upgraded agent bundle (%v); fallbackPolicy=ColdRestart started workload in-place from step 0 in %s with 0 chunk downloads",
-					attemptedSnapID, failErr, duration)
+				coldMsg := fmt.Sprintf("%s (%v); fallbackPolicy=ColdRestart started workload in-place from step 0 in %s with 0 chunk downloads",
+					failPrefix, failErr, duration)
 				inPlaceFields := map[string]interface{}{
 					"phase":                    "Running (ColdRestart)",
 					"failureReason":            "",
@@ -1278,12 +1585,12 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 		}
 		postCtx, cancelPost := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancelPost()
-		coldMsg := fmt.Sprintf("Snapshot %s CuInterpose SHA-256 differs from upgraded agent bundle after %s (%v); fallbackPolicy=ColdRestart recreating pod immediately from step 0 with 0 chunk downloads",
-			attemptedSnapID, duration, failErr)
+		coldMsg := fmt.Sprintf("%s after %s (%v); fallbackPolicy=ColdRestart recreating pod immediately from step 0 with 0 chunk downloads",
+			failPrefix, duration, failErr)
 		if controllerlessPod {
 			isEntrypointOnly := pod.Annotations[annEntrypointContainer] == "true"
-			coldMsg = fmt.Sprintf("Snapshot %s CuInterpose SHA-256 differs from upgraded agent bundle after %s (%v); controllerless pod %s cannot cold-restart in place and has no controller owner (failing placeholder without deleting pod)",
-				attemptedSnapID, duration, failErr, pod.Name)
+			coldMsg = fmt.Sprintf("%s after %s (%v); controllerless pod %s cannot cold-restart in place and has no controller owner (failing placeholder without deleting pod)",
+				failPrefix, duration, failErr, pod.Name)
 			if isEntrypointOnly || pod.Spec.RestartPolicy == corev1.RestartPolicyNever {
 				a.clearPodControlSentinelsBestEffort(postCtx, pod, containerID, containerName, false)
 				a.writeRestoreFailedSentinelBestEffort(postCtx, pod, containerID, containerName, coldMsg)
@@ -1794,14 +2101,18 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 				if !isPostRestoreCrash {
 					a.killPlaceholderChildrenBestEffort(opCtx, pod, containerID, containerName)
 					a.clearPodControlSentinelsBestEffort(opCtx, pod, containerID, containerName, true)
-					sleepCtx, cancelSleep := context.WithTimeout(context.WithoutCancel(ctx), max(30*time.Second, backoff+5*time.Second))
-					_ = restoreBackoffSleepFn(sleepCtx, backoff)
-					cancelSleep()
+					if !isRolloutInterruption {
+						sleepCtx, cancelSleep := context.WithTimeout(context.WithoutCancel(ctx), max(30*time.Second, backoff+5*time.Second))
+						_ = restoreBackoffSleepFn(sleepCtx, backoff)
+						cancelSleep()
+					}
 					a.requestRestoreUnlatch(string(pod.UID))
 				} else if pod.Spec.RestartPolicy != corev1.RestartPolicyNever {
-					sleepCtx, cancelSleep := context.WithTimeout(context.WithoutCancel(ctx), max(30*time.Second, backoff+5*time.Second))
-					_ = restoreBackoffSleepFn(sleepCtx, backoff)
-					cancelSleep()
+					if !isRolloutInterruption {
+						sleepCtx, cancelSleep := context.WithTimeout(context.WithoutCancel(ctx), max(30*time.Second, backoff+5*time.Second))
+						_ = restoreBackoffSleepFn(sleepCtx, backoff)
+						cancelSleep()
+					}
 					postCtx, cancelPost := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 					clearErr := a.clearPodRestoreDoneForRetry(postCtx, pod, containerID, containerName)
 					cancelPost()
@@ -1812,9 +2123,11 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 			}
 			return
 		}
-		sleepCtx, cancelSleep := context.WithTimeout(context.WithoutCancel(ctx), max(30*time.Second, backoff+5*time.Second))
-		_ = restoreBackoffSleepFn(sleepCtx, backoff)
-		cancelSleep()
+		if !isRolloutInterruption {
+			sleepCtx, cancelSleep := context.WithTimeout(context.WithoutCancel(ctx), max(30*time.Second, backoff+5*time.Second))
+			_ = restoreBackoffSleepFn(sleepCtx, backoff)
+			cancelSleep()
+		}
 		postCtx, cancelPost := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancelPost()
 		a.disownAndDeletePod(postCtx, pod)
@@ -2116,10 +2429,13 @@ func (a *HibernautAgent) handleRestoreAttemptFailure(
 		a.eventRefsForPod(opCtx, pod, sm)...)
 	a.persistWorkloadStateExcludingSnapshots(opCtx, pod, sm, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, "Migrating (ColdRestart)", excludedPrevIDs...)
 	a.enqueueExpiredSnapshotsDeleteAsync(pod, expiredPrevRefs)
-	sleepCtx, cancelSleep := context.WithTimeout(context.WithoutCancel(ctx), max(30*time.Second, backoff+5*time.Second))
-	_ = restoreBackoffSleepFn(sleepCtx, backoff)
-	cancelSleep()
+	if !isRolloutInterruption {
+		sleepCtx, cancelSleep := context.WithTimeout(context.WithoutCancel(ctx), max(30*time.Second, backoff+5*time.Second))
+		_ = restoreBackoffSleepFn(sleepCtx, backoff)
+		cancelSleep()
+	}
 	postCtx, cancelPost := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancelPost()
 	a.disownAndDeletePod(postCtx, pod)
+	return
 }

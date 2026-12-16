@@ -404,6 +404,7 @@ func (a *HibernautAgent) markProcessShuttingDown() {
 	if a == nil {
 		return
 	}
+	a.agentShuttingDown.Store(true)
 	a.mu.Lock()
 	if a.processShutdownAt.IsZero() {
 		a.processShutdownAt = time.Now()

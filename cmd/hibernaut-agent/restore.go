@@ -390,6 +390,38 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		return
 	}
 
+	if a.isAgentShutdownRestoreInterruption(ctx, nil) {
+		releaseSlot()
+		a.log.Info("Agent shutting down before entering Restoring phase; leaving pod unlatched for replacement agent",
+			"pod", pod.Name, "contentUID", contentUID)
+		return
+	}
+
+	isShutdownHandoff := false
+	if target, ok := resolvePodMigrationTarget(pod); ok && target.HibernautName != "" && a.dynClient != nil {
+		preCtx, cancelPre := context.WithTimeout(ctx, 3*time.Second)
+		preSM, gErr := a.dynClient.Resource(hibernautGVR).Namespace(pod.Namespace).Get(preCtx, target.HibernautName, metav1.GetOptions{})
+		cancelPre()
+		if gErr != nil && !apierrors.IsNotFound(gErr) {
+			releaseSlot()
+			a.log.Error(gErr, "Transient live Hibernaut lookup error before entering Restoring phase; leaving pod unlatched to retry",
+				"pod", pod.Name, "contentUID", contentUID)
+			return
+		}
+		if gErr == nil && isAgentShutdownHandoffForPod(preSM, pod) {
+			isShutdownHandoff = true
+			if expired, expReason := hasHandoffPodOutlivedStartupWindow(pod, containerName, time.Now()); expired {
+				latchRestored = true
+				releaseSlot()
+				a.log.Info("Kept restore handoff pod outlived startup window during agent rollout; classifying as interruption",
+					"pod", pod.Name, "contentUID", contentUID, "reason", expReason)
+				preemptActive := a.isPreemptionOrShutdownActive(ctx)
+				a.handleRestoreAttemptFailureWithShutdown(ctx, pod, "", contentUID, containerName, "0s", errors.New(expReason), false, preemptActive, false, !preemptActive, false)
+				return
+			}
+		}
+	}
+
 	start := time.Now()
 	restoreBudget := a.computeRestoreDownloadTimeout(ctx, pod, snapBucket, contentUID, containerName)
 	restoreCtx, cancelRestore := context.WithTimeout(ctx, restoreBudget)
@@ -408,7 +440,7 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 	}
 	a.log.Info(restoreLogMsg, "pod", pod.Name, "contentUID", contentUID, "bucket", snapBucket, "node", nodeName, "restoreBudget", restoreBudget.String())
 	statusCtx, cancelStatus := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-	smStart, startErr := a.updateHibernautWithStatus(statusCtx, pod, map[string]interface{}{
+	startFields := map[string]interface{}{
 		"phase":                   "Restoring",
 		"containerName":           containerName,
 		"activePod":               pod.Name,
@@ -419,7 +451,11 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		"activeRestoreSnapshotID": contentUID,
 		"activeRestoreStartedAt":  time.Now().UTC().Format(time.RFC3339),
 		"message":                 startMsg,
-	}, false)
+	}
+	if !isShutdownHandoff {
+		startFields["failureReason"] = ""
+	}
+	smStart, startErr := a.updateHibernautWithStatus(statusCtx, pod, startFields, false)
 	var smStartPhase string
 	if smStart != nil {
 		smStartPhase, _, _ = unstructured.NestedString(smStart.Object, "status", "phase")
@@ -465,10 +501,11 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		a.eventRefsForPod(statusCtx, pod, smStart)...)
 	cancelStatus()
 
-	// Fetch and HMAC-verify ~4 KiB manifest.yaml and run host-level compatibility
-	// checks BEFORE launching any parallel 64 MiB chunk downloads!
-	if a.gcsClient != nil && !skipCompat {
-		earlyCompatErr := a.preflightRemoteManifestCompatibilityForPod(restoreCtx, pod, a.clientForPodAndBucket(pod, snapBucket), contentUID, containerName)
+	// Fetch and HMAC-verify ~4 KiB manifest.yaml to enforce securityFingerprint matching
+	// (always, even when skipCompat is enabled) and host-level compatibility checks
+	// BEFORE launching any parallel 64 MiB chunk downloads!
+	if a.gcsClient != nil {
+		earlyCompatErr := a.preflightRemoteManifestCompatibilityForPodWithSM(restoreCtx, pod, smStart, a.clientForPodAndBucket(pod, snapBucket), contentUID, containerName)
 		if earlyCompatErr != nil && (isIncompatibleOrStuckRestoreError(earlyCompatErr) || strings.Contains(strings.ToLower(earlyCompatErr.Error()), "hmac")) {
 			latchRestored = true
 			releaseSlot()
@@ -481,6 +518,12 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 				"pod", pod.Name, "contentUID", contentUID, "duration", duration)
 			preemptActive := !isIncompatibleOrStuckRestoreError(earlyCompatErr) && a.isPreemptionOrShutdownActive(ctx)
 			a.handleRestoreAttemptFailure(ctx, pod, earlyCID, contentUID, containerName, duration, earlyCompatErr, false, preemptActive, !preemptActive)
+			return
+		} else if earlyCompatErr != nil && !a.isPreemptionOrShutdownActive(ctx) && a.isAgentShutdownRestoreInterruption(ctx, earlyCompatErr) {
+			releaseSlot()
+			duration := time.Since(start).Round(time.Millisecond).String()
+			kept := a.handleRestoreAttemptFailureWithShutdown(ctx, pod, "", contentUID, containerName, duration, earlyCompatErr, false, false, false, true, true)
+			latchRestored = !kept
 			return
 		}
 	}
@@ -539,6 +582,7 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 	}
 	if containerID == "" {
 		a.log.Error(nil, "Timed out waiting for container ID during restore; leaving pod unlatched to retry", "pod", pod.Name, "pollTimeout", pollTimeout.String())
+		cancelRestore()
 		a.cancelSharedDownload(contentUID, containerName)
 		if dlCh != nil {
 			res := <-dlCh
@@ -547,6 +591,28 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 			}
 		}
 		releaseSlot()
+		duration := time.Since(start).Round(time.Millisecond).String()
+		if !a.isPreemptionOrShutdownActive(ctx) && a.isAgentShutdownRestoreInterruption(ctx, nil) {
+			kept := a.handleRestoreAttemptFailureWithShutdown(ctx, pod, "", contentUID, containerName, duration, fmt.Errorf("agent shutting down while waiting for container ID: %w", ctx.Err()), false, false, false, true, true)
+			latchRestored = !kept
+			return
+		}
+		if isShutdownHandoff {
+			checkPod := pod
+			if a.clientset != nil && pod.Name != "" {
+				checkCtx, cancelCheck := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				if live, gErr := a.clientset.CoreV1().Pods(pod.Namespace).Get(checkCtx, pod.Name, metav1.GetOptions{}); gErr == nil && live != nil {
+					checkPod = live
+				}
+				cancelCheck()
+			}
+			if expired, expReason := hasHandoffPodOutlivedStartupWindow(checkPod, containerName, time.Now()); expired {
+				latchRestored = true
+				preemptActive := a.isPreemptionOrShutdownActive(ctx)
+				a.handleRestoreAttemptFailureWithShutdown(ctx, pod, "", contentUID, containerName, duration, errors.New(expReason), false, preemptActive, false, !preemptActive, false)
+				return
+			}
+		}
 		a.clearActiveRestoreLease(ctx, pod)
 		return
 	}
@@ -554,6 +620,23 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 	latchRestored = true
 	// Clean up staged tmpfs artifacts asynchronously once this terminal restore attempt completes.
 	defer a.cleanupLocalSnapshotAsync(contentUID, containerName)
+	if rtErr := a.verifyContainerRuntimeAllowedWithErr(restoreCtx, pod, containerID, "restore"); rtErr != nil {
+		cancelRestore()
+		a.cancelSharedDownload(contentUID, containerName)
+		if dlCh != nil {
+			<-dlCh
+		}
+		releaseSlot()
+		duration := time.Since(start).Round(time.Millisecond).String()
+		if isUnsupportedRuntimeError(rtErr) {
+			a.handleRestoreAttemptFailure(ctx, pod, containerID, contentUID, containerName, duration, rtErr, false, false, true)
+		} else {
+			preemptActive, agentShutdown, countAttempt, keepPod := a.classifyRestoreFailure(ctx, pod, containerName, isShutdownHandoff, rtErr, true)
+			kept := a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, rtErr, false, preemptActive, countAttempt, agentShutdown, keepPod)
+			latchRestored = !kept
+		}
+		return
+	}
 	a.logRestoreNodeBringUpTimeline(restoreCtx, pod, containerName, contentUID, time.Now())
 
 	req := executor.RestoreRequest{
@@ -564,6 +647,7 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		PodName:                  pod.Name,
 		PodNamespace:             pod.Namespace,
 		TargetPodIP:              pod.Status.PodIP,
+		TargetPodIPs:             podStatusIPs(pod),
 		ArtifactContainerName:    containerName,
 		DestinationContainerName: containerName,
 		PodEmptyDirMounts:        podEmptyDirMountSpecs(pod, containerName),
@@ -581,7 +665,7 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 
 	var gotDlRes bool
 	var dlRes dlResult
-	if dlCh != nil && !skipCompat {
+	if dlCh != nil {
 		select {
 		case dlRes = <-dlCh:
 			gotDlRes = true
@@ -593,18 +677,20 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 			}
 			if mErr == nil && len(manifestBytes) > 0 {
 				if parsedManifest, pErr := types.ParseManifest(manifestBytes); pErr == nil {
-					earlyErr := a.verifyManifestCompatibility(restoreCtx, pod, parsedManifest, skipCompat)
-					if earlyErr == nil && a.rt != nil {
+					earlyErr := a.verifyManifestCompatibilityWithSM(restoreCtx, pod, parsedManifest, skipCompat, smStart)
+					if earlyErr == nil && !skipCompat && a.rt != nil {
 						earlyErr = executor.PreflightManifestCompatibility(restoreCtx, a.rt, a.log.WithValues("pod", pod.Name, "contentUID", contentUID), req, parsedManifest)
 					}
 					if earlyErr != nil {
+						cancelRestore()
 						a.cancelSharedDownload(contentUID, containerName)
 						<-dlCh
 						releaseSlot()
 						duration := time.Since(start).Round(time.Millisecond).String()
 						a.log.Error(earlyErr, "Early manifest compatibility gate refused restore and aborted in-flight GCS download (Step 2c)", "pod", pod.Name, "contentUID", contentUID)
-						preemptActive := !isIncompatibleOrStuckRestoreError(earlyErr) && a.isPreemptionOrShutdownActive(ctx)
-						a.handleRestoreAttemptFailure(ctx, pod, containerID, contentUID, containerName, duration, earlyErr, false, preemptActive, !preemptActive)
+						preemptActive, agentShutdown, countAttempt, keepPod := a.classifyRestoreFailure(ctx, pod, containerName, isShutdownHandoff, earlyErr, true)
+						kept := a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, earlyErr, false, preemptActive, countAttempt, agentShutdown, keepPod)
+						latchRestored = !kept
 						return
 					}
 				}
@@ -623,8 +709,9 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		if dlRes.err != nil {
 			duration := time.Since(start).Round(time.Millisecond).String()
 			a.log.Error(dlRes.err, "Parallel GCS download failed", "pod", pod.Name, "contentUID", contentUID)
-			preemptActive := a.isPreemptionOrShutdownActive(ctx)
-			a.handleRestoreAttemptFailure(ctx, pod, containerID, contentUID, containerName, duration, fmt.Errorf("%s download failed: %w", storageLabelForClient(a.gcsClient), dlRes.err), false, preemptActive, !preemptActive)
+			preemptActive, agentShutdown, countAttempt, keepPod := a.classifyRestoreFailure(ctx, pod, containerName, isShutdownHandoff, dlRes.err, true)
+			kept := a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, fmt.Errorf("%s download failed: %w", storageLabelForClient(a.gcsClient), dlRes.err), false, preemptActive, countAttempt, agentShutdown, keepPod)
+			latchRestored = !kept
 			return
 		}
 		if dlRes.usedBucket != "" {
@@ -671,13 +758,15 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		releaseSlot()
 	}
 
-	if compatErr := a.verifyRestoreCompatibility(restoreCtx, pod, contentUID, containerName, skipCompat); compatErr != nil {
+	if compatErr := a.verifyRestoreCompatibilityWithSM(restoreCtx, pod, contentUID, containerName, skipCompat, smStart); compatErr != nil {
 		duration := time.Since(start).Round(time.Millisecond).String()
 		a.log.Error(compatErr, "Compatibility gate refused restore", "pod", pod.Name, "contentUID", contentUID)
-		preemptActive := !isIncompatibleOrStuckRestoreError(compatErr) && a.isPreemptionOrShutdownActive(ctx)
-		a.handleRestoreAttemptFailure(ctx, pod, containerID, contentUID, containerName, duration, compatErr, false, preemptActive, !preemptActive)
+		preemptActive, agentShutdown, countAttempt, keepPod := a.classifyRestoreFailure(ctx, pod, containerName, isShutdownHandoff, compatErr, true)
+		kept := a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, compatErr, false, preemptActive, countAttempt, agentShutdown, keepPod)
+		latchRestored = !kept
 		return
 	}
+	a.checkAndWarnDNSResolverDrift(restoreCtx, pod, containerID, contentUID, containerName, smStart)
 
 	_ = gcsstore.InvalidateStagedMarker(a.cfg.Storage.BasePath, contentUID, containerName)
 
@@ -703,8 +792,8 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		cleanupRestoreMemcg()
 		stopRestoreHeartbeat()
 		a.log.Error(err, "Restore failed", "pod", pod.Name, "duration", duration)
-		preemptActive := !isIncompatibleOrStuckRestoreError(err) && a.isPreemptionOrShutdownActive(ctx)
-		a.handleRestoreAttemptFailure(ctx, pod, containerID, contentUID, containerName, duration, fmt.Errorf("restore failed after %s: %w", duration, err), false, preemptActive, !preemptActive)
+		preemptActive, agentShutdown, countAttempt, keepPod := a.classifyRestoreFailure(ctx, pod, containerName, isShutdownHandoff, err, false)
+		a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, fmt.Errorf("restore failed after %s: %w", duration, err), false, preemptActive, countAttempt, agentShutdown, keepPod)
 		return
 	}
 	cleanupRestoreMemcg()
@@ -721,8 +810,8 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 				"pod", pod.Name, "containerID", containerID, "restoredPID", res.RestoredPID, "duration", duration, "sentinelErr", err.Error())
 		} else {
 			a.log.Error(err, "Failed to write restore-complete sentinel", "pod", pod.Name)
-			preemptActive := a.isPreemptionOrShutdownActive(ctx)
-			a.handleRestoreAttemptFailure(ctx, pod, containerID, contentUID, containerName, duration, fmt.Errorf("write restore-complete sentinel: %w", err), false, preemptActive, !preemptActive)
+			preemptActive, agentShutdown, countAttempt, keepPod := a.classifyRestoreFailure(ctx, pod, containerName, isShutdownHandoff, err, false)
+			a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, fmt.Errorf("write restore-complete sentinel: %w", err), false, preemptActive, countAttempt, agentShutdown, keepPod)
 			return
 		}
 	}

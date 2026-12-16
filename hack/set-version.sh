@@ -96,7 +96,7 @@ readme = root / "README.md"
 if readme.is_file():
     replace_checked(
         readme,
-        r"(GKE Hibernaut\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`,\s*`hibernaut\.gke\.io/v1alpha1`\))",
+        r"(Hibernaut\s*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`,\s*`hibernaut\.gke\.io/v1alpha1`\))",
         rf"\g<1>{tag}\g<2>",
     )
     replace_checked(

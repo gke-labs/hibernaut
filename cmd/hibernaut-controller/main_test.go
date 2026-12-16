@@ -327,6 +327,7 @@ func TestEvictWorkloadOnStockoutKueueAndFallback(t *testing.T) {
 			WorkloadName: "slurm-job-42",
 			OwnerAPIVer:  "jobset.x-k8s.io/v1alpha2",
 			OwnerUID:     types.UID("uid-js-42"),
+			CrossCluster: true,
 			Labels: map[string]string{
 				workload.LabelKueuePrebuiltWorkload: "jobset-slurm-job-42-abcde",
 			},

@@ -129,8 +129,6 @@ func (c *Controller) informersReadyForGC() bool {
 		c.deployInformerSynced,
 		c.rsInformerSynced,
 		c.hibernautInformerSynced,
-		c.jobSetInformerSynced,
-		c.pyTorchJobInformerSynced,
 	} {
 		if fn != nil {
 			syncFuncs = append(syncFuncs, fn)
@@ -895,7 +893,7 @@ func (c *Controller) resolveDeploymentForPod(ctx context.Context, pod *corev1.Po
 	return dep, dep.Name, "", nil
 }
 
-func (c *Controller) resolvePodTarget(ctx context.Context, pod *corev1.Pod) (target workload.Target, ok bool, deploy *appsv1.Deployment, rejectName, rejectReason string) {
+func (c *Controller) resolvePodTargetDetailed(ctx context.Context, pod *corev1.Pod) (target workload.Target, ok bool, deploy *appsv1.Deployment, rejectName, rejectReason string) {
 	return c.resolvePodTargetWithMode(ctx, pod, false)
 }
 
@@ -1162,37 +1160,158 @@ func (c *Controller) listPodsForMigrationReadOnly(ctx context.Context, ns, smNam
 	return out, nil
 }
 
+func (c *Controller) optionalCRDStateForGVRLocked(gvr schema.GroupVersionResource) (cache.GenericLister, optionalCRDState) {
+	var lister cache.GenericLister
+	var synced cache.InformerSynced
+	switch gvr {
+	case jobSetGVR:
+		lister = c.jobSetLister
+		synced = c.jobSetInformerSynced
+	case pyTorchJobGVR:
+		lister = c.pyTorchJobLister
+		synced = c.pyTorchJobInformerSynced
+	case computeClassGVR:
+		lister = c.computeClassLister
+		synced = c.computeClassInformerSynced
+	case kueueWorkloadV1Beta2GVR, kueueWorkloadV1Beta1GVR:
+		lister = c.kueueWorkloadLister
+		synced = c.kueueWorkloadInformerSynced
+	}
+	if lister != nil || synced != nil {
+		if lister != nil && synced != nil && synced() {
+			return lister, optionalCRDStateSynced
+		}
+		return lister, optionalCRDStateUnsynced
+	}
+	if st, ok := c.optionalCRDStates[gvr]; ok {
+		return nil, st
+	}
+	return nil, optionalCRDStateAbsent
+}
+
+func (c *Controller) optionalCRDStateForGVR(gvr schema.GroupVersionResource) optionalCRDState {
+	if c == nil {
+		return optionalCRDStateAbsent
+	}
+	c.informersMu.RLock()
+	_, st := c.optionalCRDStateForGVRLocked(gvr)
+	c.informersMu.RUnlock()
+	return st
+}
+
+func (c *Controller) kueueWorkloadCRDState() optionalCRDState {
+	if c == nil {
+		return optionalCRDStateAbsent
+	}
+	c.informersMu.RLock()
+	defer c.informersMu.RUnlock()
+	if c.kueueWorkloadLister != nil || c.kueueWorkloadInformerSynced != nil {
+		if c.kueueWorkloadLister != nil && c.kueueWorkloadInformerSynced != nil && c.kueueWorkloadInformerSynced() {
+			return optionalCRDStateSynced
+		}
+		return optionalCRDStateUnsynced
+	}
+	st2 := c.optionalCRDStates[kueueWorkloadV1Beta2GVR]
+	st1 := c.optionalCRDStates[kueueWorkloadV1Beta1GVR]
+	if st2 == optionalCRDStateUnsynced || st1 == optionalCRDStateUnsynced {
+		return optionalCRDStateUnsynced
+	}
+	if st2 == optionalCRDStateForbidden || st1 == optionalCRDStateForbidden {
+		return optionalCRDStateForbidden
+	}
+	return optionalCRDStateAbsent
+}
+
+func (c *Controller) optionalCRDStateForWorkloadKind(kind string) optionalCRDState {
+	switch strings.TrimSpace(kind) {
+	case workload.KindJobSet:
+		return c.optionalCRDStateForGVR(jobSetGVR)
+	case workload.KindPyTorchJob:
+		return c.optionalCRDStateForGVR(pyTorchJobGVR)
+	default:
+		return optionalCRDStateSynced
+	}
+}
+
+func (c *Controller) unsyncedOrForbiddenOptionalWorkloadCRD() string {
+	if c == nil || !c.listersReady() {
+		return ""
+	}
+	for _, entry := range []struct {
+		gvr  schema.GroupVersionResource
+		name string
+	}{
+		{jobSetGVR, "jobset"},
+		{pyTorchJobGVR, "pytorchjob"},
+	} {
+		st := c.optionalCRDStateForGVR(entry.gvr)
+		if st == optionalCRDStateUnsynced || st == optionalCRDStateForbidden {
+			return "optional_crd_" + entry.name + "_" + st.String()
+		}
+	}
+	if kwSt := c.kueueWorkloadCRDState(); kwSt == optionalCRDStateUnsynced || kwSt == optionalCRDStateForbidden {
+		return "optional_crd_kueue_" + kwSt.String()
+	}
+	return ""
+}
+
+func (c *Controller) getCachedOptionalGVRWithState(gvr schema.GroupVersionResource, ns, name string) (*unstructured.Unstructured, optionalCRDState) {
+	if c == nil || !c.listersReady() {
+		return nil, optionalCRDStateUnsynced
+	}
+	c.informersMu.RLock()
+	lister, st := c.optionalCRDStateForGVRLocked(gvr)
+	c.informersMu.RUnlock()
+	if st != optionalCRDStateSynced || lister == nil || name == "" {
+		return nil, st
+	}
+	var obj interface{}
+	var err error
+	if ns != "" {
+		obj, err = lister.ByNamespace(ns).Get(name)
+	} else {
+		obj, err = lister.Get(name)
+	}
+	if err != nil || obj == nil {
+		return nil, optionalCRDStateSynced
+	}
+	u, ok := obj.(*unstructured.Unstructured)
+	if !ok {
+		return nil, optionalCRDStateSynced
+	}
+	return u, optionalCRDStateSynced
+}
+
 func (c *Controller) listOptionalGVRReadOnly(ctx context.Context, gvr schema.GroupVersionResource) ([]*unstructured.Unstructured, error) {
 	if c == nil {
 		return nil, nil
 	}
 	if c.listersReady() {
 		c.informersMu.RLock()
-		var lister cache.GenericLister
-		var synced cache.InformerSynced
-		switch gvr {
-		case jobSetGVR:
-			lister = c.jobSetLister
-			synced = c.jobSetInformerSynced
-		case pyTorchJobGVR:
-			lister = c.pyTorchJobLister
-			synced = c.pyTorchJobInformerSynced
-		}
+		lister, st := c.optionalCRDStateForGVRLocked(gvr)
+		_, hasExplicitState := c.optionalCRDStates[gvr]
 		isPending := slices.Contains(c.pendingOptionalGVRs, gvr)
 		c.informersMu.RUnlock()
-		if lister != nil && synced != nil && synced() {
-			objs, err := lister.List(labels.Everything())
-			if err == nil {
-				out := make([]*unstructured.Unstructured, 0, len(objs))
-				for _, obj := range objs {
-					if u, ok := obj.(*unstructured.Unstructured); ok && u != nil {
-						out = append(out, u)
+		switch st {
+		case optionalCRDStateSynced:
+			if lister != nil {
+				objs, err := lister.List(labels.Everything())
+				if err == nil {
+					out := make([]*unstructured.Unstructured, 0, len(objs))
+					for _, obj := range objs {
+						if u, ok := obj.(*unstructured.Unstructured); ok && u != nil {
+							out = append(out, u)
+						}
 					}
+					return out, nil
 				}
-				return out, nil
 			}
-		} else if lister == nil && isPending {
+		case optionalCRDStateUnsynced, optionalCRDStateForbidden:
 			return nil, nil
+		case optionalCRDStateAbsent:
+			if hasExplicitState || isPending {
+				return nil, nil
+			}
 		}
 	}
 	if c.dynClient == nil {
