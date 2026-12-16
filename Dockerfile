@@ -616,6 +616,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libselinux1 \
     tar \
     util-linux \
+    && install -d -m 0755 /legal /legal/hibernaut /legal/CRIU /legal/THIRD_PARTY_NOTICES \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --chmod=0644 LICENSE NOTICE THIRD_PARTY_NOTICES.md Dockerfile /legal/hibernaut/
@@ -652,6 +653,13 @@ RUN set -eu; \
       mkdir -p "/legal/THIRD_PARTY_NOTICES/ubuntu-runtime/${pkg}"; \
       cp -f "/usr/share/doc/${pkg}/copyright" "/legal/THIRD_PARTY_NOTICES/ubuntu-runtime/${pkg}/copyright"; \
     done; \
+    find /legal -type d ! -perm 0755 -exec chmod 0755 {} +; \
+    bad_legal_dirs="$(find /legal -type d ! -perm 0755)"; \
+    if [ -n "${bad_legal_dirs}" ]; then \
+      echo "ERROR: expected mode 0755 on all directories under /legal:" >&2; \
+      echo "${bad_legal_dirs}" >&2; \
+      exit 1; \
+    fi; \
     ln -sfn /snapshot-binaries /tmp/snapshot-binaries; \
     install -m 0755 /snapshot-binaries/criu /usr/local/sbin/criu; \
     [ -f /snapshot-binaries/empty-preload ] && [ ! -L /snapshot-binaries/empty-preload ] && [ ! -s /snapshot-binaries/empty-preload ]; \

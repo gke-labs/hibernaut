@@ -88,6 +88,9 @@ docker buildx build \
   --provenance=false \
   --sbom=false \
   --label "org.opencontainers.image.source=https://github.com/gke-labs/hibernaut" \
+  --label "org.opencontainers.image.title=hibernaut" \
+  --label "org.opencontainers.image.version=v${VER}" \
+  --label "org.opencontainers.image.revision=${GIT_COMMIT}" \
   --build-arg "VERSION=${VER}" \
   --build-arg "GIT_COMMIT=${GIT_COMMIT}" \
   --metadata-file "${METADATA_PATH}" \
