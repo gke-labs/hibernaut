@@ -31,6 +31,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/pkg/nsmount"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/pkg/runtime"
 	"github.com/ai-dynamo/snapshot/agent/pkg/types"
+	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -843,6 +844,7 @@ type RestoreOptions struct {
 	CgroupRoot             string
 	LSMProfile             string
 	TargetPodIP            string
+	TargetPodIPs           []string
 	// BundleDir is the path where the agent's binary bundle resides in this namespace.
 	BundleDir string
 	// AutoDedup enables CRIU --auto-dedup so tmpfs pages-*.img blocks are hole-punched as pages are restored.
@@ -1006,6 +1008,9 @@ type RestoreInNamespaceResult struct {
 	CUDARestoreDuration    time.Duration `json:"cudaRestoreDuration"`
 	// Error is set, with every other field empty, when nsrestore exits non-zero.
 	Error string `json:"error,omitempty"`
+	// Incompatible preserves a structured *compat.IncompatibleError across the
+	// nsrestore subprocess boundary so callers do not flatten it to a plain error.
+	Incompatible *compat.IncompatibleError `json:"incompatible,omitempty"`
 }
 
 // CleanupError is the wire representation of a successful restore whose
@@ -1026,7 +1031,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 		"has_cuda_map", opts.CUDADeviceMap != "",
 		"cgroup_root", opts.CgroupRoot,
 		"lsm_profile", opts.LSMProfile,
-		"target_pod_ip_present", opts.TargetPodIP != "",
+		"target_pod_ip_present", opts.TargetPodIP != "" || len(opts.TargetPodIPs) > 0,
 	)
 	m, err := types.ReadManifest(opts.CheckpointPath)
 	if err != nil {
@@ -1060,7 +1065,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 		}
 	}
 
-	if err := criu.ConfigureInetRemap(m, opts.TargetPodIP, log); err != nil {
+	if err := criu.ConfigureInetRemapForIPs(m, opts.TargetPodIP, opts.TargetPodIPs, log); err != nil {
 		return nil, err
 	}
 	defer func() {

@@ -971,3 +971,180 @@ func TestExecuteRestoreAutoDedupFallbackChecksMemAvailable(t *testing.T) {
 		}
 	})
 }
+
+func TestRewriteSocketMetadataDisconnectsUnpairedNonEstablishedTCP(t *testing.T) {
+	transientStates := []struct {
+		name  string
+		state uint32
+	}{
+		{"SYN_SENT", linuxTCPStateSynSent},
+		{"FIN_WAIT1", linuxTCPStateFinWait1},
+		{"FIN_WAIT2", linuxTCPStateFinWait2},
+		{"CLOSE_WAIT", linuxTCPStateCloseWait},
+		{"LAST_ACK", linuxTCPStateLastAck},
+		{"CLOSING", linuxTCPStateClosing},
+	}
+
+	for _, tc := range transientStates {
+		t.Run("unpaired_"+tc.name, func(t *testing.T) {
+			v4 := newTCPSocketEntry(1, 101, 41000, 443, tc.state, []uint32{0x0100000a}, []uint32{0x08080808})
+			v4.Isk.Family = proto.Uint32(unix.AF_INET)
+			v4.Isk.V6Only = nil
+			v6 := newTCPSocketEntry(2, 102, 41001, 443, tc.state, []uint32{0x000000fd, 0, 0, 0x01000000}, []uint32{0x000000fd, 0, 0, 0x02000000})
+
+			image := &crit.CriuImage{
+				Entries: []*crit.CriuEntry{{Message: v4}, {Message: v6}},
+			}
+			fds, rewritten, err := rewriteSocketMetadata(image, 42)
+			if err != nil {
+				t.Fatalf("rewriteSocketMetadata: %v", err)
+			}
+			closeFDs(fds)
+			if !rewritten {
+				t.Fatalf("expected unpaired %s sockets to be rewritten", tc.name)
+			}
+			for _, entry := range []*fdinfo.FileEntry{v4, v6} {
+				if entry.Isk.GetState() != linuxTCPStateClose {
+					t.Errorf("id=%d state=%d, want %d (TCP_CLOSE)", entry.GetId(), entry.Isk.GetState(), linuxTCPStateClose)
+				}
+				if entry.Isk.GetSrcPort() != 0 || entry.Isk.GetDstPort() != 0 {
+					t.Errorf("id=%d ports=(%d,%d), want (0,0)", entry.GetId(), entry.Isk.GetSrcPort(), entry.Isk.GetDstPort())
+				}
+				for _, w := range append(append([]uint32(nil), entry.Isk.SrcAddr...), entry.Isk.DstAddr...) {
+					if w != 0 {
+						t.Errorf("id=%d address word not zeroed: %x", entry.GetId(), w)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("paired_half_closed_and_listen_preserved", func(t *testing.T) {
+		lo := []uint32{0x0100007f}
+		a := newTCPSocketEntry(1, 201, 50000, 8080, linuxTCPStateFinWait2, lo, lo)
+		a.Isk.Family = proto.Uint32(unix.AF_INET)
+		a.Isk.V6Only = nil
+		b := newTCPSocketEntry(2, 202, 8080, 50000, linuxTCPStateCloseWait, lo, lo)
+		b.Isk.Family = proto.Uint32(unix.AF_INET)
+		b.Isk.V6Only = nil
+		listener := newTCPSocketEntry(3, 203, 8080, 0, linuxTCPStateListen, []uint32{0}, []uint32{0})
+		listener.Isk.Family = proto.Uint32(unix.AF_INET)
+		listener.Isk.V6Only = nil
+		closed := newTCPSocketEntry(4, 204, 0, 0, linuxTCPStateClose, []uint32{0}, []uint32{0})
+		closed.Isk.Family = proto.Uint32(unix.AF_INET)
+		closed.Isk.V6Only = nil
+
+		image := &crit.CriuImage{
+			Entries: []*crit.CriuEntry{{Message: a}, {Message: b}, {Message: listener}, {Message: closed}},
+		}
+		fds, rewritten, err := rewriteSocketMetadata(image, 42)
+		if err != nil {
+			t.Fatalf("rewriteSocketMetadata: %v", err)
+		}
+		closeFDs(fds)
+		if rewritten {
+			t.Fatalf("expected paired half-closed, listen, and closed sockets to remain untouched")
+		}
+		if a.Isk.GetState() != linuxTCPStateFinWait2 || b.Isk.GetState() != linuxTCPStateCloseWait {
+			t.Fatalf("paired half-closed states changed: a=%d b=%d", a.Isk.GetState(), b.Isk.GetState())
+		}
+		if listener.Isk.GetState() != linuxTCPStateListen || listener.Isk.GetSrcPort() != 8080 {
+			t.Fatalf("listener changed: %+v", listener.Isk)
+		}
+	})
+
+	t.Run("tcp_close_with_dst_port_scrubbed_and_bound_only_preserved", func(t *testing.T) {
+		unpairedClosed := newTCPSocketEntry(10, 301, 42000, 443, linuxTCPStateClose, []uint32{0x0100000a}, []uint32{0x08080808})
+		unpairedClosed.Isk.Family = proto.Uint32(unix.AF_INET)
+		unpairedClosed.Isk.V6Only = nil
+		boundOnlyClosed := newTCPSocketEntry(11, 302, 8080, 0, linuxTCPStateClose, []uint32{0x0100000a}, []uint32{0})
+		boundOnlyClosed.Isk.Family = proto.Uint32(unix.AF_INET)
+		boundOnlyClosed.Isk.V6Only = nil
+		lo := []uint32{0x0100007f}
+		pairedClosedA := newTCPSocketEntry(12, 303, 51000, 8081, linuxTCPStateClose, lo, lo)
+		pairedClosedA.Isk.Family = proto.Uint32(unix.AF_INET)
+		pairedClosedA.Isk.V6Only = nil
+		pairedClosedB := newTCPSocketEntry(13, 304, 8081, 51000, linuxTCPStateClose, lo, lo)
+		pairedClosedB.Isk.Family = proto.Uint32(unix.AF_INET)
+		pairedClosedB.Isk.V6Only = nil
+
+		image := &crit.CriuImage{
+			Entries: []*crit.CriuEntry{
+				{Message: unpairedClosed},
+				{Message: boundOnlyClosed},
+				{Message: pairedClosedA},
+				{Message: pairedClosedB},
+			},
+		}
+		fds, rewritten, err := rewriteSocketMetadata(image, 42)
+		if err != nil {
+			t.Fatalf("rewriteSocketMetadata: %v", err)
+		}
+		closeFDs(fds)
+		if !rewritten {
+			t.Fatal("expected unpaired TCP_CLOSE with dst_port=443 rewritten")
+		}
+		if unpairedClosed.Isk.GetState() != linuxTCPStateClose || unpairedClosed.Isk.GetSrcPort() != 0 || unpairedClosed.Isk.GetDstPort() != 0 || unpairedClosed.Isk.SrcAddr[0] != 0 || unpairedClosed.Isk.DstAddr[0] != 0 {
+			t.Fatalf("expected unpaired TCP_CLOSE dst_port=443 scrubbed to 0/0, got %+v", unpairedClosed.Isk)
+		}
+		if boundOnlyClosed.Isk.GetSrcPort() != 8080 || boundOnlyClosed.Isk.GetDstPort() != 0 || boundOnlyClosed.Isk.SrcAddr[0] != 0x0100000a {
+			t.Fatalf("expected bound-only TCP_CLOSE dst_port=0 preserved, got %+v", boundOnlyClosed.Isk)
+		}
+		if pairedClosedA.Isk.GetDstPort() != 8081 || pairedClosedB.Isk.GetDstPort() != 51000 {
+			t.Fatalf("expected paired loopback TCP_CLOSE preserved, got a=%+v b=%+v", pairedClosedA.Isk, pairedClosedB.Isk)
+		}
+	})
+
+	t.Run("asymmetric_established_fin_wait1_pair_preserved", func(t *testing.T) {
+		lo := []uint32{0x0100007f}
+		est := newTCPSocketEntry(20, 401, 52000, 9000, linuxTCPStateEstablished, lo, lo)
+		est.Isk.Family = proto.Uint32(unix.AF_INET)
+		est.Isk.V6Only = nil
+		fw1 := newTCPSocketEntry(21, 402, 9000, 52000, linuxTCPStateFinWait1, lo, lo)
+		fw1.Isk.Family = proto.Uint32(unix.AF_INET)
+		fw1.Isk.V6Only = nil
+
+		image := &crit.CriuImage{
+			Entries: []*crit.CriuEntry{{Message: est}, {Message: fw1}},
+		}
+		fds, rewritten, err := rewriteSocketMetadata(image, 42)
+		if err != nil {
+			t.Fatalf("rewriteSocketMetadata: %v", err)
+		}
+		closeFDs(fds)
+		if rewritten {
+			t.Fatal("expected asymmetric ESTABLISHED/FIN_WAIT1 intra-pod pair preserved untouched")
+		}
+		if est.Isk.GetState() != linuxTCPStateEstablished || fw1.Isk.GetState() != linuxTCPStateFinWait1 {
+			t.Fatalf("unexpected states: est=%d fw1=%d", est.Isk.GetState(), fw1.Isk.GetState())
+		}
+	})
+}
+
+func TestRewriteSocketMetadataRejectsInvalidInetAddrLengths(t *testing.T) {
+	cases := []struct {
+		name   string
+		family uint32
+		src    []uint32
+		dst    []uint32
+	}{
+		{"v6_short_src", uint32(unix.AF_INET6), []uint32{1, 2}, []uint32{1, 2, 3, 4}},
+		{"v6_short_dst", uint32(unix.AF_INET6), []uint32{1, 2, 3, 4}, []uint32{1}},
+		{"v6_long_src", uint32(unix.AF_INET6), []uint32{1, 2, 3, 4, 5}, []uint32{1, 2, 3, 4}},
+		{"v4_empty_src", uint32(unix.AF_INET), nil, []uint32{1}},
+		{"v4_empty_dst", uint32(unix.AF_INET), []uint32{1}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ent := newTCPSocketEntry(1, 100, 1234, 443, linuxTCPStateEstablished, tc.src, tc.dst)
+			ent.Isk.Family = proto.Uint32(tc.family)
+			ent.Isk.SrcAddr = tc.src
+			ent.Isk.DstAddr = tc.dst
+			fds, _, err := rewriteSocketMetadata(&crit.CriuImage{Entries: []*crit.CriuEntry{{Message: ent}}}, 7)
+			closeFDs(fds)
+			if err == nil {
+				t.Fatalf("expected error for invalid %s address lengths, got nil", tc.name)
+			}
+		})
+	}
+}

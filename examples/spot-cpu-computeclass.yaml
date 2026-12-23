@@ -40,14 +40,16 @@
 #   with a 4 GiB workload; a 32 GiB workload exceeded it and cold-restarted).
 # - Targets a homogeneous x86_64 CPU family (`n2d` pinned to `AMD Milan`) so
 #   CRIU CPU feature checks match reliably across hops. Supported x86_64
-#   families are `n2d` and `n4` (Intel Emerald Rapids, `hyperdisk-balanced`).
-#   Experimental x86_64 families are `c4d` (AMD Turin, `hyperdisk-balanced`),
-#   `n2` (Intel Ice/Cascade Lake), `c3d` (AMD Genoa), `c4` (Intel Emerald
-#   Rapids, `hyperdisk-balanced`), `c3` (Intel Sapphire Rapids), and `e2`
-#   (mixed Intel/AMD, 128 GiB VM ceiling; on CPU feature mismatch, Hibernaut
-#   records the incompatible node hostname in
+#   families are `n2d`, `n4` (Intel Emerald Rapids, `hyperdisk-balanced`),
+#   `c4d` (AMD Turin, `hyperdisk-balanced`), `n2` (Intel Ice/Cascade Lake), and
+#   `c4` (Intel Emerald Rapids, `hyperdisk-balanced`). Experimental x86_64
+#   families are `c3d` (AMD Genoa), `c3` (Intel Sapphire Rapids), `e2` (mixed
+#   Intel/AMD, 128 GiB VM ceiling), `n4d` (AMD Turin, `hyperdisk-balanced`),
+#   `c2d` (AMD Milan), and `t2d` (AMD Milan). On CPU feature mismatch,
+#   Hibernaut records the incompatible node hostname in
 #   `status.incompatibleRestoreNodes` and excludes it on subsequent restore
-#   retries). ARM64 (`c4a`/`n4a`/`t2a`) is not supported.
+#   retries (falling back after 3m if still Unschedulable). ARM64
+#   (`c4a`/`n4a`/`t2a`) is not supported.
 #
 # Usage:
 #   1. Apply this ComputeClass once per cluster:

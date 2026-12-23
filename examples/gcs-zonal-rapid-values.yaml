@@ -21,7 +21,7 @@
 #     -f examples/gcs-zonal-rapid-values.yaml
 #
 # Create the bucket in the zone that runs your GPU nodes and grant
-# roles/storage.objectAdmin to hibernaut-controller-sa and hibernaut-agent-sa
+# roles/storage.objectUser and roles/storage.bucketViewer to hibernaut-controller-sa and hibernaut-agent-sa
 # (see docs/storage.md):
 #
 #   gcloud storage buckets create "gs://<YOUR_ZONAL_RAPID_BUCKET>" \

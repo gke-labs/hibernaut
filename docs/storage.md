@@ -16,7 +16,7 @@ On GKE, use Cloud Storage. Hibernaut authenticates with Workload Identity Federa
 
 ## Use a regional bucket
 
-A regional bucket in the same region as your GPU nodes gives the highest streaming bandwidth without cross-region network charges. The [quickstart](./quickstart.md) creates one and grants `roles/storage.objectAdmin` to the `hibernaut-controller-sa` and `hibernaut-agent-sa` service accounts. To restrict object access strictly to `gs://<bucket>/<prefix>/*` via IAM Conditions or replace `roles/storage.objectAdmin` with a minimal custom role, see [Narrowing Cloud Storage IAM](./security-model.md#12-narrowing-cloud-storage-iam-with-iam-conditions--optional-custom-role).
+A regional bucket in the same region as your GPU nodes gives the highest streaming bandwidth without cross-region network charges. The [quickstart](./quickstart.md) creates one and grants `roles/storage.objectUser` and `roles/storage.bucketViewer` to the `hibernaut-controller-sa` and `hibernaut-agent-sa` service accounts (omitting `roles/storage.objectAdmin`'s object IAM-policy and retention-override permissions; `roles/storage.bucketViewer` lets startup read bucket metadata and location without a benign HTTP 403 and is currently in `BETA` stage in IAM, while `roles/storage.objectAdmin` remains compatible if already granted or required for retention/ACL administration). To restrict object access strictly to `gs://<bucket>/<prefix>/*` via IAM Conditions or use a minimal custom role, see [Narrowing Cloud Storage IAM](./security-model.md#12-narrowing-cloud-storage-iam-with-iam-conditions--optional-custom-role).
 
 Attach the lifecycle rule in [`deploy/gcs-lifecycle.json`](../deploy/gcs-lifecycle.json) as a safety net. It deletes objects under the `hibernaut/` prefix that are older than 30 days, which covers snapshots that were left behind, for example after a cluster was deleted without an uninstall:
 
@@ -64,13 +64,15 @@ Cloud Storage Rapid Storage keeps objects in one zone, close to the GPU nodes. H
      --uniform-bucket-level-access
    ```
 
-2. Grant the Hibernaut service accounts access:
+2. Grant the Hibernaut service accounts access. `roles/storage.objectUser` already includes all five `storage.folders.*` permissions (`create`, `delete`, `get`, `list`, `rename`) needed for hierarchical namespace (HNS) and Zonal Rapid buckets, so no separate `roles/storage.folderAdmin` or `roles/storage.objectAdmin` binding is required unless you also manage object IAM policies or retention (if you restrict access with a prefix-scoped IAM Condition, include `projects/_/buckets/${RAPID_BUCKET}/folders/` alongside `/objects/`):
 
    ```bash
    for KSA in hibernaut-controller-sa hibernaut-agent-sa; do
-     gcloud storage buckets add-iam-policy-binding "gs://${RAPID_BUCKET}" \
-       --member="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/hibernaut-system/sa/${KSA}" \
-       --role="roles/storage.objectAdmin"
+     for ROLE in roles/storage.objectUser roles/storage.bucketViewer; do
+       gcloud storage buckets add-iam-policy-binding "gs://${RAPID_BUCKET}" \
+         --member="principal://iam.googleapis.com/projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/${PROJECT_ID}.svc.id.goog/subject/ns/hibernaut-system/sa/${KSA}" \
+         --role="${ROLE}"
+     done
    done
    ```
 
@@ -134,7 +136,7 @@ Snapshots of evicted or suspended Kueue Pods and PodGroups are kept for `control
 
 Hibernaut partitions configured Cloud Storage buckets into three nested sets (`W <= O <= A`):
 
-- **Writable upload buckets (`W`)**: `gcs.bucket`, `gcs.localBucket`, and the bucket values of `gcs.bucketsByZone` (Experimental). Agents upload new snapshots strictly to buckets in `W`.
+- **Writable upload buckets (`W`)**: `gcs.bucket`, `gcs.localBucket`, the bucket values of `gcs.bucketsByZone`, and the bucket values of `gcs.bucketsByQueue`. Agents upload new snapshots strictly to buckets in `W`.
 - **Owned GC and sweep buckets (`O`)**: `W` union `gcs.retiredBuckets`. All deletions (per-snapshot completion, N-1 retention, expiry, purge, ABI-skew prompt GC, and decoupled orphan sweeps) target buckets in `O` only.
 - **Allowed restore source buckets (`A`)**: `O` union `(gcs.allowedBuckets \ O)`. Peer buckets in `A \ O` are strictly read-only: Hibernaut never uploads to or issues delete calls against peer buckets.
 
@@ -142,23 +144,27 @@ Hibernaut applies the following rules for each bucket operation:
 
 - **Uploads**: Agents cache their node zone once at startup from the `topology.kubernetes.io/zone` Node label (falling back to GCE metadata `instance/zone`) and select the upload bucket in precedence order:
   1. Controller-stamped `hibernaut.gke.io/upload-bucket` (when in `W`).
-  2. `gcs.bucketsByZone[zone]` (unless the Pod sets `hibernaut.gke.io/use-local-bucket: "false"`).
-  3. `gcs.localBucket` (unless `hibernaut.gke.io/use-local-bucket: "false"`).
-  4. `gcs.bucket`.
+  2. `gcs.bucketsByQueue` (matched by the workload's `kueue.x-k8s.io/queue-name` label/annotation, preferring exact `namespace/queue` over bare `queue`).
+  3. `gcs.bucketsByZone[zone]` (unless the Pod sets `hibernaut.gke.io/use-local-bucket: "false"`).
+  4. `gcs.localBucket` (unless `hibernaut.gke.io/use-local-bucket: "false"`).
+  5. `gcs.bucket`.
 - **Restores**: Hibernaut reads from the bucket recorded with the committed snapshot. That bucket must be in `A` (`O` or `gcs.allowedBuckets`).
 - **Per-workload upload bucket override (`hibernaut.gke.io/snapshot-bucket`)**: On first-launch Pod admission, if the user supplies `hibernaut.gke.io/snapshot-bucket: <bucket>` and `<bucket>` is in `W`, the webhook stamps the controller-owned, VAP-locked `hibernaut.gke.io/upload-bucket: <bucket>` annotation and persists `Hibernaut.status.uploadBucketOverride` so replacement Pods inherit the override across migrations. If `<bucket>` is not in `W` (for example a read-only peer bucket or a retired bucket), the webhook strips it and emits a `SnapshotBucketNotWritable` warning.
-- **Multi-zone storage routing (`gcs.bucketsByZone`, Experimental, opt-in) and bucket retirement (`gcs.retiredBuckets`)**: Set `gcs.bucketsByZone` as a map of GCE zone keys (for example `"us-central1-a"` or AI zones such as `"us-central1-ai1a"`) to Cloud Storage bucket names to keep uploads zone-local across multi-zone clusters. List only this cluster's zones in `gcs.bucketsByZone` (all keys must belong to a single GCE region; list peer-region buckets in `gcs.allowedBuckets` instead). Both `values(gcs.bucketsByZone)` and `gcs.retiredBuckets` must be disjoint from `gcs.allowedBuckets`, and `gcs.retiredBuckets` must be disjoint from `W`. To retire a zonal bucket cleanly without disrupting in-flight restores, move it from `gcs.bucketsByZone` to `gcs.retiredBuckets`: new uploads stop immediately (`O \ W`), restores continue seamlessly (`O <= A`), and the decoupled orphan sweeper drains remaining objects, exporting `hibernaut_owned_bucket_snapshots{bucket}` and emitting a Normal `RetiredBucketDrained` event once 2 consecutive full sweep passes observe 0 references and 0 snapshot objects. In `v0.2.1`, `gcs.bucketsByZone` remains `Experimental` (opt-in); the pre-declared `v0.2.2` promotion bar is multi-zone routing, scale, and soak verification plus one 7-day extended multi-zone run with 0 peer deletes and 0 writable-set violations. For the safe staged rollout and rollback procedure when enabling or removing `gcs.bucketsByZone` across live upgrades, see [From v0.2.0 to v0.2.1 in upgrading.md](./upgrading.md#from-v020-to-v021).
+- **Multi-zone storage routing (`gcs.bucketsByZone`, Supported, opt-in) and bucket retirement (`gcs.retiredBuckets`)**: Set `gcs.bucketsByZone` as a map of GCE zone keys (for example `"us-central1-a"` or AI zones such as `"us-central1-ai1a"`) to Cloud Storage bucket names to keep uploads zone-local across multi-zone clusters. List only this cluster's zones in `gcs.bucketsByZone` (all keys must belong to a single GCE region; list peer-region buckets in `gcs.allowedBuckets` instead). `values(gcs.bucketsByZone)`, `values(gcs.bucketsByQueue)`, and `gcs.retiredBuckets` must all be disjoint from `gcs.allowedBuckets`, and `gcs.retiredBuckets` must be disjoint from `W`. To retire a zonal bucket cleanly without disrupting in-flight restores, move it from `gcs.bucketsByZone` to `gcs.retiredBuckets`: new uploads stop immediately (`O \ W`), restores continue seamlessly (`O <= A`), and the decoupled orphan sweeper drains remaining objects, exporting `hibernaut_owned_bucket_snapshots{bucket}` and emitting a Normal `RetiredBucketDrained` event once 2 consecutive full sweep passes observe 0 references and 0 snapshot objects. `gcs.bucketsByZone` graduated to `Supported` (opt-in) in `v0.2.2` after completing a 7-day extended multi-zone run (168.05 h, 2 clusters sharing `gcs.bucket`, 3 `n2d-standard-8` Spot zones, 455/455 hops [152 intra-cluster, 303 MultiKueue; 250/250 before and 205/205 after a 2026-12-20 harness repin following 1 explained floating-tag restore refusal and ~3.4 h MultiKueue eviction loop; the repin cleared the stale snapshot and `WorkloadState` and re-created both test workloads from step 0 on a pinned digest], 0 Hibernaut cold restarts, 0 peer deletes, 0 writable-set violations, 3/3 sentinels intact, 20,173 full orphan-sweep cycles with 8 transient fail-closed peer-bucket timeout skips, 0 RBAC 403s). For the safe staged rollout and rollback procedure when enabling or removing `gcs.bucketsByZone` across live upgrades, see [From v0.2.0 to v0.2.1 in upgrading.md](./upgrading.md#from-v020-to-v021).
+- **Per-queue storage routing (`gcs.bucketsByQueue`, Experimental, opt-in, new in `v0.2.2`)**: Values belong to `W` and must be disjoint from `gcs.allowedBuckets` and `gcs.retiredBuckets`. Removing a queue mapping requires moving its bucket to `gcs.retiredBuckets` first so existing snapshots remain in `A`/`O` while draining. MultiKueue peers must list source queue buckets in `gcs.allowedBuckets` and keep queue buckets region-co-located. Bare queue keys are selectable from any namespace, and `hibernaut.gke.io/use-local-bucket: "false"` does not opt out. For the two-step staged enable during upgrade, see [From v0.2.1 to v0.2.2 in upgrading.md](./upgrading.md#from-v021-to-v022).
 - **Garbage collection**: A dedicated leader-only orphan sweeper goroutine scans `WorkloadState` references fail-closed in bounded parallel across all buckets in `A` (aborting all deletions for that cycle on any reference read error) and runs resumable paginated sweeps in parallel strictly over owned buckets `O`. Peer buckets in `gcs.allowedBuckets` (`A \ O`) receive zero delete attempts from any GC path (completion, N-1, expiry, purge, ABI-skew, or orphan sweep). List only buckets that share the same `gcs.manifestHmacSecretRef` HMAC key in `gcs.allowedBuckets` and exclude standalone clusters with distinct keys, because reference scans verify manifests fail-closed.
 
 ### Required Cloud Storage IAM by bucket set (`W / O / A`)
 
 | Bucket set | Helm fields | `hibernaut-controller-sa` | `hibernaut-agent-sa` | Operations |
 | :--- | :--- | :--- | :--- | :--- |
-| Writable (`W`) | `gcs.bucket`, `gcs.localBucket`, `gcs.bucketsByZone` values | `roles/storage.objectAdmin` | `roles/storage.objectAdmin` | Upload new snapshots, restore, and delete (completion, N-1, expiry, purge, ABI-skew, orphan sweep) |
-| Retired owned (`O \ W`) | `gcs.retiredBuckets` | `roles/storage.objectAdmin` | `roles/storage.objectViewer` | No new uploads; read-only restore; controller drains remaining objects until `RetiredBucketDrained` |
+| Writable (`W`) | `gcs.bucket`, `gcs.localBucket`, `gcs.bucketsByZone` values, `gcs.bucketsByQueue` values | `roles/storage.objectUser` + `roles/storage.bucketViewer` | `roles/storage.objectUser` + `roles/storage.bucketViewer` | Upload new snapshots, restore, read bucket metadata/location, and delete (completion, N-1, expiry, purge, ABI-skew, orphan sweep); `objectUser` includes `storage.folders.*` for HNS/Rapid buckets |
+| Retired owned (`O \ W`) | `gcs.retiredBuckets` | `roles/storage.objectUser` + `roles/storage.bucketViewer` | `roles/storage.objectViewer` | No new uploads; read-only restore; controller drains remaining objects until `RetiredBucketDrained` |
 | Read-only peer (`A \ O`) | `gcs.allowedBuckets` (excluding `O`) | `roles/storage.objectViewer` | `roles/storage.objectViewer` | Strictly read-only restores and fail-closed `WorkloadState` reference scans; zero uploads or deletes |
 
-Under `roles/storage.objectViewer`, best-effort agent-side superseded (N-2) and `maxSnapshotAge` deletes against retired buckets fail closed with HTTP 403 before any object is deleted, and `hibernaut-controller`'s orphan sweeper reclaims those snapshots asynchronously. Grant `hibernaut-agent-sa` `roles/storage.objectAdmin` on retired buckets until `RetiredBucketDrained` if you want immediate agent-side reclamation.
+`roles/storage.objectUser` omits the four object IAM-policy and retention permissions from `roles/storage.objectAdmin` (`storage.objects.getIamPolicy`, `storage.objects.setIamPolicy`, `storage.objects.setRetention`, `storage.objects.overrideUnlockedRetention`) while retaining all object, multipart-upload, managed-folder, and `storage.folders.*` permissions (verified on HNS buckets). `roles/storage.bucketViewer` (currently IAM `BETA`) grants `storage.buckets.get` so startup verifies bucket location without a benign HTTP 403 (`roles/storage.objectUser` alone still works, including `gcs.protocol: "auto"` Zonal Rapid detection, because `CheckBucketAccess` tolerates HTTP 403 on bucket metadata and falls back to object listing; `roles/storage.objectAdmin` also remains optional/compatible for existing installs or workflows requiring object ACL/retention or extra folder-admin operations).
+
+Under `roles/storage.objectViewer`, best-effort agent-side superseded (N-2) and `maxSnapshotAge` deletes against retired buckets fail closed with HTTP 403 before any object is deleted, and `hibernaut-controller`'s orphan sweeper reclaims those snapshots asynchronously. Grant `hibernaut-agent-sa` `roles/storage.objectUser` on retired buckets until `RetiredBucketDrained` if you want immediate agent-side reclamation.
 
 For the multi-cluster bucket layout, see [Run Hibernaut with MultiKueue](./multikueue.md#plan-buckets-and-access).
 
@@ -168,7 +174,7 @@ Hibernaut can store checkpoints in S3-compatible object storage (`storage.provid
 
 ### Before you begin (S3 mode)
 
-- **Source:** Run the commands from the root of a clone of the release (`git clone --branch v0.2.1 https://github.com/gke-labs/hibernaut.git`).
+- **Source:** Run the commands from the root of a clone of the release (`git clone --branch v0.2.2 https://github.com/gke-labs/hibernaut.git`).
 - **GPU driver layout:** `hibernaut-agent` mounts the host NVIDIA driver (R570 or later; R580 or later on GKE) from `agent.nvidiaDriverHostPath` (default `/home/kubernetes/bin/nvidia`), expecting `lib64/libcuda.so.1` and `bin/nvidia-smi`, and workload containers must see the same driver at `/usr/local/nvidia`. Warm restore checks that the container's `libcuda.so.1` is the same file, by device and inode, as the host driver. Override `agent.nvidiaDriverHostPath` if your nodes install that driver layout elsewhere (for example `/opt/nvidia`). Driver layouts that place `libcuda.so.1` outside `lib64/libcuda.so.1` (such as NVIDIA GPU Operator under `/run/nvidia/driver/usr/lib/x86_64-linux-gnu`) are not supported (see [Known limitations](./known-issues.md#33-known-limitations)).
 - **Nodes:** Linux nodes with `containerd` and `cgroup v2`. GPU nodes must carry the `nvidia.com/gpu.present=true` label (NVIDIA GPU Operator or Node Feature Discovery) or the `cloud.google.com/gke-accelerator` label (GKE).
 - **Kubelet shutdown grace:** Set `shutdownGracePeriodSeconds: 120` and `shutdownGracePeriodCriticalPodsSeconds: 5` on GPU nodes. Whenever non-critical grace is below 100 s, Hibernaut sets `hibernaut_kubelet_grace_insufficient=1` and emits `KubeletShutdownGraceTooShort`, limiting the capture budget to `nonCriticalGrace - 8 s` (or `max(2 s, nonCriticalGrace - 2 s)` when non-critical grace is 30 s or less).
@@ -181,7 +187,7 @@ Hibernaut can store checkpoints in S3-compatible object storage (`storage.provid
 - **Credentials:** Hibernaut reads static credentials from the Kubernetes Secret named in `storage.s3.credentialsSecretRef`. Only `hibernaut-controller` and `hibernaut-agent` mount it; workload Pods never receive it.
 - **Endpoint safety:** Hibernaut refuses to send storage traffic to link-local, cloud metadata, loopback, unspecified, or multicast addresses. A plain `http://` endpoint requires `storage.s3.allowInsecureHTTP: true`; use it only for services inside the cluster.
 - **Preemption signals:** Without the GCE metadata server, preemption detection relies on kubelet graceful node shutdown, the `DisruptionTarget` Pod condition, and, on non-GKE clusters, the `karpenter.sh/disrupted` taint. The 500 ms GCE metadata check is off, even on GKE nodes.
-- **Shared settings:** These `gcs.*` values still apply: `prefix`, `namespaceIsolation`, `requireSignedManifests`, `manifestHmacSecretRef.*`, `allowedBuckets` (used as the S3 bucket allowlist), `chunkSizeMiB`, `httpTransports`, `tcpBufferMiB`, `uploadConcurrency`, `downloadConcurrency`, `maxCompressedInflightMiB`, and `liveChunkTailing`. `gcs.bucket`, `gcs.localBucket`, `gcs.bucketsByZone`, `gcs.retiredBuckets`, and `gcs.protocol` are specific to Cloud Storage (Helm render and runtime startup fail closed if `gcs.bucketsByZone` or `gcs.retiredBuckets` is set with `storage.provider: "s3"`).
+- **Shared settings:** These `gcs.*` values still apply: `prefix`, `namespaceIsolation`, `requireSignedManifests`, `manifestHmacSecretRef.*`, `allowedBuckets` (used as the S3 bucket allowlist), `chunkSizeMiB`, `httpTransports`, `tcpBufferMiB`, `uploadConcurrency`, `downloadConcurrency`, `maxCompressedInflightMiB`, and `liveChunkTailing`. `gcs.bucket`, `gcs.localBucket`, `gcs.bucketsByZone`, `gcs.bucketsByQueue`, `gcs.retiredBuckets`, and `gcs.protocol` are specific to Cloud Storage (Helm render and runtime startup fail closed if `gcs.bucketsByZone`, `gcs.bucketsByQueue`, or `gcs.retiredBuckets` is set with `storage.provider: "s3"`).
 
 ### Install with Helm (S3 mode)
 
@@ -190,7 +196,7 @@ Hibernaut can store checkpoints in S3-compatible object storage (`storage.provid
    ```bash
    export IMAGE_REPO="<YOUR_IMAGE_REPO>"
    make docker-build IMAGE_REPO="${IMAGE_REPO}"
-   docker push "${IMAGE_REPO}:v0.2.1"
+   docker push "${IMAGE_REPO}:v0.2.2"
    ```
 
    `docker push` prints the image digest (`sha256:...`). You need it in step 3.

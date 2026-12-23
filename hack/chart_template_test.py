@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 import yaml
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -46,6 +47,14 @@ def resolve_helm() -> str:
 HELM_BIN = resolve_helm()
 
 
+def _clean_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    env.pop("GCP_PROJECT", None)
+    if extra:
+        env.update(extra)
+    return env
+
+
 def helm_template(*extra_args: str) -> subprocess.CompletedProcess[str]:
     cmd = [
         HELM_BIN,
@@ -62,7 +71,7 @@ def helm_template(*extra_args: str) -> subprocess.CompletedProcess[str]:
         "gcs.bucket=example-snapshots-bucket",
         *extra_args,
     ]
-    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+    return subprocess.run(cmd, capture_output=True, text=True, env=_clean_env(), check=False)
 
 
 class HelmChartStrictValuesTest(unittest.TestCase):
@@ -154,7 +163,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             "--set",
             "workloadIdentity.workloadIdentityPool=ignored-proj.svc.id.goog",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(cmd, capture_output=True, text=True, env=_clean_env(), check=False)
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         self.assertNotIn("kind: ComputeClass", res.stdout)
         self.assertNotIn("wi-ksa-token", res.stdout)
@@ -250,7 +259,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             "--set",
             "gcs.allowedBuckets={peer-s3-a,peer-s3-b}",
         ]
-        s3_res = subprocess.run(s3_cmd, capture_output=True, text=True, check=False)
+        s3_res = subprocess.run(s3_cmd, capture_output=True, text=True, env=_clean_env(), check=False)
         self.assertEqual(s3_res.returncode, 0, msg=s3_res.stderr)
         self.assertGreaterEqual(
             s3_res.stdout.count('name: S3_ALLOWED_BUCKETS\n          value: "peer-s3-a,peer-s3-b"'),
@@ -392,8 +401,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             )
             orig_docs = {rel: (repo_root / rel).read_text(encoding="utf-8") for rel in roundtrip_files}
 
-            env = dict(os.environ)
-            env["HIBERNAUT_VERIFY_SET_VERSION_SCRATCH"] = "1"
+            env = _clean_env({"HIBERNAUT_VERIFY_SET_VERSION_SCRATCH": "1"})
             sv = subprocess.run(
                 ["bash", str(scratch / "hack" / "set-version.sh"), "0.9.9"],
                 capture_output=True,
@@ -409,7 +417,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             self.assertIn("for example '0.9.9'", cb_txt)
 
             rm_txt = (scratch / "README.md").read_text(encoding="utf-8")
-            self.assertIn('GKE Hibernaut (`v0.9.9`, `hibernaut.gke.io/v1alpha1`)', rm_txt)
+            self.assertIn('Hibernaut (`v0.9.9`, `hibernaut.gke.io/v1alpha1`)', rm_txt)
             self.assertIn("## Quickstart (`v0.9.9`)", rm_txt)
             self.assertIn("git clone --branch v0.9.9 https://github.com/gke-labs/hibernaut.git", rm_txt)
             self.assertNotIn("-poc.tar.gz", rm_txt)
@@ -573,7 +581,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             ("--set-string", "storage.s3.allowInsecureHTTP="),
         ):
             with self.subTest(mode="s3", set_flag=set_flag, expr=expr):
-                res = subprocess.run([*s3_base, set_flag, expr], capture_output=True, text=True, check=False)
+                res = subprocess.run([*s3_base, set_flag, expr], capture_output=True, text=True, env=_clean_env(), check=False)
                 self.assertNotEqual(
                     res.returncode,
                     0,
@@ -598,7 +606,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
         self.assertIn('name: HIBERNAUT_RESTORE_TIMEOUT_STRICT\n          value: "false"', null_ok.stdout)
 
         # 2. Verify security docs and values.yaml stay synced with hibernaut-spec-guard's 2nd CEL rule
-        # and preserve the exact 117 leaf keys in values.yaml.
+        # and preserve the exact 119 leaf keys in values.yaml.
         repo_root = CHART_DIR.parents[2]
         sec_doc = (repo_root / "docs" / "security-model.md").read_text(encoding="utf-8")
         shared_doc = (repo_root / "docs" / "shared-cluster.md").read_text(encoding="utf-8")
@@ -611,7 +619,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
         self.assertNotIn("live exclusively in status subresource fields", sec_doc)
         self.assertIn("controller-owned hibernaut.gke.io/* or kueue.x-k8s.io/*", values_text)
 
-        # Count leaf keys in values.yaml (must remain exactly 117).
+        # Count leaf keys in values.yaml (must remain exactly 119).
         leaf_count = 0
         non_empty = [
             ln for ln in values_text.splitlines()
@@ -632,7 +640,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
                     next_indent = len(non_empty[idx + 1]) - len(non_empty[idx + 1].lstrip(" "))
                 if next_indent <= indent:
                     leaf_count += 1
-        self.assertEqual(leaf_count, 117, msg=f"expected 117 leaf keys in values.yaml, got {leaf_count}")
+        self.assertEqual(leaf_count, 119, msg=f"expected 119 leaf keys in values.yaml, got {leaf_count}")
 
     def test_helm_max_snapshot_age_stockout_zero_and_agent_failed_ttl(self) -> None:
         # D1: validateMaxSnapshotAge fails closed on false, [], {} instead of Sprig `| default ""`
@@ -923,6 +931,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            env=_clean_env(),
             check=False,
         )
         self.assertEqual(s3_upper.returncode, 0, msg=f"case-insensitive storage.provider=S3 failed: {s3_upper.stderr}")
@@ -948,6 +957,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
                     ],
                     capture_output=True,
                     text=True,
+                    env=_clean_env(),
                     check=False,
                 )
                 self.assertEqual(res.returncode, 0, msg=f"helm lint failed for {vf.name}: {res.stdout}\n{res.stderr}")
@@ -1243,6 +1253,7 @@ class HelmChartStrictValuesTest(unittest.TestCase):
                     ],
                     capture_output=True,
                     text=True,
+                    env=_clean_env(),
                     check=False,
                 )
                 self.assertEqual(r.returncode, 0, msg=r.stderr)
@@ -1501,6 +1512,219 @@ class HelmChartStrictValuesTest(unittest.TestCase):
                 if "flexStart:" in rule and "enabled: true" in rule:
                     self.assertNotIn("shutdownGracePeriodSeconds", rule, msg=f"Flex-Start rule emitted shutdownGracePeriodSeconds:\n{rule}")
                     self.assertNotIn("nodeSystemConfig", rule, msg=f"Flex-Start rule emitted nodeSystemConfig:\n{rule}")
+
+
+    def test_allowed_runtime_classes_and_reserved_env(self) -> None:
+        with mock.patch.dict(os.environ, {"GCP_PROJECT": "example-scrubbed-project"}):
+            self.assertNotIn("GCP_PROJECT", _clean_env())
+
+        # Empty, explicit [], and null omit HIBERNAUT_ALLOWED_RUNTIME_CLASSES completely.
+        with tempfile.TemporaryDirectory() as empty_dir:
+            empty_vf = pathlib.Path(empty_dir) / "empty-rc.yaml"
+            empty_vf.write_text("controller:\n  allowedRuntimeClasses: []\n", encoding="utf-8")
+            for label, extra in (
+                ("default", ()),
+                ("empty-list", ("-f", str(empty_vf))),
+                ("null", ("--set", "controller.allowedRuntimeClasses=null")),
+            ):
+                with self.subTest(empty_case=label):
+                    res = helm_template(*extra)
+                    self.assertEqual(res.returncode, 0, msg=res.stderr)
+                    self.assertNotIn("HIBERNAUT_ALLOWED_RUNTIME_CLASSES", res.stdout)
+
+        # Populated list renders identically into controller Deployment plus GPU and CPU agent DaemonSets.
+        res = helm_template(
+            "--set", "controller.allowedRuntimeClasses={custom-runc,alt-runc}",
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        docs = [d for d in yaml.safe_load_all(res.stdout) if isinstance(d, dict)]
+        matched_workloads: list[tuple[str, str, str]] = []
+        for doc in docs:
+            kind = doc.get("kind")
+            if kind not in ("Deployment", "DaemonSet"):
+                continue
+            name = doc.get("metadata", {}).get("name", "")
+            containers = doc.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+            for ctr in containers:
+                for ev in ctr.get("env") or []:
+                    if ev.get("name") == "HIBERNAUT_ALLOWED_RUNTIME_CLASSES":
+                        matched_workloads.append((kind, name, ev.get("value")))
+        self.assertEqual(len(matched_workloads), 3, msg=f"expected controller + GPU + CPU agent DaemonSets, got {matched_workloads}")
+        for _, _, val in matched_workloads:
+            self.assertEqual(val, "custom-runc,alt-runc")
+
+        # S3 mode also propagates HIBERNAUT_ALLOWED_RUNTIME_CLASSES.
+        s3_res = subprocess.run(
+            [
+                HELM_BIN,
+                "template",
+                "gke-hibernaut",
+                str(CHART_DIR),
+                "--namespace",
+                "hibernaut-system",
+                "--set",
+                "image.repository=example.pkg.dev/project/repo/gke-hibernaut",
+                "--set",
+                f"image.digest={DUMMY_DIGEST}",
+                "--set",
+                "storage.provider=s3",
+                "--set",
+                "storage.s3.endpoint=https://s3.example.com",
+                "--set",
+                "storage.s3.bucket=test-s3-bucket",
+                "--set",
+                "storage.s3.credentialsSecretRef.name=s3-creds",
+                "--set",
+                "controller.allowedRuntimeClasses={custom-runc}",
+            ],
+            capture_output=True,
+            text=True,
+            env=_clean_env(),
+            check=False,
+        )
+        self.assertEqual(s3_res.returncode, 0, msg=s3_res.stderr)
+        self.assertEqual(s3_res.stdout.count('name: HIBERNAUT_ALLOWED_RUNTIME_CLASSES'), 3)
+
+        # Invalid schema values fail closed.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name, yaml_body in (
+                ("scalar-string", "controller:\n  allowedRuntimeClasses: custom-runc\n"),
+                ("empty-entry", 'controller:\n  allowedRuntimeClasses:\n    - ""\n'),
+                ("uppercase", "controller:\n  allowedRuntimeClasses:\n    - CustomRunc\n"),
+                ("whitespace", 'controller:\n  allowedRuntimeClasses:\n    - "bad name"\n'),
+                ("leading-dash", "controller:\n  allowedRuntimeClasses:\n    - -bad\n"),
+                ("comma-embedded", 'controller:\n  allowedRuntimeClasses:\n    - "a,b"\n'),
+            ):
+                with self.subTest(invalid_runtime_class=name):
+                    vf = pathlib.Path(tmpdir) / f"bad-rc-{name}.yaml"
+                    vf.write_text(yaml_body, encoding="utf-8")
+                    bad = helm_template("-f", str(vf))
+                    self.assertNotEqual(bad.returncode, 0, msg=f"expected failure for {name}")
+
+        # extraEnv rejects both HIBERNAUT_ALLOWED_RUNTIME_CLASSES and HIBERNAUT_EXTRA_RUNTIME_CLASSES.
+        for scope in ("controller", "agent"):
+            for env_name in ("HIBERNAUT_ALLOWED_RUNTIME_CLASSES", "HIBERNAUT_EXTRA_RUNTIME_CLASSES"):
+                with self.subTest(scope=scope, reserved_env=env_name):
+                    bad = helm_template(
+                        "--set", f"{scope}.extraEnv[0].name={env_name}",
+                        "--set", f"{scope}.extraEnv[0].value=gvisor",
+                    )
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertIn(env_name, bad.stderr)
+
+    def test_dotted_gcs_bucket_names_up_to_222_chars(self) -> None:
+        dotted_80 = ("a" * 38) + "." + ("b" * 37) + ".com"  # 38 + 1 + 37 + 4 = 80
+        self.assertEqual(len(dotted_80), 80)
+        dotted_222 = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 30])  # 63*3 + 30 + 3 = 222
+        self.assertEqual(len(dotted_222), 222)
+        dotted_223 = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 31])  # 223
+        self.assertEqual(len(dotted_223), 223)
+        single_label_64 = "a" * 64
+        dotted_label_64 = ("a" * 64) + ".example.com"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for name, yaml_body in (
+                ("byzone-80", f"gcs:\n  bucketsByZone:\n    us-central1-a: {dotted_80}\n"),
+                ("byzone-222", f"gcs:\n  bucketsByZone:\n    us-central1-a: {dotted_222}\n"),
+                ("retired-222", f"gcs:\n  retiredBuckets:\n    - {dotted_222}\n"),
+                ("retired-csv-222", f"gcs:\n  retiredBuckets: {dotted_222}\n"),
+            ):
+                with self.subTest(valid_bucket=name):
+                    vf = pathlib.Path(tmpdir) / f"ok-{name}.yaml"
+                    vf.write_text(yaml_body, encoding="utf-8")
+                    res = helm_template("-f", str(vf))
+                    self.assertEqual(res.returncode, 0, msg=f"{name}: {res.stderr}")
+
+            for name, yaml_body in (
+                ("byzone-223", f"gcs:\n  bucketsByZone:\n    us-central1-a: {dotted_223}\n"),
+                ("byzone-single-64", f"gcs:\n  bucketsByZone:\n    us-central1-a: {single_label_64}\n"),
+                ("byzone-label-64", f"gcs:\n  bucketsByZone:\n    us-central1-a: {dotted_label_64}\n"),
+                ("retired-label-64", f"gcs:\n  retiredBuckets:\n    - {dotted_label_64}\n"),
+                ("retired-223", f"gcs:\n  retiredBuckets:\n    - {dotted_223}\n"),
+                ("retired-csv-label-64", f"gcs:\n  retiredBuckets: {dotted_label_64}\n"),
+                ("retired-csv-223", f"gcs:\n  retiredBuckets: {dotted_223}\n"),
+            ):
+                with self.subTest(invalid_bucket=name):
+                    vf = pathlib.Path(tmpdir) / f"bad-{name}.yaml"
+                    vf.write_text(yaml_body, encoding="utf-8")
+                    res = helm_template("-f", str(vf))
+                    self.assertNotEqual(res.returncode, 0, msg=f"expected failure for {name}")
+
+    def test_gcs_buckets_by_queue(self) -> None:
+        dotted_222 = ".".join(["a" * 63, "b" * 63, "c" * 63, "d" * 30])
+        dotted_223 = dotted_222 + "e"
+        label_64 = "a" * 64
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Empty {} and null produce byte-identical default render with no GCS_BUCKETS_BY_QUEUE.
+            r_default = helm_template()
+            self.assertEqual(r_default.returncode, 0, msg=r_default.stderr)
+            self.assertNotIn("GCS_BUCKETS_BY_QUEUE", r_default.stdout)
+            for name, body in (
+                ("empty", "gcs:\n  bucketsByQueue: {}\n"),
+                ("null", "gcs:\n  bucketsByQueue: null\n"),
+            ):
+                vf = pathlib.Path(tmpdir) / f"{name}.yaml"
+                vf.write_text(body, encoding="utf-8")
+                res = helm_template("-f", str(vf))
+                self.assertEqual(res.returncode, 0, msg=f"{name}: {res.stderr}")
+                self.assertEqual(res.stdout, r_default.stdout, msg=f"{name} changed default render")
+
+            # Valid ns/queue, bare queue, and 222-char dotted bucket render on controller, GPU agent, and CPU agent.
+            valid = pathlib.Path(tmpdir) / "valid.yaml"
+            valid.write_text(
+                "gcs:\n"
+                "  bucket: primary-bkt\n"
+                "  allowedBuckets:\n"
+                "    - peer-ro-bkt\n"
+                "  bucketsByQueue:\n"
+                f"    team-b/q.2: {dotted_222}\n"
+                "    bare-q: queue-bare-bkt\n"
+                "    team-a/train-lq: queue-a-bkt\n",
+                encoding="utf-8",
+            )
+            r_ok = helm_template("-f", str(valid))
+            self.assertEqual(r_ok.returncode, 0, msg=r_ok.stderr)
+            want_env = (
+                "name: GCS_BUCKETS_BY_QUEUE\n"
+                f'          value: "bare-q=queue-bare-bkt,team-a/train-lq=queue-a-bkt,team-b/q.2={dotted_222}"'
+            )
+            self.assertEqual(r_ok.stdout.count(want_env), 3, msg="expected GCS_BUCKETS_BY_QUEUE on controller, GPU agent, and CPU agent")
+
+            bad_cases = [
+                ("bad-key-two-slashes", "gcs:\n  bucketsByQueue:\n    a/b/c: q-bkt\n"),
+                ("bad-key-leading-slash", "gcs:\n  bucketsByQueue:\n    /q: q-bkt\n"),
+                ("bad-key-trailing-slash", "gcs:\n  bucketsByQueue:\n    ns/: q-bkt\n"),
+                ("bad-key-whitespace", "gcs:\n  bucketsByQueue:\n    'ns/bad q': q-bkt\n"),
+                ("bad-key-uppercase", "gcs:\n  bucketsByQueue:\n    NS/q: q-bkt\n"),
+                ("bad-key-ns-64", f"gcs:\n  bucketsByQueue:\n    {'a'*64}/q: q-bkt\n"),
+                ("bad-key-dot-ns", "gcs:\n  bucketsByQueue:\n    ns.x/q: q-bkt\n"),
+                ("bad-bucket-223", f"gcs:\n  bucketsByQueue:\n    q: {dotted_223}\n"),
+                ("bad-bucket-label-64", f"gcs:\n  bucketsByQueue:\n    q: {label_64}\n"),
+                ("bad-bucket-double-dot", "gcs:\n  bucketsByQueue:\n    q: bad..bkt\n"),
+                ("overlap-allowed", "gcs:\n  allowedBuckets:\n    - shared-bkt\n  bucketsByQueue:\n    q: shared-bkt\n"),
+                ("overlap-retired", "gcs:\n  retiredBuckets:\n    - old-bkt\n  bucketsByQueue:\n    q: old-bkt\n"),
+                (
+                    "s3-rejected",
+                    "storage:\n  provider: s3\n  s3:\n    bucket: s3-bkt\n    credentialsSecretRef:\n      name: s3-creds\ngcs:\n  bucketsByQueue:\n    q: q-bkt\n",
+                ),
+            ]
+            for name, body in bad_cases:
+                with self.subTest(bad_case=name):
+                    vf = pathlib.Path(tmpdir) / f"bad-{name}.yaml"
+                    vf.write_text(body, encoding="utf-8")
+                    res = helm_template("-f", str(vf))
+                    self.assertNotEqual(res.returncode, 0, msg=f"expected failure for {name}")
+
+        # extraEnv rejects both GCS_BUCKETS_BY_QUEUE and HIBERNAUT_GCS_BUCKETS_BY_QUEUE.
+        for scope in ("controller", "agent"):
+            for env_name in ("GCS_BUCKETS_BY_QUEUE", "HIBERNAUT_GCS_BUCKETS_BY_QUEUE"):
+                with self.subTest(scope=scope, reserved_env=env_name):
+                    bad = helm_template(
+                        "--set", f"{scope}.extraEnv[0].name={env_name}",
+                        "--set", f"{scope}.extraEnv[0].value=q=bkt",
+                    )
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertIn(env_name, bad.stderr)
 
 
 if __name__ == "__main__":

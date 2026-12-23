@@ -21,7 +21,8 @@
 # requireSignedManifests, manifestHmacSecretRef.*, allowedBuckets (used as the S3
 # bucket allowlist), chunkSizeMiB, httpTransports, tcpBufferMiB, uploadConcurrency,
 # downloadConcurrency, maxCompressedInflightMiB, and liveChunkTailing. Only
-# gcs.bucket, gcs.localBucket, and gcs.protocol are specific to Cloud Storage.
+# gcs.bucket, gcs.localBucket, gcs.bucketsByZone, gcs.bucketsByQueue,
+# gcs.retiredBuckets, and gcs.protocol are specific to Cloud Storage.
 #
 # Prerequisites:
 #   - GPU nodes must provide the host NVIDIA R570+/R580+ driver (with
@@ -45,7 +46,7 @@ image:
   # Your registry path for the image you built, for example
   # registry.example.com/team/gke-hibernaut.
   repository: "<YOUR_IMAGE_REPO>"
-  tag: "v0.2.1"
+  tag: "v0.2.2"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 
 storage:

@@ -39,6 +39,13 @@ type CheckpointManifest struct {
 	// credentials at checkpoint time (including "" when a process had no label) so
 	// restore can validate LSM compatibility in O(1) without decoding core-*.img.
 	LSMLabels []string `yaml:"lsmLabels,omitempty" json:"lsmLabels,omitempty"`
+	// SecurityFingerprint records a deterministic digest of enforced Pod and
+	// primary-container security context fields captured with the checkpoint.
+	// Omitted on legacy manifests and ignored by older readers via plain yaml.Unmarshal.
+	SecurityFingerprint string `yaml:"securityFingerprint,omitempty" json:"securityFingerprint,omitempty"`
+	// SecurityAdvisory records canonicalized warn-only seccomp, AppArmor, and
+	// SELinux profiles captured with the checkpoint for drift diagnostics.
+	SecurityAdvisory string `yaml:"securityAdvisory,omitempty" json:"securityAdvisory,omitempty"`
 }
 
 // ArtifactManifest pins an on-disk checkpoint to the Kubernetes content object
@@ -137,12 +144,17 @@ type ProcessCgroupManifest struct {
 
 // SourcePodManifest records the source pod identity at checkpoint time.
 type SourcePodManifest struct {
-	ContainerID  string `yaml:"containerId"`
-	PID          int    `yaml:"pid"`
-	SourceNode   string `yaml:"sourceNode"`
-	PodName      string `yaml:"podName"`
-	PodNamespace string `yaml:"podNamespace"`
-	PodIP        string `yaml:"podIP,omitempty"`
+	ContainerID  string   `yaml:"containerId"`
+	PID          int      `yaml:"pid"`
+	SourceNode   string   `yaml:"sourceNode"`
+	PodName      string   `yaml:"podName"`
+	PodNamespace string   `yaml:"podNamespace"`
+	PodIP        string   `yaml:"podIP,omitempty"`
+	PodIPs       []string `yaml:"podIPs,omitempty"`
+
+	// DNSNameservers records the container's normalized /etc/resolv.conf nameserver
+	// entries in order at checkpoint time for restore-time drift warnings.
+	DNSNameservers []string `yaml:"dnsNameservers,omitempty"`
 
 	// StdioFDs holds readlink targets for FDs 0, 1, 2 (e.g. "pipe:[12345]").
 	StdioFDs []string `yaml:"stdioFDs,omitempty"`

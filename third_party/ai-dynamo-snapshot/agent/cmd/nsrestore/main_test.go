@@ -664,3 +664,16 @@ func TestRunFixupRestoredProcExitCodes(t *testing.T) {
 		}
 	})
 }
+
+func TestParseCSVPodIPs(t *testing.T) {
+	if got := parseCSVPodIPs(""); got != nil {
+		t.Fatalf("empty = %v, want nil", got)
+	}
+	if got := parseCSVPodIPs(" , "); got != nil {
+		t.Fatalf("blank = %v, want nil", got)
+	}
+	got := parseCSVPodIPs(" 10.0.0.1 , fd00::1 ,, ")
+	if len(got) != 2 || got[0] != "10.0.0.1" || got[1] != "fd00::1" {
+		t.Fatalf("got = %v, want [10.0.0.1 fd00::1]", got)
+	}
+}

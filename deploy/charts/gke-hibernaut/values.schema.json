@@ -1,6 +1,6 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "GKE Hibernaut Helm Chart Values",
+  "title": "Hibernaut Helm Chart Values",
   "description": "Strict key validation with permissive scalar unions so chart template fail messages and case-insensitive values stay authoritative.",
   "type": "object",
   "additionalProperties": false,
@@ -100,8 +100,31 @@
           "patternProperties": {
             "^[a-z]+-[a-z]+[0-9]+-([a-z]|ai[0-9]+[a-z])$": {
               "type": "string",
-              "pattern": "^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$"
+              "minLength": 3,
+              "maxLength": 222,
+              "pattern": "^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$",
+              "not": {
+                "pattern": "\\.\\.|[^.]{64}"
+              }
             }
+          },
+          "additionalProperties": false
+        },
+        "bucketsByQueue": {
+          "type": ["object", "null"],
+          "patternProperties": {
+            "^([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?/)?[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 222,
+              "pattern": "^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$",
+              "not": {
+                "pattern": "\\.\\.|[^.]{64}"
+              }
+            }
+          },
+          "propertyNames": {
+            "maxLength": 317
           },
           "additionalProperties": false
         },
@@ -109,7 +132,12 @@
           "type": ["array", "string", "null"],
           "items": {
             "type": "string",
-            "pattern": "^[a-z0-9][a-z0-9._-]{1,61}[a-z0-9]$"
+            "minLength": 3,
+            "maxLength": 222,
+            "pattern": "^[a-z0-9][a-z0-9._-]{1,220}[a-z0-9]$",
+            "not": {
+              "pattern": "\\.\\.|[^.]{64}"
+            }
           }
         },
         "prefix": { "$ref": "#/definitions/chartString" },
@@ -199,6 +227,15 @@
           "additionalProperties": false,
           "properties": {
             "enabled": { "$ref": "#/definitions/chartBool" }
+          }
+        },
+        "allowedRuntimeClasses": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 253,
+            "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
           }
         },
         "extraEnv": {

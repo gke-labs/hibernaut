@@ -193,7 +193,12 @@ if customer_bundle_mode:
     for req_top in (
         "CONTRIBUTING.md",
         "CODE_OF_CONDUCT.md",
+        "MAINTAINERS.md",
+        ".github/CODEOWNERS",
         ".github/workflows/ci.yml",
+        ".github/workflows/build-staging.yaml",
+        ".github/workflows/release.yaml",
+        ".github/workflows/promote.yaml",
         ".github/ISSUE_TEMPLATE/config.yml",
         ".github/PULL_REQUEST_TEMPLATE.md",
         "hack/check-go-test-skips.py",
@@ -301,9 +306,18 @@ audit_id_re = re.compile(
     r"|C-7(?![A-Za-z0-9])"
     r"|ISS-[0-9]+"
     r"|I14"
+    r"|O-L9"
     r"|U-[0-9]{2}"
-    r"|F-T3E-[0-9]+"
-    r"|F-W3-[A-Z0-9_-]+"
+    r"|F-T3E(?:-[A-Z0-9_-]+)?"
+    r"|F-W3(?:-[A-Z0-9_-]+)?"
+    r"|A5-L7"
+    r"|A5-L4"
+    r"|B3-U4"
+    r"|E6-g"
+    r"|G-a2u"
+    r"|Q_F[1-4]"
+    r"|OPUS-[A-Za-z0-9_-]+"
+    r"|NEON-[A-Za-z0-9_-]+"
     r"|soak-v[0-9]+"
     r")(?![A-Za-z0-9])"
     r"|(?i:rel05b|rel13c|rc14_10|rc11_rt|rc7-rt)"
@@ -326,6 +340,27 @@ internal_shipped_only_patterns = []
 internal_project_numbers = set()
 allowed_prototype_contact = ""
 allowed_prototype_contact_files = {"SECURITY.md", "README.md", "CONTRIBUTING.md"}
+allowed_maintainer_handles = []
+allowed_maintainer_files = {"MAINTAINERS.md", ".github/CODEOWNERS"}
+
+def sep_variant_pat(value: str) -> str:
+    return r"[-_]".join(re.escape(part) for part in re.split(r"[-_]", str(value)))
+
+
+def build_truncated_prefix_re(values, min_len: int = 8):
+    prefixes = set()
+    for raw in values:
+        val = str(raw or "").strip()
+        for n in range(min_len, len(val)):
+            prefixes.add(val[:n])
+    if not prefixes:
+        return None
+    alts = "|".join(sep_variant_pat(p) for p in sorted(prefixes, key=len, reverse=True))
+    return re.compile(rf"(?<![A-Za-z0-9_-])(?:{alts})(?=$|[\"'\\]|\\[nr])", flags=re.IGNORECASE)
+
+
+internal_truncated_prefix_re = None
+
 
 if internal_cfg_path.is_file():
     icfg = json.loads(internal_cfg_path.read_text(encoding="utf-8"))
@@ -341,7 +376,7 @@ if internal_cfg_path.is_file():
     if icfg.get("corp_host_regex"):
         internal_global_patterns.append((re.compile(icfg["corp_host_regex"]), "internal corporate hostname"))
     if icfg.get("internal_team_bucket"):
-        internal_global_patterns.append((re.compile(re.escape(icfg["internal_team_bucket"])), "hardcoded team snapshot bucket name"))
+        internal_global_patterns.append((re.compile(sep_variant_pat(icfg["internal_team_bucket"])), "hardcoded team snapshot bucket name"))
     if icfg.get("legacy_codename_word"):
         lw = re.escape(icfg["legacy_codename_word"])
         internal_global_patterns.append((re.compile(rf"(?i)\b(?:pod[-_ ]?)?{lw}\b"), "legacy internal codename"))
@@ -353,20 +388,20 @@ if internal_cfg_path.is_file():
     if icfg.get("internal_gob_remote_regex"):
         internal_customer_patterns.append((re.compile(icfg["internal_gob_remote_regex"]), "internal remote branch reference"))
     if icfg.get("internal_gke_repo"):
-        gr = re.escape(icfg["internal_gke_repo"])
+        gr = sep_variant_pat(icfg["internal_gke_repo"])
         internal_customer_patterns.append((re.compile(rf"(?<![A-Za-z0-9-]){gr}(?![A-Za-z0-9-])"), "internal repository host/org reference"))
     if icfg.get("internal_project_id"):
-        pid = re.escape(icfg["internal_project_id"])
+        pid = sep_variant_pat(icfg["internal_project_id"])
         internal_customer_patterns.append((re.compile(rf"(?<![A-Za-z0-9-]){pid}(?![A-Za-z0-9-])"), "internal GCP project ID"))
     if icfg.get("internal_ar_repo"):
-        arr = re.escape(icfg["internal_ar_repo"])
-        internal_customer_patterns.append((re.compile(rf"(?<![A-Za-z0-9-]){arr}(?![A-Za-z0-9-])"), "internal Artifact Registry repository name"))
+        arr = sep_variant_pat(icfg["internal_ar_repo"])
+        internal_customer_patterns.append((re.compile(rf"(?<![A-Za-z0-9_-]){arr}(?![A-Za-z0-9_-])"), "internal Artifact Registry repository name"))
     if icfg.get("internal_cluster_base"):
-        cb = re.escape(icfg["internal_cluster_base"])
-        internal_customer_patterns.append((re.compile(rf"(?<![A-Za-z0-9-]){cb}[a-z0-9-]*"), "internal test cluster or bucket name"))
+        cb = sep_variant_pat(icfg["internal_cluster_base"])
+        internal_customer_patterns.append((re.compile(rf"(?<![A-Za-z0-9-]){cb}[a-z0-9_-]*"), "internal test cluster or bucket name"))
     if icfg.get("internal_spot_training_base"):
-        stb = re.escape(icfg["internal_spot_training_base"])
-        internal_customer_patterns.append((re.compile(rf"(?<![A-Za-z0-9-]){stb}[a-z0-9-]*"), "internal snapshot bucket name"))
+        stb = sep_variant_pat(icfg["internal_spot_training_base"])
+        internal_customer_patterns.append((re.compile(rf"(?<![A-Za-z0-9-]){stb}[a-z0-9_-]*"), "internal snapshot bucket name"))
     if icfg.get("internal_owner_ldap"):
         own = re.escape(icfg["internal_owner_ldap"])
         internal_customer_patterns.append((re.compile(rf"(?i){own}"), "personal developer username"))
@@ -388,9 +423,22 @@ if internal_cfg_path.is_file():
             )
 
     internal_project_numbers = {str(x) for x in icfg.get("internal_project_numbers", []) if x}
+    internal_truncated_prefix_re = build_truncated_prefix_re(
+        (
+            icfg.get("internal_cluster_base", ""),
+            icfg.get("internal_spot_training_base", ""),
+            icfg.get("internal_project_id", ""),
+            icfg.get("internal_team_bucket", ""),
+            icfg.get("internal_gke_repo", ""),
+        )
+    )
     allowed_prototype_contact = str(icfg.get("allowed_prototype_contact", ""))
     if isinstance(icfg.get("allowed_prototype_contact_files"), list):
         allowed_prototype_contact_files = set(icfg["allowed_prototype_contact_files"])
+    if isinstance(icfg.get("allowed_maintainer_handles"), list):
+        allowed_maintainer_handles = [str(h).strip() for h in icfg["allowed_maintainer_handles"] if str(h).strip()]
+    if isinstance(icfg.get("allowed_maintainer_files"), list):
+        allowed_maintainer_files = set(icfg["allowed_maintainer_files"])
 
 def has_forbidden_project_number(s: str) -> bool:
     for pnum in internal_project_numbers:
@@ -487,6 +535,14 @@ for rel in files:
         check_text = text
         if allowed_prototype_contact and rel_str in allowed_prototype_contact_files:
             check_text = re.sub(re.escape(allowed_prototype_contact), "<PROTOTYPE_CONTACT>", check_text, flags=re.IGNORECASE)
+        if allowed_maintainer_handles and rel_str in allowed_maintainer_files:
+            for handle in allowed_maintainer_handles:
+                check_text = re.sub(
+                    rf"(?<![A-Za-z0-9_./:+%-])(?:@|https://github\.com/){re.escape(handle)}(?![A-Za-z0-9_./@-])",
+                    "<MAINTAINER_HANDLE>",
+                    check_text,
+                    flags=re.IGNORECASE,
+                )
 
         if is_shipped_bundle_file(rel_str) or customer_bundle_mode:
             for pat, desc in internal_customer_patterns:
@@ -542,6 +598,45 @@ wf_dir = root / ".github/workflows"
 if wf_dir.is_dir():
     wf_files = sorted(list(wf_dir.glob("*.yml")) + list(wf_dir.glob("*.yaml")))
     sha_pin_re = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+@[0-9a-f]{40}$")
+    allowed_write_jobs = {
+        (".github/workflows/build-staging.yaml", "build-staging"): {
+            "environment": "staging",
+            "allowed_triggers": {"push", "workflow_dispatch"},
+            "allowed_push_branches": ["release-ci-staging"],
+            "permissions": {
+                "contents": "read",
+                "packages": "write",
+                "id-token": "write",
+                "attestations": "write",
+            },
+        },
+        (".github/workflows/release.yaml", "release"): {
+            "environment": "release",
+            "allowed_triggers": {"push"},
+            "allowed_push_tags": ["v[0-9]+.[0-9]+.[0-9]+"],
+            "permissions": {
+                "contents": "write",
+            },
+        },
+        (".github/workflows/promote.yaml", "promote"): {
+            "environment": "promote",
+            "allowed_triggers": {"workflow_dispatch"},
+            "permissions": {
+                "contents": "write",
+                "packages": "write",
+                "id-token": "write",
+                "actions": "read",
+            },
+        },
+    }
+
+    def is_read_only_permissions(perms_obj) -> bool:
+        if isinstance(perms_obj, str):
+            return perms_obj == "read-all"
+        if isinstance(perms_obj, dict):
+            return all(isinstance(v, str) and v in {"none", "read"} for v in perms_obj.values())
+        return False
+
     for wfp in wf_files:
         rel_wf = wfp.relative_to(root).as_posix()
         wf_text = wfp.read_text(encoding="utf-8")
@@ -555,39 +650,112 @@ if wf_dir.is_dir():
         if not isinstance(wf_doc, dict):
             errors.append(f"{rel_wf}: expected top-level YAML mapping")
             continue
+        top_perms = wf_doc.get("permissions")
         if "permissions" not in wf_doc:
             errors.append(f"{rel_wf}: missing top-level 'permissions' block")
-        else:
-            top_perms = wf_doc.get("permissions")
-            if top_perms == "write-all" or (isinstance(top_perms, dict) and any(v == "write" for v in top_perms.values())):
-                errors.append(f"{rel_wf}: top-level permissions must be read-only or empty")
+        elif not is_read_only_permissions(top_perms):
+            errors.append(f"{rel_wf}: top-level permissions must be read-only (values in none/read, or read-all) or empty")
         triggers = wf_doc.get("on") if "on" in wf_doc else wf_doc.get(True)
-        if isinstance(triggers, dict) and "pull_request_target" in triggers:
-            errors.append(f"{rel_wf}: forbidden pull_request_target trigger")
-        elif isinstance(triggers, list) and "pull_request_target" in triggers:
-            errors.append(f"{rel_wf}: forbidden pull_request_target trigger")
-        elif isinstance(triggers, str) and triggers == "pull_request_target":
-            errors.append(f"{rel_wf}: forbidden pull_request_target trigger")
+        trigger_names: set[str] = set()
+        if isinstance(triggers, dict):
+            trigger_names = {str(k) for k in triggers.keys()}
+            if "pull_request_target" in triggers:
+                errors.append(f"{rel_wf}: forbidden pull_request_target trigger")
+        elif isinstance(triggers, list):
+            trigger_names = {str(k) for k in triggers}
+            if "pull_request_target" in triggers:
+                errors.append(f"{rel_wf}: forbidden pull_request_target trigger")
+        elif isinstance(triggers, str):
+            trigger_names = {triggers}
+            if triggers == "pull_request_target":
+                errors.append(f"{rel_wf}: forbidden pull_request_target trigger")
         jobs = wf_doc.get("jobs")
         if isinstance(jobs, dict):
             for job_name, job_cfg in jobs.items():
                 if not isinstance(job_cfg, dict):
                     continue
                 jperms = job_cfg.get("permissions")
-                if jperms == "write-all" or (isinstance(jperms, dict) and any(v == "write" for v in jperms.values())):
-                    errors.append(f"{rel_wf}: job '{job_name}' permissions must be read-only")
-                if isinstance(job_cfg.get("uses"), str) and not sha_pin_re.match(job_cfg["uses"]):
-                    errors.append(f"{rel_wf}: job '{job_name}' uses '{job_cfg['uses']}' is not pinned to a 40-hex commit SHA")
+                write_spec = allowed_write_jobs.get((rel_wf, job_name))
+                is_ro = (jperms is None) or is_read_only_permissions(jperms)
+                if not is_ro:
+                    if write_spec is None:
+                        errors.append(f"{rel_wf}: job '{job_name}' permissions must be read-only (values in none/read, or read-all)")
+                    else:
+                        if not isinstance(top_perms, dict) or top_perms != {}:
+                            errors.append(f"{rel_wf}: job '{job_name}' requires empty top-level 'permissions: {{}}'")
+                        job_env = job_cfg.get("environment")
+                        env_name = job_env.get("name") if isinstance(job_env, dict) else job_env
+                        if env_name != write_spec["environment"]:
+                            errors.append(
+                                f"{rel_wf}: job '{job_name}' must target environment '{write_spec['environment']}'"
+                            )
+                        if not isinstance(triggers, dict) or not trigger_names or not trigger_names.issubset(write_spec["allowed_triggers"]):
+                            errors.append(
+                                f"{rel_wf}: job '{job_name}' allows only workflow triggers {sorted(write_spec['allowed_triggers'])}, got {sorted(trigger_names)}"
+                            )
+                        elif "push" in triggers:
+                            push_cfg = triggers.get("push")
+                            want_branches = write_spec.get("allowed_push_branches")
+                            want_tags = write_spec.get("allowed_push_tags")
+                            if want_branches is not None:
+                                if (
+                                    not isinstance(push_cfg, dict)
+                                    or "tags" in push_cfg
+                                    or "tags-ignore" in push_cfg
+                                    or "branches-ignore" in push_cfg
+                                    or push_cfg.get("branches") != want_branches
+                                ):
+                                    errors.append(
+                                        f"{rel_wf}: job '{job_name}' push trigger must restrict branches strictly to {want_branches} without tags or branches-ignore"
+                                    )
+                            elif want_tags is not None:
+                                if (
+                                    not isinstance(push_cfg, dict)
+                                    or "branches" in push_cfg
+                                    or "branches-ignore" in push_cfg
+                                    or "tags-ignore" in push_cfg
+                                    or push_cfg.get("tags") != want_tags
+                                ):
+                                    errors.append(
+                                        f"{rel_wf}: job '{job_name}' push trigger must restrict tags strictly to {want_tags} without branches or tags-ignore"
+                                    )
+                            else:
+                                errors.append(f"{rel_wf}: job '{job_name}' does not allow a push trigger")
+                        if not isinstance(jperms, dict):
+                            errors.append(f"{rel_wf}: job '{job_name}' permissions must be an explicit mapping")
+                        else:
+                            allowed_map = write_spec["permissions"]
+                            for pk, pv in jperms.items():
+                                max_level = allowed_map.get(pk)
+                                ok_levels = {"none", "read", "write"} if max_level == "write" else ({"none", "read"} if max_level == "read" else set())
+                                if not isinstance(pv, str) or pv not in ok_levels:
+                                    errors.append(
+                                        f"{rel_wf}: job '{job_name}' permission '{pk}: {pv}' exceeds allowlist"
+                                    )
+                if isinstance(job_cfg.get("uses"), str):
+                    if not sha_pin_re.match(job_cfg["uses"]):
+                        errors.append(f"{rel_wf}: job '{job_name}' uses '{job_cfg['uses']}' is not pinned to a 40-hex commit SHA")
+                    if write_spec is not None and not job_cfg["uses"].startswith("actions/"):
+                        errors.append(f"{rel_wf}: job '{job_name}' may only use first-party actions/* ('{job_cfg['uses']}')")
                 for step in job_cfg.get("steps") or []:
                     if not isinstance(step, dict):
                         continue
                     uses_val = step.get("uses")
-                    if isinstance(uses_val, str) and not sha_pin_re.match(uses_val):
-                        errors.append(f"{rel_wf}: job '{job_name}' uses '{uses_val}' is not pinned to a 40-hex commit SHA")
+                    if isinstance(uses_val, str):
+                        if not sha_pin_re.match(uses_val):
+                            errors.append(f"{rel_wf}: job '{job_name}' uses '{uses_val}' is not pinned to a 40-hex commit SHA")
+                        if write_spec is not None and not uses_val.startswith("actions/"):
+                            errors.append(f"{rel_wf}: job '{job_name}' may only use first-party actions/* ('{uses_val}')")
+                        if write_spec is not None and uses_val.startswith("actions/checkout@"):
+                            step_with = step.get("with")
+                            if not isinstance(step_with, dict) or step_with.get("persist-credentials") is not False:
+                                errors.append(
+                                    f"{rel_wf}: job '{job_name}' checkout step must set 'with.persist-credentials: false'"
+                                )
                     run_val = step.get("run")
-                    if isinstance(run_val, str) and re.search(r"\$\{\{\s*github\.(?:event|head_ref)\b", run_val):
+                    if isinstance(run_val, str) and re.search(r"\$\{\{(?:(?!\}\}).)*\b(?:github\.(?:event|head_ref)|inputs)\b", run_val, flags=re.DOTALL):
                         errors.append(
-                            f"{rel_wf}: job '{job_name}' run block references untrusted github.event/head_ref expression"
+                            f"{rel_wf}: job '{job_name}' run block references untrusted github.event/head_ref/inputs expression"
                         )
 
 # 6d. Self-re-exec -test.run= integrity check across all *_test.go files
@@ -740,6 +908,8 @@ if results_dir.is_dir():
             m = pat.search(jf_text)
             if m:
                 errors.append(f"{rel_jf}: contains {desc}")
+        if internal_truncated_prefix_re is not None and internal_truncated_prefix_re.search(jf_text):
+            errors.append(f"{rel_jf}: contains truncated internal identifier prefix")
         for m in rfc1918_ip_re.finditer(jf_text):
             ip_lit = m.group(0)
             if ip_lit not in allowed_ips:
@@ -756,6 +926,8 @@ if live_py_dir.is_dir():
         for pat, desc in internal_customer_patterns:
             if pat.search(py_text):
                 errors.append(f"{rel_pyf}: contains {desc}")
+        if internal_truncated_prefix_re is not None and internal_truncated_prefix_re.search(py_text):
+            errors.append(f"{rel_pyf}: contains truncated internal identifier prefix")
 
 if errors:
     print("Compliance check FAILED:", file=sys.stderr)
@@ -773,4 +945,10 @@ python3 -B "${REPO_ROOT}/hack/collect_debug_test.py"
 python3 -B "${REPO_ROOT}/hack/chart_template_test.py"
 if [[ -f "${REPO_ROOT}/test/live/single_digest_gates_test.py" ]]; then
   python3 -B "${REPO_ROOT}/test/live/single_digest_gates_test.py"
+fi
+if [[ -f "${REPO_ROOT}/test/live/sdk_compat_gate_test.py" ]]; then
+  python3 -B "${REPO_ROOT}/test/live/sdk_compat_gate_test.py"
+fi
+if [[ -f "${REPO_ROOT}/hack/release/legal_source_resolver_test.py" ]]; then
+  python3 -B "${REPO_ROOT}/hack/release/legal_source_resolver_test.py"
 fi

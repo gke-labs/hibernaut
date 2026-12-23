@@ -14,7 +14,7 @@ current CRD before (or immediately alongside) running `helm upgrade`:
   kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml
 {{- if eq $cpuSkipReason "" }}
 
-CPU-ONLY UPGRADE NOTE (Experimental): The hibernaut-agent-cpu DaemonSet renders with zero
+CPU-ONLY UPGRADE NOTE: The hibernaut-agent-cpu DaemonSet renders with zero
 extra Helm flags and schedules 0 Pods until a non-GPU/non-TPU node carries every label in
 the effective CPU selector (hibernaut-enabled=true plus any agent.nodeSelector entries).
 Any pre-existing CPU node pool already carrying hibernaut-enabled=true (and matching
@@ -55,21 +55,23 @@ in the cluster. Set agent.gpuNodesOnly=true or scope the agent to dedicated node
 
 WARNING: hibernaut-agent-cpu DaemonSet was skipped because agent.gpuNodesOnly=false (avoiding
 hostNetwork port 18443/2113 collisions with hibernaut-agent). HIBERNAUT_CPU_AGENT_NODE_SELECTOR
-is unset and Experimental CPU-only checkpointing is disabled. Set agent.gpuNodesOnly=true to
+is unset and CPU-only checkpointing is disabled. Set agent.gpuNodesOnly=true to
 enable the dedicated hibernaut-agent-cpu DaemonSet.
 {{- else if eq $cpuSkipReason "nodeSelectorConflict" }}
 
 WARNING: hibernaut-agent-cpu DaemonSet was skipped because agent.nodeSelector sets
 hibernaut-enabled={{ index .Values.agent.nodeSelector "hibernaut-enabled" | toString | quote }} (expected "true" or unset).
-HIBERNAUT_CPU_AGENT_NODE_SELECTOR is unset and Experimental CPU-only checkpointing is disabled.
+HIBERNAUT_CPU_AGENT_NODE_SELECTOR is unset and CPU-only checkpointing is disabled.
 Remove the conflicting hibernaut-enabled value or set agent.nodeSelector.hibernaut-enabled="true"
 to enable hibernaut-agent-cpu.
 {{- end }}
 
-To enable zero-code GPU (or Experimental CPU-only on labeled Spot CPU pools) workload
-checkpoint/restore on any single-node Job, JobSet, PyTorchJob, Kueue Pod/PodGroup,
-custom-CRD-owned Pod (with hibernaut.gke.io/workload-key), or opted-in StatefulSet Pod
-template, add the Pod label:
+To enable zero-code GPU (or x86_64 CPU-only on labeled Spot CPU pools; n2d/n4 Supported,
+other x86_64 families Experimental) workload checkpoint/restore on any single-node Job,
+JobSet, PyTorchJob, Kueue Pod/PodGroup, custom-CRD-owned Pod (with
+hibernaut.gke.io/workload-key), opted-in StatefulSet, or (Experimental) single-replica
+Deployment, LeaderWorkerSet (size: 1), or TrainJob (numNodes: 1) Pod template, add the
+Pod label:
 
   labels:
     hibernaut.gke.io/enabled: "true"

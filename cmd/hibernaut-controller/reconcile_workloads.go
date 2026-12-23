@@ -46,6 +46,7 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 			c.log.Error(err, "Skipping workload reconciliation and GC due to incomplete cluster resource listing")
 		}
 		c.releaseExpiredLocalQueueStockoutHolds(ctx)
+		c.reconcileExpiredControllerRequeueAt(ctx)
 		return
 	}
 
@@ -844,6 +845,7 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 	c.reconcileDeadNodePods(ctx, desired)
 	c.reconcileRestoreSlots(ctx)
 	c.releaseExpiredLocalQueueStockoutHolds(ctx)
+	c.reconcileExpiredControllerRequeueAt(ctx)
 	c.reconcileHibernautsAndGC(ctx, activeMigrations)
 }
 

@@ -251,32 +251,34 @@ type agentRestoreMounter interface {
 }
 
 type HibernautAgent struct {
-	cfg                  *types.AgentConfig
-	nodeName             string
-	nodeClass            string
-	cpuAgentNodeSelector map[string]string
-	rt                   snapshotruntime.Runtime
-	clientset            kubernetes.Interface
-	dynClient            dynamic.Interface
-	mounter              agentRestoreMounter
-	gcsClient            *gcsstore.Client
-	localBucket          string
-	bucketsByZone        map[string]string
-	retiredBuckets       []string
-	zoneMu               sync.Mutex
-	zoneResolved         bool
-	cachedZone           string
-	zoneNextRetryAt      time.Time
-	zoneLastWarnAt       time.Time
-	zoneRetryCooldown    time.Duration
-	zoneNowFn            func() time.Time
-	requireSeccompReady  bool
-	seccompReady         atomic.Bool
-	seccompDirOverride   string
-	podNamespace         string
-	controllerServiceURL string
-	saTokenPath          string
-	log                  logr.Logger
+	cfg                   *types.AgentConfig
+	nodeName              string
+	nodeClass             string
+	cpuAgentNodeSelector  map[string]string
+	allowedRuntimeClasses []string
+	rt                    snapshotruntime.Runtime
+	clientset             kubernetes.Interface
+	dynClient             dynamic.Interface
+	mounter               agentRestoreMounter
+	gcsClient             *gcsstore.Client
+	localBucket           string
+	bucketsByZone         map[string]string
+	bucketsByQueue        map[string]string
+	retiredBuckets        []string
+	zoneMu                sync.Mutex
+	zoneResolved          bool
+	cachedZone            string
+	zoneNextRetryAt       time.Time
+	zoneLastWarnAt        time.Time
+	zoneRetryCooldown     time.Duration
+	zoneNowFn             func() time.Time
+	requireSeccompReady   bool
+	seccompReady          atomic.Bool
+	seccompDirOverride    string
+	podNamespace          string
+	controllerServiceURL  string
+	saTokenPath           string
+	log                   logr.Logger
 
 	authMu                       sync.RWMutex
 	prestopHMACKey               []byte
@@ -313,12 +315,16 @@ type HibernautAgent struct {
 	uncordonCheckedBoot      bool
 	preemptionDetectedAt     time.Time
 	spotPreempted            bool
+	liveMigrateActive        map[string]bool
+	liveMigrateLoggedBoot    map[string]string
+	liveMigrateLoggedAt      map[string]time.Time
 	shutdownDetailsPending   bool
 	shutdownMaxDuration      time.Duration
 	shutdownRequestTime      time.Time
 	shutdownDetectedAt       time.Time
 	plannedTermTriggered     map[string]string
 	processShutdownAt        time.Time
+	agentShuttingDown        atomic.Bool
 	activeCaptures           map[string]chan struct{}
 	activeCapturePods        map[string]*corev1.Pod
 	activeCaptureSnapshots   map[string]int
@@ -340,6 +346,8 @@ type HibernautAgent struct {
 	loggedPreflightRejects   map[string]time.Time
 	lastRestoreDoneRetry     map[string]time.Time
 	loggedUnsupportedPods    map[string]time.Time
+	warnedWritableFUSE       map[string]time.Time
+	failedHandoffNegCache    map[string]string
 	warnedCuInterposeSkew    map[string]string
 	loggedUnrecognizedAccels map[string]time.Time
 	observedNodeDriver       string
@@ -735,6 +743,11 @@ func main() {
 		log.Error(bzErr, "Invalid GCS_BUCKETS_BY_ZONE configuration")
 		os.Exit(1)
 	}
+	bucketsByQueue, bqErr := gcsstore.ParseBucketsByQueue(os.Getenv("GCS_BUCKETS_BY_QUEUE"))
+	if bqErr != nil {
+		log.Error(bqErr, "Invalid GCS_BUCKETS_BY_QUEUE configuration")
+		os.Exit(1)
+	}
 	retiredBuckets, rbErr := gcsstore.ParseBucketList(os.Getenv("GCS_RETIRED_BUCKETS"))
 	if rbErr != nil {
 		log.Error(rbErr, "Invalid GCS_RETIRED_BUCKETS configuration")
@@ -755,7 +768,7 @@ func main() {
 			log.Error(epErr, "Invalid object storage endpoint configuration")
 			os.Exit(1)
 		}
-		if algErr := gcsstore.ValidateBucketRoutingConfig(gcsClient.Provider, bucket, localBucket, bucketsByZone, retiredBuckets, allowedBucketsRaw); algErr != nil {
+		if algErr := gcsstore.ValidateBucketRoutingConfigWithQueues(gcsClient.Provider, bucket, localBucket, bucketsByZone, bucketsByQueue, retiredBuckets, allowedBucketsRaw); algErr != nil {
 			log.Error(algErr, "Invalid bucket routing configuration")
 			os.Exit(1)
 		}
@@ -773,11 +786,19 @@ func main() {
 	controllerSvcURL := strings.TrimSpace(os.Getenv("CONTROLLER_SERVICE_URL"))
 	saTokenPath := cmp.Or(strings.TrimSpace(os.Getenv("HIBERNAUT_SA_TOKEN_PATH")), defaultServiceAccountTokenPath)
 
+	allowedRuntimeClasses, suspiciousRuntimeClasses := workload.ParseAllowedRuntimeClasses(os.Getenv(workload.EnvAllowedRuntimeClasses))
+	if len(suspiciousRuntimeClasses) > 0 {
+		log.Info("WARNING: HIBERNAUT_ALLOWED_RUNTIME_CLASSES includes non-runc or sandbox runtime class name(s); CRIU checkpoint/restore only supports io.containerd.runc.v2 and unsupported runtimes will be refused at runtime",
+			"suspicious", suspiciousRuntimeClasses,
+			"allowed", allowedRuntimeClasses,
+		)
+	}
 	agent := &HibernautAgent{
 		cfg:                    cfg,
 		nodeName:               nodeName,
 		nodeClass:              strings.ToLower(strings.TrimSpace(os.Getenv("HIBERNAUT_NODE_CLASS"))),
 		cpuAgentNodeSelector:   parseAgentNodeSelectorEnv(os.Getenv("HIBERNAUT_CPU_AGENT_NODE_SELECTOR")),
+		allowedRuntimeClasses:  allowedRuntimeClasses,
 		rt:                     rt,
 		clientset:              clientset,
 		dynClient:              dynClient,
@@ -785,6 +806,7 @@ func main() {
 		gcsClient:              gcsClient,
 		localBucket:            localBucket,
 		bucketsByZone:          bucketsByZone,
+		bucketsByQueue:         bucketsByQueue,
 		retiredBuckets:         retiredBuckets,
 		requireSeccompReady:    true,
 		podNamespace:           podNamespace,
@@ -822,7 +844,18 @@ func main() {
 		gcsClient.SetBoundTokenMinter(agent.mintBoundWIToken)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	ctx, cancelAgent := context.WithCancel(context.Background())
+	defer cancelAgent()
+	go func() {
+		select {
+		case <-sigCtx.Done():
+			agent.markProcessShuttingDown()
+			cancelAgent()
+		case <-ctx.Done():
+		}
+	}()
 	if len(bucketsByZone) > 0 {
 		zoneCtx, zoneCancel := context.WithTimeout(ctx, 5*time.Second)
 		resolvedZone := agent.resolveNodeZone(zoneCtx)
@@ -839,9 +872,6 @@ func main() {
 	if flexStart {
 		log.Info("Detected DWS Flex-Start node provisioning labels", "node", nodeName)
 	}
-	defer stop()
-	stopShutdownHook := context.AfterFunc(ctx, agent.markProcessShuttingDown)
-	defer stopShutdownHook()
 
 	if gcsClient != nil {
 		gcsClient.StartBackgroundTokenRefresh(ctx, "agent", 25*time.Minute, log)
@@ -897,6 +927,7 @@ func main() {
 	go agent.pollLoop(ctx)
 
 	<-ctx.Done()
+	agent.markProcessShuttingDown()
 	agent.waitForActiveRestores(agentShutdownRestoreDrainTimeout)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

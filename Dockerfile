@@ -17,9 +17,10 @@
 # snapshot-restore-proxy), patched upstream CRIU development snapshot
 # f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b (post-v4.2.1, v4.2.1-dev),
 # cuda-checkpoint-helper, ns-bind-mount, snapshot_inet_remap.so, and CuInterpose
-# from source onto a slim Ubuntu 24.04 runtime (<300 MB) with zero host binary
-# dependencies and zero GPLv3 build tools (patchelf / binutils) in the final
-# runtime stage.
+# from source onto a slim Ubuntu 24.04 runtime (~117 MB compressed / ~359 MB
+# uncompressed, 116.88 MB / 358.74 MB; re-measured each release) with
+# zero host binary dependencies and zero GPLv3 build tools (patchelf / binutils)
+# in the final runtime stage.
 
 ARG GO_VERSION=1.27.5
 ARG GO_IMAGE_DIGEST=sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb
@@ -36,14 +37,16 @@ FROM golang:${GO_VERSION}@${GO_IMAGE_DIGEST} AS go-builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=0.2.1
+ARG VERSION=0.2.2
 ARG GIT_COMMIT=unknown
 
 WORKDIR /workspace
 COPY go.mod go.sum ./
 COPY third_party/ai-dynamo-snapshot/api/go.mod third_party/ai-dynamo-snapshot/api/go.sum ./third_party/ai-dynamo-snapshot/api/
 COPY third_party/ai-dynamo-snapshot/agent/go.mod third_party/ai-dynamo-snapshot/agent/go.sum ./third_party/ai-dynamo-snapshot/agent/
-RUN go mod download && cd third_party/ai-dynamo-snapshot/agent && go mod download
+RUN GOWORK=off go mod download \
+    && (cd third_party/ai-dynamo-snapshot/api && GOWORK=off go mod download) \
+    && (cd third_party/ai-dynamo-snapshot/agent && GOWORK=off go mod download)
 
 COPY cmd/ ./cmd/
 COPY pkg/ ./pkg/
@@ -58,17 +61,64 @@ RUN set -eu; \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s" -o /out/nsrestore ./cmd/nsrestore; \
     CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s" -o /out/snapshot-restore-proxy ./cmd/snapshot-restore-proxy
 
+RUN set -eu; \
+    mkdir -p /go-notices/go-stdlib /go-notices/go-modules; \
+    GOROOT_DIR="$(go env GOROOT)"; \
+    test -f "${GOROOT_DIR}/LICENSE"; \
+    cp -f "${GOROOT_DIR}/LICENSE" /go-notices/go-stdlib/LICENSE; \
+    if [ -f "${GOROOT_DIR}/PATENTS" ]; then \
+      cp -f "${GOROOT_DIR}/PATENTS" /go-notices/go-stdlib/PATENTS; \
+    fi; \
+    go version > /go-notices/go-stdlib/VERSION.txt; \
+    : > /tmp/go-mods-raw.txt; \
+    for moddir in /workspace /workspace/third_party/ai-dynamo-snapshot/api /workspace/third_party/ai-dynamo-snapshot/agent; do \
+      (cd "${moddir}" && GOWORK=off go list -m -f '{{if and (not .Main) (not .Replace) .Dir}}{{.Path}}	{{.Version}}	{{.Dir}}{{end}}' all) >> /tmp/go-mods-raw.txt; \
+    done; \
+    sort -u /tmp/go-mods-raw.txt > /tmp/go-mods.txt; \
+    mod_count=0; \
+    TAB="$(printf '\t')"; \
+    while IFS="${TAB}" read -r mpath mver mdir; do \
+      [ -n "${mpath}" ] || continue; \
+      dest="/go-notices/go-modules/${mpath}@${mver}"; \
+      mkdir -p "${dest}"; \
+      copied=0; \
+      for cand in "${mdir}"/*; do \
+        [ -f "${cand}" ] || continue; \
+        base="$(basename "${cand}")"; \
+        case "$(printf '%s' "${base}" | tr '[:upper:]' '[:lower:]')" in \
+          license|license.*|licence|licence.*|copying|copying.*|notice|notice.*|patents|patents.*|copyright|copyright.*) \
+            cp -f "${cand}" "${dest}/${base}"; \
+            copied=$((copied + 1)); \
+            ;; \
+        esac; \
+      done; \
+      if [ "${copied}" -eq 0 ]; then \
+        echo "ERROR: Go module ${mpath}@${mver} (${mdir}) has no root license/notice file" >&2; \
+        exit 1; \
+      fi; \
+      mod_count=$((mod_count + 1)); \
+    done < /tmp/go-mods.txt; \
+    test "${mod_count}" -ge 50; \
+    ls /go-notices/go-modules/github.com/cyphar/filepath-securejoin@*/LICENSE.MPL-2.0 >/dev/null; \
+    echo "Collected license/notice texts for ${mod_count} Go modules"; \
+    rm -f /tmp/go-mods-raw.txt /tmp/go-mods.txt
+
 # =============================================================================
-# Stage: C Helper Builder - Compile cuda-checkpoint-helper & ns-bind-mount
+# Stage: C Helper Builder - Compile cuda-checkpoint-helper, ns-bind-mount,
+# and static musl criu-pinned-exec / criu-agent-nsenter helpers
 # =============================================================================
 FROM ubuntu:24.04@${UBUNTU_DIGEST} AS c-helper-builder
 
 ENV DEBIAN_FRONTEND=noninteractive
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    linux-libc-dev \
+    musl-dev \
+    musl-tools \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=cuda-headers /usr/local/cuda/include/ /opt/cuda/include/
-COPY --from=cuda-headers /usr/local/cuda/lib64/stubs/ /opt/cuda/lib64/stubs/
+COPY --from=cuda-headers /usr/local/cuda/include/cuda.h /opt/cuda/include/cuda.h
+COPY --from=cuda-headers /usr/local/cuda/lib64/stubs/libcuda.so /opt/cuda/lib64/stubs/libcuda.so
 
 WORKDIR /workspace
 COPY third_party/ai-dynamo-snapshot/agent/cmd/cuda-checkpoint-helper/ ./cmd/cuda-checkpoint-helper/
@@ -76,11 +126,61 @@ COPY third_party/ai-dynamo-snapshot/agent/cmd/ns-bind-mount/main.c ./cmd/ns-bind
 COPY third_party/ai-dynamo-snapshot/agent/cmd/criu-pinned-exec/main.c ./cmd/criu-pinned-exec/main.c
 COPY third_party/ai-dynamo-snapshot/agent/cmd/criu-agent-nsenter/main.c ./cmd/criu-agent-nsenter/main.c
 
-RUN make -C cmd/cuda-checkpoint-helper helper CUDA_ROOT=/opt/cuda \
-    && cp cmd/cuda-checkpoint-helper/bin/cuda-checkpoint-helper /cuda-checkpoint-helper \
-    && gcc -O2 -D_FORTIFY_SOURCE=3 -Wall -Wextra -Werror -o /ns-bind-mount cmd/ns-bind-mount/main.c \
-    && gcc -static -O2 -D_FORTIFY_SOURCE=3 -Wall -Wextra -Werror -o /criu-pinned-exec cmd/criu-pinned-exec/main.c \
-    && gcc -static -O2 -D_FORTIFY_SOURCE=3 -Wall -Wextra -Werror -o /criu-agent-nsenter cmd/criu-agent-nsenter/main.c
+RUN set -eu; \
+    make -C cmd/cuda-checkpoint-helper helper CUDA_ROOT=/opt/cuda; \
+    cp cmd/cuda-checkpoint-helper/bin/cuda-checkpoint-helper /cuda-checkpoint-helper; \
+    gcc -O2 -D_FORTIFY_SOURCE=3 -Wall -Wextra -Werror -o /ns-bind-mount cmd/ns-bind-mount/main.c; \
+    mkdir -p /tmp/musl-uapi-include /musl-notices; \
+    ln -sfn /usr/include/linux /tmp/musl-uapi-include/linux; \
+    ln -sfn /usr/include/asm-generic /tmp/musl-uapi-include/asm-generic; \
+    ln -sfn "/usr/include/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/asm" /tmp/musl-uapi-include/asm; \
+    test -f /tmp/musl-uapi-include/linux/capability.h; \
+    test -d /tmp/musl-uapi-include/asm; \
+    musl-gcc -static -O2 -Wall -Wextra -Werror -o /criu-pinned-exec cmd/criu-pinned-exec/main.c; \
+    musl-gcc -static -O2 -Wall -Wextra -Werror -idirafter /tmp/musl-uapi-include -o /criu-agent-nsenter cmd/criu-agent-nsenter/main.c; \
+    rm -rf /tmp/musl-uapi-include; \
+    check_static_musl() { \
+      b="$1"; \
+      test -x "$b" || return 1; \
+      out="$(readelf -l "$b")" || return 1; \
+      if printf '%s\n' "$out" | grep -qE 'INTERP|Program interpreter'; then \
+        echo "ERROR: ${b} must be static (found PT_INTERP)" >&2; \
+        return 1; \
+      fi; \
+      out="$(readelf -V "$b")" || return 1; \
+      if printf '%s\n' "$out" | grep -q 'GLIBC'; then \
+        echo "ERROR: ${b} references GLIBC symbol versions" >&2; \
+        return 1; \
+      fi; \
+      out="$(strings "$b")" || return 1; \
+      if printf '%s\n' "$out" | grep -qE 'GLIBC_|GNU C Library'; then \
+        echo "ERROR: ${b} contains GLIBC markers" >&2; \
+        return 1; \
+      fi; \
+    }; \
+    for bin in /criu-pinned-exec /criu-agent-nsenter; do \
+      check_static_musl "${bin}"; \
+    done; \
+    dyn_probe="$(command -v true 2>/dev/null || true)"; \
+    case "${dyn_probe}" in /*) ;; *) dyn_probe=/bin/true ;; esac; \
+    test -x "${dyn_probe}"; \
+    dyn_probe_out="$(readelf -l "${dyn_probe}")"; \
+    printf '%s\n' "${dyn_probe_out}" | grep -qE 'INTERP|Program interpreter'; \
+    if check_static_musl "${dyn_probe}" >/dev/null 2>&1; then \
+      echo "ERROR: check_static_musl negative self-test failed to flag ${dyn_probe}" >&2; \
+      exit 1; \
+    fi; \
+    : > /musl-notices/ubuntu-musl-dpkg.txt; \
+    for pkg in musl musl-dev musl-tools; do \
+      if dpkg-query -W "${pkg}" >/dev/null 2>&1; then \
+        dpkg-query -W -f='${binary:Package}\t${source:Package}\t${source:Version}\t${Version}\n' "${pkg}" >> /musl-notices/ubuntu-musl-dpkg.txt; \
+        if [ -f "/usr/share/doc/${pkg}/copyright" ]; then \
+          cp -f "/usr/share/doc/${pkg}/copyright" "/musl-notices/${pkg}.copyright"; \
+        fi; \
+      fi; \
+    done; \
+    test -s /musl-notices/ubuntu-musl-dpkg.txt; \
+    test -f /musl-notices/musl-dev.copyright
 
 # =============================================================================
 # Stage: CRIU Builder - Patch upstream CRIU snapshot f3c21d70 (post-v4.2.1) & build plugins
@@ -174,9 +274,10 @@ RUN set -eu; \
       "3. Stage private glibc/shared-library bundle and confine dynamic loader (DT_RUNPATH):" \
       "  mkdir -p /snapshot-binaries/libc /snapshot-binaries/lib" \
       "  cp -Lf /lib64/ld-linux-x86-64.so.2 /snapshot-binaries/libc/ld-linux-x86-64.so.2" \
-      "  # Copy Ubuntu 24.04 glibc (libc.so.6, libm.so.6, libdl.so.2, libpthread.so.0, librt.so.1," \
-      "  # libresolv.so.2) into /snapshot-binaries/libc/ and CRIU runtime shared libraries into" \
-      "  # /snapshot-binaries/lib/ (see /legal/hibernaut/Dockerfile bundle stage for exact ldd list)." \
+      "  # Copy Ubuntu 24.04 glibc (libc.so.6, libm.so.6) into /snapshot-binaries/libc/ and" \
+      "  # CRIU runtime shared libraries into /snapshot-binaries/lib/ (see" \
+      "  # /legal/hibernaut/Dockerfile bundle stage and /legal/snapshot-binaries-dpkg-manifest.txt" \
+      "  # for the exact ldd and dpkg-query list)." \
       "  patchelf --set-interpreter /tmp/snapshot-binaries/libc/ld-linux-x86-64.so.2 \\" \
       "    --set-rpath /tmp/snapshot-binaries/libc:/tmp/snapshot-binaries/lib \\" \
       "    /snapshot-binaries/criu" \
@@ -198,7 +299,7 @@ COPY --from=gcc-15 /usr/local/lib64/ /opt/gcc-15/lib64/
 RUN arch="$(uname -m)" \
     && test "$(rustc --version | cut -d' ' -f2)" = 1.100.0 \
     && apt-get update && apt-get install -y --no-install-recommends \
-       musl-tools make gcc binutils \
+       musl-tools make gcc binutils ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && cargo install cbindgen --version 0.29.4 --locked \
     && rustup target add "${arch}-unknown-linux-musl" \
@@ -207,6 +308,74 @@ RUN arch="$(uname -m)" \
 WORKDIR /cuinterpose
 COPY third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/ ./
 RUN make test-native
+
+ARG RUST_VERSION_TAG=1.100.0
+ARG RUST_COPYRIGHT_SHA256=172020dbfd5b53a226dfde77616190a48dcff519b0bc0e6deb91a8450782c4af
+ARG RUST_LICENSE_APACHE_SHA256=62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a
+ARG RUST_LICENSE_MIT_SHA256=b71bd43a069ca0641a9ecfe585ca7b3c53b5cc1608f8b68321168698e28b5ea1
+ARG RUST_MUSL_COPYRIGHT_SHA256=f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af
+COPY --chmod=0644 third_party/musl/COPYRIGHT /tmp/musl-1.2.5-COPYRIGHT
+
+RUN set -eu; \
+    arch="$(uname -m)"; \
+    sysroot="$(rustc --print sysroot)"; \
+    mkdir -p /rust-notices/rust-stdlib /rust-notices/musl-rust-self-contained /rust-notices/rust-crates; \
+    if [ -f "${sysroot}/share/doc/rust/COPYRIGHT-library.html" ]; then \
+      cp -f "${sysroot}/share/doc/rust/COPYRIGHT-library.html" /rust-notices/rust-stdlib/; \
+    fi; \
+    if [ -f "${sysroot}/share/doc/rust/COPYRIGHT.html" ]; then \
+      cp -f "${sysroot}/share/doc/rust/COPYRIGHT.html" /rust-notices/rust-stdlib/; \
+    fi; \
+    if [ -d "${sysroot}/share/doc/rust/licenses" ]; then \
+      cp -a "${sysroot}/share/doc/rust/licenses" /rust-notices/rust-stdlib/licenses; \
+    fi; \
+    curl -fsSL --retry 4 --retry-delay 2 "https://raw.githubusercontent.com/rust-lang/rust/${RUST_VERSION_TAG}/COPYRIGHT" -o /rust-notices/rust-stdlib/COPYRIGHT; \
+    curl -fsSL --retry 4 --retry-delay 2 "https://raw.githubusercontent.com/rust-lang/rust/${RUST_VERSION_TAG}/LICENSE-APACHE" -o /rust-notices/rust-stdlib/LICENSE-APACHE; \
+    curl -fsSL --retry 4 --retry-delay 2 "https://raw.githubusercontent.com/rust-lang/rust/${RUST_VERSION_TAG}/LICENSE-MIT" -o /rust-notices/rust-stdlib/LICENSE-MIT; \
+    printf '%s  /rust-notices/rust-stdlib/COPYRIGHT\n%s  /rust-notices/rust-stdlib/LICENSE-APACHE\n%s  /rust-notices/rust-stdlib/LICENSE-MIT\n' \
+      "${RUST_COPYRIGHT_SHA256}" "${RUST_LICENSE_APACHE_SHA256}" "${RUST_LICENSE_MIT_SHA256}" | sha256sum -c -; \
+    rustc --version > /rust-notices/rust-stdlib/VERSION.txt; \
+    cp -f /tmp/musl-1.2.5-COPYRIGHT /rust-notices/musl-rust-self-contained/COPYRIGHT; \
+    rm -f /tmp/musl-1.2.5-COPYRIGHT; \
+    printf '%s  /rust-notices/musl-rust-self-contained/COPYRIGHT\n' "${RUST_MUSL_COPYRIGHT_SHA256}" | sha256sum -c -; \
+    printf 'musl 1.2.5 (bundled by the pinned Rust %s self-contained %s-unknown-linux-musl target)\n' "${RUST_VERSION_TAG}" "${arch}" > /rust-notices/musl-rust-self-contained/VERSION.txt; \
+    cd /cuinterpose/rust; \
+    { \
+      cargo tree --locked --no-dedupe --edges normal,no-proc-macro --target "${arch}-unknown-linux-gnu" -p cuinterpose-core --prefix none --format '{p}'; \
+      cargo tree --locked --no-dedupe --edges normal,no-proc-macro --target "${arch}-unknown-linux-musl" -p cuinterpose-coordinator --prefix none --format '{p}'; \
+      cargo tree --locked --no-dedupe --edges normal,no-proc-macro --target "${arch}-unknown-linux-musl" -p cuinterpose-launch --prefix none --format '{p}'; \
+    } | awk 'NF >= 2 && $3 !~ /^\(/ { sub(/^v/, "", $2); print $1 "-" $2 }' | sort -u > /tmp/rust-runtime-crates.txt; \
+    crate_count=0; \
+    cargo_home="${CARGO_HOME:-/usr/local/cargo}"; \
+    while IFS= read -r crate_dir_name; do \
+      [ -n "${crate_dir_name}" ] || continue; \
+      src_dir="$(find "${cargo_home}/registry/src" -mindepth 2 -maxdepth 2 -type d -name "${crate_dir_name}" | head -n 1)"; \
+      if [ -z "${src_dir}" ] || [ ! -d "${src_dir}" ]; then \
+        echo "ERROR: runtime Rust crate source dir not found for ${crate_dir_name}" >&2; \
+        exit 1; \
+      fi; \
+      dest="/rust-notices/rust-crates/${crate_dir_name}"; \
+      mkdir -p "${dest}"; \
+      copied=0; \
+      for cand in "${src_dir}"/*; do \
+        [ -f "${cand}" ] || continue; \
+        base="$(basename "${cand}")"; \
+        case "$(printf '%s' "${base}" | tr '[:upper:]' '[:lower:]')" in \
+          license|license.*|license-*|license_*|licence|licence.*|copying|copying.*|notice|notice.*|copyright|copyright.*|unlicense|unlicense.*|patents|patents.*) \
+            cp -f "${cand}" "${dest}/${base}"; \
+            copied=$((copied + 1)); \
+            ;; \
+        esac; \
+      done; \
+      if [ "${copied}" -eq 0 ]; then \
+        echo "ERROR: runtime Rust crate ${crate_dir_name} has no root license/notice file" >&2; \
+        exit 1; \
+      fi; \
+      crate_count=$((crate_count + 1)); \
+    done < /tmp/rust-runtime-crates.txt; \
+    test "${crate_count}" -ge 1; \
+    echo "Collected license/notice texts for ${crate_count} Rust runtime crates"; \
+    rm -f /tmp/rust-runtime-crates.txt
 
 FROM scratch AS cuinterpose-export
 COPY --from=cuinterpose-builder /cuinterpose/build/ /
@@ -276,20 +445,82 @@ RUN set -eu; \
     cp -Lf /usr/local/bin/cuda-checkpoint-helper /snapshot-binaries/cuda-checkpoint-helper; \
     cp -Lf /usr/local/bin/cuinterpose-coordinator /snapshot-binaries/cuinterpose-coordinator; \
     cp -Lf /usr/local/bin/cuinterpose-launch /snapshot-binaries/snapshot-cuda/cuinterpose-launch; \
-    cp -Lf "$(ldd /bin/tar | awk '/ld-linux/ && !/=>/ {print $1}')" /snapshot-binaries/libc/ld-linux-x86-64.so.2; \
+    : > /tmp/copied-libs.txt; \
+    ld_path="$(ldd /bin/tar | awk '/ld-linux/ && !/=>/ {print $1}')"; \
+    cp -Lf "${ld_path}" /snapshot-binaries/libc/ld-linux-x86-64.so.2; \
+    printf 'libc/ld-linux-x86-64.so.2\t%s\n' "${ld_path}" >> /tmp/copied-libs.txt; \
     for f in /snapshot-binaries/criu /usr/local/bin/cuda-checkpoint-helper /usr/local/bin/cuinterpose-coordinator /usr/lib/x86_64-linux-gnu/libprotobuf.so* /usr/lib/x86_64-linux-gnu/libgnutls.so*; do \
       [ -e "$f" ] || continue; \
       ldd "$f" 2>/dev/null | awk '/=> \//{print $3}'; \
     done | sort -u \
     | grep -Ev '^/(tmp/)?snapshot-binaries/' \
     | grep -E '/(libc|libm|libmvec|libdl|libpthread|librt|libresolv|libutil|libanl|libnsl)[.-]' \
-    | xargs -r -I{} cp -Lf {} /snapshot-binaries/libc/; \
+    > /tmp/libc-srcs.txt || true; \
+    while IFS= read -r src; do \
+      [ -n "$src" ] || continue; \
+      cp -Lf "$src" /snapshot-binaries/libc/; \
+      printf 'libc/%s\t%s\n' "$(basename "$src")" "$src" >> /tmp/copied-libs.txt; \
+    done < /tmp/libc-srcs.txt; \
     for f in /snapshot-binaries/* /snapshot-binaries/criu-plugins/*.so; do \
       [ -f "$f" ] || continue; \
       ldd "$f" 2>/dev/null | awk '/=> \//{print $3}'; \
     done | sort -u \
     | grep -Ev '^/(tmp/)?snapshot-binaries/|/(ld-linux|libc|libm|libmvec|libdl|libpthread|librt|libresolv|libutil|libanl|libnsl|libthread_db|libcuda|libnvidia)[.-]' \
-    | xargs -r -I{} cp -Lf {} /snapshot-binaries/lib/; \
+    > /tmp/lib-srcs.txt || true; \
+    while IFS= read -r src; do \
+      [ -n "$src" ] || continue; \
+      cp -Lf "$src" /snapshot-binaries/lib/; \
+      printf 'lib/%s\t%s\n' "$(basename "$src")" "$src" >> /tmp/copied-libs.txt; \
+    done < /tmp/lib-srcs.txt; \
+    mkdir -p /bundle-legal/ubuntu-snapshot-binaries; \
+    printf '# path\tbinary_package\tsource_package\tsource_version\tbinary_version\tsection\n' > /bundle-legal/snapshot-binaries-dpkg-manifest.txt; \
+    printf '# /snapshot-binaries/criu is built from patched upstream CRIU source (see /legal/CRIU/)\n' >> /bundle-legal/snapshot-binaries-dpkg-manifest.txt; \
+    sort -u /tmp/copied-libs.txt > /tmp/copied-libs-sorted.txt; \
+    TAB="$(printf '\t')"; \
+    : > /tmp/copied-libs-dedup.txt; \
+    while IFS="${TAB}" read -r dest_rel src; do \
+      [ -n "$dest_rel" ] || continue; \
+      real_src="$(readlink -f "$src" 2>/dev/null || echo "$src")"; \
+      prev="$(K="$dest_rel" awk -F '\t' '$1 == ENVIRON["K"] { print $2; exit }' /tmp/copied-libs-dedup.txt)"; \
+      if [ -n "$prev" ]; then \
+        if [ "$prev" != "$real_src" ]; then \
+          echo "ERROR: duplicate /snapshot-binaries/${dest_rel} maps to distinct real paths: ${prev} vs ${real_src}" >&2; \
+          exit 1; \
+        fi; \
+        continue; \
+      fi; \
+      printf '%s\t%s\t%s\n' "$dest_rel" "$real_src" "$src" >> /tmp/copied-libs-dedup.txt; \
+    done < /tmp/copied-libs-sorted.txt; \
+    while IFS="${TAB}" read -r dest_rel real_src src; do \
+      [ -n "$dest_rel" ] || continue; \
+      pkg=""; \
+      for cand in "$src" "$real_src"; do \
+        for probe in "$cand" "${cand#/usr}" "/usr${cand}"; do \
+          hit="$(dpkg-query -S "$probe" 2>/dev/null | grep -v '^diversion ' | head -n 1 || true)"; \
+          if [ -n "$hit" ]; then \
+            pkg="${hit%%: *}"; \
+            pkg="${pkg%%,*}"; \
+            break 2; \
+          fi; \
+        done; \
+      done; \
+      if [ -z "$pkg" ]; then \
+        echo "ERROR: could not map /snapshot-binaries/${dest_rel} (from ${src}, real ${real_src}) to a dpkg package" >&2; \
+        exit 1; \
+      fi; \
+      meta="$(dpkg-query -W -f='${Package}\t${source:Package}\t${source:Version}\t${Version}\t${Section}' "$pkg")"; \
+      bin_pkg="$(printf '%s' "$meta" | cut -f1)"; \
+      test -n "$bin_pkg"; \
+      printf '/snapshot-binaries/%s\t%s\n' "$dest_rel" "$meta" >> /bundle-legal/snapshot-binaries-dpkg-manifest.txt; \
+      cfile="/usr/share/doc/${bin_pkg}/copyright"; \
+      test -f "$cfile"; \
+      mkdir -p "/bundle-legal/ubuntu-snapshot-binaries/${bin_pkg}"; \
+      cp -f "$cfile" "/bundle-legal/ubuntu-snapshot-binaries/${bin_pkg}/copyright"; \
+    done < /tmp/copied-libs-dedup.txt; \
+    expected_lib_count="$(find /snapshot-binaries/libc /snapshot-binaries/lib -type f | wc -l | tr -d '[:space:]')"; \
+    mapped_lib_count="$(grep -cv '^#' /bundle-legal/snapshot-binaries-dpkg-manifest.txt | tr -d '[:space:]')"; \
+    test "${expected_lib_count}" -eq "${mapped_lib_count}"; \
+    rm -f /tmp/copied-libs.txt /tmp/copied-libs-sorted.txt /tmp/copied-libs-dedup.txt /tmp/libc-srcs.txt /tmp/lib-srcs.txt; \
     for f in /snapshot-binaries/criu /snapshot-binaries/cuda-checkpoint-helper /snapshot-binaries/cuinterpose-coordinator; do \
       [ -f "$f" ] || continue; \
       if readelf -l "$f" 2>/dev/null | grep -q 'ld-linux'; then \
@@ -297,15 +528,23 @@ RUN set -eu; \
           --set-interpreter /tmp/snapshot-binaries/libc/ld-linux-x86-64.so.2 \
           --set-rpath /tmp/snapshot-binaries/libc:/tmp/snapshot-binaries/lib \
           "$f"; \
-        ! readelf -d "$f" | grep -q '(RPATH)'; \
-        readelf -d "$f" | grep -q '(RUNPATH)'; \
+        dyn_out="$(readelf -d "$f")"; \
+        if printf '%s\n' "$dyn_out" | grep -q '(RPATH)'; then \
+          echo "ERROR: $f must not contain DT_RPATH" >&2; \
+          exit 1; \
+        fi; \
+        printf '%s\n' "$dyn_out" | grep -q '(RUNPATH)'; \
       fi; \
     done; \
     for so in /snapshot-binaries/criu-plugins/*.so; do \
       [ -f "$so" ] || continue; \
       patchelf --set-rpath /tmp/snapshot-binaries/libc:/tmp/snapshot-binaries/lib "$so"; \
-      ! readelf -d "$so" | grep -q '(RPATH)'; \
-      readelf -d "$so" | grep -q '(RUNPATH)'; \
+      dyn_out="$(readelf -d "$so")"; \
+      if printf '%s\n' "$dyn_out" | grep -q '(RPATH)'; then \
+        echo "ERROR: $so must not contain DT_RPATH" >&2; \
+        exit 1; \
+      fi; \
+      printf '%s\n' "$dyn_out" | grep -q '(RUNPATH)'; \
     done; \
     : > /snapshot-binaries/empty-preload; \
     chown 0:0 /snapshot-binaries/empty-preload; \
@@ -324,9 +563,13 @@ RUN set -eu; \
     [ ! -e /snapshot-binaries/tar ]; \
     [ -f /snapshot-binaries/empty-preload ] && [ ! -L /snapshot-binaries/empty-preload ] && [ ! -s /snapshot-binaries/empty-preload ]; \
     test "$(stat -c '%a:%u:%g' /snapshot-binaries/empty-preload)" = "444:0:0"; \
-    ! readelf -l /snapshot-binaries/nsrestore | grep -q 'Program interpreter'; \
-    ! readelf -l /snapshot-binaries/cuinterpose-coordinator | grep -q 'Program interpreter'; \
-    ! readelf -l /snapshot-binaries/criu-pinned-exec | grep -q 'Program interpreter'; \
+    for sbin in /snapshot-binaries/nsrestore /snapshot-binaries/cuinterpose-coordinator /snapshot-binaries/criu-pinned-exec /snapshot-binaries/snapshot-cuda/cuinterpose-launch; do \
+      ph_out="$(readelf -l "$sbin")"; \
+      if printf '%s\n' "$ph_out" | grep -qE 'INTERP|program interpreter'; then \
+        echo "ERROR: $sbin must be static (found PT_INTERP)" >&2; \
+        exit 1; \
+      fi; \
+    done; \
     for f in /snapshot-binaries/criu /snapshot-binaries/cuda-checkpoint-helper; do \
       readelf -l "$f" | grep -q '/tmp/snapshot-binaries/libc/ld-linux-x86-64.so.2'; \
     done; \
@@ -373,36 +616,55 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libselinux1 \
     tar \
     util-linux \
+    && install -d -m 0755 /legal /legal/hibernaut /legal/CRIU /legal/THIRD_PARTY_NOTICES \
     && rm -rf /var/lib/apt/lists/*
 
-COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md Dockerfile /legal/hibernaut/
+COPY --chmod=0644 LICENSE NOTICE THIRD_PARTY_NOTICES.md Dockerfile /legal/hibernaut/
+COPY --chmod=0644 THIRD_PARTY_NOTICES.md /legal/THIRD_PARTY_NOTICES.md
+COPY --from=go-builder /go-notices/ /legal/THIRD_PARTY_NOTICES/
+COPY --from=c-helper-builder /musl-notices/ /legal/THIRD_PARTY_NOTICES/musl-ubuntu/
+COPY --from=cuinterpose-builder /rust-notices/ /legal/THIRD_PARTY_NOTICES/
+COPY --chmod=0644 --from=bundle /bundle-legal/snapshot-binaries-dpkg-manifest.txt /legal/snapshot-binaries-dpkg-manifest.txt
+COPY --from=bundle /bundle-legal/ubuntu-snapshot-binaries/ /legal/THIRD_PARTY_NOTICES/ubuntu-snapshot-binaries/
 COPY --from=criu-builder /tmp/criu/COPYING /legal/CRIU/COPYING
 COPY --from=criu-builder /tmp/criu-src.tar.gz /legal/CRIU/criu-src.tar.gz
 COPY --from=criu-builder /tmp/criu-gke-hibernaut.patch /legal/CRIU/criu-gke-hibernaut.patch
 COPY --from=criu-builder /tmp/BUILD_INSTRUCTIONS.txt /legal/CRIU/BUILD_INSTRUCTIONS.txt
 COPY third_party/ai-dynamo-snapshot/agent/plugins/inet-remap/snapshot_inet_remap.c /legal/CRIU/snapshot_inet_remap.c
 
-COPY --from=c-helper-builder /cuda-checkpoint-helper /usr/local/bin/cuda-checkpoint-helper
-COPY --from=c-helper-builder /ns-bind-mount /usr/local/sbin/ns-bind-mount
-COPY --from=c-helper-builder /criu-pinned-exec /usr/local/libexec/criu-pinned-exec
-COPY --from=c-helper-builder /criu-agent-nsenter /usr/local/libexec/criu-agent-nsenter
+COPY --chmod=0755 --from=c-helper-builder /cuda-checkpoint-helper /usr/local/bin/cuda-checkpoint-helper
+COPY --chmod=0755 --from=c-helper-builder /ns-bind-mount /usr/local/sbin/ns-bind-mount
+COPY --chmod=0755 --from=c-helper-builder /criu-pinned-exec /usr/local/libexec/criu-pinned-exec
+COPY --chmod=0755 --from=c-helper-builder /criu-agent-nsenter /usr/local/libexec/criu-agent-nsenter
 COPY --from=criu-builder /criu-install/usr/local/lib/snapshot/ /usr/local/lib/snapshot/
-COPY --from=cuinterpose-builder /cuinterpose/build/cuinterpose-coordinator /usr/local/bin/cuinterpose-coordinator
-COPY --from=cuinterpose-builder /cuinterpose/build/cuinterpose-launch /usr/local/bin/cuinterpose-launch
-COPY --from=cuinterpose-builder /cuinterpose/build/libcuinterpose.so /usr/local/lib/snapshot/libcuinterpose.so
-COPY --from=cuinterpose-builder /cuinterpose/build/libcuinterpose_core.so /usr/local/lib/snapshot/libcuinterpose_core.so
+COPY --chmod=0755 --from=cuinterpose-builder /cuinterpose/build/cuinterpose-coordinator /usr/local/bin/cuinterpose-coordinator
+COPY --chmod=0755 --from=cuinterpose-builder /cuinterpose/build/cuinterpose-launch /usr/local/bin/cuinterpose-launch
+COPY --chmod=0644 --from=cuinterpose-builder /cuinterpose/build/libcuinterpose.so /usr/local/lib/snapshot/libcuinterpose.so
+COPY --chmod=0644 --from=cuinterpose-builder /cuinterpose/build/libcuinterpose_core.so /usr/local/lib/snapshot/libcuinterpose_core.so
 COPY --from=bundle /snapshot-binaries/ /snapshot-binaries/
-COPY --from=go-builder /out/hibernaut-agent /usr/local/bin/hibernaut-agent
-COPY --from=go-builder /out/hibernaut-controller /usr/local/bin/hibernaut-controller
-COPY cmd/hibernaut-agent/entrypoint/hibernaut-agent-entrypoint.sh /usr/local/bin/hibernaut-agent-entrypoint.sh
+COPY --chmod=0755 --from=go-builder /out/hibernaut-agent /usr/local/bin/hibernaut-agent
+COPY --chmod=0755 --from=go-builder /out/hibernaut-controller /usr/local/bin/hibernaut-controller
+COPY --chmod=0755 cmd/hibernaut-agent/entrypoint/hibernaut-agent-entrypoint.sh /usr/local/bin/hibernaut-agent-entrypoint.sh
 
 RUN set -eu; \
-    mkdir -p /checkpoints /var/criu-work /var/run/snapshot; \
+    mkdir -p /checkpoints /var/criu-work /var/run/snapshot /legal/THIRD_PARTY_NOTICES/ubuntu-runtime; \
+    for pkg in libc6 libc-bin ca-certificates libacl1 libbsd0 libcap2 libgnutls30t64 libnet1 libnftables1 libnl-3-200 libnl-route-3-200 libprotobuf32t64 libprotobuf-c1 libselinux1 tar util-linux; do \
+      test -f "/usr/share/doc/${pkg}/copyright"; \
+      mkdir -p "/legal/THIRD_PARTY_NOTICES/ubuntu-runtime/${pkg}"; \
+      cp -f "/usr/share/doc/${pkg}/copyright" "/legal/THIRD_PARTY_NOTICES/ubuntu-runtime/${pkg}/copyright"; \
+    done; \
+    find /legal -type d ! -perm 0755 -exec chmod 0755 {} +; \
+    bad_legal_dirs="$(find /legal -type d ! -perm 0755)"; \
+    if [ -n "${bad_legal_dirs}" ]; then \
+      echo "ERROR: expected mode 0755 on all directories under /legal:" >&2; \
+      echo "${bad_legal_dirs}" >&2; \
+      exit 1; \
+    fi; \
     ln -sfn /snapshot-binaries /tmp/snapshot-binaries; \
-    cp -Lf /snapshot-binaries/criu /usr/local/sbin/criu; \
+    install -m 0755 /snapshot-binaries/criu /usr/local/sbin/criu; \
     [ -f /snapshot-binaries/empty-preload ] && [ ! -L /snapshot-binaries/empty-preload ] && [ ! -s /snapshot-binaries/empty-preload ]; \
     test "$(stat -c '%a:%u:%g' /snapshot-binaries/empty-preload)" = "444:0:0"; \
-    chmod 0755 \
+    for f in \
       /usr/local/bin/cuda-checkpoint-helper \
       /usr/local/bin/cuinterpose-coordinator \
       /usr/local/bin/cuinterpose-launch \
@@ -412,7 +674,9 @@ RUN set -eu; \
       /usr/local/sbin/criu \
       /usr/local/bin/hibernaut-agent \
       /usr/local/bin/hibernaut-controller \
-      /usr/local/bin/hibernaut-agent-entrypoint.sh; \
+      /usr/local/bin/hibernaut-agent-entrypoint.sh; do \
+      test "$(stat -c '%a' "${f}")" = "755"; \
+    done; \
     /usr/local/bin/hibernaut-controller --version; \
     /usr/local/bin/hibernaut-agent --version; \
     /usr/local/libexec/criu-agent-nsenter --help >/dev/null; \

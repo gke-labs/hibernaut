@@ -69,8 +69,8 @@ func isRDMAInfinibandDeviceTarget(target string) bool {
 		return false
 	}
 	return strings.HasPrefix(t, "/dev/infiniband/uverbs") ||
-		t == "/dev/infiniband/rdma_cm" ||
-		strings.HasPrefix(t, "/dev/infiniband/rdma_cm/")
+		strings.HasPrefix(t, "/dev/infiniband/rdma_cm") ||
+		strings.HasPrefix(t, "/dev/aperture_devices")
 }
 
 func collectProcessTreePIDsAt(procRoot string, rootPID int) []int {
@@ -135,7 +135,7 @@ func scanProcessTreeRDMAFDsAt(procRoot string, rootPID int) (bool, int, string, 
 }
 
 func scanProcessTreeRDMAFDsAtWithDeadline(procRoot string, rootPID int, deadline time.Time) (bool, int, string, string) {
-	if rootPID <= 0 {
+	if rootPID <= 1 {
 		return false, 0, "", ""
 	}
 	if !deadline.IsZero() && time.Now().After(deadline) {
@@ -1307,6 +1307,10 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		return
 	}
 
+	if ok, _ := a.verifyContainerRuntimeAllowed(captureCtx, pod, containerID, "capture"); !ok {
+		return
+	}
+
 	preCaptureInitPID := 0
 	var preCaptureInitEntries []capturedHostPID
 	if a.rt != nil && containerID != "" {
@@ -1353,7 +1357,7 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 	defer releaseCaptureYield()
 
 	prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID := extractCommittedAndPreviousSnapshotInfo(preCaptureSM)
-	uploadBucket := a.selectUploadBucket(pod)
+	uploadBucket := a.selectUploadBucketForHibernaut(pod, preCaptureSM)
 	uploadClient := a.uploadClientForPodAndBucket(pod, uploadBucket)
 	a.log.Info("Starting checkpoint on preemption/eviction signal",
 		"pod", pod.Name,
@@ -1423,20 +1427,29 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 	var sourceTerminated bool
 	var workersAsyncWG sync.WaitGroup
 
+	var sourceDNSNameservers []string
+	if preCaptureInitPID > 1 {
+		sourceDNSNameservers, _ = readContainerResolvConfNameservers(preCaptureInitPID)
+	}
+
 	req := executor.CheckpointRequest{
-		ContainerID:   containerID,
-		ContainerName: containerName,
-		ContentUID:    contentUID,
-		StartedAt:     start,
-		NodeName:      a.effectiveNodeName(),
-		PodName:       pod.Name,
-		PodNamespace:  pod.Namespace,
-		PodIP:         pod.Status.PodIP,
+		ContainerID:    containerID,
+		ContainerName:  containerName,
+		ContentUID:     contentUID,
+		StartedAt:      start,
+		NodeName:       a.effectiveNodeName(),
+		PodName:        pod.Name,
+		PodNamespace:   pod.Namespace,
+		PodIP:          pod.Status.PodIP,
+		PodIPs:         podStatusIPs(pod),
+		DNSNameservers: sourceDNSNameservers,
 		Pod: compat.Environment{
 			Image: pod.Spec.Containers[0].Image,
 		},
 		PodEmptyDirMounts:        podEmptyDirMountSpecs(pod, containerName),
 		SharedEmptyDirMountPaths: sharedEmptyDirMountPaths(pod, containerName),
+		SecurityFingerprint:      workload.ComputePodSecurityFingerprint(&pod.Spec),
+		SecurityAdvisory:         workload.FormatSecurityAdvisoryProfiles(&pod.Spec),
 		LeaveRunning:             false,
 		DeferSourceKill:          true,
 		BeforeCUDACheckpoint: func(hookCtx context.Context) func() {
@@ -1849,15 +1862,7 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		}
 		totalBytes = stats.TotalBytes
 		throughputMBps = stats.ThroughputMBps
-		mb := float64(stats.TotalBytes) / (1024.0 * 1024.0)
-		storageLabel := "GCS"
-		storageScheme := "gs"
-		if uploadClient != nil && uploadClient.IsS3() {
-			storageLabel = "S3"
-			storageScheme = "s3"
-		}
-		uploadSummary = fmt.Sprintf(" [%s %s upload: %.1f MiB across %d chunks (%d streamed during dump, post-dump tail %s, effective %.1f MiB/s) to %s://%s/%s/%s]",
-			storageLabel, cmp.Or(stats.StreamMode, "page-server"), mb, stats.TotalChunks, stats.StreamedChunks, stats.TailDuration.Round(time.Millisecond), stats.ThroughputMBps, storageScheme, uploadClient.Bucket, uploadClient.Prefix, contentUID)
+		uploadSummary = formatSnapshotUploadSummary(uploadClient, contentUID, stats)
 	}
 
 	captureCommitted = true
@@ -1871,6 +1876,21 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 	defer cancelCommit()
 	a.promoteCommittedCaptureWithEarlyStatus(commitCtx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, containerName, start, localDuration, totalBytes, throughputMBps, uploadSummary, intent, &earlyStatusPersisted, earlyStatusDone)
 	ensureDeferredSourceTerminated("post_commit_preempted_node")
+}
+
+func formatSnapshotUploadSummary(uploadClient *gcsstore.Client, contentUID string, stats gcsstore.TransferStats) string {
+	if uploadClient == nil {
+		return ""
+	}
+	mb := float64(stats.TotalBytes) / (1024.0 * 1024.0)
+	storageLabel := "GCS"
+	storageScheme := "gs"
+	if uploadClient.IsS3() {
+		storageLabel = "S3"
+		storageScheme = "s3"
+	}
+	return fmt.Sprintf(" [%s %s upload: %.1f MiB across %d chunks (%d streamed during dump, post-dump tail %s, effective %.1f MiB/s) to %s]",
+		storageLabel, cmp.Or(stats.StreamMode, "page-server"), mb, stats.TotalChunks, stats.StreamedChunks, stats.TailDuration.Round(time.Millisecond), stats.ThroughputMBps, uploadClient.SnapshotURI(storageScheme, contentUID))
 }
 
 // podEmptyDirMountSpecs returns writable Pod-local emptyDir VolumeMounts for
@@ -2207,6 +2227,8 @@ func isPodLocalNonPersistentVolume(v corev1.Volume) bool {
 }
 
 type writableExternalMount struct {
+	mountID    string
+	dev        string
 	mountPoint string
 	fsType     string
 	source     string
@@ -2375,6 +2397,8 @@ func parseWritableExternalizedMountsInRoot(mountinfoContent, containerRoot strin
 		}
 		seenMountPoint[mp] = true
 		out = append(out, writableExternalMount{
+			mountID:    strings.TrimSpace(lFields[0]),
+			dev:        strings.TrimSpace(lFields[2]),
 			mountPoint: mp,
 			fsType:     fsType,
 			source:     mountSrc,
@@ -2407,6 +2431,9 @@ func (a *HibernautAgent) syncWritableExternalMountsBeforeCommit(ctx context.Cont
 	mounts := parseWritableExternalizedMountsInRoot(string(rawMountInfo), containerRoot, pod, containerName)
 	if len(mounts) == 0 {
 		return nil
+	}
+	if a != nil {
+		a.checkWritableFUSEMountsFromList(procRoot, pod, hostPID, mounts)
 	}
 	for _, m := range mounts {
 		if ctx != nil && ctx.Err() != nil {

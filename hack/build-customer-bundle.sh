@@ -96,6 +96,7 @@ for top_file in \
   THIRD_PARTY_NOTICES.md \
   CONTRIBUTING.md \
   CODE_OF_CONDUCT.md \
+  MAINTAINERS.md \
   SECURITY.md \
   README.md \
   CHANGELOG.md \
@@ -153,13 +154,16 @@ done
 if [[ -d "${REPO_ROOT}/hack/testdata" ]]; then
   cp -a "${REPO_ROOT}/hack/testdata" "${STAGE_DIR}/hack/testdata"
 fi
+if [[ -d "${REPO_ROOT}/hack/release" ]]; then
+  cp -a "${REPO_ROOT}/hack/release" "${STAGE_DIR}/hack/release"
+fi
 
 if [[ -d "${REPO_ROOT}/test" ]]; then
   mkdir -p "${STAGE_DIR}/test/live"
   if [[ -f "${REPO_ROOT}/test/collect_debug_test.py" ]]; then
     cp -p "${REPO_ROOT}/test/collect_debug_test.py" "${STAGE_DIR}/test/collect_debug_test.py"
   fi
-  for live_item in README.md single_digest_gates.py single_digest_gates_test.py drivers; do
+  for live_item in README.md single_digest_gates.py single_digest_gates_test.py sdk_compat_gate.py sdk_compat_gate_test.py drivers; do
     if [[ -e "${REPO_ROOT}/test/live/${live_item}" ]]; then
       cp -a "${REPO_ROOT}/test/live/${live_item}" "${STAGE_DIR}/test/live/${live_item}"
     fi

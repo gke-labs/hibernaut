@@ -361,6 +361,24 @@ func (a *HibernautAgent) effectiveBucketsByZone() map[string]string {
 	return parsed
 }
 
+func (a *HibernautAgent) effectiveBucketsByQueue() map[string]string {
+	if a != nil && a.gcsClient != nil && a.gcsClient.IsS3() {
+		return nil
+	}
+	if a != nil && len(a.bucketsByQueue) > 0 {
+		return a.bucketsByQueue
+	}
+	raw := strings.TrimSpace(os.Getenv("GCS_BUCKETS_BY_QUEUE"))
+	if raw == "" {
+		return nil
+	}
+	parsed, err := gcsstore.ParseBucketsByQueue(raw)
+	if err != nil {
+		return nil
+	}
+	return parsed
+}
+
 func (a *HibernautAgent) effectiveRetiredBuckets() []string {
 	if a != nil && len(a.retiredBuckets) > 0 {
 		return a.retiredBuckets
@@ -377,7 +395,7 @@ func (a *HibernautAgent) effectiveRetiredBuckets() []string {
 }
 
 // writableBuckets returns the strict writable upload bucket set W:
-// {primary bucket, localBucket} U values(gcs.bucketsByZone).
+// {primary bucket, localBucket} U values(gcs.bucketsByZone) U values(gcs.bucketsByQueue).
 // Retired buckets and peer allowedBuckets are never writable upload targets.
 func (a *HibernautAgent) writableBuckets() map[string]bool {
 	out := make(map[string]bool, 4)
@@ -396,6 +414,9 @@ func (a *HibernautAgent) writableBuckets() map[string]bool {
 	add(os.Getenv("S3_BUCKET"))
 	add(os.Getenv("GCS_LOCAL_BUCKET"))
 	for _, b := range gcsstore.SortedBucketsByZoneValues(a.effectiveBucketsByZone()) {
+		add(b)
+	}
+	for _, b := range gcsstore.SortedBucketMapValues(a.effectiveBucketsByQueue()) {
 		add(b)
 	}
 	return out

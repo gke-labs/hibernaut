@@ -29,7 +29,7 @@ This project follows
 
 - **Report a bug or ask a question:** Open a [GitHub issue](https://github.com/gke-labs/hibernaut/issues). Attach a sanitized [`hack/collect-debug.sh`](./hack/collect-debug.sh) bundle if it helps, and never attach raw snapshots, memory dumps, or credentials.
 - **Report a security vulnerability:** Use <https://g.co/vulnz>, not GitHub issues. See [`SECURITY.md`](./SECURITY.md).
-- **Propose a change:** For a larger change, open an issue first to discuss the approach. Then send a pull request.
+- **Propose a change:** For a larger change, open an issue first to discuss the approach, then open a pull request. See [How Changes Reach This Repository](#how-changes-reach-this-repository) for how pull requests are reviewed and shipped.
 
 ## Development Environment
 
@@ -39,14 +39,15 @@ This project follows
 - GNU `make`.
 - Optional: a Rust toolchain (`cargo`) for the `CuInterpose` unit tests, Docker 24 or later with BuildKit for `make docker-build`, and a GPU host with an NVIDIA R580 or later driver for `make gpu-tests`.
 
-## Contribution Process
+## How Changes Reach This Repository
 
-### Code Reviews
+Hibernaut is developed in an internal repository and exported to GitHub at each release. Each release lands on `main` as one linear, squashed fast-forward commit titled `Hibernaut vX.Y.Z` (never force-pushed). The commit body and the root `SOURCE_COMMIT` file record the 12-character source revision used to build it. GitHub publishes each release with an annotated `vX.Y.Z` tag and a GitHub Release.
 
-All submissions, including submissions by project members, require review. We
-use GitHub pull requests for this purpose. Consult
-[GitHub Help](https://docs.github.com/articles/about-pull-requests) for more
-information on using pull requests.
+- **External pull requests:** Pull requests are reviewed on GitHub after Google CLA verification, rather than merged directly on GitHub. When accepted, a maintainer applies the change upstream with a `Co-authored-by:` trailer, includes it in the next release export, and closes the pull request with a link to the release that contains it.
+- **Dependabot pull requests:** Dependabot is configured in [`.github/dependabot.yml`](./.github/dependabot.yml) to check Go modules (`gomod`), Rust crates (`cargo`), and Docker base images (`docker`) monthly with a 7-day cooldown, and GitHub Actions (`github-actions`) weekly with a 7-day cooldown. Updates are batched, verified, and applied upstream, the GitHub pull request is closed, and the updated versions ship in the next release. A closed, unmerged Dependabot pull request does not mean the update was rejected; see [`CHANGELOG.md`](./CHANGELOG.md) for shipped versions.
+- **Pre-release verification:** Every release is checked with automated CI ([`.github/workflows/ci.yml`](./.github/workflows/ci.yml), running the Go, repository/compliance, and Helm verification subsets: Go build/vet/`-race` tests, Helm lint, manifest parity, compliance checks, `zizmor`, and `.git`-free archive verification; `CuInterpose` Rust tests run inside the Docker build rather than on the CI runner) plus single-digest live verification and soak testing on GKE Standard (summarized in [`CHANGELOG.md`](./CHANGELOG.md) and the release notes).
+
+See [`MAINTAINERS.md`](./MAINTAINERS.md) for the current list of active maintainers.
 
 ### Local Verification
 
@@ -70,7 +71,7 @@ This runs:
 Pull requests and pushes to `main` run [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) on `ubuntu-24.04` with read-only `GITHUB_TOKEN` permissions (`contents: read`) and GitHub-owned actions pinned to 40-hex commit SHAs:
 
 - **`go`:** Runs `make verify-fmt verify-tidy vet`, `go mod verify`, `go build ./...`, `make build` (asserting stamped `--version` output), and `go test -race -count=1 -json` across all three Go modules gated by [`hack/check-go-test-skips.py`](./hack/check-go-test-skips.py) so unexpected or missing-tool skips fail CI.
-- **`repo`:** Runs `make helm-lint verify-manifests verify-compliance` and builds/verifies a `.git`-free release archive via [`hack/build-customer-bundle.sh`](./hack/build-customer-bundle.sh).
+- **`repo`:** Runs `make helm-lint verify-manifests verify-compliance`, audits GitHub Actions workflows and Dependabot config with `zizmor --pedantic` (online with `GH_TOKEN` on non-pull-request events, `--offline --pedantic` on pull requests), and builds/verifies a `.git`-free release archive via [`hack/build-customer-bundle.sh`](./hack/build-customer-bundle.sh).
 - **`helm-compat`:** Runs `helm lint --strict` and `hack/chart_template_test.py` on the documented minimum Helm version (`v3.14.4`) to preserve cross-version Helm and `values.schema.json` compatibility.
 
 ### Go Module Scope (`pkg/` Is Not a Public Import API)

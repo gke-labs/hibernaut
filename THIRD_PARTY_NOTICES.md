@@ -1,6 +1,6 @@
-# Third-Party Notices (`v0.2.1`)
+# Third-Party Notices (`v0.2.2`)
 
-GKE Hibernaut (`v0.2.1`) incorporates or interoperates with the following open-source and third-party components:
+GKE Hibernaut (`v0.2.2`) incorporates or interoperates with the following open-source and third-party components:
 
 ---
 
@@ -31,17 +31,17 @@ GKE Hibernaut (`v0.2.1`) incorporates or interoperates with the following open-s
 - **Upstream Repository**: https://github.com/checkpoint-restore/criu (upstream CRIU development snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b`, post-`v4.2.1`, `v4.2.1-dev`; source archive `https://github.com/checkpoint-restore/criu/archive/f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b.tar.gz`, `sha256:81e3dcdd31ec20c4c6d7a29cfd6ff04ba050163be3aea38e67b82bb31d0aa461`)
 - **License**: GNU General Public License, Version 2.0 only (`GPL-2.0-only`, [`third_party/criu/LICENSE`](./third_party/criu/LICENSE))
 - **Separate-Process Execution Boundary & Plugin Disclosure**:
-  - **Separate CLI Subprocess Only**: No CRIU source code or header is statically or dynamically linked into any Go (`hibernaut-controller`, `hibernaut-agent`, `nsrestore`, `snapshot-restore-proxy`) or Rust (`CuInterpose`) binary in this repository. `hibernaut-agent` and `nsrestore` invoke `criu` strictly at arm's length as a separate executable process (`exec.Command` via static `criu-pinned-exec`) over command-line flags, sealed `memfd` configuration files, pipes, and Unix/loopback sockets.
+  - **Separate Subprocess Only**: No CRIU source code or header is statically or dynamically linked into any Go (`hibernaut-controller`, `hibernaut-agent`, `nsrestore`, `snapshot-restore-proxy`) or Rust (`CuInterpose`) binary in this repository. `hibernaut-agent` and `nsrestore` invoke `criu` strictly at arm's length as a separate executable process (`criu swrk` RPC mode via `exec.Command` and static `musl`-linked `criu-pinned-exec`) over command-line flags, sealed `memfd` configuration files, pipes, and Unix/loopback sockets.
   - **Pure-Go CRIU `tmpfs` Restore Stream Extraction**: During warm restore of `tmpfs` segments (such as `/dev/shm`), patched CRIU (upstream development snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b`, post-`v4.2.1`) invokes static `CGO_ENABLED=0` `nsrestore --extract-criu-tmpfs-fd` via `fexecve` over an inherited read-only file descriptor from `hibernaut-agent`'s rootfs (with fail-closed `cr_system` confinement inside `StagingMntNS`, agent-side `cgyard`, and `0700` `O_NOFOLLOW` `mnt_roots`), eliminating `/snapshot-binaries/tar` from the runtime bundle.
-  - **`snapshot_inet_remap.so` CRIU Plugin Disclosure**: For established loopback and intra-pod TCP socket IP remapping during restore, the small C shared object `/snapshot-binaries/criu-plugins/snapshot_inet_remap.so` is compiled from `Apache-2.0` source [`third_party/ai-dynamo-snapshot/agent/plugins/inet-remap/snapshot_inet_remap.c`](./third_party/ai-dynamo-snapshot/agent/plugins/inet-remap/snapshot_inet_remap.c) against CRIU's `LGPL-2.1` `criu-plugin.h` plugin interface header and loaded via `dlopen` exclusively into the `criu` subprocess at runtime (`cr_plugin_init(CR_PLUGIN_STAGE__RESTORE)` inside `hibernaut-agent`'s read-only `/` prior to `HIBERNAUT_RESTORE_MNTNS_FD` mount-namespace handoff). It is never linked into any Go or Rust binary.
-  - **Complete Corresponding Source in Repository & Container Image**: All modifications applied to upstream CRIU development snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b` (post-`v4.2.1`) are published in unified diff form at [`third_party/criu/criu-gke-hibernaut.patch`](./third_party/criu/criu-gke-hibernaut.patch) (documented in [`third_party/criu/README.md`](./third_party/criu/README.md)). Every built runtime container image bundles the exact upstream CRIU source archive (`/legal/CRIU/criu-src.tar.gz`, `sha256:81e3dcdd31ec20c4c6d7a29cfd6ff04ba050163be3aea38e67b82bb31d0aa461`), `GPL-2.0` license text (`/legal/CRIU/COPYING`), unified patch (`/legal/CRIU/criu-gke-hibernaut.patch`), complete build, private glibc staging, and `patchelf` instructions (`/legal/CRIU/BUILD_INSTRUCTIONS.txt`), multi-stage Dockerfile (`/legal/hibernaut/Dockerfile`), and plugin source (`/legal/CRIU/snapshot_inet_remap.c`).
+  - **`snapshot_inet_remap.so` CRIU Plugin Disclosure**: For established loopback and intra-pod TCP socket IP remapping during restore, the small C shared object `/snapshot-binaries/criu-plugins/snapshot_inet_remap.so` (also at `/usr/local/lib/snapshot/criu-plugins/snapshot_inet_remap.so`) is compiled from `Apache-2.0` source [`third_party/ai-dynamo-snapshot/agent/plugins/inet-remap/snapshot_inet_remap.c`](./third_party/ai-dynamo-snapshot/agent/plugins/inet-remap/snapshot_inet_remap.c) against CRIU's `GPL-2.0-or-later` `criu/include/criu-plugin.h` plugin interface header (`Copyright (C) 2013-2014 Parallels, Inc`; CRIU's `LGPL-2.1` license applies only to `lib/`, not `criu/include/criu-plugin.h`) and loaded via `dlopen` exclusively into the `criu` subprocess at runtime (`cr_plugin_init(CR_PLUGIN_STAGE__RESTORE)` inside `hibernaut-agent`'s read-only `/` prior to `HIBERNAUT_RESTORE_MNTNS_FD` mount-namespace handoff). It is never linked into any Go or Rust binary.
+  - **Complete Corresponding Source & Notices in Repository & Container Image**: All modifications applied to upstream CRIU development snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b` (post-`v4.2.1`) are published in unified diff form at [`third_party/criu/criu-gke-hibernaut.patch`](./third_party/criu/criu-gke-hibernaut.patch) (documented in [`third_party/criu/README.md`](./third_party/criu/README.md)). Every built runtime container image bundles the exact upstream CRIU source archive (`/legal/CRIU/criu-src.tar.gz`, `sha256:81e3dcdd31ec20c4c6d7a29cfd6ff04ba050163be3aea38e67b82bb31d0aa461`), `GPL-2.0` license text (`/legal/CRIU/COPYING`), unified patch (`/legal/CRIU/criu-gke-hibernaut.patch`), complete build, private glibc staging, and `patchelf` instructions (`/legal/CRIU/BUILD_INSTRUCTIONS.txt`), multi-stage Dockerfile (`/legal/hibernaut/Dockerfile`), plugin source (`/legal/CRIU/snapshot_inet_remap.c`), the `/snapshot-binaries/{libc,lib}` file-to-source-package manifest (`/legal/snapshot-binaries-dpkg-manifest.txt`), and full third-party license and copyright texts under `/legal/THIRD_PARTY_NOTICES/` alongside `/legal/THIRD_PARTY_NOTICES.md`.
 
 ---
 
 ## 3. NVIDIA CUDA Toolkit Headers/Stubs EULA Pass-Through & Non-Redistributable `cuinterpose-gpu-runner` Stage
 
 - **Compile-Time CUDA Headers & Driver Stub Library (`EULA Pass-Through Notice`)**:
-  - During the multi-stage [`Dockerfile`](./Dockerfile) build, ephemeral build stages `c-helper-builder` (`cuda-checkpoint-helper`) and `cuinterpose-builder` (`libcuinterpose.so`) compile against the standard NVIDIA CUDA Driver API header (`cuda.h` from `/usr/local/cuda/include/`) and link dynamically (`DT_NEEDED: libcuda.so.1`) against the link-time stub library (`/usr/local/cuda/lib64/stubs/libcuda.so`) extracted from `nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-devel-ubuntu24.04`.
+  - During the multi-stage [`Dockerfile`](./Dockerfile) build, ephemeral build stages `c-helper-builder` and `cuinterpose-builder` copy only the NVIDIA CUDA Driver API header (`/usr/local/cuda/include/cuda.h`), and `c-helper-builder` additionally copies only the link-time stub library (`/usr/local/cuda/lib64/stubs/libcuda.so`), extracted from `nvcr.io/nvidia/cuda-dl-base:26.08-cuda13.4-devel-ubuntu24.04`. Only `cuda-checkpoint-helper` links dynamically (`DT_NEEDED: libcuda.so.1`) against `libcuda.so`; `libcuinterpose.so` uses `cuda.h` via generated `core_abi.h` and loads CUDA symbols dynamically via `dlsym` (no `DT_NEEDED: libcuda.so.1`).
   - These NVIDIA CUDA Toolkit header definitions and stub interfaces are governed by the **NVIDIA CUDA Toolkit End User License Agreement (EULA)** (https://docs.nvidia.com/cuda/eula/index.html) and the **NVIDIA Deep Learning Container License**. Zero proprietary NVIDIA driver binaries, CUDA runtime `.so` libraries, or `cuda-dl-base` filesystem layers are copied into the production `runtime` container image stage.
 - **Runtime Host GPU Driver Boundary**:
   - At runtime on GKE GPU nodes, `libcuda.so.1` and the `cuda-checkpoint` utility are mounted read-only (`mountPropagation: HostToContainer`, `readOnly: true`) from the GKE-managed host NVIDIA driver installation (`/home/kubernetes/bin/nvidia` -> `/usr/local/nvidia`).
@@ -55,34 +55,44 @@ GKE Hibernaut (`v0.2.1`) incorporates or interoperates with the following open-s
 
 ### 4.1 Runtime Container Stage (`ubuntu:24.04`) Shared Libraries & OS Utilities
 
-The `runtime` container image stage starts from official Canonical `ubuntu:24.04` (`noble`) and installs the following shared libraries (used dynamically by `criu` and `cuda-checkpoint-helper` inside `hibernaut-agent`'s own read-only rootfs and `/snapshot-binaries/{libc,lib}`; all Go binaries are compiled statically with `CGO_ENABLED=0`, and `/snapshot-binaries/` is never mounted into workload containers) and standard OS utilities:
+The `runtime` container image stage starts from official Canonical `ubuntu:24.04` (`noble`) and installs the following shared libraries (with `criu` and `cuda-checkpoint-helper` runtime dependencies copied into `/snapshot-binaries/{libc,lib}` and mapped file-by-file in `/legal/snapshot-binaries-dpkg-manifest.txt`; all Go binaries are compiled statically with `CGO_ENABLED=0`, `criu-pinned-exec` and `criu-agent-nsenter` are compiled statically against Ubuntu `24.04` `musl`, and `/snapshot-binaries/` is never mounted into workload containers) and standard OS utilities. Full Debian/Ubuntu copyright files for every package backing `/snapshot-binaries/{libc,lib}` and every explicitly installed `runtime` package are copied into `/legal/THIRD_PARTY_NOTICES/`.
 
 | Ubuntu `24.04` Package | Installed Files / Shared Objects | Upstream License (`SPDX`) | Runtime Usage & Linkage Scope |
 | :--- | :--- | :--- | :--- |
-| **`libc6`** (`glibc 2.39`) | `ld-linux-x86-64.so.2`, `libc.so.6`, `libm.so.6`, `libdl.so.2`, `libpthread.so.0`, `librt.so.1`, `libresolv.so.2` | `LGPL-2.1-or-later` | Dynamic C library for `criu`, `cuda-checkpoint-helper`, `ns-bind-mount`, `libcuinterpose.so`, `libcuinterpose_core.so`, and OS utilities (dynamic linking permitted under `LGPL-2.1+`). |
-| **`libgnutls30t64`** (and transitive `libp11-kit0`, `libidn2-0`, `libunistring5`, `libtasn1-6`) | `libgnutls.so.30` (plus `libp11-kit.so.0`, `libidn2.so.0`, `libunistring.so.5`, `libtasn1.so.6`) | `LGPL-2.1-or-later` (`libp11-kit0`: `BSD-3-Clause`; `libidn2-0` / `libunistring5`: `LGPL-3.0-or-later OR GPL-2.0-or-later`) | Dynamically linked solely by the `GPL-2.0-only` `criu` subprocess. |
-| **`libgmp10`** | `libgmp.so.10` | `LGPL-3.0-or-later OR GPL-2.0-or-later` | Transitive dependency of `libgnutls30t64` / `libhogweed6t64`, dynamically linked solely into the `criu` subprocess. |
-| **`libnettle8t64`** & **`libhogweed6t64`** | `libnettle.so.8`, `libhogweed.so.6` | `LGPL-3.0-or-later OR GPL-2.0-or-later` | Cryptographic primitives for `libgnutls30t64`, dynamically linked solely into the `criu` subprocess. |
-| **`libnftables1`** | `libnftables.so.1` | `GPL-2.0-only` | Dynamically linked solely by the `GPL-2.0-only` `criu` subprocess (network lock subsystem; Hibernaut enforces `NETWORK_LOCK_SKIP` during restore). |
-| **`libnftnl11`** | `libnftnl.so.11` | `GPL-2.0-or-later` | Transitive netlink dependency of `libnftables1` for the `criu` subprocess. |
-| **`libnl-3-200`** & **`libnl-route-3-200`** | `libnl-3.so.200`, `libnl-route-3.so.200` | `LGPL-2.1-only` | Netlink socket libraries dynamically linked solely by the `criu` subprocess. |
-| **`libacl1`** | `libacl.so.1` | `LGPL-2.1-or-later` | POSIX ACL shared library (`tar` / `criu`). |
-| **`libcap2`** | `libcap.so.2` | `BSD-3-Clause OR GPL-2.0-only` | Linux capabilities shared library dynamically linked by `criu`. |
-| **`libbsd0`** (and transitive `libmd0`) | `libbsd.so.0`, `libmd.so.0` | `BSD-3-Clause AND ISC AND MIT` (`libmd0`: `BSD-2-Clause / BSD-3-Clause / ISC / Beerware / Public Domain`) | Utility functions from BSD systems dynamically linked by `criu`. |
-| **`libprotobuf32t64`** & **`libprotobuf-c1`** | `libprotobuf.so.32`, `libprotobuf-c.so.1` | `BSD-3-Clause` (`libprotobuf`) / `BSD-2-Clause` (`libprotobuf-c`) | Protocol Buffers C++/C runtime libraries dynamically linked by `criu`. |
-| **`libnet1`** | `libnet.so.1` | `BSD-2-Clause` | Packet construction library dynamically linked by `criu`. |
-| **`libselinux1`** (and transitive `libpcre2-8-0`) | `libselinux.so.1`, `libpcre2-8.so.0` | `Public Domain` (`libpcre2-8-0`: `BSD-3-Clause`) | SELinux label inspection library dynamically linked by `criu` and `tar`. |
+| **`libc6`** (`glibc 2.39`, source `glibc`) | `/snapshot-binaries/libc/` contains only `ld-linux-x86-64.so.2`, `libc.so.6`, `libm.so.6` | `LGPL-2.1-or-later` | Dynamic C library for `criu`, `cuda-checkpoint-helper`, `ns-bind-mount`, `libcuinterpose.so`, `libcuinterpose_core.so`, and OS utilities (dynamic linking permitted under `LGPL-2.1+`). `criu-pinned-exec` and `criu-agent-nsenter` link statically against `musl`, not `glibc`. |
+| **`libgnutls30t64`** (source `gnutls28`; transitive `libp11-kit0`, `libidn2-0`, `libunistring5`, `libtasn1-6`, `libffi8`) | `libgnutls.so.30` (plus `libp11-kit.so.0`, `libidn2.so.0`, `libunistring.so.5`, `libtasn1.so.6`, `libffi.so.8`) | `LGPL-2.1-or-later` (`libp11-kit0`: `BSD-3-Clause`; `libidn2-0` / `libunistring5`: `LGPL-3.0-or-later OR GPL-2.0-or-later`; `libffi8`: `MIT`) | Dynamically linked solely by the `GPL-2.0-only` `criu` subprocess and copied into `/snapshot-binaries/lib/`. |
+| **`libffi8`** (source `libffi`) | `libffi.so.8` | `MIT` | Transitive dependency of `libp11-kit0` / `libgnutls30t64`, copied into `/snapshot-binaries/lib/` for the `criu` subprocess. |
+| **`libgmp10`** (source `gmp`) | `libgmp.so.10` | `LGPL-3.0-or-later OR GPL-2.0-or-later` | Transitive dependency of `libgnutls30t64` / `libhogweed6t64`, copied into `/snapshot-binaries/lib/` and dynamically linked solely into the `criu` subprocess. |
+| **`libnettle8t64`** & **`libhogweed6t64`** (source `nettle`) | `libnettle.so.8`, `libhogweed.so.6` | `LGPL-3.0-or-later OR GPL-2.0-or-later` | Cryptographic primitives for `libgnutls30t64`, copied into `/snapshot-binaries/lib/` and dynamically linked solely into the `criu` subprocess. |
+| **`libnftables1`** (source `nftables`) | `libnftables.so.1` | `GPL-2.0-only` | Dynamically linked solely by the `GPL-2.0-only` `criu` subprocess and copied into `/snapshot-binaries/lib/` (network lock subsystem; Hibernaut enforces `NETWORK_LOCK_SKIP` during restore). |
+| **`libnftnl11`** (source `libnftnl`) | `libnftnl.so.11` | `GPL-2.0-or-later` | Transitive netlink dependency of `libnftables1`, copied into `/snapshot-binaries/lib/` for the `criu` subprocess. |
+| **`libxtables12`** (source `iptables`) | `libxtables.so.12` | `GPL-2.0-only` (copyright file also includes `GPL-2.0-or-later`, `Artistic`, and custom stanzas) | Transitive dependency of `libnftables1`, copied into `/snapshot-binaries/lib/` for the `criu` subprocess. |
+| **`libmnl0`** (source `libmnl`) | `libmnl.so.0` | `LGPL-2.1-or-later` (`debian/*`: `GPL-2.0-or-later`) | Transitive netlink dependency of `libnftables1` / `libnftnl11`, copied into `/snapshot-binaries/lib/` for the `criu` subprocess. |
+| **`libjansson4`** (source `jansson`) | `libjansson.so.4` | `MIT` | Transitive JSON dependency of `libnftables1`, copied into `/snapshot-binaries/lib/` for the `criu` subprocess. |
+| **`libnl-3-200`** (source `libnl3`) | `libnl-3.so.200` | `LGPL-2.1-only` | Netlink socket library dynamically linked solely by the `criu` subprocess and copied into `/snapshot-binaries/lib/`. |
+| **`libnl-route-3-200`** (source `libnl3`) | `libnl-route-3.so.200` | `LGPL-2.1-only` | Installed via `apt` in the `runtime` stage; not linked by `criu` and absent from `/snapshot-binaries/lib/`. |
+| **`libacl1`** | `libacl.so.1` | `LGPL-2.1-or-later` | POSIX ACL shared library dynamically linked by `tar` (not linked by `criu` and absent from `/snapshot-binaries/lib/`). |
+| **`libcap2`** | `libcap.so.2` | `BSD-3-Clause OR GPL-2.0-only` | Linux capabilities shared library installed via `apt` in the `runtime` stage (not linked by `criu` and absent from `/snapshot-binaries/lib/`). |
+| **`libbsd0`** (and transitive `libmd0`) | `libbsd.so.0`, `libmd.so.0` | `BSD-3-Clause AND ISC AND MIT` (`libmd0`: `BSD-2-Clause / BSD-3-Clause / ISC / Beerware / Public Domain`) | Utility functions from BSD systems dynamically linked by `criu` and copied into `/snapshot-binaries/lib/`. |
+| **`libprotobuf-c1`** | `libprotobuf-c.so.1` | `BSD-2-Clause` | Protocol Buffers C runtime library dynamically linked by `criu` and copied into `/snapshot-binaries/lib/`. |
+| **`libprotobuf32t64`** | `libprotobuf.so.32` | `BSD-3-Clause` | Protocol Buffers C++ runtime library installed via `apt` in the `runtime` stage (not linked by `criu` and absent from `/snapshot-binaries/lib/`). |
+| **`libnet1`** | `libnet.so.1` | `BSD-2-Clause` (also contains `BSD-3-Clause` and `BSD-4-Clause` stanzas in `/usr/share/doc/libnet1/copyright`) | Packet construction library dynamically linked by `criu` and copied into `/snapshot-binaries/lib/`. |
+| **`libselinux1`** (and transitive `libpcre2-8-0`) | `libselinux.so.1`, `libpcre2-8.so.0` | `Public Domain` (`libpcre2-8-0`: `BSD-3-Clause`) | SELinux label inspection library dynamically linked by `tar` (not linked by `criu`; neither `libselinux.so.1` nor `libpcre2-8.so.0` is copied into `/snapshot-binaries/lib/`). |
 | **`ca-certificates`** | `/etc/ssl/certs/ca-certificates.crt` | `MPL-2.0 AND GPL-2.0-or-later` | Standard root CA bundle for HTTPS connections to Google Cloud Storage, STS, and `kube-apiserver`. |
 | **`tar`** (GNU `tar`) | `/bin/tar` | `GPL-3.0-or-later` | Invoked strictly at arm's length as a separate CLI subprocess (`exec.Command`) in `hibernaut-agent` during **capture** for writable container OverlayFS `upperdir` / Pod-local `emptyDir` diff archiving (`rootfs-diff.tar`) and `/dev/shm` `tmpfs` archiving. Bulk RAM (`pages-*.img`) and GPU VRAM (`carriers/*.bin`) stream directly with zero `tar` involvement; `/snapshot-binaries/tar` is omitted from the runtime bundle, and all restore-path tar streams (`rootfs-diff.tar` and CRIU `tmpfs` images via `nsrestore --extract-criu-tmpfs-fd`) extract in pure Go via `archive/tar` + `os.OpenRoot`. |
 | **`gzip`** (GNU `gzip`) | `/usr/bin/gzip` | `GPL-3.0-or-later` | Pre-installed standard Ubuntu `24.04` OS utility invoked strictly at arm's length by `/bin/tar --gzip` inside CRIU during **capture** of `/dev/shm` `tmpfs` archives (`tmpfs-*.tar.gz`). Never invoked during warm restore (`nsrestore --extract-criu-tmpfs-fd` decompresses `gzip` streams in pure Go via `compress/gzip`). |
-| **`util-linux`** (and transitive `libuuid1`) | `/usr/bin/nsenter`, `/usr/bin/mount`, `/usr/bin/umount`, `/usr/bin/mountpoint`, `libuuid.so.1` | `GPL-2.0-or-later AND LGPL-2.1-or-later AND BSD-3-Clause` (`libuuid1`: `BSD-3-Clause`) | Separate OS CLI utilities used by `hibernaut-agent-entrypoint.sh` and `hibernaut-agent` host mount setup. |
+| **`util-linux`** (and transitive `libuuid1`) | `/usr/bin/nsenter`, `/usr/bin/mount`, `/usr/bin/umount`, `/usr/bin/mountpoint`, `libuuid.so.1` | `GPL-2.0-or-later AND LGPL-2.1-or-later AND BSD-3-Clause` (`libuuid1`: `BSD-3-Clause`) | Separate OS CLI utilities used by `hibernaut-agent-entrypoint.sh` and `hibernaut-agent` host mount setup (CLI binaries are not copied into `/snapshot-binaries/`). Transitive `libuuid1` (`libuuid.so.1`, `BSD-3-Clause`, source package `util-linux`) is copied into `/snapshot-binaries/lib/` for the `criu` subprocess. |
 
-### 4.2 Ephemeral Build-Stage-Only Tooling (Excluded from `runtime` Image)
+For image releases, `hibernaut-v<VERSION>-legal-and-gpl-source.tar.gz` bundles matching Ubuntu `24.04` source packages (`.dsc`, `.orig.tar.*`, and `.debian.tar.*`, verified against `.dsc` SHA-256 checksums) for all 12 GPL/LGPL source packages backing `/snapshot-binaries/{libc,lib}` (`glibc`, `gnutls28`, `gmp`, `nettle`, `libidn2`, `libunistring`, `libtasn1-6`, `nftables`, `libnftnl`, `iptables`, `libmnl`, and `libnl3`), dynamically checked against `/legal/snapshot-binaries-dpkg-manifest.txt`.
 
-- **`patchelf` and `binutils` (`readelf`, `ld`, `as` - `GPL-3.0-or-later`)**: Used strictly inside ephemeral Docker build stages (`cuinterpose-builder` and `bundle`) to compile artifacts and rewrite/verify ELF `PT_INTERP` and `DT_RUNPATH` headers under `/snapshot-binaries/`. Excluded from the final `runtime` image.
-- **GNU Compiler Collection (`gcc:15.2.0` - `GPL-3.0-or-later WITH GCC-exception-3.1`)**: Used strictly in ephemeral build stages (`c-helper-builder`, `criu-builder`, and `cuinterpose-builder` for `musttail` support in `frontend.c`); eligible target libraries link under the GCC Runtime Library Exception. Excluded from the final `runtime` image.
-- **Rust Toolchain (`rust:1.100.0-slim-bookworm` - `Apache-2.0 OR MIT`)**: Used strictly in the ephemeral `cuinterpose-builder` stage (`rustc 1.100.0`, `cargo`, `rustfmt`, `clippy`, and standard libraries for `x86_64-unknown-linux-gnu` / `x86_64-unknown-linux-musl`) to compile `libcuinterpose_core.so`, `cuinterpose-coordinator`, and `cuinterpose-launch`. Excluded from the final `runtime` image.
-- **`musl-tools` (`musl libc` - `MIT`)**: Statically linked into `cuinterpose-coordinator` and `cuinterpose-launch` during the `cuinterpose-builder` stage (`x86_64-unknown-linux-musl`) so both binaries contain zero `PT_INTERP` dynamic loader dependency.
+### 4.2 Ephemeral Build-Stage Tooling & Statically Linked Runtime Standard Libraries
+
+- **`patchelf` and `binutils` (`readelf`, `ld`, `as`, `strings` - `GPL-3.0-or-later`)**: Used strictly inside ephemeral Docker build stages (`c-helper-builder`, `criu-builder`, `cuinterpose-builder`, and `bundle`) to compile artifacts, verify absence of `glibc` markers on static `musl` helpers, and rewrite/verify ELF `PT_INTERP` and `DT_RUNPATH` headers under `/snapshot-binaries/`. Excluded from the final `runtime` image.
+- **GNU Compiler Collection (`GPL-3.0-or-later WITH GCC-exception-3.1`)**: `gcc:15.2.0` (`gcc:15.2.0-bookworm`) is copied only into `cuinterpose-builder` (for `musttail` support in `frontend.c`); `c-helper-builder` and `criu-builder` use Ubuntu `24.04` `build-essential` (`GCC 13.3.0`). Eligible target libraries link under the GCC Runtime Library Exception. Compiler toolchains are excluded from the final `runtime` image.
+- **Go Toolchain & Standard Library (`1.27.5` - `BSD-3-Clause`)**: The Go compiler toolchain stays in the ephemeral `go-builder` stage and is excluded from the final `runtime` image. The Go standard library is statically linked into `hibernaut-controller`, `hibernaut-agent`, `nsrestore`, and `snapshot-restore-proxy` (`CGO_ENABLED=0`); the full Go `LICENSE` (and `PATENTS`, when present) is bundled at `/legal/THIRD_PARTY_NOTICES/go-stdlib/`.
+- **Rust Toolchain & Standard Library (`rust:1.100.0-slim-bookworm` - `Apache-2.0 OR MIT`)**: The Rust `1.100.0` compiler toolchain (`rustc 1.100.0`, `cargo`, `rustfmt`, `clippy`) stays in the ephemeral `cuinterpose-builder` stage and is excluded from the final `runtime` image. The **Rust `1.100.0` standard library is statically linked** into `libcuinterpose_core.so`, `cuinterpose-coordinator`, and `cuinterpose-launch`; its full `COPYRIGHT`, `LICENSE-APACHE`, `LICENSE-MIT`, and (when present) toolchain `COPYRIGHT-library.html` / `licenses/` are bundled at `/legal/THIRD_PARTY_NOTICES/rust-stdlib/`.
+- **`musl libc` (`MIT`) - Rust Self-Contained Target**: Rust `1.100.0`'s bundled self-contained `x86_64-unknown-linux-musl` target (`musl 1.2.5`) is statically linked into `cuinterpose-coordinator` and `cuinterpose-launch` so both binaries contain zero `PT_INTERP` dynamic loader dependency (Debian `bookworm` `musl-tools` inside `cuinterpose-builder` stays build-stage only). Its full `COPYRIGHT` notice is vendored at `third_party/musl/COPYRIGHT` and bundled at `/legal/THIRD_PARTY_NOTICES/musl-rust-self-contained/COPYRIGHT`.
+- **`musl libc` (`MIT`) - Ubuntu `24.04` `musl-tools` / `musl-dev`**: Ubuntu `24.04` `musl` / `musl-dev` / `musl-tools` (`1.2.4-2`, `musl-gcc -static`) in `c-helper-builder` statically links `criu-pinned-exec` and `criu-agent-nsenter` with zero `glibc` dependency (verified at build time via `readelf` and `strings`). The exact `dpkg-query` package versions and copyright files are bundled at `/legal/THIRD_PARTY_NOTICES/musl-ubuntu/`.
 
 ### 4.3 Ubuntu `24.04` (`noble`, `sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391`) Base Image System Packages Statement
 
@@ -92,16 +102,16 @@ In addition to the packages explicitly installed by [`Dockerfile`](./Dockerfile)
 
 ## 5. External Go Module Dependencies (`102` Unique Modules Across 3 `go.mod` Files)
 
-All Go binaries (`hibernaut-controller`, `hibernaut-agent`, `nsrestore`, `snapshot-restore-proxy`) are compiled from the three Go modules in this workspace ([`go.mod`](./go.mod), [`third_party/ai-dynamo-snapshot/api/go.mod`](./third_party/ai-dynamo-snapshot/api/go.mod), and [`third_party/ai-dynamo-snapshot/agent/go.mod`](./third_party/ai-dynamo-snapshot/agent/go.mod)). Across all three `go.mod` files, there are **`102` unique external Go modules** (`101` under permissive `Apache-2.0` / `BSD-3-Clause` / `BSD-2-Clause` / `MIT` / `ISC` licenses, and `1` dependency `github.com/cyphar/filepath-securejoin` `v0.7.0` under `BSD-3-Clause AND MPL-2.0` whose source pointer and full `MPL-2.0` license text are reproduced in Section 5.1 below):
+All Go binaries (`hibernaut-controller`, `hibernaut-agent`, `nsrestore`, `snapshot-restore-proxy`) are compiled from the three Go modules in this workspace ([`go.mod`](./go.mod), [`third_party/ai-dynamo-snapshot/api/go.mod`](./third_party/ai-dynamo-snapshot/api/go.mod), and [`third_party/ai-dynamo-snapshot/agent/go.mod`](./third_party/ai-dynamo-snapshot/agent/go.mod)). Across all three `go.mod` files, there are **`102` unique external Go modules declared** (**`96` linked** into the 4 shipped Linux binaries; **`6` not linked** into shipped binaries, flagged below: `go-winio`, `hcsshim`, `containerd/cgroups/v3`, `pkg/errors`, `stretchr/testify`, and `go.opentelemetry.io/otel/sdk`). Of the `102` declared modules, `101` are under permissive `Apache-2.0` / `BSD-3-Clause` / `BSD-2-Clause` / `MIT` / `ISC` licenses, and `1` (`github.com/cyphar/filepath-securejoin` `v0.7.0`) is under `BSD-3-Clause AND MPL-2.0` (source pointer and full `MPL-2.0` text in Section 5.1 below). Full license and notice files for all Go modules are bundled inside the runtime image under `/legal/THIRD_PARTY_NOTICES/go-modules/`.
 
 | # | Go Module | Version | License (`SPDX`) | Copyright / Attribution | `go.mod` Scope | Upstream Source |
 | :---: | :--- | :--- | :--- | :--- | :---: | :--- |
-| 1 | `github.com/Microsoft/go-winio` | `v0.6.3-0.20251027160822-ad3df93bed29` | `MIT` | Copyright (c) 2015 Microsoft | `root, agent` | https://github.com/Microsoft/go-winio |
-| 2 | `github.com/Microsoft/hcsshim` | `v0.15.0-rc.4` | `MIT` | Copyright (c) 2015 Microsoft | `root, agent` | https://github.com/Microsoft/hcsshim |
+| 1 | `github.com/Microsoft/go-winio` | `v0.6.3-0.20251027160822-ad3df93bed29` | `MIT` | Copyright (c) 2015 Microsoft | `root, agent` (not linked in shipped binaries) | https://github.com/Microsoft/go-winio |
+| 2 | `github.com/Microsoft/hcsshim` | `v0.15.0-rc.4` | `MIT` | Copyright (c) 2015 Microsoft | `root, agent` (not linked in shipped binaries) | https://github.com/Microsoft/hcsshim |
 | 3 | `github.com/aperturerobotics/protobuf-go-lite` | `v0.19.0` | `BSD-3-Clause` | Copyright (c) 2024-2025 Aperture Robotics, LLC. All rights reserved. | `root, agent` | https://github.com/aperturerobotics/protobuf-go-lite |
 | 4 | `github.com/cespare/xxhash/v2` | `v2.3.0` | `MIT` | Copyright (c) 2016 Caleb Spare | `root, agent` | https://github.com/cespare/xxhash |
 | 5 | `github.com/checkpoint-restore/go-criu/v8` | `v8.5.0` | `Apache-2.0` | Copyright checkpoint-restore Contributors | `root, agent` | https://github.com/checkpoint-restore/go-criu |
-| 6 | `github.com/containerd/cgroups/v3` | `v3.1.3` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/cgroups |
+| 6 | `github.com/containerd/cgroups/v3` | `v3.1.3` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` (not linked in shipped binaries) | https://github.com/containerd/cgroups |
 | 7 | `github.com/containerd/containerd/api` | `v1.12.0` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/containerd |
 | 8 | `github.com/containerd/containerd/v2` | `v2.4.2` | `Apache-2.0` | Copyright 2012-2015 Docker, Inc. | `root, agent` | https://github.com/containerd/containerd |
 | 9 | `github.com/containerd/continuity` | `v0.5.0` | `Apache-2.0` | Copyright The containerd Authors | `root, agent` | https://github.com/containerd/continuity |
@@ -153,11 +163,11 @@ All Go binaries (`hibernaut-controller`, `hibernaut-agent`, `nsrestore`, `snapsh
 | 55 | `github.com/opencontainers/image-spec` | `v1.1.1` | `Apache-2.0` | Copyright 2016 The Linux Foundation. | `root, agent` | https://github.com/opencontainers/image-spec |
 | 56 | `github.com/opencontainers/runtime-spec` | `v1.3.0` | `Apache-2.0` | Copyright 2015 The Linux Foundation. | `root, agent` | https://github.com/opencontainers/runtime-spec |
 | 57 | `github.com/pierrec/lz4/v4` | `v4.1.33` | `BSD-3-Clause` | Copyright (c) 2015, Pierre Curto | `root, agent` | https://github.com/pierrec/lz4 |
-| 58 | `github.com/pkg/errors` | `v0.9.1` | `BSD-2-Clause` | Copyright (c) 2015, Dave Cheney <dave@cheney.net> | `root, agent` | https://github.com/pkg/errors |
-| 59 | `github.com/pmezard/go-difflib` | `v1.0.1-0.20181226105442-5d4384ee4fb2` | `BSD-2-Clause` | Copyright (c) 2013, Patrick Mezard | `root` | https://github.com/pmezard/go-difflib |
+| 58 | `github.com/pkg/errors` | `v0.9.1` | `BSD-2-Clause` | Copyright (c) 2015, Dave Cheney <dave@cheney.net> | `root, agent` (not linked in shipped binaries) | https://github.com/pkg/errors |
+| 59 | `github.com/pmezard/go-difflib` | `v1.0.1-0.20181226105442-5d4384ee4fb2` | `BSD-3-Clause` | Copyright (c) 2013, Patrick Mezard | `root` | https://github.com/pmezard/go-difflib |
 | 60 | `github.com/prometheus/procfs` | `v0.23.0` | `Apache-2.0` | Copyright 2014-2015 The Prometheus Authors | `root, agent` | https://github.com/prometheus/procfs |
 | 61 | `github.com/sirupsen/logrus` | `v1.10.2` | `MIT` | Copyright (c) 2014 Simon Eskildsen | `root, agent` | https://github.com/sirupsen/logrus |
-| 62 | `github.com/stretchr/testify` | `v1.12.1` | `MIT` | Copyright (c) 2012-2020 Mat Ryer, Tyler Bunnell and contributors. | `root, api, agent` | https://github.com/stretchr/testify |
+| 62 | `github.com/stretchr/testify` | `v1.12.1` | `MIT` | Copyright (c) 2012-2020 Mat Ryer, Tyler Bunnell and contributors. | `root, api, agent` (not linked in shipped binaries) | https://github.com/stretchr/testify |
 | 63 | `github.com/x448/float16` | `v0.8.4` | `MIT` | Copyright (c) 2019 Montgomery Edwards⁴⁴⁸ and Faye Amacker | `root, api, agent` | https://github.com/x448/float16 |
 | 64 | `go.opentelemetry.io/auto/sdk` | `v1.2.1` | `Apache-2.0` | Copyright The OpenTelemetry Authors | `root, agent` | https://go.opentelemetry.io/auto/sdk |
 | 65 | `go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc` | `v0.71.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc |
@@ -165,7 +175,7 @@ All Go binaries (`hibernaut-controller`, `hibernaut-agent`, `nsrestore`, `snapsh
 | 67 | `go.opentelemetry.io/otel` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel |
 | 68 | `go.opentelemetry.io/otel/log` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel/log |
 | 69 | `go.opentelemetry.io/otel/metric` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel/metric |
-| 70 | `go.opentelemetry.io/otel/sdk` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel/sdk |
+| 70 | `go.opentelemetry.io/otel/sdk` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` (not linked in shipped binaries) | https://go.opentelemetry.io/otel/sdk |
 | 71 | `go.opentelemetry.io/otel/trace` | `v1.47.0` | `Apache-2.0 / BSD-3-Clause` | Copyright 2009 The Go Authors. | `root, agent` | https://go.opentelemetry.io/otel/trace |
 | 72 | `go.uber.org/multierr` | `v1.11.0` | `MIT` | Copyright (c) 2017-2021 Uber Technologies, Inc. | `root, agent` | https://github.com/uber-go/multierr |
 | 73 | `go.uber.org/zap` | `v1.28.0` | `MIT` | Copyright (c) 2016-2024 Uber Technologies, Inc. | `root, agent` | https://github.com/uber-go/zap |
@@ -202,10 +212,10 @@ All Go binaries (`hibernaut-controller`, `hibernaut-agent`, `nsrestore`, `snapsh
 ### 5.1 `github.com/cyphar/filepath-securejoin` (`v0.7.0`, `BSD-3-Clause AND MPL-2.0`) Source Pointer & Full `MPL-2.0` License Text
 
 - **Module & Version**: `github.com/cyphar/filepath-securejoin` `v0.7.0` (direct dependency in `third_party/ai-dynamo-snapshot/agent/go.mod` and indirect in root `go.mod`)
-- **Upstream Source Code Repository (MPL-2.0 Section 3.2(b) Notice)**: https://github.com/cyphar/filepath-securejoin (exact `v0.7.0` source tree: https://github.com/cyphar/filepath-securejoin/tree/v0.7.0). No modifications are made to `filepath-securejoin` by Google.
+- **Upstream Source Code Repository (MPL-2.0 Section 3.2(b) Notice)**: https://github.com/cyphar/filepath-securejoin (exact `v0.7.0` source tree: https://github.com/cyphar/filepath-securejoin/tree/v0.7.0). No modifications are made to `filepath-securejoin` by Google. For image releases, the verbatim `v0.7.0` module source is also bundled in `hibernaut-v<VERSION>-legal-and-gpl-source.tar.gz`.
 - **Copyright**:
-  - `BSD-3-Clause` files (`doc.go`, `join*.go`, `vfs.go`, `internal/consts/*.go`, `pathrs-lite/internal/gocompat/*.go`, `pathrs-lite/internal/kernelversion/*.go`): Copyright (C) 2014-2015 Docker Inc & Go Authors. All rights reserved. Copyright (C) 2017-2025 SUSE LLC. All rights reserved.
-  - `MPL-2.0` files (`deprecated_linux.go`, `open_linux.go`, `mkdir_linux.go`, `pathrs-lite/**`): Copyright (C) 2024-2025 Aleksa Sarai / SUSE LLC.
+  - `BSD-3-Clause` files (root package: `doc.go`, `join.go`, `vfs.go`; plus `internal/consts/*.go`, `pathrs-lite/internal/gocompat/*.go`, `pathrs-lite/internal/kernelversion/*.go`): Copyright (C) 2014-2015 Docker Inc & Go Authors. All rights reserved. Copyright (C) 2017-2025 SUSE LLC. All rights reserved.
+  - `MPL-2.0` files (`pathrs-lite/**`): Copyright (C) 2024-2025 Aleksa Sarai / SUSE LLC.
 
 #### `filepath-securejoin` `BSD-3-Clause` License Text (`LICENSE.BSD`)
 
@@ -629,80 +639,80 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 
 ## 6. External Rust Crate Dependencies (`70` Packages in `Cargo.lock`)
 
-The `CuInterpose` workspace ([`third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/Cargo.lock`](./third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/Cargo.lock)) resolves **`70` external crate packages** (`68` unique crate names; `syn` and `winnow` appear at two semver versions in the lockfile):
+The `CuInterpose` workspace ([`third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/Cargo.lock`](./third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/Cargo.lock)) resolves **`70` external crate packages** (`68` unique crate names; `syn` and `winnow` appear at two semver versions in the lockfile): **`37` runtime** packages compiled into the shipped Linux `CuInterpose` artifacts (`libcuinterpose_core.so`, `cuinterpose-coordinator`, `cuinterpose-launch`) and **`33` non-runtime** packages (proc-macro, build-script, `cbindgen`/dev-only, feature-gated, or non-Linux target-conditional). Full license and notice files for all `37` runtime crates are bundled inside the runtime image under `/legal/THIRD_PARTY_NOTICES/rust-crates/`:
 
 - **Build-Time Only `MPL-2.0` Tooling (`cbindgen 0.29.4`)**: `cbindgen` (`v0.29.4`, `MPL-2.0`, https://github.com/mozilla/cbindgen/tree/v0.29.4) is declared solely under `[dev-dependencies]` of `cuinterpose-abi` and invoked as a build-time CLI tool during `make frontend` (`cuinterpose-builder` stage) to emit the private C header `core_abi.h`. **Zero `cbindgen` code is compiled or linked into `libcuinterpose.so`, `libcuinterpose_core.so`, `cuinterpose-coordinator`, or `cuinterpose-launch`** (the full `MPL-2.0` license text is included in Section 5.1 above).
-- **Non-Linux Target-Conditional Lockfile Entries**: Crates conditioned on Windows, UEFI, or WASI targets (`anstyle-wincon`, `r-efi`, `wasi`, `wasip2`, `windows-link`, `windows-sys`, `windows-targets`, `windows_*`, `wit-bindgen`) appear in `Cargo.lock` solely for Cargo `--locked` graph resolution and are never compiled or linked on Linux (`x86_64-unknown-linux-gnu` / `x86_64-unknown-linux-musl`).
+- **Non-Linux Target-Conditional & Feature-Gated Lockfile Entries**: Crates conditioned on Windows or UEFI targets (`anstyle-wincon`, `once_cell_polyfill`, `r-efi`, `windows-link`, `windows-sys`) and feature-gated non-`linux_raw` entries (`errno`) appear in `Cargo.lock` solely for Cargo `--locked` graph resolution and are never compiled or linked on Linux (`x86_64-unknown-linux-gnu` / `x86_64-unknown-linux-musl`).
 
 | # | Rust Crate | Version | License (`SPDX`) | Build / Runtime Scope | Upstream Repository |
 | :---: | :--- | :--- | :--- | :--- | :--- |
-| 1 | `anstream` | `1.0.0` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/rust-cli/anstyle.git |
-| 2 | `anstyle` | `1.0.14` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/rust-cli/anstyle.git |
-| 3 | `anstyle-parse` | `1.0.0` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/rust-cli/anstyle.git |
-| 4 | `anstyle-query` | `1.1.5` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/rust-cli/anstyle.git |
+| 1 | `anstream` | `1.0.0` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/rust-cli/anstyle.git |
+| 2 | `anstyle` | `1.0.14` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/rust-cli/anstyle.git |
+| 3 | `anstyle-parse` | `1.0.0` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/rust-cli/anstyle.git |
+| 4 | `anstyle-query` | `1.1.5` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/rust-cli/anstyle.git |
 | 5 | `anstyle-wincon` | `3.0.11` | `MIT OR Apache-2.0` | Non-Linux target-conditional in `Cargo.lock` (not compiled on Linux) | https://github.com/rust-cli/anstyle |
-| 6 | `anyhow` | `1.0.104` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/dtolnay/anyhow |
-| 7 | `autocfg` | `1.5.1` | `Apache-2.0 OR MIT` | Linux `CuInterpose` workspace dependency | https://github.com/cuviper/autocfg |
-| 8 | `bitflags` | `2.13.2` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/bitflags/bitflags |
-| 9 | `block-buffer` | `0.10.4` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/RustCrypto/utils |
+| 6 | `anyhow` | `1.0.104` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/dtolnay/anyhow |
+| 7 | `autocfg` | `1.5.1` | `Apache-2.0 OR MIT` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/cuviper/autocfg |
+| 8 | `bitflags` | `2.13.2` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/bitflags/bitflags |
+| 9 | `block-buffer` | `0.10.4` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/RustCrypto/utils |
 | 10 | `cbindgen` | `0.29.4` | `MPL-2.0` | Build-time / dev-only (`make frontend` C header generator; not linked into binaries) | https://github.com/mozilla/cbindgen |
-| 11 | `cfg-if` | `1.0.4` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/rust-lang/cfg-if |
-| 12 | `clap` | `4.6.7` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/clap-rs/clap |
-| 13 | `clap_builder` | `4.6.7` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/clap-rs/clap |
+| 11 | `cfg-if` | `1.0.4` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/rust-lang/cfg-if |
+| 12 | `clap` | `4.6.7` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/clap-rs/clap |
+| 13 | `clap_builder` | `4.6.7` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/clap-rs/clap |
 | 14 | `clap_derive` | `4.6.7` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/clap-rs/clap |
-| 15 | `clap_lex` | `1.1.1` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/clap-rs/clap |
-| 16 | `colorchoice` | `1.0.5` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/rust-cli/anstyle.git |
-| 17 | `cpufeatures` | `0.2.17` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/RustCrypto/utils |
-| 18 | `crypto-common` | `0.1.7` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/RustCrypto/traits |
-| 19 | `cudarc` | `0.19.9` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/chelsea0x3b/cudarc |
-| 20 | `digest` | `0.10.7` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/RustCrypto/traits |
+| 15 | `clap_lex` | `1.1.1` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/clap-rs/clap |
+| 16 | `colorchoice` | `1.0.5` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/rust-cli/anstyle.git |
+| 17 | `cpufeatures` | `0.2.17` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/RustCrypto/utils |
+| 18 | `crypto-common` | `0.1.7` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/RustCrypto/traits |
+| 19 | `cudarc` | `0.19.9` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/chelsea0x3b/cudarc |
+| 20 | `digest` | `0.10.7` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/RustCrypto/traits |
 | 21 | `equivalent` | `1.0.2` | `Apache-2.0 OR MIT` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/indexmap-rs/equivalent |
-| 22 | `errno` | `0.3.14` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/lambda-fairy/rust-errno |
-| 23 | `fastrand` | `2.5.0` | `Apache-2.0 OR MIT` | Linux `CuInterpose` workspace dependency | https://github.com/smol-rs/fastrand |
-| 24 | `generic-array` | `0.14.7` | `MIT` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/fizyk20/generic-array.git |
-| 25 | `getrandom` | `0.4.3` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/rust-random/getrandom |
+| 22 | `errno` | `0.3.14` | `MIT OR Apache-2.0` | Feature-gated / non-`linux_raw` dependency in `Cargo.lock` (not compiled on Linux) | https://github.com/lambda-fairy/rust-errno |
+| 23 | `fastrand` | `2.5.0` | `Apache-2.0 OR MIT` | Linux `CuInterpose` runtime dependency | https://github.com/smol-rs/fastrand |
+| 24 | `generic-array` | `0.14.7` | `MIT` | Linux `CuInterpose` runtime dependency (via `sha2` -> `digest`) | https://github.com/fizyk20/generic-array |
+| 25 | `getrandom` | `0.4.3` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/rust-random/getrandom |
 | 26 | `hashbrown` | `0.17.1` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/rust-lang/hashbrown |
 | 27 | `heck` | `0.5.0` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/withoutboats/heck |
 | 28 | `indexmap` | `2.14.2` | `Apache-2.0 OR MIT` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/indexmap-rs/indexmap |
-| 29 | `is_terminal_polyfill` | `1.70.2` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/polyfill-rs/is_terminal_polyfill |
-| 30 | `itoa` | `1.0.18` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/dtolnay/itoa |
-| 31 | `libc` | `0.2.189` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/rust-lang/libc |
-| 32 | `libloading` | `0.9.0` | `ISC` | Linux `CuInterpose` workspace dependency | https://github.com/nagisa/rust_libloading/ |
-| 33 | `linux-raw-sys` | `0.12.1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | Linux `CuInterpose` workspace dependency | https://github.com/sunfishcode/linux-raw-sys |
-| 34 | `log` | `0.4.34` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/rust-lang/log |
-| 35 | `memchr` | `2.8.3` | `Unlicense OR MIT` | Linux `CuInterpose` workspace dependency | https://github.com/BurntSushi/memchr |
-| 36 | `num-traits` | `0.2.19` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/rust-num/num-traits |
-| 37 | `once_cell` | `1.21.4` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/matklad/once_cell |
-| 38 | `once_cell_polyfill` | `1.70.2` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/rust-cli/once_cell_polyfill |
+| 29 | `is_terminal_polyfill` | `1.70.2` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/polyfill-rs/is_terminal_polyfill |
+| 30 | `itoa` | `1.0.18` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/dtolnay/itoa |
+| 31 | `libc` | `0.2.189` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/rust-lang/libc |
+| 32 | `libloading` | `0.9.0` | `ISC` | Linux `CuInterpose` runtime dependency | https://github.com/nagisa/rust_libloading/ |
+| 33 | `linux-raw-sys` | `0.12.1` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | Linux `CuInterpose` runtime dependency | https://github.com/sunfishcode/linux-raw-sys |
+| 34 | `log` | `0.4.34` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/rust-lang/log |
+| 35 | `memchr` | `2.8.3` | `Unlicense OR MIT` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/BurntSushi/memchr |
+| 36 | `num-traits` | `0.2.19` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/rust-num/num-traits |
+| 37 | `once_cell` | `1.21.4` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/matklad/once_cell |
+| 38 | `once_cell_polyfill` | `1.70.2` | `MIT OR Apache-2.0` | Non-Linux target-conditional in `Cargo.lock` (not compiled on Linux) | https://github.com/polyfill-rs/once_cell_polyfill |
 | 39 | `proc-macro2` | `1.0.107` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/dtolnay/proc-macro2 |
 | 40 | `quote` | `1.0.47` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/dtolnay/quote |
 | 41 | `r-efi` | `6.0.0` | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | Non-Linux target-conditional in `Cargo.lock` (not compiled on Linux) | https://github.com/r-efi/r-efi |
-| 42 | `rmp` | `0.8.15` | `MIT` | Linux `CuInterpose` workspace dependency | https://github.com/3Hren/msgpack-rust |
-| 43 | `rmp-serde` | `1.3.1` | `MIT` | Linux `CuInterpose` workspace dependency | https://github.com/3Hren/msgpack-rust |
-| 44 | `rustix` | `1.1.4` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | Linux `CuInterpose` workspace dependency | https://github.com/bytecodealliance/rustix |
-| 45 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/serde-rs/serde |
-| 46 | `serde_bytes` | `0.11.19` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/serde-rs/bytes |
-| 47 | `serde_core` | `1.0.229` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/serde-rs/serde |
+| 42 | `rmp` | `0.8.15` | `MIT` | Linux `CuInterpose` runtime dependency | https://github.com/3Hren/msgpack-rust |
+| 43 | `rmp-serde` | `1.3.1` | `MIT` | Linux `CuInterpose` runtime dependency | https://github.com/3Hren/msgpack-rust |
+| 44 | `rustix` | `1.1.4` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | Linux `CuInterpose` runtime dependency | https://github.com/bytecodealliance/rustix |
+| 45 | `serde` | `1.0.229` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/serde-rs/serde |
+| 46 | `serde_bytes` | `0.11.19` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/serde-rs/bytes |
+| 47 | `serde_core` | `1.0.229` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/serde-rs/serde |
 | 48 | `serde_derive` | `1.0.229` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/serde-rs/serde |
 | 49 | `serde_json` | `1.0.151` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/serde-rs/json |
-| 50 | `serde_spanned` | `1.1.1` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/toml-rs/toml |
-| 51 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/RustCrypto/hashes |
-| 52 | `strsim` | `0.11.1` | `MIT` | Linux `CuInterpose` workspace dependency | https://github.com/rapidfuzz/strsim-rs |
+| 50 | `serde_spanned` | `1.1.1` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/toml-rs/toml |
+| 51 | `sha2` | `0.10.9` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/RustCrypto/hashes |
+| 52 | `strsim` | `0.11.1` | `MIT` | Linux `CuInterpose` runtime dependency | https://github.com/rapidfuzz/strsim-rs |
 | 53 | `syn` | `2.0.119` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/dtolnay/syn |
 | 54 | `syn` | `3.0.5` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/dtolnay/syn |
-| 55 | `tempfile` | `3.27.0` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/Stebalien/tempfile |
-| 56 | `thiserror` | `2.0.20` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/dtolnay/thiserror |
+| 55 | `tempfile` | `3.27.0` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/Stebalien/tempfile |
+| 56 | `thiserror` | `2.0.20` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency | https://github.com/dtolnay/thiserror |
 | 57 | `thiserror-impl` | `2.0.20` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/dtolnay/thiserror |
 | 58 | `toml` | `0.9.12+spec-1.1.0` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/toml-rs/toml |
 | 59 | `toml_datetime` | `0.7.5+spec-1.1.0` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/toml-rs/toml |
-| 60 | `toml_parser` | `1.1.3+spec-1.1.0` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/toml-rs/toml |
-| 61 | `toml_writer` | `1.1.2+spec-1.1.0` | `MIT OR Apache-2.0` | Linux `CuInterpose` workspace dependency | https://github.com/toml-rs/toml |
-| 62 | `typenum` | `1.20.1` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/paholg/typenum |
+| 60 | `toml_parser` | `1.1.3+spec-1.1.0` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/toml-rs/toml |
+| 61 | `toml_writer` | `1.1.2+spec-1.1.0` | `MIT OR Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/toml-rs/toml |
+| 62 | `typenum` | `1.20.1` | `MIT OR Apache-2.0` | Linux `CuInterpose` runtime dependency (via `sha2` -> `digest` -> `generic-array`) | https://github.com/paholg/typenum |
 | 63 | `unicode-ident` | `1.0.24` | `(MIT OR Apache-2.0) AND Unicode-3.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/dtolnay/unicode-ident |
-| 64 | `utf8parse` | `0.2.2` | `Apache-2.0 OR MIT` | Linux `CuInterpose` workspace dependency | https://github.com/alacritty/vte |
+| 64 | `utf8parse` | `0.2.2` | `Apache-2.0 OR MIT` | Linux `CuInterpose` runtime dependency | https://github.com/alacritty/vte |
 | 65 | `version_check` | `0.9.5` | `MIT/Apache-2.0` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/SergioBenitez/version_check |
 | 66 | `windows-link` | `0.2.1` | `MIT OR Apache-2.0` | Non-Linux target-conditional in `Cargo.lock` (not compiled on Linux) | https://github.com/microsoft/windows-rs |
 | 67 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | Non-Linux target-conditional in `Cargo.lock` (not compiled on Linux) | https://github.com/microsoft/windows-rs |
 | 68 | `winnow` | `0.7.15` | `MIT` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/winnow-rs/winnow |
 | 69 | `winnow` | `1.0.4` | `MIT` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/winnow-rs/winnow |
-| 70 | `zmij` | `1.0.23` | `MIT` | Linux `CuInterpose` workspace dependency | https://github.com/dtolnay/zmij |
+| 70 | `zmij` | `1.0.23` | `MIT` | Proc-macro / build-script / `cbindgen` transitive dependency | https://github.com/dtolnay/zmij |

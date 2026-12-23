@@ -548,7 +548,7 @@ func (c *Controller) reconcileClusterWideABISkewGC(ctx context.Context, sm *unst
 		}
 
 		for _, snapID := range referencedIncompat {
-			if snapID == inProgressID || isSnapshotActivelyRestoring(sm, snapID, now) {
+			if snapID == inProgressID || c.isOwnedSnapshotActivelyRestoring(sm, ns, snapID, now) {
 				continue
 			}
 			snapBkt := bucketForSnap(snapID)
@@ -674,7 +674,7 @@ func (c *Controller) reconcileClusterWideABISkewGC(ctx context.Context, sm *unst
 		if !gcsstore.IsValidSnapshotID(cand.id) || !slices.Contains(liveIncompat, cand.id) || !liveCurrentRefs[cand.id] {
 			continue
 		}
-		if cand.id == liveInProg || isSnapshotActivelyRestoring(liveSM, cand.id, now) {
+		if cand.id == liveInProg || c.isOwnedSnapshotActivelyRestoring(liveSM, ns, cand.id, now) {
 			continue
 		}
 		bkt := strings.TrimSpace(cand.resolvedBucket)
@@ -806,13 +806,14 @@ func (c *Controller) reconcileClusterWideABISkewGC(ctx context.Context, sm *unst
 	}
 	c.syncWorkloadStateToGCSAllowEmpty(ctx, sm, logicalKey, true, ownedDeletedIDs...)
 	ownedBucketList := c.ownedBucketList()
+	expectedLeaderTerm := c.leaderTerm.Load()
 	for _, d := range ownedDeletes {
 		if d.bucket != "" && owned[d.bucket] {
-			c.enqueueAsyncBucketSnapshotDelete(ctx, d.bucket, ns, d.id)
+			_, _ = c.enqueueAsyncExplicitBucketSnapshotDeleteFenced(ctx, d.bucket, ns, d.id, expectedLeaderTerm, true)
 			continue
 		}
 		for _, ob := range ownedBucketList {
-			c.enqueueAsyncBucketSnapshotDelete(ctx, ob, ns, d.id)
+			_, _ = c.enqueueAsyncExplicitBucketSnapshotDeleteFenced(ctx, ob, ns, d.id, expectedLeaderTerm, true)
 		}
 	}
 	c.log.Info("Scheduled prompt async GC for ClusterWideABISkew incompatible snapshots",

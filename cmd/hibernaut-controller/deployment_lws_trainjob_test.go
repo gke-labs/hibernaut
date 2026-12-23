@@ -1091,16 +1091,16 @@ func TestDeploymentNonAdmissionLookupCacheFirst(t *testing.T) {
 	}
 
 	// Non-admission cache miss falls back to regular clientset (never webhookClientset) and handles NotFound cleanly.
-	if tgt, ok, _, _, _ := c.resolvePodTarget(ctx, runPod); !ok || tgt.HibernautName != "deploy-nb1" {
-		t.Fatalf("expected cache-miss resolvePodTarget to succeed via regular clientset, got ok=%v tgt=%+v", ok, tgt)
+	if tgt, ok, _, _, _ := c.resolvePodTargetDetailed(ctx, runPod); !ok || tgt.HibernautName != "deploy-nb1" {
+		t.Fatalf("expected cache-miss resolvePodTargetDetailed to succeed via regular clientset, got ok=%v tgt=%+v", ok, tgt)
 	}
 	if countGets(regClient, "deployments") != 1 || countGets(whClient, "deployments") != 0 {
 		t.Fatalf("expected 1 regular Deployment GET and 0 webhook GET on cache miss, got reg=%d webhook=%d",
 			countGets(regClient, "deployments"), countGets(whClient, "deployments"))
 	}
 	_ = regClient.AppsV1().Deployments("default").Delete(ctx, "nb1", metav1.DeleteOptions{})
-	if _, ok, _, _, reason := c.resolvePodTarget(ctx, runPod); ok || reason != "" {
-		t.Fatalf("expected NotFound resolvePodTarget to return (false, empty reason), got ok=%v reason=%q", ok, reason)
+	if _, ok, _, _, reason := c.resolvePodTargetDetailed(ctx, runPod); ok || reason != "" {
+		t.Fatalf("expected NotFound resolvePodTargetDetailed to return (false, empty reason), got ok=%v reason=%q", ok, reason)
 	}
 
 	// Admission resolver forces a live Deployment GET on webhookClientset even when the cache is warm.

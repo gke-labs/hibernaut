@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	"github.com/ai-dynamo/snapshot/agent/pkg/criu"
 	"github.com/ai-dynamo/snapshot/agent/pkg/cuda"
 	"github.com/ai-dynamo/snapshot/agent/pkg/executor"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/pkg/runtime"
@@ -45,6 +46,37 @@ import (
 )
 
 func (a *HibernautAgent) selectUploadBucket(pod *corev1.Pod) string {
+	return a.selectUploadBucketForHibernaut(pod, nil)
+}
+
+func resolvePodLocalQueueName(pod *corev1.Pod, sm *unstructured.Unstructured) string {
+	candidates := make([]string, 0, 4)
+	if pod != nil {
+		if pod.Labels != nil {
+			candidates = append(candidates, pod.Labels[workload.LabelKueueQueueName])
+		}
+		if pod.Annotations != nil {
+			candidates = append(candidates, pod.Annotations[workload.LabelKueueQueueName])
+		}
+	}
+	if sm != nil {
+		if lbls := sm.GetLabels(); lbls != nil {
+			candidates = append(candidates, lbls[workload.LabelKueueQueueName])
+		}
+		if anns := sm.GetAnnotations(); anns != nil {
+			candidates = append(candidates, anns[workload.LabelKueueQueueName])
+		}
+	}
+	for _, raw := range candidates {
+		q := strings.TrimSpace(raw)
+		if q != "" && !strings.Contains(q, "/") {
+			return q
+		}
+	}
+	return ""
+}
+
+func (a *HibernautAgent) selectUploadBucketForHibernaut(pod *corev1.Pod, sm *unstructured.Unstructured) string {
 	if a == nil || a.gcsClient == nil {
 		return ""
 	}
@@ -60,8 +92,28 @@ func (a *HibernautAgent) selectUploadBucket(pod *corev1.Pod) string {
 			)
 		}
 	}
+	// Precedence 2: Queue bucket from gcs.bucketsByQueue (preferring exact ns/queue over bare queue).
+	if byQueue := a.effectiveBucketsByQueue(); len(byQueue) > 0 {
+		if queueName := resolvePodLocalQueueName(pod, sm); queueName != "" {
+			ns := ""
+			if pod != nil {
+				ns = strings.TrimSpace(pod.Namespace)
+			}
+			if ns == "" && sm != nil {
+				ns = strings.TrimSpace(sm.GetNamespace())
+			}
+			if ns != "" {
+				if qBkt := strings.TrimSpace(byQueue[ns+"/"+queueName]); qBkt != "" && a.isWritableBucket(qBkt) {
+					return qBkt
+				}
+			}
+			if qBkt := strings.TrimSpace(byQueue[queueName]); qBkt != "" && a.isWritableBucket(qBkt) {
+				return qBkt
+			}
+		}
+	}
 	useLocal := parseBoolOption(pod, annUseLocalBucket, "HIBERNAUT_USE_LOCAL_BUCKET", true)
-	// Precedence 2: Zonal bucket from gcs.bucketsByZone[zone] (unless use-local-bucket=false).
+	// Precedence 3: Zonal bucket from gcs.bucketsByZone[zone] (unless use-local-bucket=false).
 	if useLocal {
 		if byZone := a.effectiveBucketsByZone(); len(byZone) > 0 {
 			if zone := a.cachedNodeZone(); zone != "" {
@@ -70,12 +122,12 @@ func (a *HibernautAgent) selectUploadBucket(pod *corev1.Pod) string {
 				}
 			}
 		}
-		// Precedence 3: Regional gcs.localBucket.
+		// Precedence 4: Regional gcs.localBucket.
 		if local := strings.TrimSpace(a.localBucket); local != "" {
 			return local
 		}
 	}
-	// Precedence 4: Primary gcs.bucket.
+	// Precedence 5: Primary gcs.bucket.
 	return a.gcsClient.Bucket
 }
 
@@ -835,11 +887,16 @@ func (a *HibernautAgent) preflightRemoteManifestCompatibility(ctx context.Contex
 }
 
 func (a *HibernautAgent) preflightRemoteManifestCompatibilityForPod(ctx context.Context, pod *corev1.Pod, gcsClient *gcsstore.Client, snapshotID, containerName string) error {
+	return a.preflightRemoteManifestCompatibilityForPodWithSM(ctx, pod, nil, gcsClient, snapshotID, containerName)
+}
+
+func (a *HibernautAgent) preflightRemoteManifestCompatibilityForPodWithSM(ctx context.Context, pod *corev1.Pod, sm *unstructured.Unstructured, gcsClient *gcsstore.Client, snapshotID, containerName string) error {
 	snapshotID = strings.TrimSpace(snapshotID)
 	if gcsClient == nil || snapshotID == "" {
 		return nil
 	}
-	if a != nil && a.cfg != nil && a.cfg.Restore.SkipCompatCheck {
+	skipCompat := a != nil && a.cfg != nil && a.cfg.Restore.SkipCompatCheck
+	if skipCompat && pod == nil {
 		return nil
 	}
 	if strings.TrimSpace(containerName) == "" {
@@ -866,6 +923,14 @@ func (a *HibernautAgent) preflightRemoteManifestCompatibilityForPod(ctx context.
 	parsedManifest, pErr := types.ParseManifest(manifestBytes)
 	if pErr != nil {
 		return fmt.Errorf("parse remote checkpoint manifest %s: %w", snapshotID, pErr)
+	}
+	if pod != nil {
+		if secErr := a.verifyManifestSecurityFingerprintWithSM(pod, parsedManifest, sm); secErr != nil {
+			return secErr
+		}
+	}
+	if skipCompat {
+		return nil
 	}
 
 	sourceEnv := parsedManifest.CompatEnvironment()
@@ -895,6 +960,29 @@ func (a *HibernautAgent) preflightRemoteManifestCompatibilityForPod(ctx context.
 		MemoryLimit:   targetMemLimit,
 	}
 	mismatches := compat.Compare(compat.GatePreflight, sourceEnv, preflightTarget)
+
+	if pod != nil {
+		if ipErr := criu.CheckInetRemapCompatibility(compat.GatePreflight, parsedManifest, pod.Status.PodIP, podStatusIPs(pod)); ipErr != nil {
+			var ipIncompat *compat.IncompatibleError
+			if errors.As(ipErr, &ipIncompat) {
+				mismatches = append(mismatches, ipIncompat.Mismatches...)
+			} else {
+				if a != nil {
+					a.log.Error(ipErr, "Preflight IP remap compatibility check returned untyped error; recording pod-ip-stack mismatch",
+						"pod", pod.Namespace+"/"+pod.Name, "snapshotID", snapshotID)
+				}
+				targetDesc := strings.Join(podStatusIPs(pod), ",")
+				if targetDesc == "" {
+					targetDesc = cmp.Or(strings.TrimSpace(pod.Status.PodIP), "unspecified")
+				}
+				mismatches = append(mismatches, compat.Mismatch{
+					Check:  criu.CheckPodIPStack,
+					Source: ipErr.Error(),
+					Target: targetDesc,
+				})
+			}
+		}
+	}
 
 	if parsedManifest.CuInterpose != nil {
 		if localHashes, _, ok := a.getLocalCuInterposeHashes(); ok {
@@ -994,7 +1082,7 @@ func (a *HibernautAgent) preflightRemoteManifestCompatibilityForPod(ctx context.
 		return compat.NewIncompatibleError(compat.GatePreflight, mismatches)
 	}
 	if pod != nil {
-		if err := a.verifyManifestCompatibility(pCtx, pod, parsedManifest, false); err != nil {
+		if err := a.verifyManifestCompatibilityWithSM(pCtx, pod, parsedManifest, false, sm); err != nil {
 			return err
 		}
 	}

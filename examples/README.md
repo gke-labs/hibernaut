@@ -4,7 +4,7 @@ This directory contains Kubernetes manifests and Helm values files that show Hib
 
 ## Prerequisites
 
-- Hibernaut v0.2.1 installed in the `hibernaut-system` namespace. See [`docs/quickstart.md`](../docs/quickstart.md).
+- Hibernaut v0.2.2 installed in the `hibernaut-system` namespace. See [`docs/quickstart.md`](../docs/quickstart.md).
 - A workload namespace with Pod Security Admission `baseline` pinned to `v1.33`, which Kubernetes 1.34 and later need for the Hibernaut `preStop` hook:
 
   ```bash
@@ -59,7 +59,7 @@ The following examples cover each supported workload type:
 | [`kueue-pod-job.yaml`](./kueue-pod-job.yaml) | Kueue Pod and PodGroup with `max-fallback-snapshots: "0"`, `max-snapshot-age: "4h"`, and queue-wait retention beyond the 60 s standalone GC floor (`orphan-grace-period: "12h"`) | Supported | [Kueue Pod and PodGroup](../docs/workloads.md#kueue-pod-and-podgroup) |
 | [`workloads/workload-key-pod.yaml`](./workloads/workload-key-pod.yaml) | Standalone or custom-controller Pod with `workload-key` and `replica-index` | Supported | [Custom controllers and standalone Pods](../docs/workloads.md#custom-controllers-and-standalone-pods) |
 | [`workloads/statefulset-spot.yaml`](./workloads/statefulset-spot.yaml) | Opted-in StatefulSet | Experimental | [StatefulSet](../docs/workloads.md#statefulset-experimental) |
-| [`deployment-hibernate.yaml`](./deployment-hibernate.yaml) | Single-replica Deployment (`replicas: 1`, `Recreate`) with scale-to-zero hibernation | Experimental | [Deployment hibernate](../docs/workloads.md#deployment-replicas--1-hibernate-experimental) |
+| [`deployment-hibernate.yaml`](./deployment-hibernate.yaml) | Single-replica Deployment (`replicas: 1`, `Recreate`) with scale-to-zero hibernation | Supported | [Deployment hibernate](../docs/workloads.md#deployment-replicas--1-hibernate) |
 | [`workloads/lws-single-node.yaml`](./workloads/lws-single-node.yaml) | Native single-worker LeaderWorkerSet (`size: 1`) | Experimental | [LeaderWorkerSet](../docs/workloads.md#leaderworkerset-size-1-experimental) |
 | [`trainjob-single-node.yaml`](./trainjob-single-node.yaml) | Single-node Kubeflow Trainer v2 `TrainJob` (`numNodes: 1`) with `runtimePatches` | Experimental | [TrainJob](../docs/workloads.md#kubeflow-trainer-v2-trainjob-numnodes-1-experimental) |
 | [`workloads/indexed-sweep-job.yaml`](./workloads/indexed-sweep-job.yaml) | Indexed Job sweep with `independent-tasks` | Supported | [Indexed sweeps](../docs/workloads.md#indexed-job-and-jobset-sweeps) |

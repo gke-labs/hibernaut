@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
 	"hash/crc32"
@@ -41,6 +42,67 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/pkg/nsmount"
 	"github.com/gke-labs/hibernaut/pkg/metrics"
 )
+
+const tmpfsSettleRetryMinThresholdBytes int64 = 4 * 1024 * 1024 * 1024 // 4 GiB
+
+var stagingSettleRetryBackoffs = []time.Duration{
+	500 * time.Millisecond,
+	750 * time.Millisecond,
+	1000 * time.Millisecond,
+}
+
+func tmpfsSettleRetryThreshold(volumeTotal int64) int64 {
+	if volumeTotal > 0 {
+		if twoPct := volumeTotal / 50; twoPct > tmpfsSettleRetryMinThresholdBytes {
+			return twoPct
+		}
+	}
+	return tmpfsSettleRetryMinThresholdBytes
+}
+
+// reserveStagingWithSettleRetry retries small tmpfs headroom shortfalls (at most
+// max(4 GiB, 2% of staging volume)) with bounded backoff so transient post-exit page
+// reclamation settles before spilling to ephemeral disk.
+func reserveStagingWithSettleRetry(ctx context.Context, basePath, procMeminfoPath string, requiredBytes int64, log logr.Logger) (*StagingReservation, error) {
+	res, err := ReserveStagingBytes(basePath, procMeminfoPath, requiredBytes, false)
+	if err == nil {
+		return res, nil
+	}
+	for attempt, delay := range stagingSettleRetryBackoffs {
+		var hrErr *StagingHeadroomError
+		if !errors.As(err, &hrErr) || !hrErr.IsTmpfs {
+			return nil, err
+		}
+		threshold := tmpfsSettleRetryThreshold(hrErr.VolumeTotal)
+		if hrErr.Shortfall <= 0 || hrErr.Shortfall > threshold {
+			return nil, err
+		}
+		log.Info("Transient tmpfs staging headroom shortfall; waiting briefly before retrying reservation",
+			"basePath", basePath,
+			"kind", hrErr.Kind,
+			"attempt", attempt+1,
+			"maxAttempts", len(stagingSettleRetryBackoffs),
+			"shortfallBytes", hrErr.Shortfall,
+			"thresholdBytes", threshold,
+			"delay", delay.String(),
+		)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		res, err = ReserveStagingBytes(basePath, procMeminfoPath, requiredBytes, false)
+		if err == nil {
+			return res, nil
+		}
+	}
+	return nil, err
+}
 
 func openConfinedSnapshotFile(root *os.Root, cleanRel string, mode fs.FileMode, truncate bool) (*os.File, error) {
 	if root == nil {
@@ -633,8 +695,14 @@ func (c *Client) DownloadSnapshot(ctx context.Context, localBasePath, contentUID
 	zeroBytes := snapshotZeroChunkBytes(idx)
 	neededBytes := max(int64(0), idx.TotalBytes-zeroBytes-promotedBytes)
 	spilloverUsed := false
-	stageRes, headroomErr := ReserveStagingBytes(localBasePath, c.ProcMeminfoPath, neededBytes, false)
+	stageRes, headroomErr := reserveStagingWithSettleRetry(ctx, localBasePath, c.ProcMeminfoPath, neededBytes, log)
 	if headroomErr != nil {
+		if ctx.Err() != nil {
+			if hadPromotedDir {
+				_ = unmountAndRemoveExistingLocalDir(localDir)
+			}
+			return TransferStats{}, ctx.Err()
+		}
 		ephBase := strings.TrimSpace(c.EphemeralStagingBasePath)
 		if ephBase == "" || filepath.Clean(ephBase) == filepath.Clean(localBasePath) {
 			if hadPromotedDir {

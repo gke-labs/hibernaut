@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -28,6 +29,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -37,8 +39,10 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/tools/cache"
 
+	"github.com/gke-labs/hibernaut/pkg/events"
 	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/internalauth"
+	"github.com/gke-labs/hibernaut/pkg/metrics"
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
@@ -494,14 +498,14 @@ func (a *HibernautAgent) maybeKeepGCSConnectionsWarm(ctx context.Context, pods [
 	}
 	var targetPod *corev1.Pod
 	for i := range pods {
-		if pods[i].Status.Phase == corev1.PodRunning && isHibernautManagedPod(&pods[i]) && !isUnsupportedAgentPod(&pods[i]) {
+		if pods[i].Status.Phase == corev1.PodRunning && isHibernautManagedPod(&pods[i]) && !a.isUnsupportedPod(&pods[i]) {
 			targetPod = &pods[i]
 			break
 		}
 	}
 	if targetPod == nil {
 		for i := range pods {
-			if isPodNonTerminal(&pods[i]) && isHibernautManagedPod(&pods[i]) && !isUnsupportedAgentPod(&pods[i]) {
+			if isPodNonTerminal(&pods[i]) && isHibernautManagedPod(&pods[i]) && !a.isUnsupportedPod(&pods[i]) {
 				targetPod = &pods[i]
 				break
 			}
@@ -524,7 +528,17 @@ func (a *HibernautAgent) maybeKeepGCSConnectionsWarm(ctx context.Context, pods [
 	a.lastGCSPoolPrewarmAt = now
 	a.mu.Unlock()
 
-	warmClient := a.uploadClientForPodAndBucket(targetPod, a.selectUploadBucket(targetPod))
+	var warmSM *unstructured.Unstructured
+	if len(a.effectiveBucketsByQueue()) > 0 {
+		if target, ok := resolvePodMigrationTarget(targetPod); ok && target.HibernautName != "" {
+			warmLookupCtx, cancelWarmLookup := context.WithTimeout(ctx, 2*time.Second)
+			if sm, err := a.getCachedHibernaut(warmLookupCtx, targetPod.Namespace, target.HibernautName); err == nil {
+				warmSM = sm
+			}
+			cancelWarmLookup()
+		}
+	}
+	warmClient := a.uploadClientForPodAndBucket(targetPod, a.selectUploadBucketForHibernaut(targetPod, warmSM))
 	if warmClient == nil && !refreshZone {
 		a.mu.Lock()
 		a.gcsPrewarmInFlight = false
@@ -591,7 +605,7 @@ func (a *HibernautAgent) reconcileNode(ctx context.Context) {
 	}
 	nonTerminalCount := 0
 	for i := range pods {
-		if isPodNonTerminal(&pods[i]) && isHibernautManagedPod(&pods[i]) && !isUnsupportedAgentPod(&pods[i]) {
+		if isPodNonTerminal(&pods[i]) && isHibernautManagedPod(&pods[i]) && !a.isUnsupportedPod(&pods[i]) {
 			nonTerminalCount++
 		}
 	}
@@ -656,6 +670,12 @@ func (a *HibernautAgent) reconcileNode(ctx context.Context) {
 		}
 
 		if pod.Status.Phase != corev1.PodRunning {
+			if pod.Status.Phase == corev1.PodFailed {
+				restoreID := strings.TrimSpace(pod.Annotations[annRestoreFrom])
+				if restoreID != "" && pod.Annotations[annRestoreDone] != "true" && pod.Annotations["hibernaut.gke.io/cold-restarted"] != "true" {
+					a.maybeHandleFailedShutdownHandoffPod(ctx, pod, containerName, restoreID)
+				}
+			}
 			continue
 		}
 
@@ -1176,18 +1196,111 @@ func isActiveGCEMaintenanceSignal(endpoint, rawBody string) bool {
 	case "/computeMetadata/v1/instance/preempted":
 		return val == "TRUE"
 	case "/computeMetadata/v1/instance/maintenance-event":
-		return val == "TERMINATE_ON_HOST_MAINTENANCE" || val == "MIGRATE_ON_HOST_MAINTENANCE"
+		return val == "TERMINATE_ON_HOST_MAINTENANCE"
 	case "/computeMetadata/v1/instance/upcoming-maintenance":
-		if strings.Contains(val, "NONE") && !strings.Contains(val, "TERMINATE_ON_HOST_MAINTENANCE") && !strings.Contains(val, "MIGRATE_ON_HOST_MAINTENANCE") {
-			return false
-		}
-		return strings.Contains(val, "TERMINATE_ON_HOST_MAINTENANCE") || strings.Contains(val, "MIGRATE_ON_HOST_MAINTENANCE")
+		return strings.Contains(val, "TERMINATE_ON_HOST_MAINTENANCE")
 	case gceShutdownDetailsEndpoint:
 		_, active := parseGCEShutdownDetails(rawBody)
 		return active
 	default:
 		return false
 	}
+}
+
+func isGCELiveMigrationSignal(endpoint, rawBody string) bool {
+	val := strings.ToUpper(strings.TrimSpace(rawBody))
+	if val == "" || val == "NONE" || val == "FALSE" {
+		return false
+	}
+	switch endpoint {
+	case "/computeMetadata/v1/instance/maintenance-event":
+		return val == "MIGRATE_ON_HOST_MAINTENANCE"
+	case "/computeMetadata/v1/instance/upcoming-maintenance":
+		return !strings.Contains(val, "TERMINATE_ON_HOST_MAINTENANCE") &&
+			strings.Contains(val, "MIGRATE_ON_HOST_MAINTENANCE")
+	default:
+		return false
+	}
+}
+
+func gceMaintenanceEndpointMetricLabel(endpoint string) string {
+	switch endpoint {
+	case "/computeMetadata/v1/instance/maintenance-event":
+		return "maintenance_event"
+	case "/computeMetadata/v1/instance/upcoming-maintenance":
+		return "upcoming_maintenance"
+	default:
+		return "other"
+	}
+}
+
+func (a *HibernautAgent) recordGCELiveMigrationIgnored(ctx context.Context, endpoint string) {
+	if a == nil {
+		return
+	}
+	const fallbackRateLimit = time.Hour
+	bootID := a.readCachedHostBootID()
+	now := a.flexNow()
+	metricLabel := gceMaintenanceEndpointMetricLabel(endpoint)
+
+	a.mu.Lock()
+	if a.liveMigrateActive == nil {
+		a.liveMigrateActive = make(map[string]bool)
+	}
+	newlyActive := !a.liveMigrateActive[endpoint]
+	a.liveMigrateActive[endpoint] = true
+
+	shouldLog := false
+	if a.liveMigrateLoggedBoot == nil {
+		a.liveMigrateLoggedBoot = make(map[string]string)
+	}
+	if a.liveMigrateLoggedAt == nil {
+		a.liveMigrateLoggedAt = make(map[string]time.Time)
+	}
+	lastAt := a.liveMigrateLoggedAt[endpoint]
+	if bootID != "" {
+		if a.liveMigrateLoggedBoot[endpoint] != bootID || lastAt.IsZero() {
+			shouldLog = true
+			a.liveMigrateLoggedBoot[endpoint] = bootID
+			a.liveMigrateLoggedAt[endpoint] = now
+		}
+	} else if lastAt.IsZero() || now.Sub(lastAt) >= fallbackRateLimit {
+		shouldLog = true
+		a.liveMigrateLoggedAt[endpoint] = now
+	}
+	a.mu.Unlock()
+
+	if newlyActive {
+		metrics.Default().RecordGCELiveMigrationIgnored(metricLabel)
+		if a.metrics != nil && a.metrics != metrics.Default() {
+			a.metrics.RecordGCELiveMigrationIgnored(metricLabel)
+		}
+	}
+	if !shouldLog {
+		return
+	}
+	nodeName := a.effectiveNodeName()
+	msg := fmt.Sprintf("Ignoring GCE MIGRATE_ON_HOST_MAINTENANCE signal from %s on node %s (transparent VM live migration does not require cordoning or checkpointing)", endpoint, nodeName)
+	a.log.Info(msg, "endpoint", endpoint, "node", nodeName, "bootID", bootID)
+	if a.clientset != nil && nodeName != "" {
+		cs := a.clientset
+		go func() {
+			evCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			events.Emit(evCtx, cs, "hibernaut-agent", nodeName, corev1.EventTypeNormal, events.ReasonLiveMigrationIgnored, msg, events.RefFromNode(nodeName))
+		}()
+	}
+}
+
+func (a *HibernautAgent) clearGCELiveMigrationActive(endpoint string) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	if a.liveMigrateActive != nil {
+		delete(a.liveMigrateActive, endpoint)
+	}
+	a.mu.Unlock()
 }
 
 func (a *HibernautAgent) checkGCEPreemption(ctx context.Context) bool {
@@ -1211,9 +1324,11 @@ func (a *HibernautAgent) checkGCEPreemption(ctx context.Context) bool {
 		gceShutdownDetailsEndpoint,
 	}
 	type probeResult struct {
-		endpoint string
-		active   bool
-		details  gceShutdownDetails
+		endpoint    string
+		ok          bool
+		active      bool
+		liveMigrate bool
+		details     gceShutdownDetails
 	}
 	client := &http.Client{Timeout: 250 * time.Millisecond}
 	resCh := make(chan probeResult, len(endpoints))
@@ -1239,18 +1354,33 @@ func (a *HibernautAgent) checkGCEPreemption(ctx context.Context) bool {
 			raw := string(body)
 			if endpoint == gceShutdownDetailsEndpoint {
 				details, active := parseGCEShutdownDetails(raw)
-				resCh <- probeResult{endpoint: endpoint, active: active, details: details}
+				resCh <- probeResult{endpoint: endpoint, ok: true, active: active, details: details}
 				return
 			}
-			resCh <- probeResult{endpoint: endpoint, active: isActiveGCEMaintenanceSignal(endpoint, raw)}
+			active := isActiveGCEMaintenanceSignal(endpoint, raw)
+			resCh <- probeResult{
+				endpoint:    endpoint,
+				ok:          true,
+				active:      active,
+				liveMigrate: !active && isGCELiveMigrationSignal(endpoint, raw),
+			}
 		}(ep)
 	}
 
 	var sawPendingStop bool
 	var pendingDetails gceShutdownDetails
+	var liveMigrateEndpoints []string
+	var clearMigrateEndpoints []string
 	for range endpoints {
 		res := <-resCh
 		if !res.active {
+			if res.ok && (res.endpoint == "/computeMetadata/v1/instance/maintenance-event" || res.endpoint == "/computeMetadata/v1/instance/upcoming-maintenance") {
+				if res.liveMigrate {
+					liveMigrateEndpoints = append(liveMigrateEndpoints, res.endpoint)
+				} else {
+					clearMigrateEndpoints = append(clearMigrateEndpoints, res.endpoint)
+				}
+			}
 			continue
 		}
 		if res.endpoint == gceShutdownDetailsEndpoint {
@@ -1267,6 +1397,9 @@ func (a *HibernautAgent) checkGCEPreemption(ctx context.Context) bool {
 		a.latchPreemptionDetectedAt()
 		return true
 	}
+	for _, ep := range clearMigrateEndpoints {
+		a.clearGCELiveMigrationActive(ep)
+	}
 	if sawPendingStop {
 		if a != nil {
 			now := a.flexNow()
@@ -1281,6 +1414,9 @@ func (a *HibernautAgent) checkGCEPreemption(ctx context.Context) bool {
 		}
 		a.latchPreemptionDetectedAt()
 		return true
+	}
+	for _, ep := range liveMigrateEndpoints {
+		a.recordGCELiveMigrationIgnored(ctx, ep)
 	}
 	return false
 }
@@ -1509,8 +1645,13 @@ func (a *HibernautAgent) isHostShuttingDown(ctx context.Context) bool {
 			return true
 		}
 	}
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	probeBase := context.WithoutCancel(baseCtx)
 	if a != nil && a.clientset != nil && a.effectiveNodeName() != "" {
-		nodeCtx, cancel := context.WithTimeout(ctx, 1*time.Second)
+		nodeCtx, cancel := context.WithTimeout(probeBase, 1*time.Second)
 		node, err := a.clientset.CoreV1().Nodes().Get(nodeCtx, a.effectiveNodeName(), metav1.GetOptions{})
 		cancel()
 		if err == nil && node != nil {
@@ -1544,10 +1685,160 @@ func (a *HibernautAgent) isHostShuttingDown(ctx context.Context) bool {
 			}
 		}
 	}
-	if hostSystemStateStoppingFn != nil && hostSystemStateStoppingFn(ctx) {
-		return true
+	if hostSystemStateStoppingFn != nil {
+		sysCtx, cancel := context.WithTimeout(probeBase, 2*time.Second)
+		stopping := hostSystemStateStoppingFn(sysCtx)
+		cancel()
+		if stopping {
+			return true
+		}
 	}
 	return false
+}
+
+const (
+	maxFailedHandoffNegCacheEntries = 512
+	failedHandoffNegNotFound        = "<notfound>"
+	failedHandoffNegUnsynced        = "<unsynced>"
+)
+
+func (a *HibernautAgent) getFailedHandoffNegative(uid string) (string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.failedHandoffNegCache == nil {
+		return "", false
+	}
+	val, ok := a.failedHandoffNegCache[uid]
+	return val, ok
+}
+
+func (a *HibernautAgent) recordFailedHandoffNegative(uid, val string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.failedHandoffNegCache == nil {
+		a.failedHandoffNegCache = make(map[string]string)
+	}
+	if _, exists := a.failedHandoffNegCache[uid]; !exists && len(a.failedHandoffNegCache) >= maxFailedHandoffNegCacheEntries {
+		clear(a.failedHandoffNegCache)
+	}
+	a.failedHandoffNegCache[uid] = val
+}
+
+func (a *HibernautAgent) maybeHandleFailedShutdownHandoffPod(ctx context.Context, pod *corev1.Pod, containerName, restoreID string) {
+	if a == nil || pod == nil || a.dynClient == nil || pod.UID == "" {
+		return
+	}
+	uid := string(pod.UID)
+	a.mu.Lock()
+	alreadyHandled := (a.restoredPods != nil && a.restoredPods[uid]) || (a.activeRestores != nil && a.activeRestores[uid])
+	a.mu.Unlock()
+	if alreadyHandled || a.hasInMemoryCompletedRestore(uid) {
+		return
+	}
+	target, ok := resolvePodMigrationTarget(pod)
+	if !ok || target.HibernautName == "" {
+		return
+	}
+	var (
+		sm  *unstructured.Unstructured
+		err error
+	)
+	cacheSynced := a.hibernautLister != nil && a.hibernautInformerSynced != nil && a.hibernautInformerSynced()
+	if cacheSynced {
+		cachedSM, cErr := a.getCachedHibernaut(ctx, pod.Namespace, target.HibernautName)
+		if cErr != nil {
+			if apierrors.IsNotFound(cErr) {
+				a.recordFailedHandoffNegative(uid, failedHandoffNegNotFound)
+			}
+			return
+		}
+		rv := strings.TrimSpace(cachedSM.GetResourceVersion())
+		if !isAgentShutdownHandoffForPod(cachedSM, pod) {
+			if rv != "" {
+				a.recordFailedHandoffNegative(uid, "rv:"+rv)
+			}
+			return
+		}
+		if neg, hit := a.getFailedHandoffNegative(uid); hit && ((rv != "" && neg == "rv:"+rv) || (rv == "" && neg == failedHandoffNegNotFound)) {
+			return
+		}
+		getCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		sm, err = a.dynClient.Resource(hibernautGVR).Namespace(pod.Namespace).Get(getCtx, target.HibernautName, metav1.GetOptions{})
+		cancel()
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				negVal := failedHandoffNegNotFound
+				if rv != "" {
+					negVal = "rv:" + rv
+				}
+				a.recordFailedHandoffNegative(uid, negVal)
+			}
+			return
+		}
+		if !isAgentShutdownHandoffForPod(sm, pod) {
+			if rv != "" {
+				a.recordFailedHandoffNegative(uid, "rv:"+rv)
+			}
+			return
+		}
+	} else {
+		if neg, hit := a.getFailedHandoffNegative(uid); hit && (neg == failedHandoffNegNotFound || neg == failedHandoffNegUnsynced) {
+			return
+		}
+		getCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		sm, err = a.getCachedHibernaut(getCtx, pod.Namespace, target.HibernautName)
+		cancel()
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				a.recordFailedHandoffNegative(uid, failedHandoffNegNotFound)
+			}
+			return
+		}
+		if !isAgentShutdownHandoffForPod(sm, pod) {
+			a.recordFailedHandoffNegative(uid, failedHandoffNegUnsynced)
+			return
+		}
+	}
+	contentUID := strings.TrimSpace(restoreID)
+	if strings.HasPrefix(contentUID, pendingRestorePrefix) {
+		if targetSnap, _, _ := unstructured.NestedString(sm.Object, "status", "restoreTargetSnapshotID"); strings.TrimSpace(targetSnap) != "" {
+			contentUID = strings.TrimSpace(targetSnap)
+		} else if lastSnap, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID"); strings.TrimSpace(lastSnap) != "" {
+			contentUID = strings.TrimSpace(lastSnap)
+		}
+	}
+	a.mu.Lock()
+	if a.restoredPods == nil {
+		a.restoredPods = make(map[string]bool)
+	}
+	if a.activeRestores == nil {
+		a.activeRestores = make(map[string]bool)
+	}
+	if a.restoredPods[uid] || a.activeRestores[uid] {
+		a.mu.Unlock()
+		return
+	}
+	a.activeRestores[uid] = true
+	a.restoreWG.Add(1)
+	a.mu.Unlock()
+	podCopy := pod.DeepCopy()
+	_, reason := hasHandoffPodOutlivedStartupWindow(podCopy, containerName, time.Now())
+	if reason == "" {
+		reason = fmt.Sprintf("kept restore pod %s failed during agent rollout", podCopy.Name)
+	}
+	go func() {
+		defer func() {
+			a.mu.Lock()
+			delete(a.activeRestores, uid)
+			a.restoredPods[uid] = true
+			a.mu.Unlock()
+			a.restoreWG.Done()
+		}()
+		a.log.Info("Kept restore handoff pod failed during agent rollout; classifying as interruption",
+			"pod", podCopy.Name, "contentUID", contentUID, "reason", reason)
+		preemptActive := a.isPreemptionOrShutdownActive(ctx)
+		a.handleRestoreAttemptFailureWithShutdown(ctx, podCopy, "", contentUID, containerName, "0s", errors.New(reason), false, preemptActive, false, !preemptActive, false)
+	}()
 }
 
 func (a *HibernautAgent) hasDetectedPreemption() bool {

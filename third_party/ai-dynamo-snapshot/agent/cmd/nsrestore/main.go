@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	"github.com/go-logr/logr"
@@ -22,6 +23,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/pkg/nsmount"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/pkg/runtime"
 	"github.com/ai-dynamo/snapshot/agent/pkg/types"
+	"github.com/ai-dynamo/snapshot/api/compat"
 )
 
 func main() {
@@ -46,6 +48,7 @@ func main() {
 	cgroupRoot := flag.String("cgroup-root", "", "CRIU cgroup root remap path")
 	lsmProfile := flag.String("lsm-profile", "", "CRIU lsm_profile for the restored processes")
 	targetPodIP := flag.String("target-pod-ip", "", "Restore pod IP for CRIU TCP socket remapping")
+	targetPodIPs := flag.String("target-pod-ips", "", "Comma-separated restore pod IPs (IPv4 and/or IPv6) for CRIU TCP socket remapping")
 	bundleDir := flag.String("bundle-dir", nsmount.SnapshotBinSrc, "Path where the agent binary bundle resides in this namespace")
 	autoDedup := flag.Bool("auto-dedup", false, "Enable CRIU --auto-dedup to punch holes in pages-*.img during restore")
 	cudaPhaseNotifyFD := flag.Int("cuda-phase-notify-fd", -1, "Inherited pipe FD to coordinate host CUDA restore phase")
@@ -153,6 +156,7 @@ func main() {
 		PlaceholderMntNS:      placeholderMntNsFile,
 		LSMProfile:            *lsmProfile,
 		TargetPodIP:           *targetPodIP,
+		TargetPodIPs:          parseCSVPodIPs(*targetPodIPs),
 		BundleDir:             *bundleDir,
 		AutoDedup:             *autoDedup,
 	}
@@ -191,12 +195,33 @@ func main() {
 	result, err := executor.RestoreInNamespace(ctx, opts, log)
 	if err != nil {
 		// The host agent reads the cause from stdout; stderr only reaches its logs.
-		_ = json.NewEncoder(os.Stdout).Encode(executor.RestoreInNamespaceResult{Error: err.Error()})
+		res := executor.RestoreInNamespaceResult{Error: err.Error()}
+		var incompatErr *compat.IncompatibleError
+		if errors.As(err, &incompatErr) {
+			res.Incompatible = incompatErr
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(res)
 		fatal(log, err, "restore failed")
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		fatal(log, err, "Failed to write restore result")
 	}
+}
+
+func parseCSVPodIPs(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func nsrestoreSignalContext() (context.Context, context.CancelFunc) {

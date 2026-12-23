@@ -60,7 +60,7 @@ import (
 )
 
 const (
-	defaultHibernautInitImage  = "gke-hibernaut:v0.2.1"
+	defaultHibernautInitImage  = "gke-hibernaut:v0.2.2"
 	leaderElectionLeaseName    = "hibernaut-controller-leader"
 	restoreSlotsConfigMapName  = "hibernaut-restore-slots"
 	restoreSlotWaiterStaleTTL  = 15 * time.Second
@@ -981,12 +981,18 @@ func (c *Controller) startLeaderElectedReconciler(ctx context.Context, identity 
 					c.startLeaderInformers(leadCtx)
 					c.adoptRunningInjectedPods(leadCtx)
 					go c.runOrphanSweeper(leadCtx, term)
+					defer func() {
+						if !c.isLeader.Load() || c.leaderTerm.Load() != term {
+							metrics.Default().ClearLastSnapshotAges()
+						}
+					}()
 					c.reconcileLoop(leadCtx, activeCA)
 				},
 				OnStoppedLeading: func() {
 					c.isLeader.Store(false)
 					c.leaderTerm.Add(1)
 					c.orphanRefSnap.Store(nil)
+					metrics.Default().ClearLastSnapshotAges()
 					c.log.Info("Lost controller leader lease; standing by as webhook replica", "identity", identity)
 				},
 				OnNewLeader: func(currentID string) {
@@ -1024,7 +1030,7 @@ func (c *Controller) adoptRunningInjectedPods(ctx context.Context) {
 		if p.Annotations["hibernaut.gke.io/injected"] != "true" || p.Annotations["hibernaut.gke.io/disowned-on-preemption"] == "true" {
 			continue
 		}
-		target, ok, _, _, _ := c.resolvePodTarget(ctx, p)
+		target, ok, _, _, _ := c.resolvePodTargetDetailed(ctx, p)
 		if !ok {
 			continue
 		}
@@ -2854,7 +2860,7 @@ func (c *Controller) claimRestoreTargetScoped(ctx context.Context, verifiedNode,
 	if !isHibernautManagedPod(livePod) {
 		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is not managed by Hibernaut", ns, podName)
 	}
-	target, hasTarget, _, _, _ := c.resolvePodTarget(ctx, livePod)
+	target, hasTarget, _, _, _ := c.resolvePodTargetDetailed(ctx, livePod)
 	if smName == "" {
 		smName = strings.TrimSpace(livePod.Annotations[workload.AnnotationMigrationName])
 		if smName == "" && hasTarget {
@@ -2868,11 +2874,18 @@ func (c *Controller) claimRestoreTargetScoped(ctx context.Context, verifiedNode,
 		var existingSM *unstructured.Unstructured
 		if fetched, fErr := dynClient.Resource(hibernautGVR).Namespace(ns).Get(ctx, smName, metav1.GetOptions{}); fErr == nil {
 			existingSM = fetched
+		} else if !apierrors.IsNotFound(fErr) {
+			return false, fErr
 		}
-		if _, spoofReason, vErr := c.verifyIncomingPodOwnerChain(ctx, target, livePod, existingSM); vErr != nil {
+		if _, spoofReason, ownerNotFound, vErr := c.verifyIncomingPodOwnerChainCore(ctx, target, livePod, existingSM, nil); vErr != nil {
 			return false, vErr
 		} else if spoofReason != "" {
-			return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: %s", spoofReason)
+			if livePod.DeletionTimestamp == nil || !ownerNotFound {
+				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: %s", spoofReason)
+			}
+			if fbReason := verifyTerminatingMissingOwnerClaim(target, livePod, existingSM, expectedUID); fbReason != "" {
+				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: %s (%s)", spoofReason, fbReason)
+			}
 		}
 	}
 
@@ -3060,6 +3073,54 @@ func (c *Controller) claimRestoreTargetScoped(ctx context.Context, verifiedNode,
 	return false, fmt.Errorf("conflict claiming restore targetNode on %s/%s", ns, smName)
 }
 
+// verifyTerminatingMissingOwnerClaim allows a terminating managed Pod to claim targetNode
+// when its live root owner returned NotFound (for example during MultiKueue mirror deletion),
+// failing closed unless existingSM matches target, direct controller ownerReference UID,
+// activePodUID (when set), and specFingerprint.
+func verifyTerminatingMissingOwnerClaim(
+	target workload.Target,
+	livePod *corev1.Pod,
+	existingSM *unstructured.Unstructured,
+	expectedUID string,
+) string {
+	if livePod == nil || livePod.DeletionTimestamp == nil {
+		return "pod is not terminating"
+	}
+	if existingSM == nil {
+		return "Hibernaut CR not found"
+	}
+	podRef, ok := workload.FindControllerOwnerRef(livePod, target.WorkloadKind)
+	if !ok || podRef.Name != target.WorkloadName || podRef.UID == "" {
+		return fmt.Sprintf("pod is missing controller OwnerReference UID for %s %q", target.WorkloadKind, target.WorkloadName)
+	}
+	specKind, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadKind")
+	specName, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadName")
+	if specKind != target.WorkloadKind || specName != target.WorkloadName {
+		return fmt.Sprintf("Hibernaut %s/%s target %s/%s does not match %s/%s", target.Namespace, existingSM.GetName(), specKind, specName, target.WorkloadKind, target.WorkloadName)
+	}
+	if activeUID, _, _ := unstructured.NestedString(existingSM.Object, "status", "activePodUID"); strings.TrimSpace(activeUID) != "" && strings.TrimSpace(activeUID) != expectedUID {
+		return fmt.Sprintf("Hibernaut %s/%s is bound to activePodUID %q", target.Namespace, existingSM.GetName(), strings.TrimSpace(activeUID))
+	}
+	if mismatch := verifyPodMatchesTemplateAndCR(target, livePod, nil, existingSM, true); mismatch != "" {
+		return mismatch
+	}
+	matchedOwner := false
+	for _, ref := range existingSM.GetOwnerReferences() {
+		if ref.UID == "" {
+			continue
+		}
+		if ref.Kind == target.WorkloadKind && ref.Name == target.WorkloadName && ref.UID == podRef.UID {
+			matchedOwner = true
+			continue
+		}
+		return fmt.Sprintf("Hibernaut %s/%s ownerReference %s/%s (%s) does not match pod owner UID %q", target.Namespace, existingSM.GetName(), ref.Kind, ref.Name, ref.UID, podRef.UID)
+	}
+	if !matchedOwner {
+		return fmt.Sprintf("Hibernaut %s/%s lacks matching ownerReference to %s %s (%s)", target.Namespace, existingSM.GetName(), target.WorkloadKind, target.WorkloadName, podRef.UID)
+	}
+	return ""
+}
+
 var disownWatchFlushDelay = 150 * time.Millisecond
 
 func sleepDisownWatchFlush(ctx context.Context) {
@@ -3174,7 +3235,7 @@ func (c *Controller) disownPodScoped(ctx context.Context, verifiedNode, ns, podN
 			livePod.Annotations = make(map[string]string)
 		}
 		annChanged := false
-		if t, ok, _, _, _ := c.resolvePodTarget(ctx, livePod); ok && t.HibernautName != "" {
+		if t, ok, _, _, _ := c.resolvePodTargetDetailed(ctx, livePod); ok && t.HibernautName != "" {
 			resolvedMigName = t.HibernautName
 			if livePod.Annotations[workload.AnnotationOriginalMigration] != t.HibernautName {
 				livePod.Annotations[workload.AnnotationOriginalMigration] = t.HibernautName
@@ -3637,7 +3698,7 @@ func (c *Controller) patchPodAnnotationsScopedWithRestoredCID(ctx context.Contex
 		var target workload.Target
 		var hasTarget bool
 		var migName string
-		if t, ok, _, _, _ := c.resolvePodTarget(ctx, livePod); ok {
+		if t, ok, _, _, _ := c.resolvePodTargetDetailed(ctx, livePod); ok {
 			target = t
 			hasTarget = true
 			migName = t.HibernautName
@@ -4399,8 +4460,8 @@ func (c *Controller) detectMultiPodDistributedWorkload(ctx context.Context, pod 
 		// Always inspect the parent JobSet so NonIndexed multi-pod
 		// replicatedJobs or non-independent sibling replicatedJobs cannot bypass gang checks.
 		fetchedParent := false
-		js := c.getCachedJobSetReadOnly(target.Namespace, target.WorkloadName)
-		if js == nil {
+		js, jsState := c.getCachedOptionalGVRWithState(jobSetGVR, target.Namespace, target.WorkloadName)
+		if js == nil && jsState != optionalCRDStateForbidden {
 			if whDyn := c.webhookDynamicClient(); whDyn != nil {
 				if fetched, err := whDyn.Resource(jobSetGVR).Namespace(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{}); err == nil {
 					js = fetched
@@ -4426,11 +4487,11 @@ func (c *Controller) detectMultiPodDistributedWorkload(ctx context.Context, pod 
 		if ref, ok := workload.FindControllerOwnerRef(pod, workload.KindPyTorchJob); ok && ref.Name == target.WorkloadName {
 			wantUID = ref.UID
 		}
-		ptj := c.getCachedPyTorchJobReadOnly(target.Namespace, target.WorkloadName)
+		ptj, ptjState := c.getCachedOptionalGVRWithState(pyTorchJobGVR, target.Namespace, target.WorkloadName)
 		if ptj != nil && wantUID != "" && ptj.GetUID() != wantUID {
 			ptj = nil
 		}
-		if ptj == nil {
+		if ptj == nil && ptjState != optionalCRDStateForbidden {
 			if whDyn := c.webhookDynamicClient(); whDyn != nil {
 				if fetched, err := whDyn.Resource(pyTorchJobGVR).Namespace(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{}); err == nil {
 					ptj = fetched

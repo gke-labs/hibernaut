@@ -253,6 +253,27 @@ func ActiveNodeUploaderReserveMiB() uint64 {
 	return max(uint64(1), uint64(limitBytes/mib))
 }
 
+// StagingHeadroomError is returned when a staging filesystem or host MemAvailable
+// lacks sufficient headroom for a requested staging reservation.
+type StagingHeadroomError struct {
+	BasePath    string
+	Kind        string
+	Needed      int64
+	Reserve     int64
+	Available   int64
+	Shortfall   int64
+	VolumeTotal int64
+	IsTmpfs     bool
+	msg         string
+}
+
+func (e *StagingHeadroomError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.msg
+}
+
 // StagingReservation tracks unwritten bytes reserved on a staging filesystem (and host
 // RAM when backed by tmpfs) across concurrent multi-pod captures and restores.
 type StagingReservation struct {
@@ -357,8 +378,9 @@ func evaluateAndMaybeReserveStaging(basePath, procMeminfoPath string, requiredBy
 	stagingReserveMu.Lock()
 	defer stagingReserveMu.Unlock()
 
+	var totalFS int64
 	if hasStatfs && st.Blocks > 0 && st.Bsize > 0 {
-		totalFS := int64(st.Blocks) * int64(st.Bsize)
+		totalFS = int64(st.Blocks) * int64(st.Bsize)
 		availFS := max(int64(0), int64(st.Bavail)*int64(st.Bsize)-stagingUnwrittenByFS[fsKey])
 		var fsReserve int64
 		if enforceNodefsFloor {
@@ -378,8 +400,19 @@ func evaluateAndMaybeReserveStaging(basePath, procMeminfoPath string, requiredBy
 			fsReserve = max(int64(16*1024*1024*1024), (totalFS+4)/5)
 		}
 		if requiredBytes+fsReserve > availFS {
-			return nil, fmt.Errorf("insufficient staging filesystem space on %s: need %d bytes (+ %d 20%% floor/reserve), available %d bytes",
-				basePath, requiredBytes, fsReserve, availFS)
+			needed := requiredBytes + fsReserve
+			return nil, &StagingHeadroomError{
+				BasePath:    basePath,
+				Kind:        "filesystem",
+				Needed:      needed,
+				Reserve:     fsReserve,
+				Available:   availFS,
+				Shortfall:   needed - availFS,
+				VolumeTotal: totalFS,
+				IsTmpfs:     isTmpfs,
+				msg: fmt.Sprintf("insufficient staging filesystem space on %s: need %d bytes (+ %d 20%% floor/reserve), available %d bytes",
+					basePath, requiredBytes, fsReserve, availFS),
+			}
 		}
 	}
 	if hasDistinctBootNodefs && bootSt.Blocks > 0 && bootSt.Bsize > 0 {
@@ -403,14 +436,39 @@ func evaluateAndMaybeReserveStaging(basePath, procMeminfoPath string, requiredBy
 			} else {
 				ramReserve = min(int64(4*1024*1024*1024), memTotal/20)
 			}
+			volTotal := totalFS
+			if volTotal <= 0 {
+				volTotal = memTotal
+			}
 			if chargeTmpfsRAM {
 				if requiredBytes+ramReserve > memAvail {
-					return nil, fmt.Errorf("insufficient host MemAvailable for tmpfs staging on %s: need %d bytes (+ %d reserve), MemAvailable %d bytes",
-						basePath, requiredBytes, ramReserve, memAvail)
+					needed := requiredBytes + ramReserve
+					return nil, &StagingHeadroomError{
+						BasePath:    basePath,
+						Kind:        "memavailable",
+						Needed:      needed,
+						Reserve:     ramReserve,
+						Available:   memAvail,
+						Shortfall:   needed - memAvail,
+						VolumeTotal: volTotal,
+						IsTmpfs:     isTmpfs,
+						msg: fmt.Sprintf("insufficient host MemAvailable for tmpfs staging on %s: need %d bytes (+ %d reserve), MemAvailable %d bytes",
+							basePath, requiredBytes, ramReserve, memAvail),
+					}
 				}
 			} else if memAvail < ramReserve {
-				return nil, fmt.Errorf("insufficient host MemAvailable for disk-backed staging on %s: need %d reserve bytes, MemAvailable %d bytes",
-					basePath, ramReserve, memAvail)
+				return nil, &StagingHeadroomError{
+					BasePath:    basePath,
+					Kind:        "memavailable",
+					Needed:      ramReserve,
+					Reserve:     ramReserve,
+					Available:   memAvail,
+					Shortfall:   ramReserve - memAvail,
+					VolumeTotal: volTotal,
+					IsTmpfs:     isTmpfs,
+					msg: fmt.Sprintf("insufficient host MemAvailable for disk-backed staging on %s: need %d reserve bytes, MemAvailable %d bytes",
+						basePath, ramReserve, memAvail),
+				}
 			}
 		}
 	}
@@ -946,6 +1004,28 @@ func (c *Client) getAccessToken(ctx context.Context) (string, error) {
 		return "", call.err
 	}
 	return call.tok, nil
+}
+
+// SnapshotRootPrefix returns the effective snapshot prefix, including
+// ns/<namespace> when namespace isolation is enabled and Namespace is set.
+func (c *Client) SnapshotRootPrefix() string {
+	if c == nil {
+		return ""
+	}
+	return c.snapshotRootPrefix()
+}
+
+// SnapshotURI formats the canonical storage URI for contentUID under this client's
+// bucket and effective snapshot root prefix.
+func (c *Client) SnapshotURI(scheme, contentUID string) string {
+	if c == nil {
+		return ""
+	}
+	root := c.snapshotRootPrefix()
+	if root == "" {
+		return fmt.Sprintf("%s://%s/%s", scheme, c.Bucket, contentUID)
+	}
+	return fmt.Sprintf("%s://%s/%s/%s", scheme, c.Bucket, root, contentUID)
 }
 
 func (c *Client) snapshotRootPrefix() string {

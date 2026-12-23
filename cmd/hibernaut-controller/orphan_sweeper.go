@@ -489,6 +489,13 @@ func (c *Controller) sweepOrphanSnapshotsWithState(
 		c.log.Info("Skipping GCS orphan snapshot sweep until informer caches are synced")
 		return
 	}
+	if skipReason := c.unsyncedOrForbiddenOptionalWorkloadCRD(); skipReason != "" {
+		metrics.Default().RecordOrphanSweepSkipped(skipReason)
+		if c.allowRateLimitedWarning("orphan-sweep:"+skipReason, time.Minute) {
+			c.log.Info("Skipping GCS orphan snapshot sweep because an optional workload CRD is unsynced or forbidden", "reason", skipReason)
+		}
+		return
+	}
 	gcs := c.currentGCSClient()
 	if gcs == nil {
 		metrics.Default().RecordOrphanSweepSkipped("no_gcs_client")

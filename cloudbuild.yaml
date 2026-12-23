@@ -18,7 +18,7 @@
 # because .gcloudignore excludes .git, or use a Cloud Build Git trigger that
 # supplies SHORT_SHA) and from a .git-free source archive (using the stamped
 # SOURCE_COMMIT file). Pass _VERSION without a leading "v" (for example
-# _VERSION=0.2.1, matching the VERSION file).
+# _VERSION=0.2.2, matching the VERSION file).
 #
 # Example invocation from a Git checkout:
 #   gcloud builds submit --config=cloudbuild.yaml \
@@ -33,7 +33,7 @@
 
 substitutions:
   _IMAGE_REPO: us-central1-docker.pkg.dev/${PROJECT_ID}/gke-hibernaut/gke-hibernaut
-  _VERSION: "0.2.1"
+  _VERSION: "0.2.2"
   _GIT_COMMIT: ""
   _SBOM_GCS_URI: ""
 
@@ -80,7 +80,7 @@ steps:
         fi
         case "$${VER}" in
           v*)
-            echo "ERROR: _VERSION='$${VER}' must omit a leading 'v' (for example '0.2.1') because images: prepends 'v'." >&2
+            echo "ERROR: _VERSION='$${VER}' must omit a leading 'v' (for example '0.2.2') because images: prepends 'v'." >&2
             exit 1
             ;;
         esac

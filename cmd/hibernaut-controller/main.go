@@ -50,6 +50,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/informers"
@@ -94,63 +95,64 @@ const (
 	webhookConfigName            = "z-hibernaut-webhook"
 	gcFinalizer                  = "hibernaut.gke.io/gcs-cleanup"
 
-	reasonTightMemoryLimitAdvisory              = "TightMemoryLimitAdvisory"
-	reasonIncompatibleAcceleratorFallback       = "IncompatibleAcceleratorFallback"
-	reasonPendingPodNotRecreated                = "PendingPodNotRecreated"
-	reasonPendingPodRecreateRetrying            = events.ReasonPendingPodRecreateRetrying
-	failureReasonIncompatibleAccelUnschedulable = "IncompatibleAcceleratorUnschedulable"
-	defaultFailedSnapshotTTL                    = 24 * time.Hour
-	defaultActiveRestoreLeaseTTL                = 15 * time.Minute
-	defaultRegionalBudgetGbps                   = 200.0
-	defaultNodeRestoreGbps                      = 80.0
-	defaultSmallPodRestoreGbps                  = 25.0
-	defaultZeroGPURestoreFloorGbps              = 10.0
-	defaultZeroGPURestoreTargetSeconds          = 15.0
-	defaultRestoreSlotLeaseTTL                  = 180 * time.Second
-	defaultAntiAffinityRelaxAfter               = 30 * time.Second
-	defaultIncompatibleAccelPendingTimeout      = 3 * time.Minute
-	defaultIncompatibleAccelRetryMaxRunningAge  = 10 * time.Minute
-	defaultOrphanSweepTimeout                   = 30 * time.Second
-	defaultHydrationInitialBackoff              = 2 * time.Second
-	defaultHydrationMaxBackoff                  = 30 * time.Second
-	defaultGCInitialBackoff                     = 2 * time.Second
-	defaultGCMaxBackoff                         = 5 * time.Minute
-	defaultGCMaxRetryAge                        = time.Hour
-	defaultPendingRecreateInitialBackoff        = 2 * time.Second
-	defaultPendingRecreateMaxBackoff            = 2 * time.Minute
-	pendingRecreateWarnAfterFailures            = 3
-	defaultCrossClusterStockoutEvictAfter       = 10 * time.Minute
-	defaultMultiKueueStockoutHoldDuration       = 45 * time.Second
-	minMultiKueueStockoutHoldDuration           = 5 * time.Second
-	maxMultiKueueStockoutHoldDuration           = 60 * time.Minute
-	defaultMultiKueueStockoutMaxHoldDuration    = 15 * time.Minute
-	defaultMultiKueueStockoutBackoffFactor      = 2.0
-	defaultMaxFallbackSnapshots                 = 1
-	defaultSuspendedPodRetention                = 24 * time.Hour
-	optionalCRDReprobeInterval                  = 60 * time.Second
-	defaultInformerResyncPeriod                 = 30 * time.Minute
-	webhookCAReverifyInterval                   = 5 * time.Minute
-	webhookHydrationTimeout                     = 5 * time.Second
-	reconcileHydrationTimeout                   = 15 * time.Second
-	defaultAdmissionDeadlineBudget              = 24 * time.Second
-	defaultAdmissionVerifyTimeout               = 8 * time.Second
-	minAdmissionVerifyTimeout                   = 4 * time.Second
-	maxAdmissionVerifyTimeout                   = 12 * time.Second
-	defaultAdmissionVerifyDeadlineSlack         = 1 * time.Second
-	defaultTerminatingPodWaitBudget             = 2 * time.Second
-	defaultSnapshotSingleflightTimeout          = 12 * time.Second
-	danglingStateClearTimeout                   = 5 * time.Second
-	webhookExpiryStateSaveTimeout               = 2 * time.Second
-	defaultSnapshotIndexCacheMaxEntries         = 16384
-	defaultSnapshotIndexCacheTTL                = 60 * time.Second
-	defaultZeroGPUSnapshotBytesCacheMaxEntries  = 4096
-	defaultZeroGPUSnapshotBytesCacheTTL         = 60 * time.Second
-	defaultZeroGPUSnapshotBytesLookupTimeout    = 300 * time.Millisecond
-	minRestoreStartupWindowSec                  = int32(900)
-	defaultControllerKubeQPS                    = float32(100.0)
-	defaultControllerKubeBurst                  = 200
-	defaultWebhookKubeQPS                       = float32(150.0)
-	defaultWebhookKubeBurst                     = 300
+	reasonTightMemoryLimitAdvisory                    = "TightMemoryLimitAdvisory"
+	reasonIncompatibleAcceleratorFallback             = "IncompatibleAcceleratorFallback"
+	reasonPendingPodNotRecreated                      = "PendingPodNotRecreated"
+	reasonPendingPodRecreateRetrying                  = events.ReasonPendingPodRecreateRetrying
+	failureReasonIncompatibleAccelUnschedulable       = "IncompatibleAcceleratorUnschedulable"
+	failureReasonIncompatibleRestoreNodeUnschedulable = "IncompatibleRestoreNodeUnschedulable"
+	defaultFailedSnapshotTTL                          = 24 * time.Hour
+	defaultActiveRestoreLeaseTTL                      = 15 * time.Minute
+	defaultRegionalBudgetGbps                         = 200.0
+	defaultNodeRestoreGbps                            = 80.0
+	defaultSmallPodRestoreGbps                        = 25.0
+	defaultZeroGPURestoreFloorGbps                    = 10.0
+	defaultZeroGPURestoreTargetSeconds                = 15.0
+	defaultRestoreSlotLeaseTTL                        = 180 * time.Second
+	defaultAntiAffinityRelaxAfter                     = 30 * time.Second
+	defaultIncompatibleAccelPendingTimeout            = 3 * time.Minute
+	defaultIncompatibleAccelRetryMaxRunningAge        = 10 * time.Minute
+	defaultOrphanSweepTimeout                         = 30 * time.Second
+	defaultHydrationInitialBackoff                    = 2 * time.Second
+	defaultHydrationMaxBackoff                        = 30 * time.Second
+	defaultGCInitialBackoff                           = 2 * time.Second
+	defaultGCMaxBackoff                               = 5 * time.Minute
+	defaultGCMaxRetryAge                              = time.Hour
+	defaultPendingRecreateInitialBackoff              = 2 * time.Second
+	defaultPendingRecreateMaxBackoff                  = 2 * time.Minute
+	pendingRecreateWarnAfterFailures                  = 3
+	defaultCrossClusterStockoutEvictAfter             = 10 * time.Minute
+	defaultMultiKueueStockoutHoldDuration             = 45 * time.Second
+	minMultiKueueStockoutHoldDuration                 = 5 * time.Second
+	maxMultiKueueStockoutHoldDuration                 = 60 * time.Minute
+	defaultMultiKueueStockoutMaxHoldDuration          = 15 * time.Minute
+	defaultMultiKueueStockoutBackoffFactor            = 2.0
+	defaultMaxFallbackSnapshots                       = 1
+	defaultSuspendedPodRetention                      = 24 * time.Hour
+	optionalCRDReprobeInterval                        = 60 * time.Second
+	defaultInformerResyncPeriod                       = 30 * time.Minute
+	webhookCAReverifyInterval                         = 5 * time.Minute
+	webhookHydrationTimeout                           = 5 * time.Second
+	reconcileHydrationTimeout                         = 15 * time.Second
+	defaultAdmissionDeadlineBudget                    = 24 * time.Second
+	defaultAdmissionVerifyTimeout                     = 8 * time.Second
+	minAdmissionVerifyTimeout                         = 4 * time.Second
+	maxAdmissionVerifyTimeout                         = 12 * time.Second
+	defaultAdmissionVerifyDeadlineSlack               = 1 * time.Second
+	defaultTerminatingPodWaitBudget                   = 2 * time.Second
+	defaultSnapshotSingleflightTimeout                = 12 * time.Second
+	danglingStateClearTimeout                         = 5 * time.Second
+	webhookExpiryStateSaveTimeout                     = 2 * time.Second
+	defaultSnapshotIndexCacheMaxEntries               = 16384
+	defaultSnapshotIndexCacheTTL                      = 60 * time.Second
+	defaultZeroGPUSnapshotBytesCacheMaxEntries        = 4096
+	defaultZeroGPUSnapshotBytesCacheTTL               = 60 * time.Second
+	defaultZeroGPUSnapshotBytesLookupTimeout          = 300 * time.Millisecond
+	minRestoreStartupWindowSec                        = int32(900)
+	defaultControllerKubeQPS                          = float32(100.0)
+	defaultControllerKubeBurst                        = 200
+	defaultWebhookKubeQPS                             = float32(150.0)
+	defaultWebhookKubeBurst                           = 300
 )
 
 var (
@@ -214,15 +216,16 @@ type restoreSlotWaiter struct {
 }
 
 type asyncDeleteTask struct {
-	dedupKey           string
-	bucket             string
-	ns                 string
-	snapID             string
-	extraBuckets       []string
-	orphanSweep        bool
-	liveConfirm        *sweepLiveConfirmCache
-	expectedLeaderTerm uint64
-	enforceLeaderTerm  bool
+	dedupKey            string
+	bucket              string
+	ns                  string
+	snapID              string
+	extraBuckets        []string
+	orphanSweep         bool
+	explicitStatusFirst bool
+	liveConfirm         *sweepLiveConfirmCache
+	expectedLeaderTerm  uint64
+	enforceLeaderTerm   bool
 }
 
 type snapshotIndexCacheKey struct {
@@ -640,6 +643,7 @@ type Controller struct {
 	gcsClient                               *gcsstore.Client
 	localBucket                             string
 	bucketsByZone                           map[string]string
+	bucketsByQueue                          map[string]string
 	retiredBuckets                          []string
 	stateBucketExplicit                     bool
 	cuInterposeCarriersForAll               bool
@@ -656,6 +660,7 @@ type Controller struct {
 	initImage                               string
 	agentNodeSelector                       map[string]string
 	cpuAgentNodeSelector                    map[string]string
+	allowedRuntimeClasses                   []string
 	hostFaultNodeAvoidTTL                   time.Duration
 	prestopHMACKey                          []byte
 	orphanSweepGraceSec                     int64
@@ -757,6 +762,14 @@ type Controller struct {
 	dynFactory                              dynamicinformer.DynamicSharedInformerFactory
 	optionalWakeHandler                     cache.ResourceEventHandlerFuncs
 	pendingOptionalGVRs                     []schema.GroupVersionResource
+	optionalCRDStates                       map[schema.GroupVersionResource]optionalCRDState
+	optionalCRDNextProbe                    map[schema.GroupVersionResource]time.Time
+	optionalCRDUnsyncedStep                 map[schema.GroupVersionResource]int
+	optionalDiscoveryMu                     sync.Mutex
+	optionalDiscoveryInFlight               map[string]*discoveryCall
+	requeueAtSkipMu                         sync.Mutex
+	requeueAtForeignRV                      map[types.UID]string
+	requeueAtErrBackoff                     map[types.UID]requeueAtBackoffEntry
 	lastOptionalCRDProbe                    time.Time
 	reconcileWakeCh                         chan struct{}
 	disabledStockoutHoldCleaned             atomic.Bool
@@ -983,6 +996,11 @@ func main() {
 		log.Error(bzErr, "Invalid GCS_BUCKETS_BY_ZONE configuration")
 		os.Exit(1)
 	}
+	bucketsByQueue, bqErr := gcsstore.ParseBucketsByQueue(os.Getenv("GCS_BUCKETS_BY_QUEUE"))
+	if bqErr != nil {
+		log.Error(bqErr, "Invalid GCS_BUCKETS_BY_QUEUE configuration")
+		os.Exit(1)
+	}
 	retiredBuckets, rbErr := gcsstore.ParseBucketList(os.Getenv("GCS_RETIRED_BUCKETS"))
 	if rbErr != nil {
 		log.Error(rbErr, "Invalid GCS_RETIRED_BUCKETS configuration")
@@ -996,7 +1014,7 @@ func main() {
 			}
 		}
 	}
-	if algErr := gcsstore.ValidateBucketRoutingConfig(gcsClient.Provider, bucket, localBucket, bucketsByZone, retiredBuckets, allowedBucketsRaw); algErr != nil {
+	if algErr := gcsstore.ValidateBucketRoutingConfigWithQueues(gcsClient.Provider, bucket, localBucket, bucketsByZone, bucketsByQueue, retiredBuckets, allowedBucketsRaw); algErr != nil {
 		log.Error(algErr, "Invalid bucket routing configuration")
 		os.Exit(1)
 	}
@@ -1012,6 +1030,7 @@ func main() {
 		"bucket", gcsClient.Bucket,
 		"localBucket", localBucket,
 		"bucketsByZoneCount", len(bucketsByZone),
+		"bucketsByQueueCount", len(bucketsByQueue),
 		"retiredBucketsCount", len(retiredBuckets),
 		"stateBucketExplicit", stateBucketExplicit,
 		"prefix", gcsClient.Prefix,
@@ -1037,6 +1056,13 @@ func main() {
 	if cpuSelErr != nil {
 		log.Error(cpuSelErr, "Invalid HIBERNAUT_CPU_AGENT_NODE_SELECTOR environment variable")
 		os.Exit(1)
+	}
+	allowedRuntimeClasses, suspiciousRuntimeClasses := workload.ParseAllowedRuntimeClasses(os.Getenv(workload.EnvAllowedRuntimeClasses))
+	if len(suspiciousRuntimeClasses) > 0 {
+		log.Info("WARNING: HIBERNAUT_ALLOWED_RUNTIME_CLASSES includes non-runc or sandbox runtime class name(s); CRIU checkpoint/restore only supports io.containerd.runc.v2 and unsupported runtimes will be refused at runtime",
+			"suspicious", suspiciousRuntimeClasses,
+			"allowed", allowedRuntimeClasses,
+		)
 	}
 	hostFaultNodeAvoidTTL := workload.ClampHostFaultNodeAvoidTTL(parsePositiveDurationEnv("HIBERNAUT_HOST_FAULT_NODE_AVOID_TTL", workload.DefaultHostFaultNodeAvoidTTL))
 	orphanSweepGraceSec := parseOrphanSweepGraceSec(os.Getenv("HIBERNAUT_ORPHAN_SWEEP_GRACE"))
@@ -1103,6 +1129,7 @@ func main() {
 		gcsClient:                               gcsClient,
 		localBucket:                             localBucket,
 		bucketsByZone:                           bucketsByZone,
+		bucketsByQueue:                          bucketsByQueue,
 		retiredBuckets:                          retiredBuckets,
 		stateBucketExplicit:                     stateBucketExplicit,
 		cuInterposeCarriersForAll:               carriersForAll,
@@ -1119,6 +1146,7 @@ func main() {
 		initImage:                               initImage,
 		agentNodeSelector:                       agentNodeSelector,
 		cpuAgentNodeSelector:                    cpuAgentNodeSelector,
+		allowedRuntimeClasses:                   allowedRuntimeClasses,
 		hostFaultNodeAvoidTTL:                   hostFaultNodeAvoidTTL,
 		prestopHMACKey:                          prestopKey,
 		orphanSweepGraceSec:                     orphanSweepGraceSec,
@@ -1477,7 +1505,6 @@ func (c *Controller) startStandbyParentTombstoneInformers(ctx context.Context) {
 					},
 					DeleteFunc: func(obj interface{}) { c.recordParentTombstone(k, obj) },
 				})
-				syncFuncs = append(syncFuncs, inf.Informer().HasSynced)
 			}
 		}
 
@@ -1696,12 +1723,30 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 		kwSynced  cache.InformerSynced
 	)
 	var pendingOptional []schema.GroupVersionResource
+	initialStates := make(map[schema.GroupVersionResource]optionalCRDState, 5)
+	initialNextProbe := make(map[schema.GroupVersionResource]time.Time, 5)
+	initialUnsyncedStep := make(map[schema.GroupVersionResource]int, 5)
+	schedulePending := func(gvr schema.GroupVersionResource, st optionalCRDState, doneAt time.Time) {
+		pendingOptional = append(pendingOptional, gvr)
+		if st == optionalCRDStateUnsynced {
+			initialNextProbe[gvr] = doneAt.Add(optionalCRDUnsyncedBackoff(0))
+			initialUnsyncedStep[gvr] = 1
+		} else {
+			initialNextProbe[gvr] = doneAt.Add(optionalCRDReprobeInterval)
+			initialUnsyncedStep[gvr] = 0
+		}
+	}
 	optionalGVRs := []schema.GroupVersionResource{jobSetGVR, pyTorchJobGVR}
 	if curGCS := c.currentGCSClient(); curGCS == nil || !curGCS.IsS3() {
 		optionalGVRs = append(optionalGVRs, computeClassGVR)
+	} else {
+		initialStates[computeClassGVR] = optionalCRDStateAbsent
 	}
 	for _, gvr := range optionalGVRs {
-		if c.hasOptionalCRDResource(ctx, gvr) {
+		st := c.probeOptionalCRDState(ctx, gvr, true)
+		doneAt := c.now()
+		initialStates[gvr] = st
+		if st == optionalCRDStateSynced {
 			inf := dynFactory.ForResource(gvr)
 			_ = inf.Informer().SetTransform(transformFn)
 			_, _ = inf.Informer().AddEventHandler(wakeHandler)
@@ -1719,28 +1764,37 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 				ccSynced = inf.Informer().HasSynced
 			}
 		} else {
-			pendingOptional = append(pendingOptional, gvr)
+			schedulePending(gvr, st, doneAt)
 		}
 	}
 	termEvictionIdx := &kueueEvictionIndex{}
 	kueueWLHandler := c.kueueWorkloadEventHandler(termEvictionIdx)
 	kwIdxRegistered := false
-	if c.hasOptionalCRDResource(ctx, kueueWorkloadV1Beta2GVR) {
+	kwV1B2State := c.probeOptionalCRDState(ctx, kueueWorkloadV1Beta2GVR, true)
+	kwV1B2DoneAt := c.now()
+	initialStates[kueueWorkloadV1Beta2GVR] = kwV1B2State
+	if kwV1B2State == optionalCRDStateSynced {
 		inf := dynFactory.ForResource(kueueWorkloadV1Beta2GVR)
 		_ = inf.Informer().SetTransform(transformFn)
 		reg, _ := inf.Informer().AddEventHandler(kueueWLHandler)
 		kwLister = inf.Lister()
 		kwSynced = informerAndHandlerSynced(inf.Informer(), reg)
 		kwIdxRegistered = true
-	} else if c.hasOptionalCRDResource(ctx, kueueWorkloadV1Beta1GVR) {
-		inf := dynFactory.ForResource(kueueWorkloadV1Beta1GVR)
-		_ = inf.Informer().SetTransform(transformFn)
-		reg, _ := inf.Informer().AddEventHandler(kueueWLHandler)
-		kwLister = inf.Lister()
-		kwSynced = informerAndHandlerSynced(inf.Informer(), reg)
-		kwIdxRegistered = true
 	} else {
-		pendingOptional = append(pendingOptional, kueueWorkloadV1Beta2GVR, kueueWorkloadV1Beta1GVR)
+		kwV1B1State := c.probeOptionalCRDState(ctx, kueueWorkloadV1Beta1GVR, true)
+		kwV1B1DoneAt := c.now()
+		initialStates[kueueWorkloadV1Beta1GVR] = kwV1B1State
+		if kwV1B1State == optionalCRDStateSynced {
+			inf := dynFactory.ForResource(kueueWorkloadV1Beta1GVR)
+			_ = inf.Informer().SetTransform(transformFn)
+			reg, _ := inf.Informer().AddEventHandler(kueueWLHandler)
+			kwLister = inf.Lister()
+			kwSynced = informerAndHandlerSynced(inf.Informer(), reg)
+			kwIdxRegistered = true
+		} else {
+			schedulePending(kueueWorkloadV1Beta2GVR, kwV1B2State, kwV1B2DoneAt)
+			schedulePending(kueueWorkloadV1Beta1GVR, kwV1B1State, kwV1B1DoneAt)
+		}
 	}
 
 	podSynced := podInf.Informer().HasSynced
@@ -1793,8 +1847,12 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 	c.dynFactory = dynFactory
 	c.optionalWakeHandler = wakeHandler
 	c.pendingOptionalGVRs = pendingOptional
+	c.optionalCRDStates = initialStates
+	c.optionalCRDNextProbe = initialNextProbe
+	c.optionalCRDUnsyncedStep = initialUnsyncedStep
 	c.lastOptionalCRDProbe = c.now()
 	c.informersMu.Unlock()
+	c.resetRequeueAtMemo()
 
 	kubeFactory.Start(ctx.Done())
 	rsFactory.Start(ctx.Done())
@@ -1806,18 +1864,6 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 	syncCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	syncFuncs := []cache.InformerSynced{podSynced, disownedPodSynced, cpuAgentPodSynced, nodeSynced, jobSynced, stsSynced, deploySynced, rsSynced, hibSynced}
-	if jsSynced != nil {
-		syncFuncs = append(syncFuncs, jsSynced)
-	}
-	if ptjSynced != nil {
-		syncFuncs = append(syncFuncs, ptjSynced)
-	}
-	if ccSynced != nil {
-		syncFuncs = append(syncFuncs, ccSynced)
-	}
-	if kwSynced != nil {
-		syncFuncs = append(syncFuncs, kwSynced)
-	}
 	if cache.WaitForCacheSync(syncCtx.Done(), syncFuncs...) {
 		if c.informerGen.Load() == myGen && ctx.Err() == nil {
 			c.informersSynced.Store(true)
@@ -1869,6 +1915,10 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 			c.kueueEvictionIdxReady.Store(false)
 			c.dynFactory = nil
 			c.pendingOptionalGVRs = nil
+			c.optionalCRDStates = nil
+			c.optionalCRDNextProbe = nil
+			c.optionalCRDUnsyncedStep = nil
+			c.resetRequeueAtMemo()
 		}
 		c.informersMu.Unlock()
 	}(myGen)
@@ -2192,38 +2242,193 @@ func (c *Controller) emitOrphanSweepFailedOnce(ctx context.Context, key, msg str
 	}
 }
 
+type optionalCRDState int
+
+const (
+	optionalCRDStateAbsent optionalCRDState = iota
+	optionalCRDStateForbidden
+	optionalCRDStateUnsynced
+	optionalCRDStateSynced
+)
+
+func (s optionalCRDState) String() string {
+	switch s {
+	case optionalCRDStateAbsent:
+		return "absent"
+	case optionalCRDStateForbidden:
+		return "forbidden"
+	case optionalCRDStateUnsynced:
+		return "unsynced"
+	case optionalCRDStateSynced:
+		return "synced"
+	default:
+		return "unknown"
+	}
+}
+
+type discoveryResult struct {
+	resources *metav1.APIResourceList
+	err       error
+}
+
+type discoveryCall struct {
+	done    chan struct{}
+	res     discoveryResult
+	waiters int
+}
+
+var optionalCRDUnsyncedBackoffSchedule = []time.Duration{
+	5 * time.Second,
+	15 * time.Second,
+	60 * time.Second,
+}
+
+func optionalCRDUnsyncedBackoff(step int) time.Duration {
+	if step <= 0 {
+		return optionalCRDUnsyncedBackoffSchedule[0]
+	}
+	if step >= len(optionalCRDUnsyncedBackoffSchedule) {
+		return optionalCRDUnsyncedBackoffSchedule[len(optionalCRDUnsyncedBackoffSchedule)-1]
+	}
+	return optionalCRDUnsyncedBackoffSchedule[step]
+}
+
+func (c *Controller) discoverGroupVersionResources(ctx context.Context, gv string) (*metav1.APIResourceList, error) {
+	if c == nil || c.clientset == nil || c.clientset.Discovery() == nil {
+		return nil, nil
+	}
+	disc := c.clientset.Discovery()
+	if ctxDisc, ok := disc.(discovery.ServerResourcesInterfaceWithContext); ok {
+		return ctxDisc.ServerResourcesForGroupVersionWithContext(ctx, gv)
+	}
+	return c.discoverGroupVersionResourcesLegacy(ctx, disc, gv)
+}
+
+// discoverGroupVersionResourcesLegacy deduplicates concurrent non-context discovery calls
+// per GroupVersion so a slow API server cannot accumulate unbounded goroutines across retries.
+func (c *Controller) discoverGroupVersionResourcesLegacy(ctx context.Context, disc discovery.DiscoveryInterface, gv string) (*metav1.APIResourceList, error) {
+	c.optionalDiscoveryMu.Lock()
+	if c.optionalDiscoveryInFlight == nil {
+		c.optionalDiscoveryInFlight = make(map[string]*discoveryCall)
+	}
+	call, exists := c.optionalDiscoveryInFlight[gv]
+	if !exists {
+		call = &discoveryCall{done: make(chan struct{})}
+		c.optionalDiscoveryInFlight[gv] = call
+		go func() {
+			res, err := disc.ServerResourcesForGroupVersion(gv)
+			call.res = discoveryResult{resources: res, err: err}
+			c.optionalDiscoveryMu.Lock()
+			delete(c.optionalDiscoveryInFlight, gv)
+			c.optionalDiscoveryMu.Unlock()
+			close(call.done)
+		}()
+	}
+	call.waiters++
+	c.optionalDiscoveryMu.Unlock()
+	select {
+	case <-call.done:
+		return call.res.resources, call.res.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 func (c *Controller) hasOptionalCRDResource(ctx context.Context, gvr schema.GroupVersionResource) bool {
 	return c.probeOptionalCRDResource(ctx, gvr, true)
 }
 
 func (c *Controller) probeOptionalCRDResource(ctx context.Context, gvr schema.GroupVersionResource, logNotInstalled bool) bool {
+	return c.probeOptionalCRDState(ctx, gvr, logNotInstalled) == optionalCRDStateSynced
+}
+
+func (c *Controller) probeOptionalCRDState(ctx context.Context, gvr schema.GroupVersionResource, logResult bool) optionalCRDState {
 	if c == nil || c.dynClient == nil {
-		return false
+		return optionalCRDStateAbsent
 	}
 	if gvr == computeClassGVR {
 		if curGCS := c.currentGCSClient(); curGCS != nil && curGCS.IsS3() {
-			return false
+			return optionalCRDStateAbsent
 		}
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	list, err := listOptionalDynamicResource(probeCtx, c.dynClient, gvr)
-	if err == nil && list == nil {
-		return false
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
 	}
-	if err != nil && (apierrors.IsNotFound(err) || apierrors.IsForbidden(err) || meta.IsNoMatchError(err)) {
-		if logNotInstalled {
-			if apierrors.IsForbidden(err) {
-				c.log.Info("Optional CRD watch skipped because RBAC is not granted (for example computeClasses.enabled=false or storage.provider=s3)",
-					"group", gvr.Group, "version", gvr.Version, "resource", gvr.Resource)
-			} else {
+	probeCtx, cancel := context.WithTimeout(baseCtx, 3*time.Second)
+	defer cancel()
+
+	if c.clientset != nil && c.clientset.Discovery() != nil {
+		gv := gvr.GroupVersion().String()
+		resList, dErr := c.discoverGroupVersionResources(probeCtx, gv)
+		if dErr != nil {
+			if apierrors.IsNotFound(dErr) || meta.IsNoMatchError(dErr) {
+				if logResult {
+					c.log.Info("Optional CRD not yet installed at startup; will re-probe periodically in background",
+						"group", gvr.Group, "version", gvr.Version, "resource", gvr.Resource)
+				}
+				return optionalCRDStateAbsent
+			}
+			if apierrors.IsForbidden(dErr) {
+				if logResult {
+					c.log.Info("Optional CRD discovery forbidden by RBAC; retaining existing snapshots until access is restored",
+						"group", gvr.Group, "version", gvr.Version, "resource", gvr.Resource)
+				}
+				return optionalCRDStateForbidden
+			}
+			if logResult {
+				c.log.Info("Optional CRD discovery failed transiently; will retry with backoff and retain existing snapshots",
+					"group", gvr.Group, "version", gvr.Version, "resource", gvr.Resource, "error", dErr.Error())
+			}
+			return optionalCRDStateUnsynced
+		}
+		if resList != nil {
+			foundResource := false
+			for _, r := range resList.APIResources {
+				if r.Name == gvr.Resource {
+					foundResource = true
+					break
+				}
+			}
+			if !foundResource {
+				if logResult {
+					c.log.Info("Optional CRD resource not present in discovered GroupVersion; will re-probe periodically in background",
+						"group", gvr.Group, "version", gvr.Version, "resource", gvr.Resource)
+				}
+				return optionalCRDStateAbsent
+			}
+		}
+	}
+
+	// Probe RBAC with a bounded Limit=1 LIST and ResourceVersion UNSET (not "0") so API
+	// servers without watch-cache pagination enforce the page limit and 403 Forbidden is
+	// distinguished from transient errors.
+	list, err := listOptionalDynamicResourceWithOptions(probeCtx, c.dynClient, gvr, metav1.ListOptions{Limit: 1})
+	if err == nil && list == nil {
+		return optionalCRDStateAbsent
+	}
+	if err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			if logResult {
 				c.log.Info("Optional CRD not yet installed at startup; will re-probe periodically in background",
 					"group", gvr.Group, "version", gvr.Version, "resource", gvr.Resource)
 			}
+			return optionalCRDStateAbsent
 		}
-		return false
+		if apierrors.IsForbidden(err) {
+			if logResult {
+				c.log.Info("Optional CRD watch skipped because RBAC is not granted (for example computeClasses.enabled=false or storage.provider=s3)",
+					"group", gvr.Group, "version", gvr.Version, "resource", gvr.Resource)
+			}
+			return optionalCRDStateForbidden
+		}
+		if logResult {
+			c.log.Info("Optional CRD probe LIST failed transiently; will retry with backoff and retain existing snapshots",
+				"group", gvr.Group, "version", gvr.Version, "resource", gvr.Resource, "error", err.Error())
+		}
+		return optionalCRDStateUnsynced
 	}
-	return true
+	return optionalCRDStateSynced
 }
 
 func (c *Controller) probePendingOptionalCRDs(ctx context.Context) {
@@ -2232,25 +2437,62 @@ func (c *Controller) probePendingOptionalCRDs(ctx context.Context) {
 	}
 	now := c.now()
 	c.informersMu.RLock()
+	startGen := c.informerGen.Load()
 	pendingCount := len(c.pendingOptionalGVRs)
 	lastProbe := c.lastOptionalCRDProbe
 	dynFac := c.dynFactory
 	wakeHandler := c.optionalWakeHandler
 	pendingSnapshot := slices.Clone(c.pendingOptionalGVRs)
+	nextProbeSnapshot := make(map[schema.GroupVersionResource]time.Time, len(c.optionalCRDNextProbe))
+	for k, v := range c.optionalCRDNextProbe {
+		nextProbeSnapshot[k] = v
+	}
+	stepSnapshot := make(map[schema.GroupVersionResource]int, len(c.optionalCRDUnsyncedStep))
+	for k, v := range c.optionalCRDUnsyncedStep {
+		stepSnapshot[k] = v
+	}
 	c.informersMu.RUnlock()
 
-	if pendingCount == 0 || (!lastProbe.IsZero() && now.Sub(lastProbe) < optionalCRDReprobeInterval) {
+	if pendingCount == 0 {
+		return
+	}
+
+	var due []schema.GroupVersionResource
+	dueSet := make(map[schema.GroupVersionResource]bool, len(pendingSnapshot))
+	for _, gvr := range pendingSnapshot {
+		nextAt := nextProbeSnapshot[gvr]
+		isDue := false
+		if !nextAt.IsZero() {
+			isDue = !now.Before(nextAt)
+		} else {
+			isDue = lastProbe.IsZero() || now.Sub(lastProbe) >= optionalCRDReprobeInterval
+		}
+		if isDue {
+			due = append(due, gvr)
+			dueSet[gvr] = true
+		}
+	}
+	if len(due) == 0 {
 		return
 	}
 
 	var remaining []schema.GroupVersionResource
 	var newlyDiscovered []schema.GroupVersionResource
+	probedStates := make(map[schema.GroupVersionResource]optionalCRDState, len(due))
+	probedAt := make(map[schema.GroupVersionResource]time.Time, len(due))
 	kueueWorkloadDiscovered := false
 	for _, gvr := range pendingSnapshot {
+		if !dueSet[gvr] {
+			remaining = append(remaining, gvr)
+			continue
+		}
 		if (gvr == kueueWorkloadV1Beta2GVR || gvr == kueueWorkloadV1Beta1GVR) && kueueWorkloadDiscovered {
 			continue
 		}
-		if c.probeOptionalCRDResource(ctx, gvr, false) {
+		st := c.probeOptionalCRDState(ctx, gvr, false)
+		probedStates[gvr] = st
+		probedAt[gvr] = c.now()
+		if st == optionalCRDStateSynced {
 			newlyDiscovered = append(newlyDiscovered, gvr)
 			if gvr == kueueWorkloadV1Beta2GVR || gvr == kueueWorkloadV1Beta1GVR {
 				kueueWorkloadDiscovered = true
@@ -2259,9 +2501,50 @@ func (c *Controller) probePendingOptionalCRDs(ctx context.Context) {
 			remaining = append(remaining, gvr)
 		}
 	}
+	if kueueWorkloadDiscovered {
+		filtered := remaining[:0]
+		for _, gvr := range remaining {
+			if gvr == kueueWorkloadV1Beta2GVR || gvr == kueueWorkloadV1Beta1GVR {
+				continue
+			}
+			filtered = append(filtered, gvr)
+		}
+		remaining = filtered
+	}
 
 	c.informersMu.Lock()
-	c.lastOptionalCRDProbe = now
+	if startGen != 0 && c.informerGen.Load() != startGen {
+		c.informersMu.Unlock()
+		return
+	}
+	if c.optionalCRDStates == nil {
+		c.optionalCRDStates = make(map[schema.GroupVersionResource]optionalCRDState)
+	}
+	if c.optionalCRDNextProbe == nil {
+		c.optionalCRDNextProbe = make(map[schema.GroupVersionResource]time.Time)
+	}
+	if c.optionalCRDUnsyncedStep == nil {
+		c.optionalCRDUnsyncedStep = make(map[schema.GroupVersionResource]int)
+	}
+	for gvr, st := range probedStates {
+		c.optionalCRDStates[gvr] = st
+		finishedAt := probedAt[gvr]
+		if finishedAt.IsZero() {
+			finishedAt = c.now()
+		}
+		if st == optionalCRDStateUnsynced {
+			step := stepSnapshot[gvr]
+			c.optionalCRDNextProbe[gvr] = finishedAt.Add(optionalCRDUnsyncedBackoff(step))
+			c.optionalCRDUnsyncedStep[gvr] = step + 1
+		} else if st == optionalCRDStateSynced {
+			delete(c.optionalCRDNextProbe, gvr)
+			delete(c.optionalCRDUnsyncedStep, gvr)
+		} else {
+			c.optionalCRDNextProbe[gvr] = finishedAt.Add(optionalCRDReprobeInterval)
+			c.optionalCRDUnsyncedStep[gvr] = 0
+		}
+	}
+	c.lastOptionalCRDProbe = c.now()
 	c.pendingOptionalGVRs = remaining
 	if dynFac != nil && len(newlyDiscovered) > 0 {
 		transformFn := c.informerTransformFunc()

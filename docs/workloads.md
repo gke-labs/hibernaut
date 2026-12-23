@@ -1,6 +1,6 @@
 # Workload integration guide
 
-Hibernaut checkpoints single-node GPU workloads and single-node x86_64 CPU-only workloads on explicitly labeled non-GPU pools (`n2d` and `n4` Supported; `c4d`, `n2`, `c3d`, `c4`, `c3`, and `e2` Experimental) without application changes. This guide lists the workload types that Hibernaut supports, the labels and annotations each one needs, and a runnable example for each type.
+Hibernaut checkpoints single-node GPU workloads and single-node x86_64 CPU-only workloads on explicitly labeled non-GPU pools (`n2d`, `n4`, `c4d`, `n2`, and `c4` Supported; `c3d`, `c3`, `e2`, `n4d`, `c2d`, and `t2d` Experimental) without application changes. This guide lists the workload types that Hibernaut supports, the labels and annotations each one needs, and a runnable example for each type.
 
 ## Supported workload types
 
@@ -14,7 +14,7 @@ Each opted-in workload replica gets its own `Hibernaut` resource, which tracks s
 | [Kueue Pod and PodGroup](#kueue-pod-and-podgroup) | `kueue.x-k8s.io/pod-group-name`; a replica discriminator when the group has more than one Pod | `podgroup-<group>-<replica>` | Supported | [`kueue-pod-job.yaml`](../examples/kueue-pod-job.yaml) |
 | [Custom controller or standalone Pod](#custom-controllers-and-standalone-pods) | `hibernaut.gke.io/workload-key`; `hibernaut.gke.io/replica-index` for multiple replicas | `<key>-<replica>`, or `<key>` without a replica index | Supported | [`workload-key-pod.yaml`](../examples/workloads/workload-key-pod.yaml) |
 | [StatefulSet](#statefulset-experimental) | `hibernaut.gke.io/allow-statefulset: "true"`; `podManagementPolicy: Parallel` recommended | `sts-<pod>`, for example `sts-<statefulset>-0` | Experimental | [`statefulset-spot.yaml`](../examples/workloads/statefulset-spot.yaml) |
-| [Deployment (`replicas: 1`)](#deployment-replicas--1-hibernate-experimental) | `spec.replicas <= 1` and `Recreate` or `RollingUpdate` with `maxSurge: 0` (`"0%"`) | `deploy-<deployment>` | Experimental | [`deployment-hibernate.yaml`](../examples/deployment-hibernate.yaml) |
+| [Deployment (`replicas: 1`)](#deployment-replicas--1-hibernate) | `spec.replicas <= 1` and `Recreate` or `RollingUpdate` with `maxSurge: 0` (`"0%"`) | `deploy-<deployment>` | Supported | [`deployment-hibernate.yaml`](../examples/deployment-hibernate.yaml) |
 | [LeaderWorkerSet (`size: 1`)](#leaderworkerset-size-1-experimental) | `leaderworkerset.sigs.k8s.io/name` and group size `1` (no `allow-statefulset` needed) | `lws-<name>-<groupIndex>` | Experimental | [`lws-single-node.yaml`](../examples/workloads/lws-single-node.yaml) |
 | [Kubeflow Trainer v2 TrainJob (`numNodes: 1`)](#kubeflow-trainer-v2-trainjob-numnodes-1-experimental) | `numNodes: 1`; opt in only the trainer `replicatedJob` via `runtimePatches` | `<trainjob>-node-0` | Experimental | [`trainjob-single-node.yaml`](../examples/trainjob-single-node.yaml) |
 | [Indexed Job or JobSet sweep](#indexed-job-and-jobset-sweeps) | `completionMode: Indexed` and `hibernaut.gke.io/independent-tasks: "true"` | Job: `<job>` / `<job>-<index>`; JobSet: `<jobset>-<replicatedJob>-<jobIndex>` (plus `-<index>` for completion index > 0) | Supported | [`indexed-sweep-job.yaml`](../examples/workloads/indexed-sweep-job.yaml), [`jobset-sweep.yaml`](../examples/workloads/jobset-sweep.yaml) |
@@ -26,17 +26,17 @@ Multi-node gang workloads, such as multi-node DDP, multi-Pod PyTorchJobs, KubeRa
 - Install Hibernaut on a GKE Standard cluster. See the [quickstart](./quickstart.md).
 - Create a workload namespace with Pod Security Admission `baseline` pinned to `v1.33`, and export its name as `WORKLOAD_NS`. See [Preemption scenarios](./preemption.md#before-you-begin).
 - Install the controller for each workload type you plan to use: the [JobSet](https://jobset.sigs.k8s.io/) controller for JobSets, the Kubeflow Training Operator for `kubeflow.org/v1` PyTorchJobs, and [Kueue](https://kueue.sigs.k8s.io/) for Kueue Pods and PodGroups.
-- Run the commands in this guide from the root of a local clone of the repository (`git clone --branch v0.2.1 https://github.com/gke-labs/hibernaut.git`).
+- Run the commands in this guide from the root of a local clone of the repository (`git clone --branch v0.2.2 https://github.com/gke-labs/hibernaut.git`).
 
 ## Opt in a workload
 
 These rules apply to every workload type:
 
 - Add the label `hibernaut.gke.io/enabled: "true"` to the Pod template. The examples also put it on the workload object. The admission webhook only mutates Pods that carry this label.
-- Run each replica on a single node, with 1 to 8 GPUs per Pod (16 on `a2-megagpu-16g`), or 0 GPUs on a labeled x86_64 CPU pool (`hibernaut-enabled=true`; `n2d` and `n4` Supported, other listed x86_64 families Experimental; see [Spot VM preemption for CPU-only workloads](./preemption.md#spot-vm-preemption-for-cpu-only-workloads)). `cuda-checkpoint` restores onto the same GPU model and GPU count, so keep each GPU node pool or ComputeClass to one GPU architecture.
+- Run each replica on a single node, with 1 to 8 GPUs per Pod (16 on `a2-megagpu-16g`), or 0 GPUs on a labeled x86_64 CPU pool (`hibernaut-enabled=true`; `n2d`, `n4`, `c4d`, `n2`, and `c4` Supported, other listed x86_64 families Experimental; see [Spot VM preemption for CPU-only workloads](./preemption.md#spot-vm-preemption-for-cpu-only-workloads)). `cuda-checkpoint` restores onto the same GPU model and GPU count, so keep each GPU node pool or ComputeClass to one GPU architecture.
 - Set `terminationGracePeriodSeconds` high enough for in-place captures. The examples use 180, which gives Kueue, PriorityClass, and simulated preemptions a 170 s budget (`min(300 s, terminationGracePeriodSeconds - 10 s)`).
 - Use `hibernaut.gke.io/fallback-policy` to choose what happens when a warm restore is not possible. The default, `ColdRestart`, starts the workload again from the beginning, or from its own application checkpoint if it writes one. `Fail` stops the workload instead.
-- **Multi-container Pods (`containers[0]` only):** Hibernaut checkpoints and warm-restores only the primary container (`spec.containers[0]`). Secondary application containers and sidecars (such as logging, metrics, or proxy sidecars, as well as native `initContainer` sidecars with `restartPolicy: Always`) are **not** checkpointed and always **cold-start** on the replacement Pod alongside the warm-restored `containers[0]`. Place the GPU workload you want checkpointed in `spec.containers[0]`, and ensure sidecars tolerate restarting cleanly after a preemption.
+- **Multi-container Pods (`containers[0]` only):** Hibernaut checkpoints and warm-restores only the primary container (`spec.containers[0]`). Secondary application containers and sidecars (such as logging, metrics, or proxy sidecars, as well as native `initContainer` sidecars with `restartPolicy: Always`) are **not** checkpointed and always **cold-start** on the replacement Pod alongside the warm-restored `containers[0]`. Place the workload you want checkpointed in `spec.containers[0]`, and ensure sidecars tolerate restarting cleanly after a preemption. Multi-container Istio/Envoy sidecars are out of scope: standard Istio injection is **not** automatically bypassed (`NET_ADMIN` and `NET_RAW` are outside `isBypassedLinuxCapability`, and Istio CNI adds none), and `holdApplicationUntilProxyStarts` can place `istio-proxy` at `containers[0]` (causing Hibernaut to checkpoint the proxy instead of the workload); require `sidecar.istio.io/inject: "false"` on opted-in Pods.
 
 For the full list of Pod labels and annotations, see [`configuration.md`](./configuration.md#5-workload-pod-labels--annotations-reference).
 
@@ -107,7 +107,7 @@ Hibernaut supports single-node Kubeflow Trainer v2 `TrainJob` workloads (`numNod
 - Use `spec.runtimePatches` to attach `hibernaut.gke.io/enabled: "true"`, `terminationGracePeriodSeconds`, and your `nodeSelector` strictly to the trainer `replicatedJob` Pod template (do not label the top-level JobSet or initializer jobs).
 - Non-opted-in initializer `replicatedJobs` (such as `dataset-initializer` and `model-initializer`) are excluded from the single-Pod JobSet count when every active opted-in `replicatedJob` reaches them strictly via JobSet `dependsOn` edges with `status: "Complete"` through uniquely named, acyclic, non-opted-in intermediates (supporting both direct edges and multi-hop chains such as `node -> model-initializer -> dataset-initializer`). Concurrent, `status: "Ready"`, reversed, cyclic, opted-in intermediate, and `numNodes > 1` jobs stay bypassed fail-open with `MultiNodeUnsupported`.
 - Kueue eviction detection walks up to two `ownerReferences` hops through cached JobSet objects (`JobSet -> TrainJob`), requiring no extra RBAC.
-- **Verification scope (`v0.2.1`):** Verified end to end with a non-opted-in `dataset-initializer` (`dependsOn` `Complete`), `runtimePatches`, real 2-hop Kueue preemption, `numNodes: 2` bypass, and zero `TrainJob` RBAC. Remains `Experimental` pending multi-day soak coverage.
+- **Verification scope (`v0.2.2`):** Verified end to end in `v0.2.1` with a non-opted-in `dataset-initializer` (`dependsOn` `Complete`), `runtimePatches`, real 2-hop Kueue preemption, `numNodes: 2` bypass, and zero `TrainJob` RBAC, and re-verified on the frozen `v0.2.2` release-candidate digest with Kubeflow Trainer `v2.4.0` (cross-node warm restore, 1.468 s save / 798 ms restore, 0 cold restarts, zero `TrainJob` RBAC). Remains `Experimental` pending multi-day soak coverage.
 
 ```bash
 kubectl apply -n "${WORKLOAD_NS}" -f ./examples/trainjob-single-node.yaml
@@ -186,14 +186,17 @@ kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/statefulset-spot.yaml
 kubectl get hibernauts,statefulsets,pods -n "${WORKLOAD_NS}" -w
 ```
 
-## Deployment (`replicas = 1`) hibernate (Experimental)
+<a id="deployment-replicas--1-hibernate-experimental"></a>
+
+## Deployment (`replicas = 1`) hibernate
 
 Hibernaut can checkpoint and warm-restore a single-replica `apps/v1` `Deployment` on Spot preemption, Kueue or Pod disruption, and scale-to-zero hibernation (`1 -> 0 -> 1`).
 
 - **Eligibility:** `spec.replicas` must be `<= 1` (omitted defaults to `1` in Kubernetes), and `spec.strategy.type` must be `Recreate`, or `RollingUpdate` (or omitted default) with `maxSurge: 0` (or `"0%"`). Deployments with `replicas > 1` or `maxSurge > 0`, or whose lookup fails transiently, are admitted unchanged with an `UnsupportedWorkload` warning.
 - **Identity and rollout safety:** Hibernaut creates one CR named `deploy-<name>` (hash-truncated to 63 characters when long) and stamps `status.templateHash` with the Pod's `pod-template-hash` on first admission. A Pod warm-restores only when its `pod-template-hash` equals `status.templateHash`. On an image or template rollout (hash mismatch), admission abandons prior snapshots in status first (scheduling async deletion strictly in cluster-owned buckets), updates `status.templateHash`, and admits the new Pod in a clean `ColdRestart`.
 - **Zero rollout waste and scale-to-zero capture:** On an API delete without a disruption signal, `hibernaut-agent` captures only when `spec.replicas == 0`, the Deployment is not being deleted, and the Pod matches the Deployment's current ReplicaSet and template (simultaneous template edits plus scale-to-zero skip capture). Normal `replicas: 1` rollouts and `kubectl delete deployment` skip capture. Manually deleting a Pod (`kubectl delete pod`) while `replicas: 1` skips capture and the replacement Pod restores the last committed snapshot; run `kubectl rollout restart deployment/<name>` for a clean cold start. To disable capture on scale-to-zero while keeping preemption capture, add `hibernaut.gke.io/hibernate-on-scale-zero: "false"` to the Deployment or Pod template annotations.
-- **Retention and cross-cluster scope:** Scaled-to-zero snapshots stay retained in `Suspended` phase for `controller.suspendedPodRetentionSeconds` (86400 s / 24 h default), overridable via `hibernaut.gke.io/orphan-grace-period`. Deleting the Deployment or exceeding the retention window deletes the CR and removes its owned snapshots. In `v0.2.1`, `WorkloadState` hydration is skipped for all Deployments, so MultiKueue or cross-cluster Deployment continuation cold-starts cleanly.
+- **Retention and cross-cluster scope:** Scaled-to-zero snapshots stay retained in `Suspended` phase for `controller.suspendedPodRetentionSeconds` (86400 s / 24 h default), overridable via `hibernaut.gke.io/orphan-grace-period`. Deleting the Deployment or exceeding the retention window deletes the CR and removes its owned snapshots. In `v0.2.2`, `WorkloadState` hydration remains skipped for all Deployments (preserving `v0.2.0` `WorkloadState` HMAC compatibility), so MultiKueue or cross-cluster Deployment continuation cold-starts cleanly.
+- **Verification scope (`v0.2.2`):** Graduated to `Supported` in `v0.2.2` after 26/26 controlled `1 -> 0 -> 1` hibernation cycles and 4/4 `maxSurge: 0` template rollouts (clean fresh starts) in the 48.04 h soak, plus 2/2 organic GCE Spot warm restores in the `v0.2.2` CPU-only follow-on run (3/3 cumulative organic Spot with `v0.2.1`, 0 cold restarts).
 
 ```bash
 kubectl apply -n "${WORKLOAD_NS}" -f ./examples/deployment-hibernate.yaml
@@ -209,7 +212,7 @@ Single-worker `LeaderWorkerSet` groups (`size: 1`) resolve natively to `lws-<nam
 
 - Kueue eviction tracking walks up to two `ownerReferences` hops using already-cached `StatefulSet` objects (`Pod -> StatefulSet -> LeaderWorkerSet`), with no extra `LeaderWorkerSet` ClusterRole RBAC.
 - Each group replica uses its own independent checkpoint stream.
-- **Verification scope (`v0.2.1`):** Verified end to end without `allow-statefulset` (including 2-hop Kueue preemption, `size: 2` bypass, and zero `LeaderWorkerSet` RBAC). During the 36.10 h soak, it captured 1 organic Spot preemption cleanly and stayed `Suspended` awaiting `us-central1` L4 Spot capacity; remains `Experimental` pending full organic-soak restore coverage.
+- **Verification scope (`v0.2.2`):** Verified end to end in `v0.2.1` without `allow-statefulset` (including 2-hop Kueue preemption, `size: 2` bypass, and zero `LeaderWorkerSet` RBAC), and re-verified on the frozen `v0.2.2` release-candidate digest with LeaderWorkerSet `v1.1.0` (1.081 s save / 908 ms restore, `size: 2` bypassed). During the `v0.2.1` 36.10 h soak, it captured 1 organic Spot preemption cleanly and stayed `Suspended` awaiting `us-central1` L4 Spot capacity; remains `Experimental` pending full organic-soak restore coverage.
 
 ```bash
 kubectl apply -n "${WORKLOAD_NS}" -f ./examples/workloads/lws-single-node.yaml
@@ -222,7 +225,7 @@ KubeRay `RayCluster`, `RayJob`, and `RayService` Pods remain bypassed fail-open 
 
 ### Collapse single-node Ray to a `batch/v1` Job
 
-For single-node or 1-worker Ray workflows (up to 8 GPUs on one host), collapse the workload into a `batch/v1` `Job` calling `ray.init()` locally instead of deploying a `RayCluster`:
+For single-node or 1-worker Ray workflows (up to 8 GPUs on one host, or supported CPU-only nodes), collapse the workload into a `batch/v1` `Job` calling `ray.init()` locally instead of deploying a `RayCluster`. Always set `RAY_ENABLE_WINDOWS_OR_OSX_CLUSTER=0` (without it, spawning new `@ray.remote` actors after restore stalls) and do not use `runtime_env` (which fails capture with CRIU `Dump eventpoll` `-1 err:0`). Note the 512 MiB CRIU ghost-file limit if large unlinked Plasma objects accumulate:
 
 ```yaml
 apiVersion: batch/v1
@@ -308,7 +311,7 @@ Keep five operational gotchas in mind when running loosely coupled multi-Pod wor
 1. **Per-Pod workload keys and collision protection:** Every concurrently running Pod must map to a unique `Hibernaut` CR via a distinct `hibernaut.gke.io/workload-key` or `hibernaut.gke.io/replica-index`. If a second active Pod resolves to an already-bound `Hibernaut` CR without a distinct replica index, Hibernaut bypasses the newcomer fail-open (`Warning WorkloadKeyCollision`) and refuses conflicting commits so sibling Pods never overwrite each other's checkpoints.
 2. **PodGroup, Indexed Job, and JobSet sweep semantics:** Multi-Pod `PodGroup` members must carry a replica discriminator, and multi-Pod `Job` / `JobSet` sweeps must declare both `completionMode: Indexed` and `hibernaut.gke.io/independent-tasks: "true"`. Any Pod with multi-node environment variables (`NNODES > 1`, `GROUP_WORLD_SIZE > 1`, `WORLD_SIZE > podGPUs`, `LWS_GROUP_SIZE > 1`), `--nnodes > 1` arguments, or multi-worker LeaderWorkerSet annotations (`leaderworkerset.sigs.k8s.io/size > 1`) is bypassed fail-open (`MultiNodeUnsupported`).
 3. **Sub-node co-packing on multi-GPU nodes (for example 8x 1-GPU Pods on an 8-GPU host):** Co-packed captures share both the node-wide upload worker semaphore (`HIBERNAUT_GCS_SHARED_UPLOAD_WORKERS`, enabled by default so concurrent captures do not oversubscribe upload connections) and the node-wide transfer buffer pool (`agent.nodeMemoryBudgetMiB`), narrowing the shared compressed pool when `gcs.maxCompressedInflightMiB` is set explicitly (never multiplying per session). `hibernaut-agent` attributes live per-Pod VRAM via kubelet PodResources (caching VRAM before pausing NVML collectors) and bounds the static memcg fallback to `min(maxBound, pageAlign4K(T + max(4 GiB, headroom(n), T/4)))` where `T = n * min(HIBERNAUT_MEMCG_PER_GPU_EVACUATION_GIB, gpuMemoryTotal)`. On restore, `hibernaut-controller` caps each node's aggregate restore egress charge at `controller.estimatedNodeRestoreGbps` so 8 concurrent 1-GPU restores on one host do not starve restores on other nodes.
-4. **Multi-container sidecar cold-start (`containers[0]` only):** Hibernaut checkpoints and warm-restores only `spec.containers[0]`. Secondary application containers, logging/metrics/proxy sidecars, and native `initContainer` sidecars with `restartPolicy: Always` always cold-start on the replacement Pod alongside the warm-restored primary container.
+4. **Multi-container sidecar cold-start (`containers[0]` only):** Hibernaut checkpoints and warm-restores only `spec.containers[0]`. Secondary application containers, logging/metrics/proxy sidecars, and native `initContainer` sidecars with `restartPolicy: Always` always cold-start on the replacement Pod alongside the warm-restored primary container. Multi-container Istio/Envoy sidecars are out of scope: standard Istio injection is **not** automatically bypassed (`NET_ADMIN` and `NET_RAW` are outside `isBypassedLinuxCapability`, and Istio CNI adds none), and `holdApplicationUntilProxyStarts` can place `istio-proxy` at `containers[0]` (causing Hibernaut to checkpoint the proxy instead of the workload); require `sidecar.istio.io/inject: "false"` on opted-in Pods.
 5. **Preemption and failure independence:** Each Pod replica has its own `Hibernaut` CR and checkpoint lifecycle. A Spot preemption, Kueue eviction, manual `hibernaut.gke.io/trigger-preemption: "true"` capture, or `fallback-policy: Fail` halt affects only that individual replica index without stopping or checkpointing healthy sibling Pods.
 
 ## Multi-process launchers and CUDA Graphs
@@ -317,7 +320,7 @@ Hibernaut works with common single-node launchers without extra configuration:
 
 - `torchrun`, `torch.multiprocessing.spawn`, and custom `multiprocessing` scripts work as is. Hibernaut counts the active GPU processes on each capture and restore, up to 64 local processes.
 - Do not set `LOCAL_WORLD_SIZE` or `NPROC_PER_NODE` lower than the number of GPU processes. Hibernaut raises a lower value to the active process count and logs a warning.
-- Single-node Ray, started with `ray.init()` inside one Pod, is supported, including fractional-GPU actors. If your script starts new `@ray.remote` actors after a restore on another node, set `RAY_ENABLE_WINDOWS_OR_OSX_CLUSTER=0` in the container environment from the start, before `ray.init()` runs. This setting binds Ray's internal services and dashboard to `127.0.0.1`.
+- Single-node Ray, started with `ray.init()` inside one Pod, warm-restores existing actors and spawns new `@ray.remote` actors when `RAY_ENABLE_WINDOWS_OR_OSX_CLUSTER=0` is set from initial launch before `ray.init()` runs (binding Ray's internal services and dashboard to `127.0.0.1`) and `runtime_env` is **not** used. Verified live on `rayproject/ray:2.40.0-py311-cpu` (`n2d-standard-8`, `16Gi` memory limit) with both default Plasma sizing and `object_store_memory=256MiB` (note CRIU's 512 MiB ghost-file limit if large unlinked Plasma objects accumulate). Without `RAY_ENABLE_WINDOWS_OR_OSX_CLUSTER=0`, spawning a new `@ray.remote` actor after restore stalls; with `runtime_env` enabled, capture fails with CRIU `Dump eventpoll` (`-1 err:0`). Multi-node Ray and KubeRay `RayCluster`/`RayJob` remain unsupported (bypassed fail-open).
 - CUDA Graphs restore when their memory is private to one GPU. CUDA Graphs combined with peer-to-peer, IPC, or NVLS multicast buffers fall back to a cold restart. When you use CUDA Graphs with NCCL on multi-GPU H100, H200, or B200 nodes, set `NCCL_NVLS_ENABLE=0`.
 - Containers with `securityContext.readOnlyRootFilesystem: true` are supported.
 
@@ -337,6 +340,7 @@ When an opted-in Pod does not meet the requirements, Hibernaut admits it unchang
 | Slurm (Slinky `NodeSet` or `slurmd`) Pods | `SlurmUnsupported` |
 | Privileged containers | `PrivilegedUnsupported` |
 | `hostNetwork`, `hostPID`, or `hostIPC` | `HostNamespaceUnsupported` |
+| `spec.runtimeClassName` other than unset, `""`, exact `"runc"`, or an entry in `controller.allowedRuntimeClasses` (including `"nvidia"`, `"gvisor"`, and `"kata"`), or a containerd runtime other than `io.containerd.runc.v2` | `RuntimeClassUnsupported` |
 
 Pods with `hostPath` volumes, a shared process namespace, elevated Linux capabilities, or mounts over system paths are also bypassed. For the complete list, see [`security-model.md`](./security-model.md).
 

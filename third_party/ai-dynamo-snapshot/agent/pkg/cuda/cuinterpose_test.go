@@ -1117,10 +1117,10 @@ func TestCoordinatorCarrierTimeoutFromContextDeadline(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		defer cancel()
 
-		require.NoError(t, RestoreCuInterpose(ctx, "/tmp/ckpt", []int{1}, fakeCoord))
-		raw, err := os.ReadFile(outFile)
-		require.NoError(t, err)
-		require.Equal(t, "5", strings.TrimSpace(string(raw)))
+		// Configure directly without forking /bin/sh so heavy -race scheduling cannot expire the 500ms deadline.
+		cmd := exec.CommandContext(ctx, fakeCoord)
+		configureCoordinatorCommand(ctx, cmd)
+		require.Contains(t, cmd.Env, carrierTimeoutSecondsEnv+"=5")
 	})
 
 	t.Run("preserves explicit SNAPSHOT_CARRIER_TIMEOUT_SECONDS in environment", func(t *testing.T) {

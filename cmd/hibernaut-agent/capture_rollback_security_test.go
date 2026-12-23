@@ -1142,8 +1142,8 @@ func TestParallelMetadataPollingLatchBudgetClampAndVarLibKubeletConfig(t *testin
 	})
 
 	// 1. Verify checkGCEPreemption polls /preempted and /maintenance-event in parallel with
-	//    250ms timeout, NEVER requests /preemption-notice, ignores "NONE" / unrelated strings,
-	//    and triggers on TERMINATE_ON_HOST_MAINTENANCE / MIGRATE_ON_HOST_MAINTENANCE.
+	//    250ms timeout, NEVER requests /preemption-notice, ignores "NONE" / unrelated strings
+	//    and MIGRATE_ON_HOST_MAINTENANCE, and triggers only on TERMINATE_ON_HOST_MAINTENANCE.
 	var sawPreemptionNotice atomic.Bool
 	var maintResp atomic.Value
 	maintResp.Store("NONE")
@@ -1197,7 +1197,12 @@ func TestParallelMetadataPollingLatchBudgetClampAndVarLibKubeletConfig(t *testin
 	// Unrelated substring must NOT trigger false positive.
 	maintResp.Store("SCHEDULED_NONE_UPCOMING")
 	if agent.checkGCEPreemption(ctx) {
-		t.Fatal("expected arbitrary non-TERMINATE/MIGRATE maintenance string to return false")
+		t.Fatal("expected arbitrary non-TERMINATE maintenance string to return false")
+	}
+	// Transparent live migration must NOT trigger preemption, cordon, or capture.
+	maintResp.Store("MIGRATE_ON_HOST_MAINTENANCE")
+	if agent.checkGCEPreemption(ctx) {
+		t.Fatal("expected MIGRATE_ON_HOST_MAINTENANCE to return false")
 	}
 	// Active maintenance signal returns true.
 	maintResp.Store("TERMINATE_ON_HOST_MAINTENANCE")

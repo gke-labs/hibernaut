@@ -1366,6 +1366,42 @@ func podHasHardIncompatibleAcceleratorAntiAffinity(p *corev1.Pod) bool {
 	return false
 }
 
+// podHasHardHostnameNotInCovering reports whether every required nodeSelectorTerm on p
+// excludes all non-empty hostnames in nodes via kubernetes.io/hostname NotIn expressions.
+func podHasHardHostnameNotInCovering(p *corev1.Pod, nodes []string) bool {
+	if p == nil || len(nodes) == 0 || p.Spec.Affinity == nil || p.Spec.Affinity.NodeAffinity == nil ||
+		p.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		return false
+	}
+	terms := p.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms
+	if len(terms) == 0 {
+		return false
+	}
+	required := dedupTrimmedStrings(nodes...)
+	if len(required) == 0 {
+		return false
+	}
+	for _, term := range terms {
+		excluded := make(map[string]struct{}, len(required))
+		for _, expr := range term.MatchExpressions {
+			if expr.Key != "kubernetes.io/hostname" || expr.Operator != corev1.NodeSelectorOpNotIn {
+				continue
+			}
+			for _, v := range expr.Values {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					excluded[trimmed] = struct{}{}
+				}
+			}
+		}
+		for _, node := range required {
+			if _, ok := excluded[node]; !ok {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Context, sm *unstructured.Unstructured, dm desiredMigration) *unstructured.Unstructured {
 	if c == nil || c.clientset == nil || c.dynClient == nil || sm == nil || ctx.Err() != nil {
 		return sm
@@ -1390,9 +1426,12 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 	}
 	rawIncompat, _, _ := unstructured.NestedStringSlice(sm.Object, "status", "incompatibleAccelerators")
 	incompatAccels := dedupTrimmedStrings(rawIncompat...)
-	if len(incompatAccels) == 0 {
+	rawIncompatNodes, _, _ := unstructured.NestedStringSlice(sm.Object, "status", "incompatibleRestoreNodes")
+	incompatNodes := dedupTrimmedStrings(rawIncompatNodes...)
+	if len(incompatAccels) == 0 && len(incompatNodes) == 0 {
 		return sm
 	}
+	cpuNodeFallback := len(incompatAccels) == 0 && len(incompatNodes) > 0
 	timeout := c.effectiveIncompatibleAccelPendingTimeout()
 	if timeout <= 0 {
 		return sm
@@ -1413,7 +1452,14 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 			continue
 		}
 		restoreFrom := strings.TrimSpace(p.Annotations[annRestoreFrom])
-		if !podHasHardIncompatibleAcceleratorAntiAffinity(p) || restoreFrom == "" || strings.HasPrefix(restoreFrom, pendingRestorePrefix) {
+		if restoreFrom == "" || strings.HasPrefix(restoreFrom, pendingRestorePrefix) {
+			continue
+		}
+		if cpuNodeFallback {
+			if workload.PodRequestsGPUs(p) || !podHasHardHostnameNotInCovering(p, incompatNodes) {
+				continue
+			}
+		} else if !podHasHardIncompatibleAcceleratorAntiAffinity(p) {
 			continue
 		}
 		unschedDur, isUnsched := podUnschedulableFor(p, now, timeout, true)
@@ -1426,7 +1472,14 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 			return sm
 		}
 		liveRestoreFrom := strings.TrimSpace(livePod.Annotations[annRestoreFrom])
-		if !podHasHardIncompatibleAcceleratorAntiAffinity(livePod) || liveRestoreFrom == "" || strings.HasPrefix(liveRestoreFrom, pendingRestorePrefix) {
+		if liveRestoreFrom == "" || strings.HasPrefix(liveRestoreFrom, pendingRestorePrefix) {
+			return sm
+		}
+		if cpuNodeFallback {
+			if workload.PodRequestsGPUs(livePod) || !podHasHardHostnameNotInCovering(livePod, incompatNodes) {
+				return sm
+			}
+		} else if !podHasHardIncompatibleAcceleratorAntiAffinity(livePod) {
 			return sm
 		}
 		// Decide before mutating Hibernaut.status whether the stuck Pod can
@@ -1437,7 +1490,11 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 			if standaloneWorkload {
 				podDesc = "Standalone workload-key Pod"
 			}
-			c.warnStuckPendingPodNotRecreated(ctx, sm, dm, livePod, unschedDur, podDesc, "incompatibleAccelerators nodeAffinity")
+			affinityDesc := "incompatibleAccelerators nodeAffinity"
+			if cpuNodeFallback {
+				affinityDesc = "incompatibleRestoreNodes nodeAffinity"
+			}
+			c.warnStuckPendingPodNotRecreated(ctx, sm, dm, livePod, unschedDur, podDesc, affinityDesc)
 			return sm
 		}
 
@@ -1454,7 +1511,13 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 		}
 		liveRawIncompat, _, _ := unstructured.NestedStringSlice(liveSM.Object, "status", "incompatibleAccelerators")
 		liveIncompatAccels := dedupTrimmedStrings(liveRawIncompat...)
-		if len(liveIncompatAccels) == 0 {
+		liveRawIncompatNodes, _, _ := unstructured.NestedStringSlice(liveSM.Object, "status", "incompatibleRestoreNodes")
+		liveIncompatNodes := dedupTrimmedStrings(liveRawIncompatNodes...)
+		if cpuNodeFallback {
+			if len(liveIncompatAccels) != 0 || len(liveIncompatNodes) == 0 || !podHasHardHostnameNotInCovering(livePod, liveIncompatNodes) {
+				return liveSM
+			}
+		} else if len(liveIncompatAccels) == 0 {
 			return liveSM
 		}
 		targetAccel, _, _ := unstructured.NestedString(liveSM.Object, "status", "targetAccelerator")
@@ -1513,8 +1576,17 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 		if isFailClosed {
 			msg := fmt.Sprintf("Warm-restore replacement Pod %s/%s remained Pending (Unschedulable) for %s (>= %s) with excluded incompatibleAccelerators [%s] and no schedulable %s capacity; transitioning to Failed under fallbackPolicy=Fail",
 				dm.Namespace, livePod.Name, unschedDur.Round(time.Second), timeout, strings.Join(liveIncompatAccels, ", "), accelDesc)
+			failReason := failureReasonIncompatibleAccelUnschedulable
+			if cpuNodeFallback {
+				msg = fmt.Sprintf("Warm-restore replacement 0-GPU Pod %s/%s remained Pending (Unschedulable) for %s (>= %s) with excluded incompatibleRestoreNodes [%s] and no schedulable compatible CPU node; transitioning to Failed under fallbackPolicy=Fail",
+					dm.Namespace, livePod.Name, unschedDur.Round(time.Second), timeout, strings.Join(liveIncompatNodes, ", "))
+				failReason = failureReasonIncompatibleRestoreNodeUnschedulable
+				status["restoreAttempts"] = int64(0)
+				status["restoreInterruptions"] = int64(0)
+				status["incompatibleRestoreNodes"] = []interface{}{}
+			}
 			status["phase"] = "Failed"
-			status["failureReason"] = failureReasonIncompatibleAccelUnschedulable
+			status["failureReason"] = failReason
 			status["message"] = msg
 			status["activePod"] = ""
 			status["activePodUID"] = ""
@@ -1529,7 +1601,11 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 			}
 			sm = updated
 			c.recordFailedSnapshotProtection(sm, now)
-			c.emitEvent(ctx, corev1.EventTypeWarning, reasonIncompatibleAcceleratorFallback, msg, refs...)
+			eventReason := reasonIncompatibleAcceleratorFallback
+			if cpuNodeFallback {
+				eventReason = failureReasonIncompatibleRestoreNodeUnschedulable
+			}
+			c.emitEvent(ctx, corev1.EventTypeWarning, eventReason, msg, refs...)
 			c.syncWorkloadStateToGCS(ctx, sm, dm.LogicalKey)
 		} else {
 			// Persist abandoned snapshot IDs + expiry atomically in
@@ -1549,6 +1625,14 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 			coldCount, _, _ := unstructured.NestedInt64(smCopy.Object, "status", "coldRestartCount")
 			msg := fmt.Sprintf("Warm-restore replacement Pod %s/%s remained Pending (Unschedulable) for %s (>= %s) with excluded incompatibleAccelerators [%s] and no schedulable %s capacity; clearing incompatibleAccelerators and falling back to step-0 ColdRestart",
 				dm.Namespace, livePod.Name, unschedDur.Round(time.Second), timeout, strings.Join(liveIncompatAccels, ", "), accelDesc)
+			coldRestartReason := reasonIncompatibleAcceleratorFallback
+			if cpuNodeFallback {
+				msg = fmt.Sprintf("Warm-restore replacement 0-GPU Pod %s/%s remained Pending (Unschedulable) for %s (>= %s) with excluded incompatibleRestoreNodes [%s] and no schedulable compatible CPU node; clearing incompatibleRestoreNodes and falling back to step-0 ColdRestart",
+					dm.Namespace, livePod.Name, unschedDur.Round(time.Second), timeout, strings.Join(liveIncompatNodes, ", "))
+				coldRestartReason = failureReasonIncompatibleRestoreNodeUnschedulable
+				status["restoreAttempts"] = int64(0)
+				status["restoreInterruptions"] = int64(0)
+			}
 			status["phase"] = "Migrating (ColdRestart)"
 			status["coldRestartCount"] = coldCount + 1
 			status["activePod"] = ""
@@ -1569,7 +1653,7 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 			status["restoreTargetSnapshotID"] = ""
 			status["exhaustedSnapshotID"] = ""
 			status["activeRestoreSnapshotID"] = ""
-			status["lastColdRestartReason"] = reasonIncompatibleAcceleratorFallback
+			status["lastColdRestartReason"] = coldRestartReason
 			status["message"] = msg
 			status["lastTransitionTime"] = nowStr
 			_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
@@ -1580,7 +1664,11 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 			sm = updated
 			c.recordFailedSnapshotProtection(sm, now)
 			metrics.Default().RecordColdRestart("compat")
-			c.emitEvent(ctx, corev1.EventTypeWarning, reasonIncompatibleAcceleratorFallback, msg, refs...)
+			eventReason := reasonIncompatibleAcceleratorFallback
+			if cpuNodeFallback {
+				eventReason = failureReasonIncompatibleRestoreNodeUnschedulable
+			}
+			c.emitEvent(ctx, corev1.EventTypeWarning, eventReason, msg, refs...)
 			var coldRefs []events.ObjectRef
 			coldRefs = append(coldRefs, events.RefFromUnstructured(sm, "hibernaut.gke.io/v1alpha1", "Hibernaut"))
 			if ownerRef.Name != "" {

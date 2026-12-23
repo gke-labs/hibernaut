@@ -933,6 +933,9 @@ func (c *Controller) detectSlurmOrPrivilegedBypass(pod *corev1.Pod) (string, str
 			return events.ReasonPrivilegedUnsupported, reason
 		}
 	}
+	if unsupRC, reason := workload.PodHasUnsupportedRuntimeClass(pod, c.allowedRuntimeClasses); unsupRC {
+		return workload.EventReasonRuntimeClassUnsupported, reason
+	}
 	if workload.PodRequestsTPUs(pod) {
 		return workload.EventReasonTPUUnsupported, "Pod requests google.com/tpu accelerator resources, which are not supported by Hibernaut; pod admitted unmutated"
 	}

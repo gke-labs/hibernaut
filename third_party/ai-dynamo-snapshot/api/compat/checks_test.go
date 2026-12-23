@@ -109,6 +109,16 @@ func TestCPUFeaturesCheck(t *testing.T) {
 			}},
 		},
 		{
+			name:   "Intel TSX hle and rtm mismatch is caught on AMD targets",
+			source: features("avx2", "bmi2", "fma", "hle", "rtm"),
+			target: features("avx2", "bmi2", "fma", "sha_ni"),
+			want: []Mismatch{{
+				Check:  CheckCPUFeatureSet,
+				Source: "hle,rtm",
+				Target: "missing",
+			}},
+		},
+		{
 			name:   "arm64 SVE and BF16 mismatch is caught",
 			source: features("fp", "asimd", "sve", "sve2", "bf16", "i8mm"),
 			target: features("fp", "asimd"),
