@@ -232,12 +232,6 @@ func TestInformerListersByMigrationIndexAndSteadyStateZeroList(t *testing.T) {
 		t.Fatalf("expected fallback listPodsForMigrationReadOnly to find annotation-matched pod, got len=%d err=%v", len(fallbackPods), err)
 	}
 
-	// 2. Start leader informers and verify "byMigration" pod indexer for both label and annotation keys.
-	infCtx, cancelInf := context.WithCancel(ctx)
-	defer cancelInf()
-	ctrl.startLeaderInformers(infCtx)
-	waitForInformersReadyForTest(t, ctrl)
-
 	var k8sListCalls atomic.Int64
 	var dynListCalls atomic.Int64
 	k8sClient.PrependReactor("list", "*", func(_ k8stesting.Action) (bool, runtime.Object, error) {
@@ -248,6 +242,12 @@ func TestInformerListersByMigrationIndexAndSteadyStateZeroList(t *testing.T) {
 		dynListCalls.Add(1)
 		return false, nil, nil
 	})
+
+	// 2. Start leader informers and verify "byMigration" pod indexer for both label and annotation keys.
+	infCtx, cancelInf := context.WithCancel(ctx)
+	defer cancelInf()
+	ctrl.startLeaderInformers(infCtx)
+	waitForInformersReadyForTest(t, ctrl)
 
 	// Allow initial informer watches and first settle pass to converge.
 	ctrl.reconcileWorkloads(ctx)

@@ -89,6 +89,21 @@ func configureWebhookRestConfig(restCfg *rest.Config) {
 	wrapRestConfigTransport(restCfg, "webhook")
 }
 
+func configureGangRestConfig(restCfg *rest.Config) {
+	if restCfg == nil {
+		return
+	}
+	restCfg.QPS = float32(parsePositiveFloatEnv("HIBERNAUT_GANG_KUBE_QPS", float64(defaultGangKubeQPS)))
+	burst := defaultGangKubeBurst
+	if raw := strings.TrimSpace(os.Getenv("HIBERNAUT_GANG_KUBE_BURST")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			burst = n
+		}
+	}
+	restCfg.Burst = burst
+	wrapRestConfigTransport(restCfg, "gang")
+}
+
 func (c *Controller) webhookKubeClient() kubernetes.Interface {
 	if c == nil {
 		return nil
@@ -107,6 +122,30 @@ func (c *Controller) webhookDynamicClient() dynamic.Interface {
 		return c.webhookDynClient
 	}
 	return c.dynClient
+}
+
+func (c *Controller) gangKubeClient() kubernetes.Interface {
+	if c == nil {
+		return nil
+	}
+	if c.gangClientset != nil {
+		return c.gangClientset
+	}
+	return c.webhookKubeClient()
+}
+
+func (c *Controller) gangDynamicClient() dynamic.Interface {
+	if c == nil {
+		return nil
+	}
+	if c.gangDynClient != nil {
+		return c.gangDynClient
+	}
+	return c.webhookDynamicClient()
+}
+
+func (c *Controller) isStandby() bool {
+	return c != nil && c.leaderElectionEnabled.Load() && !c.isLeader.Load()
 }
 
 func (c *Controller) listersReady() bool {
@@ -288,13 +327,13 @@ func (c *Controller) hasInformerPodRestoringFrom(ns, snapID string) (referenced 
 	if ns != "" {
 		indexKey = ns + "/" + snapID
 	}
-	checkIndexer := func(idx cache.Indexer) bool {
+	checkIndexer := func(idx cache.Indexer) (bool, bool) {
 		if idx == nil {
-			return false
+			return false, true
 		}
 		objs, err := idx.ByIndex(podByRestoreFromIndex, indexKey)
 		if err != nil {
-			return false
+			return false, false
 		}
 		for _, obj := range objs {
 			p, ok := obj.(*corev1.Pod)
@@ -307,16 +346,35 @@ func (c *Controller) hasInformerPodRestoringFrom(ns, snapID string) (referenced 
 			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed || isPodDisowned(p) {
 				continue
 			}
+			if p.DeletionTimestamp != nil && isPodRestoreProvenFinished(p) {
+				continue
+			}
 			if normalizeRestoreFromSnapshotID(p.Annotations[annRestoreFrom]) == snapID {
-				return true
+				return true, true
 			}
 		}
-		return false
+		return false, true
 	}
-	if checkIndexer(podIdx) || checkIndexer(disIdx) {
+	podRef, podOK := checkIndexer(podIdx)
+	if !podOK {
+		return false, false
+	}
+	if podRef {
 		return true, true
 	}
-	return false, true
+	disRef, disOK := checkIndexer(disIdx)
+	if !disOK {
+		return false, false
+	}
+	return disRef, true
+}
+
+func isPodRestoreProvenFinished(p *corev1.Pod) bool {
+	if p == nil || p.Annotations == nil {
+		return false
+	}
+	return strings.TrimSpace(p.Annotations["hibernaut.gke.io/restored"]) == "true" ||
+		strings.TrimSpace(p.Annotations["hibernaut.gke.io/cold-restarted"]) == "true"
 }
 
 func (c *Controller) informerTransformFunc() cache.TransformFunc {
@@ -400,6 +458,54 @@ func (c *Controller) getCachedPod(ns, name string) *corev1.Pod {
 		return nil
 	}
 	return p.DeepCopy()
+}
+
+// getCachedGangPodReadOnly reads a Pod from the synced leader Pod lister or, on a standby
+// replica, the synced standby Pod indexer. The second return value reports whether a synced
+// Pod cache was available.
+func (c *Controller) getCachedGangPodReadOnly(ns, name string) (*corev1.Pod, bool) {
+	if c == nil || ns == "" || name == "" {
+		return nil, false
+	}
+	c.informersMu.RLock()
+	leaderReady := c.listersReady()
+	lister := c.podLister
+	synced := c.podInformerSynced
+	disownedLister := c.disownedPodLister
+	disownedSynced := c.disownedPodInformerSynced
+	standbyIndexer := c.standbyPodIndexer
+	standbySynced := c.standbyPodInformerSynced
+	standbyDisownedIndexer := c.standbyDisownedPodIndexer
+	standbyDisownedSynced := c.standbyDisownedPodInformerSynced
+	c.informersMu.RUnlock()
+	if leaderReady && lister != nil && synced != nil && synced() {
+		if p, err := lister.Pods(ns).Get(name); err == nil && p != nil {
+			return p, true
+		}
+		if disownedLister != nil && disownedSynced != nil && disownedSynced() {
+			if p, err := disownedLister.Pods(ns).Get(name); err == nil && p != nil {
+				return p, true
+			}
+		}
+		return nil, true
+	}
+	if standbyIndexer != nil && standbySynced != nil && standbySynced() {
+		key := ns + "/" + name
+		if obj, exists, err := standbyIndexer.GetByKey(key); err == nil && exists {
+			if p, ok := obj.(*corev1.Pod); ok && p != nil {
+				return p, true
+			}
+		}
+		if standbyDisownedIndexer != nil && standbyDisownedSynced != nil && standbyDisownedSynced() {
+			if obj, exists, err := standbyDisownedIndexer.GetByKey(key); err == nil && exists {
+				if p, ok := obj.(*corev1.Pod); ok && p != nil {
+					return p, true
+				}
+			}
+		}
+		return nil, true
+	}
+	return nil, false
 }
 
 func (c *Controller) getCachedNodeReadOnly(name string) *corev1.Node {
@@ -905,6 +1011,9 @@ func (c *Controller) resolvePodTargetWithMode(ctx context.Context, pod *corev1.P
 	if t, matched := workload.ResolvePodTarget(pod); matched {
 		return t, true, nil, "", ""
 	}
+	if t, matched := c.resolveGangStampedPodTarget(pod); matched {
+		return t, true, nil, "", ""
+	}
 	dep, depName, reason, err := c.resolveDeploymentForPod(ctx, pod, liveDeploy)
 	if err != nil {
 		return workload.Target{}, false, nil, depName, fmt.Sprintf("failed to inspect owning Deployment for Pod %s/%s (%v); failing open without Hibernaut mutation", pod.Namespace, cmp.Or(pod.Name, pod.GenerateName), err)
@@ -1007,6 +1116,38 @@ func (c *Controller) getCachedPyTorchJobReadOnly(ns, name string) *unstructured.
 	if !ok {
 		return nil
 	}
+	return u
+}
+
+func (c *Controller) getCachedTrainJobReadOnly(ns, name string) *unstructured.Unstructured {
+	if ns == "" || name == "" {
+		return nil
+	}
+	u, _ := c.getCachedOptionalGVRWithState(trainJobGVR, ns, name)
+	return u
+}
+
+func (c *Controller) getCachedLWSReadOnly(ns, name string) *unstructured.Unstructured {
+	if ns == "" || name == "" {
+		return nil
+	}
+	u, _ := c.getCachedOptionalGVRWithState(lwsGVR, ns, name)
+	return u
+}
+
+func (c *Controller) getCachedRayClusterReadOnly(ns, name string) *unstructured.Unstructured {
+	if ns == "" || name == "" {
+		return nil
+	}
+	u, _ := c.getCachedOptionalGVRWithState(rayClusterGVR, ns, name)
+	return u
+}
+
+func (c *Controller) getCachedRayJobReadOnly(ns, name string) *unstructured.Unstructured {
+	if ns == "" || name == "" {
+		return nil
+	}
+	u, _ := c.getCachedOptionalGVRWithState(rayJobGVR, ns, name)
 	return u
 }
 
@@ -1170,6 +1311,18 @@ func (c *Controller) optionalCRDStateForGVRLocked(gvr schema.GroupVersionResourc
 	case pyTorchJobGVR:
 		lister = c.pyTorchJobLister
 		synced = c.pyTorchJobInformerSynced
+	case trainJobGVR:
+		lister = c.trainJobLister
+		synced = c.trainJobInformerSynced
+	case lwsGVR:
+		lister = c.lwsLister
+		synced = c.lwsInformerSynced
+	case rayClusterGVR:
+		lister = c.rayClusterLister
+		synced = c.rayClusterInformerSynced
+	case rayJobGVR:
+		lister = c.rayJobLister
+		synced = c.rayJobInformerSynced
 	case computeClassGVR:
 		lister = c.computeClassLister
 		synced = c.computeClassInformerSynced
@@ -1228,6 +1381,14 @@ func (c *Controller) optionalCRDStateForWorkloadKind(kind string) optionalCRDSta
 		return c.optionalCRDStateForGVR(jobSetGVR)
 	case workload.KindPyTorchJob:
 		return c.optionalCRDStateForGVR(pyTorchJobGVR)
+	case workload.KindTrainJob:
+		return c.optionalCRDStateForGVR(trainJobGVR)
+	case workload.KindLeaderWorkerSet:
+		return c.optionalCRDStateForGVR(lwsGVR)
+	case workload.KindRayCluster:
+		return c.optionalCRDStateForGVR(rayClusterGVR)
+	case workload.KindRayJob:
+		return c.optionalCRDStateForGVR(rayJobGVR)
 	default:
 		return optionalCRDStateSynced
 	}
@@ -1243,6 +1404,10 @@ func (c *Controller) unsyncedOrForbiddenOptionalWorkloadCRD() string {
 	}{
 		{jobSetGVR, "jobset"},
 		{pyTorchJobGVR, "pytorchjob"},
+		{trainJobGVR, "trainjob"},
+		{lwsGVR, "leaderworkerset"},
+		{rayClusterGVR, "raycluster"},
+		{rayJobGVR, "rayjob"},
 	} {
 		st := c.optionalCRDStateForGVR(entry.gvr)
 		if st == optionalCRDStateUnsynced || st == optionalCRDStateForbidden {

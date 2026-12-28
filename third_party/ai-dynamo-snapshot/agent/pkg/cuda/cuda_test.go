@@ -1262,6 +1262,38 @@ func TestFilterProcessesCheckedSurfacesUnsupportedDriver(t *testing.T) {
 			t.Fatalf("FilterProcessesChecked() = %v, want [102]", pids)
 		}
 	})
+
+	t.Run("timeout and cancel return parent ctx error instead of partial results", func(t *testing.T) {
+		script := filepath.Join(t.TempDir(), "fake-helper-slow.sh")
+		content := "#!/bin/sh\nif [ \"$3\" = \"101\" ]; then echo 1010; exit 0; fi\nexec sleep 5\n"
+		if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cudaCheckpointHelperBinary = script
+
+		tCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		pids, err := FilterProcessesChecked(tCtx, []int{101, 102}, logr.Discard())
+		if !errors.Is(err, context.DeadlineExceeded) || pids != nil {
+			t.Fatalf("FilterProcessesChecked(timeout) = (%v, %v), want (nil, DeadlineExceeded)", pids, err)
+		}
+
+		cCtx, cCancel := context.WithCancel(context.Background())
+		cCancel()
+		pids, err = FilterProcessesChecked(cCtx, []int{101, 102}, logr.Discard())
+		if !errors.Is(err, context.Canceled) || pids != nil {
+			t.Fatalf("FilterProcessesChecked(canceled) = (%v, %v), want (nil, Canceled)", pids, err)
+		}
+
+		pids, err = FilterProcessesChecked(cCtx, nil, logr.Discard())
+		if !errors.Is(err, context.Canceled) || pids != nil {
+			t.Fatalf("FilterProcessesChecked(canceled, empty) = (%v, %v), want (nil, Canceled)", pids, err)
+		}
+		pids, err = FilterProcessesChecked(tCtx, []int{}, logr.Discard())
+		if !errors.Is(err, context.DeadlineExceeded) || pids != nil {
+			t.Fatalf("FilterProcessesChecked(timeout, empty) = (%v, %v), want (nil, DeadlineExceeded)", pids, err)
+		}
+	})
 }
 
 func TestRollbackCheckpointedProcessTree(t *testing.T) {

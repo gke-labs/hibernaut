@@ -42,12 +42,10 @@ const (
 // extractKueueWorkloadEviction inspects a Kueue Workload and returns whether it is
 // currently Evicted=True, its eviction reason, and all lookup keys used by
 // collectDesiredMigrations / lookupKindPodKueueEviction.
-func extractKueueWorkloadEviction(wl *unstructured.Unstructured) (bool, kueueEvictionInfo, []string) {
+func extractKueueWorkloadEvictionInfo(wl *unstructured.Unstructured) (bool, kueueEvictionInfo) {
 	if wl == nil {
-		return false, kueueEvictionInfo{}, nil
+		return false, kueueEvictionInfo{}
 	}
-	evicted := false
-	reason := ""
 	conds, _, _ := unstructured.NestedSlice(wl.Object, "status", "conditions")
 	for _, raw := range conds {
 		cm, ok := raw.(map[string]interface{})
@@ -57,17 +55,19 @@ func extractKueueWorkloadEviction(wl *unstructured.Unstructured) (bool, kueueEvi
 		cType, _ := cm["type"].(string)
 		cStatus, _ := cm["status"].(string)
 		if cType == "Evicted" && cStatus == "True" {
-			evicted = true
-			reason, _ = cm["reason"].(string)
-			break
+			reason, _ := cm["reason"].(string)
+			return true, kueueEvictionInfo{evicted: true, reason: reason}
 		}
 	}
-	if !evicted {
-		return false, kueueEvictionInfo{}, nil
+	return false, kueueEvictionInfo{}
+}
+
+func extractKueueWorkloadLookupKeys(wl *unstructured.Unstructured, includeAllPodGroups bool) []string {
+	if wl == nil {
+		return nil
 	}
 	ns := wl.GetNamespace()
 	wlName := wl.GetName()
-	info := kueueEvictionInfo{evicted: true, reason: reason}
 	keys := make([]string, 0, 6)
 	addKey := func(k string) {
 		if k != "" && !slices.Contains(keys, k) {
@@ -87,18 +87,22 @@ func extractKueueWorkloadEviction(wl *unstructured.Unstructured) (bool, kueueEvi
 	}
 	hasPodOwnerRef := false
 	hasForeignNonPodOwner := false
+	hasNonPodNonLWSOwner := false
 	for _, ref := range wl.GetOwnerReferences() {
 		if ref.Kind == workload.KindPod {
 			hasPodOwnerRef = true
 		} else {
 			hasForeignNonPodOwner = true
+			if ref.Kind != workload.KindLWS && ref.Kind != workload.KindLeaderWorkerSet {
+				hasNonPodNonLWSOwner = true
+			}
 		}
 		addKey(fmt.Sprintf("%s/%s/%s", ns, ref.Kind, ref.Name))
 		if ref.UID != "" {
 			addKey(fmt.Sprintf("%s/uid/%s", ns, string(ref.UID)))
 		}
 	}
-	if !hasForeignNonPodOwner {
+	if includeAllPodGroups || !hasNonPodNonLWSOwner {
 		if wlLabels := wl.GetLabels(); wlLabels != nil {
 			if pgName := strings.TrimSpace(wlLabels[workload.LabelKueuePodGroupName]); pgName != "" {
 				addKey(ns + "/pod-group/" + pgName)
@@ -110,25 +114,69 @@ func extractKueueWorkloadEviction(wl *unstructured.Unstructured) (bool, kueueEvi
 			}
 		}
 	}
-	isPodGroupWorkload := !hasForeignNonPodOwner && (wlJobUID == "unknown" || (wlJobUID == "" && !hasPodOwnerRef))
+	allowNameAsPodGroup := !hasForeignNonPodOwner
+	if includeAllPodGroups {
+		allowNameAsPodGroup = !hasNonPodNonLWSOwner
+	}
+	isPodGroupWorkload := allowNameAsPodGroup && (wlJobUID == "unknown" || (wlJobUID == "" && !hasPodOwnerRef))
 	if isPodGroupWorkload {
 		addKey(ns + "/pod-group/" + wlName)
 		if pgName, ok := podGroupNameFromKueueWorkloadName(wlName); ok {
 			addKey(ns + "/pod-group/" + pgName)
 		}
 	}
-	return true, info, keys
+	return keys
 }
 
-// kueueEvictionIndex incrementally tracks Evicted=True Kueue Workloads from informer
-// Add/Update/Delete callbacks so reconcile passes read evictions in O(1) without scanning
-// tens of thousands of Workloads per pass.
+func extractKueueWorkloadEviction(wl *unstructured.Unstructured) (bool, kueueEvictionInfo, []string) {
+	evicted, info := extractKueueWorkloadEvictionInfo(wl)
+	if !evicted {
+		return false, kueueEvictionInfo{}, nil
+	}
+	return true, info, extractKueueWorkloadLookupKeys(wl, false)
+}
+
+func extractKueueWorkloadOwnerUIDKeys(wl *unstructured.Unstructured) []string {
+	if wl == nil {
+		return nil
+	}
+	ns := strings.TrimSpace(wl.GetNamespace())
+	var keys []string
+	add := func(uid string) {
+		uid = strings.TrimSpace(uid)
+		if uid == "" || uid == "unknown" {
+			return
+		}
+		k := ns + "/uid/" + uid
+		if !slices.Contains(keys, k) {
+			keys = append(keys, k)
+		}
+	}
+	if lbls := wl.GetLabels(); lbls != nil {
+		add(lbls["kueue.x-k8s.io/job-uid"])
+	}
+	for _, ref := range wl.GetOwnerReferences() {
+		add(string(ref.UID))
+	}
+	return keys
+}
+
+// kueueEvictionIndex incrementally tracks Evicted=True Kueue Workloads and total
+// (evicted plus non-evicted) per-owner-UID Workload counts from informer
+// Add/Update/Delete callbacks so reconcile passes read evictions and owner-UID
+// uniqueness in O(1) without scanning tens of thousands of Workloads per pass.
 type kueueEvictionIndex struct {
-	mu            sync.RWMutex
-	byWorkload    map[string][]string
-	byLookupKey   map[string]map[string]kueueEvictionInfo
-	cachedFlat    map[string]kueueEvictionInfo
-	snapshotDirty bool
+	mu                  sync.RWMutex
+	byWorkload          map[string][]string
+	byLookupKey         map[string]map[string]kueueEvictionInfo
+	cachedFlat          map[string]kueueEvictionInfo
+	snapshotDirty       bool
+	ownerUIDsByWorkload map[string][]string
+	workloadsByOwnerUID map[string]map[string]struct{}
+	cachedOwnerCounts   map[string]int
+	ownerCountsDirty    bool
+	allKeysByWorkload   map[string][]string
+	allByLookupKey      map[string][]*unstructured.Unstructured
 }
 
 func kueueWorkloadObjKey(wl *unstructured.Unstructured) string {
@@ -147,7 +195,114 @@ func (idx *kueueEvictionIndex) Reset() {
 	idx.byLookupKey = nil
 	idx.cachedFlat = nil
 	idx.snapshotDirty = false
+	idx.ownerUIDsByWorkload = nil
+	idx.workloadsByOwnerUID = nil
+	idx.cachedOwnerCounts = nil
+	idx.ownerCountsDirty = false
+	idx.allKeysByWorkload = nil
+	idx.allByLookupKey = nil
 	idx.mu.Unlock()
+}
+
+func (idx *kueueEvictionIndex) removeAllLocked(wlKey string) {
+	oldKeys, existed := idx.allKeysByWorkload[wlKey]
+	if !existed {
+		return
+	}
+	delete(idx.allKeysByWorkload, wlKey)
+	for _, lk := range oldKeys {
+		list := idx.allByLookupKey[lk]
+		for i, cur := range list {
+			if kueueWorkloadObjKey(cur) == wlKey {
+				list = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(list) == 0 {
+			delete(idx.allByLookupKey, lk)
+		} else {
+			idx.allByLookupKey[lk] = list
+		}
+	}
+}
+
+func (idx *kueueEvictionIndex) upsertAllLocked(wlKey string, wl *unstructured.Unstructured, keys []string) {
+	if slices.Equal(idx.allKeysByWorkload[wlKey], keys) {
+		for _, lk := range keys {
+			list := idx.allByLookupKey[lk]
+			replaced := false
+			for i, cur := range list {
+				if kueueWorkloadObjKey(cur) == wlKey {
+					list[i] = wl
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				idx.allByLookupKey[lk] = append(list, wl)
+			}
+		}
+		return
+	}
+	idx.removeAllLocked(wlKey)
+	if len(keys) == 0 {
+		return
+	}
+	if idx.allKeysByWorkload == nil {
+		idx.allKeysByWorkload = make(map[string][]string)
+	}
+	if idx.allByLookupKey == nil {
+		idx.allByLookupKey = make(map[string][]*unstructured.Unstructured)
+	}
+	idx.allKeysByWorkload[wlKey] = keys
+	for _, lk := range keys {
+		idx.allByLookupKey[lk] = append(idx.allByLookupKey[lk], wl)
+	}
+}
+
+func (idx *kueueEvictionIndex) removeOwnerUIDsLocked(wlKey string) {
+	oldKeys, existed := idx.ownerUIDsByWorkload[wlKey]
+	if !existed {
+		return
+	}
+	delete(idx.ownerUIDsByWorkload, wlKey)
+	for _, uk := range oldKeys {
+		holders := idx.workloadsByOwnerUID[uk]
+		if holders == nil {
+			continue
+		}
+		delete(holders, wlKey)
+		if len(holders) == 0 {
+			delete(idx.workloadsByOwnerUID, uk)
+		}
+	}
+	idx.ownerCountsDirty = true
+}
+
+func (idx *kueueEvictionIndex) upsertOwnerUIDsLocked(wlKey string, keys []string) {
+	if slices.Equal(idx.ownerUIDsByWorkload[wlKey], keys) {
+		return
+	}
+	idx.removeOwnerUIDsLocked(wlKey)
+	if len(keys) == 0 {
+		return
+	}
+	if idx.ownerUIDsByWorkload == nil {
+		idx.ownerUIDsByWorkload = make(map[string][]string)
+	}
+	if idx.workloadsByOwnerUID == nil {
+		idx.workloadsByOwnerUID = make(map[string]map[string]struct{})
+	}
+	idx.ownerUIDsByWorkload[wlKey] = keys
+	for _, uk := range keys {
+		holders := idx.workloadsByOwnerUID[uk]
+		if holders == nil {
+			holders = make(map[string]struct{}, 1)
+			idx.workloadsByOwnerUID[uk] = holders
+		}
+		holders[wlKey] = struct{}{}
+	}
+	idx.ownerCountsDirty = true
 }
 
 func (idx *kueueEvictionIndex) removeLocked(wlKey string) {
@@ -185,9 +340,13 @@ func (idx *kueueEvictionIndex) Upsert(obj interface{}) {
 		return
 	}
 	evicted, info, keys := extractKueueWorkloadEviction(wl)
+	allKeys := extractKueueWorkloadLookupKeys(wl, true)
+	ownerKeys := extractKueueWorkloadOwnerUIDKeys(wl)
 
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
+	idx.upsertOwnerUIDsLocked(wlKey, ownerKeys)
+	idx.upsertAllLocked(wlKey, wl, allKeys)
 	if !evicted {
 		if _, had := idx.byWorkload[wlKey]; had {
 			idx.removeLocked(wlKey)
@@ -230,7 +389,135 @@ func (idx *kueueEvictionIndex) Delete(obj interface{}) {
 	}
 	idx.mu.Lock()
 	idx.removeLocked(wlKey)
+	idx.removeOwnerUIDsLocked(wlKey)
+	idx.removeAllLocked(wlKey)
 	idx.mu.Unlock()
+}
+
+func appendKueueCandidateKeys(dst []string, dm desiredMigration) []string {
+	dm = kueueMatchView(dm)
+	ns := dm.Namespace
+	add := func(k string) {
+		if k != "" && !slices.Contains(dst, k) {
+			dst = append(dst, k)
+		}
+	}
+	if prebuilt := strings.TrimSpace(dm.Labels[workload.LabelKueuePrebuiltWorkload]); prebuilt != "" {
+		add(ns + "/workload/" + prebuilt)
+	}
+	if pg := strings.TrimSpace(dm.Labels[workload.LabelKueuePodGroupName]); pg != "" {
+		add(ns + "/pod-group/" + pg)
+	}
+	if dm.OwnerUID != "" {
+		add(ns + "/uid/" + string(dm.OwnerUID))
+	}
+	if dm.ActivePodUID != "" {
+		add(ns + "/uid/" + string(dm.ActivePodUID))
+	}
+	if dm.WorkloadKind != "" && dm.WorkloadName != "" {
+		add(ns + "/" + dm.WorkloadKind + "/" + dm.WorkloadName)
+	}
+	if dm.OwnerKind != "" && dm.OwnerName != "" {
+		add(ns + "/" + dm.OwnerKind + "/" + dm.OwnerName)
+	}
+	if dm.WorkloadKind == workload.KindPod && dm.ActivePodName != "" {
+		add(ns + "/Pod/" + dm.ActivePodName)
+	}
+	return dst
+}
+
+// hasAnyEvictedCandidate reports whether any lookup key for dm is currently
+// referenced by an Evicted=True Workload, avoiding candidate-slice allocations
+// on the common non-evicted path.
+func (idx *kueueEvictionIndex) hasAnyEvictedCandidate(dm desiredMigration) bool {
+	if idx == nil {
+		return false
+	}
+	var buf [14]string
+	keys := appendKueueCandidateKeys(buf[:0], dm)
+	if parentDM, ok := kueueParentMatchView(dm); ok {
+		keys = appendKueueCandidateKeys(keys, parentDM)
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if len(idx.byLookupKey) == 0 {
+		return false
+	}
+	for _, k := range keys {
+		if len(idx.byLookupKey[k]) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Match resolves dm against all (evicted and non-evicted) indexed Kueue
+// Workloads in O(candidates) without scanning the namespace or issuing live LISTs.
+func (idx *kueueEvictionIndex) Match(dm desiredMigration) kueueMatchResult {
+	if idx == nil {
+		return kueueMatchResult{state: kueueMatchStateNone}
+	}
+	var buf [7]string
+	keys := appendKueueCandidateKeys(buf[:0], dm)
+	var candidates []*unstructured.Unstructured
+	idx.mu.RLock()
+	for _, k := range keys {
+		for _, wl := range idx.allByLookupKey[k] {
+			if wl == nil {
+				continue
+			}
+			dup := false
+			wlKey := kueueWorkloadObjKey(wl)
+			for _, existing := range candidates {
+				if existing == wl || kueueWorkloadObjKey(existing) == wlKey {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				candidates = append(candidates, wl)
+			}
+		}
+	}
+	idx.mu.RUnlock()
+	if len(candidates) == 0 {
+		return kueueMatchResult{state: kueueMatchStateNone}
+	}
+	return selectMatchingKueueWorkloadsTriState(candidates, dm)
+}
+
+// OwnerUIDCountsSnapshot returns a read-only immutable map of "ns/uid/<uid>" to
+// total matching Kueue Workloads (both evicted and non-evicted). Callers MUST NOT
+// mutate the returned map.
+func (idx *kueueEvictionIndex) OwnerUIDCountsSnapshot() map[string]int {
+	if idx == nil {
+		return nil
+	}
+	idx.mu.RLock()
+	if !idx.ownerCountsDirty {
+		snap := idx.cachedOwnerCounts
+		idx.mu.RUnlock()
+		return snap
+	}
+	idx.mu.RUnlock()
+
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if !idx.ownerCountsDirty {
+		return idx.cachedOwnerCounts
+	}
+	if len(idx.workloadsByOwnerUID) == 0 {
+		idx.cachedOwnerCounts = nil
+		idx.ownerCountsDirty = false
+		return nil
+	}
+	counts := make(map[string]int, len(idx.workloadsByOwnerUID))
+	for uk, holders := range idx.workloadsByOwnerUID {
+		counts[uk] = len(holders)
+	}
+	idx.cachedOwnerCounts = counts
+	idx.ownerCountsDirty = false
+	return counts
 }
 
 // Snapshot returns a read-only immutable map of current Kueue eviction lookup keys.

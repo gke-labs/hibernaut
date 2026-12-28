@@ -16,7 +16,7 @@ image:
   # Required container image repository in your Artifact Registry (for example:
   # "us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut").
   repository: ""
-  tag: v0.2.2
+  tag: v0.3.0
   # Required immutable image digest (for example: "sha256:abcdef..."). Renders <repo>:<tag>@<digest>.
   # Set allowTagOnly=true only when intentionally deploying by mutable tag without a digest.
   digest: ""
@@ -48,10 +48,10 @@ gcs:
   localBucket: ""
   # Optional explicit bucket allowlist beyond gcs.bucket and gcs.localBucket (for example MultiKueue peer regional buckets).
   allowedBuckets: []
-  # Optional experimental map of GCE zone (for example "us-central1-a") to GCS bucket for zone-local
+  # Optional map of GCE zone (for example "us-central1-a") to GCS bucket for zone-local
   # snapshot uploads. Bucket values must be disjoint from gcs.allowedBuckets.
   bucketsByZone: {}
-  # Optional map of Kueue LocalQueue name ("train-lq") or namespace-qualified key ("team-a/train-lq")
+  # Optional experimental map of Kueue LocalQueue name ("train-lq") or namespace-qualified key ("team-a/train-lq")
   # to GCS bucket for per-queue snapshot upload routing (precedence: queue -> zone -> local -> bucket).
   # Bucket values must be disjoint from gcs.allowedBuckets and gcs.retiredBuckets.
   bucketsByQueue: {}
@@ -167,8 +167,8 @@ controller:
 agent:
   # Restrict hibernaut-agent DaemonSet scheduling to GPU nodes (GKE cloud.google.com/gke-accelerator
   # or generic Kubernetes NVIDIA GPU Operator / NFD nvidia.com/gpu.present=true).
-  # Keep gpuNodesOnly set to true: x86_64 CPU-only workloads (n2d/n4 Supported; see docs
-  # for Experimental families) are served by the separate hibernaut-agent-cpu DaemonSet
+  # Keep gpuNodesOnly set to true: x86_64 CPU-only workloads (n2d/n4/c4d/n2/c4 Supported;
+  # see docs for Experimental families) are served by the separate hibernaut-agent-cpu DaemonSet
   # (which requires gpuNodesOnly: true and schedules only on amd64/linux non-GPU/non-TPU
   # nodes carrying hibernaut-enabled=true).
   gpuNodesOnly: true
@@ -292,3 +292,44 @@ computeClasses:
   # Optional per-ComputeClass overrides keyed by ComputeClass metadata.name
   # (for example: classOverrides.hibernaut-spot-h200.secondaryBootDisks).
   classOverrides: {}
+
+# Opt-in hybrid multi-node gang checkpoint/restore coordination (disabled by default;
+# uncomment or pass --set multiNode.enabled=true; optional keys validated by values.schema.json).
+# WARNING: Drain or complete active multi-node workloads before disabling multiNode.enabled (or rolling back), or GC may delete their CRs and checkpoints.
+# multiNode:
+#   enabled: false
+#   vipCIDR: "198.18.0.0/24"
+#   conntrackPrimer: "auto"
+#   restoreMssFix: "criu"
+#   restoreBarrierTimeout: "15m"
+#   # Survivor-hold policy defaults per disruption/workload class (overridable by
+#   # per-workload gang-mode and gang-hold-timeout annotations except on forced full-gang paths).
+#   # Class-level maxHoldNodes applies to auto and class-level survivor-hold; an explicit
+#   # per-workload gang-mode: survivor-hold overrides maxHoldNodes except on forced full-gang paths.
+#   holdPolicy:
+#     spotGPU:
+#       mode: "auto"
+#       bindTimeout: "480s"
+#       holdTimeout: "900s"
+#       maxHoldNodes: 8
+#     nonSpotGPU:
+#       mode: "auto"
+#       bindTimeout: "480s"
+#       holdTimeout: "900s"
+#       maxHoldNodes: 8
+#     spotCPU:
+#       mode: "auto" # set "full-gang" for zero-spare (p_warm=0%), u=1 busy Kueue or instant-deallocation fast-checkpoint CPU pools
+#       bindTimeout: "180s"
+#       holdTimeout: "300s"
+#       maxHoldNodes: 16
+#     nonSpotCPU:
+#       mode: "auto"
+#       bindTimeout: "180s"
+#       holdTimeout: "300s"
+#       maxHoldNodes: 16
+#     # 0 disables the idle-budget cap; when > 0, snaps to full-gang if cap < 180s (GPU) or < 60s (CPU).
+#     idleBudgetGPUHours: 0
+#   # Opt-in KubeRay RayCluster/RayJob whole-cluster full-gang hibernation (requires multiNode.enabled=true).
+#   # Silent GPU workers (zero NCCL) are supported; at most one NCCL collective group is supported per gang.
+#   ray:
+#     enabled: false

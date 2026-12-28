@@ -146,6 +146,16 @@ func prepareRestoreImageDirForRestoreIDWithImageMount(
 	scratchDir string,
 	mountReplacement mountImageFileFunc,
 ) (string, func() error, error) {
+	return prepareRestoreImageDirForRestoreIDWithImageMountGang(checkpointPath, restoreID, scratchDir, mountReplacement, nil)
+}
+
+func prepareRestoreImageDirForRestoreIDWithImageMountGang(
+	checkpointPath string,
+	restoreID uint64,
+	scratchDir string,
+	mountReplacement mountImageFileFunc,
+	gangFilter *GangSocketFilter,
+) (string, func() error, error) {
 	checkpointPath, err := filepath.Abs(checkpointPath)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to resolve checkpoint path: %w", err)
@@ -155,7 +165,7 @@ func prepareRestoreImageDirForRestoreIDWithImageMount(
 	if err != nil {
 		return "", nil, err
 	}
-	reservationFDs, filesRewritten, err := rewriteSocketMetadata(image, restoreID)
+	reservationFDs, filesRewritten, err := rewriteSocketMetadataGang(image, restoreID, gangFilter)
 	if err != nil {
 		return "", nil, err
 	}
@@ -242,6 +252,10 @@ func decodeImage(checkpointPath, filename string, entryType proto.Message) (*cri
 // rewriteSocketMetadata gives each clone private socket identities while
 // preserving listeners. The caller owns the returned reservation descriptors.
 func rewriteSocketMetadata(image *crit.CriuImage, restoreID uint64) ([]int, bool, error) {
+	return rewriteSocketMetadataGang(image, restoreID, nil)
+}
+
+func rewriteSocketMetadataGang(image *crit.CriuImage, restoreID uint64, gangFilter *GangSocketFilter) ([]int, bool, error) {
 	for i, entry := range image.Entries {
 		fileEntry, ok := entry.Message.(*fdinfo.FileEntry)
 		if !ok {
@@ -261,7 +275,7 @@ func rewriteSocketMetadata(image *crit.CriuImage, restoreID uint64) ([]int, bool
 		}
 	}
 
-	tcpRewrites, tcpDisconnects, forbiddenPorts := planTCPPortRewrites(image)
+	tcpRewrites, tcpDisconnects, forbiddenPorts := planTCPPortRewritesGang(image, gangFilter)
 	var reservationFDs []int
 	for i := range tcpRewrites {
 		port, reservationFD, err := reserveDualStackTCPPort(forbiddenPorts)
@@ -561,6 +575,14 @@ func planTCPPortRewrites(image *crit.CriuImage) (
 	[]*sk_inet.InetSkEntry,
 	map[uint32]struct{},
 ) {
+	return planTCPPortRewritesGang(image, nil)
+}
+
+func planTCPPortRewritesGang(image *crit.CriuImage, gangFilter *GangSocketFilter) (
+	[]tcpPortRewrite,
+	[]*sk_inet.InetSkEntry,
+	map[uint32]struct{},
+) {
 	var sockets []*sk_inet.InetSkEntry
 	forbiddenPorts := make(map[uint32]struct{})
 
@@ -595,7 +617,9 @@ func planTCPPortRewrites(image *crit.CriuImage) (
 			}
 		}
 		if len(rewrite.peers) == 0 {
-			disconnects = append(disconnects, socket)
+			if !gangFilter.ShouldPreserve(socket) {
+				disconnects = append(disconnects, socket)
+			}
 		} else if len(rewrite.peers) == 1 &&
 			isEstablishedTCP(socket) &&
 			isEstablishedTCP(rewrite.peers[0]) &&

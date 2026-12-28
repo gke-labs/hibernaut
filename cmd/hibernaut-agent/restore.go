@@ -67,7 +67,12 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 	delete(a.unlatchRestorePods, uid)
 	delete(a.loggedPendingWait, uid)
 	delete(a.loggedPendingResolved, uid)
+	delete(a.restoreAttemptEpochs, uid)
+	delete(a.healthyResetBackoff, uid)
+	delete(a.healthyResetBaseline, uid)
+	resetJob := a.cancelHealthyResetLocked(uid)
 	a.mu.Unlock()
+	a.finishCanceledHealthyReset(resetJob)
 
 	latchRestored := false
 	defer func() {
@@ -78,6 +83,8 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 			delete(a.restoredPods, uid)
 			delete(a.restoredSnapshotID, uid)
 			delete(a.restoreDoneInFlight, uid)
+			delete(a.restoreAttemptEpochs, uid)
+			delete(a.healthyResetBaseline, uid)
 		} else if latchRestored {
 			a.restoredPods[uid] = true
 		}
@@ -124,6 +131,7 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		}
 		a.restoreDoneInFlight[uid] = true
 		a.mu.Unlock()
+		a.gangMgr.markPodRestoreCompleted(ctx, pod)
 		a.ensureRestoredContainerIdentityFromLivePod(ctx, pod, containerName)
 		accepted := a.markPodRestoreDone(ctx, pod, actualSnapID)
 		a.mu.Lock()
@@ -416,7 +424,8 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 				a.log.Info("Kept restore handoff pod outlived startup window during agent rollout; classifying as interruption",
 					"pod", pod.Name, "contentUID", contentUID, "reason", expReason)
 				preemptActive := a.isPreemptionOrShutdownActive(ctx)
-				a.handleRestoreAttemptFailureWithShutdown(ctx, pod, "", contentUID, containerName, "0s", errors.New(expReason), false, preemptActive, false, !preemptActive, false)
+				expErr := errors.New(expReason)
+				a.handlePreRestoreFailureWithGang(ctx, pod, "", contentUID, containerName, "0s", expErr, expErr, preemptActive, false, !preemptActive, false)
 				return
 			}
 		}
@@ -495,7 +504,25 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 			lastID = contentUID
 			lastBkt = snapBucket
 		}
-		a.persistWorkloadState(statusCtx, pod, smStart, containerName, lastID, lastBkt, prevID, prevBkt, "Restoring")
+		savedStart, savedOK := a.persistWorkloadStateWithResult(statusCtx, pod, smStart, containerName, lastID, lastBkt, prevID, prevBkt, "Restoring", workloadStatePersistOpts{})
+		if savedOK && savedStart != nil && savedStart.Ext != nil && strings.TrimSpace(savedStart.HMACV2) != "" {
+			attemptBkt := strings.TrimSpace(lastBkt)
+			if contentUID != "" && contentUID == strings.TrimSpace(prevID) && contentUID != strings.TrimSpace(lastID) {
+				attemptBkt = strings.TrimSpace(prevBkt)
+			}
+			attemptNum, _, _ := unstructured.NestedInt64(smStart.Object, "status", "restoreAttempts")
+			wsRecBkt := savedStart.SnapshotBucket
+			if contentUID != "" && contentUID == strings.TrimSpace(savedStart.PreviousSnapshotID) && contentUID != strings.TrimSpace(savedStart.LastSnapshotID) {
+				wsRecBkt = savedStart.PreviousSnapshotBucket
+			}
+			var startSlot gcsstore.WorkloadStateSlot
+			if s, found := findAgentWorkloadStateSlot(savedStart.Ext, contentUID, attemptBkt, attemptBkt, wsRecBkt); found {
+				startSlot = s
+			}
+			a.recordRestoreAttemptEpochWithSlot(uid, string(smStart.GetUID()), contentUID, attemptBkt, attemptNum, savedStart.Ext.ResetEpoch, &startSlot)
+		} else {
+			a.clearRestoreAttemptEpoch(uid)
+		}
 	}
 	events.Emit(statusCtx, a.clientset, "hibernaut-agent", nodeName, corev1.EventTypeNormal, events.ReasonRestoreStarted, startMsg,
 		a.eventRefsForPod(statusCtx, pod, smStart)...)
@@ -517,12 +544,12 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 			a.log.Error(earlyCompatErr, "Preflight remote manifest compatibility gate refused restore before chunk download",
 				"pod", pod.Name, "contentUID", contentUID, "duration", duration)
 			preemptActive := !isIncompatibleOrStuckRestoreError(earlyCompatErr) && a.isPreemptionOrShutdownActive(ctx)
-			a.handleRestoreAttemptFailure(ctx, pod, earlyCID, contentUID, containerName, duration, earlyCompatErr, false, preemptActive, !preemptActive)
+			a.handlePreRestoreFailureWithGang(ctx, pod, earlyCID, contentUID, containerName, duration, earlyCompatErr, earlyCompatErr, preemptActive, !preemptActive, false, false)
 			return
 		} else if earlyCompatErr != nil && !a.isPreemptionOrShutdownActive(ctx) && a.isAgentShutdownRestoreInterruption(ctx, earlyCompatErr) {
 			releaseSlot()
 			duration := time.Since(start).Round(time.Millisecond).String()
-			kept := a.handleRestoreAttemptFailureWithShutdown(ctx, pod, "", contentUID, containerName, duration, earlyCompatErr, false, false, false, true, true)
+			kept := a.handlePreRestoreFailureWithGang(ctx, pod, "", contentUID, containerName, duration, earlyCompatErr, earlyCompatErr, false, false, true, true)
 			latchRestored = !kept
 			return
 		}
@@ -593,7 +620,11 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		releaseSlot()
 		duration := time.Since(start).Round(time.Millisecond).String()
 		if !a.isPreemptionOrShutdownActive(ctx) && a.isAgentShutdownRestoreInterruption(ctx, nil) {
-			kept := a.handleRestoreAttemptFailureWithShutdown(ctx, pod, "", contentUID, containerName, duration, fmt.Errorf("agent shutting down while waiting for container ID: %w", ctx.Err()), false, false, false, true, true)
+			shutErr := errors.New("agent shutting down while waiting for container ID")
+			if ctx.Err() != nil {
+				shutErr = fmt.Errorf("agent shutting down while waiting for container ID: %w", ctx.Err())
+			}
+			kept := a.handlePreRestoreFailureWithGang(ctx, pod, "", contentUID, containerName, duration, shutErr, shutErr, false, false, true, true)
 			latchRestored = !kept
 			return
 		}
@@ -609,7 +640,8 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 			if expired, expReason := hasHandoffPodOutlivedStartupWindow(checkPod, containerName, time.Now()); expired {
 				latchRestored = true
 				preemptActive := a.isPreemptionOrShutdownActive(ctx)
-				a.handleRestoreAttemptFailureWithShutdown(ctx, pod, "", contentUID, containerName, duration, errors.New(expReason), false, preemptActive, false, !preemptActive, false)
+				expErr := errors.New(expReason)
+				a.handlePreRestoreFailureWithGang(ctx, pod, "", contentUID, containerName, duration, expErr, expErr, preemptActive, false, !preemptActive, false)
 				return
 			}
 		}
@@ -629,10 +661,10 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		releaseSlot()
 		duration := time.Since(start).Round(time.Millisecond).String()
 		if isUnsupportedRuntimeError(rtErr) {
-			a.handleRestoreAttemptFailure(ctx, pod, containerID, contentUID, containerName, duration, rtErr, false, false, true)
+			a.handlePreRestoreFailureWithGang(ctx, pod, containerID, contentUID, containerName, duration, rtErr, rtErr, false, true, false, false)
 		} else {
 			preemptActive, agentShutdown, countAttempt, keepPod := a.classifyRestoreFailure(ctx, pod, containerName, isShutdownHandoff, rtErr, true)
-			kept := a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, rtErr, false, preemptActive, countAttempt, agentShutdown, keepPod)
+			kept := a.handlePreRestoreFailureWithGang(ctx, pod, containerID, contentUID, containerName, duration, rtErr, rtErr, preemptActive, countAttempt, agentShutdown, keepPod)
 			latchRestored = !kept
 		}
 		return
@@ -689,7 +721,7 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 						duration := time.Since(start).Round(time.Millisecond).String()
 						a.log.Error(earlyErr, "Early manifest compatibility gate refused restore and aborted in-flight GCS download (Step 2c)", "pod", pod.Name, "contentUID", contentUID)
 						preemptActive, agentShutdown, countAttempt, keepPod := a.classifyRestoreFailure(ctx, pod, containerName, isShutdownHandoff, earlyErr, true)
-						kept := a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, earlyErr, false, preemptActive, countAttempt, agentShutdown, keepPod)
+						kept := a.handlePreRestoreFailureWithGang(ctx, pod, containerID, contentUID, containerName, duration, earlyErr, earlyErr, preemptActive, countAttempt, agentShutdown, keepPod)
 						latchRestored = !kept
 						return
 					}
@@ -710,7 +742,7 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 			duration := time.Since(start).Round(time.Millisecond).String()
 			a.log.Error(dlRes.err, "Parallel GCS download failed", "pod", pod.Name, "contentUID", contentUID)
 			preemptActive, agentShutdown, countAttempt, keepPod := a.classifyRestoreFailure(ctx, pod, containerName, isShutdownHandoff, dlRes.err, true)
-			kept := a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, fmt.Errorf("%s download failed: %w", storageLabelForClient(a.gcsClient), dlRes.err), false, preemptActive, countAttempt, agentShutdown, keepPod)
+			kept := a.handlePreRestoreFailureWithGang(ctx, pod, containerID, contentUID, containerName, duration, dlRes.err, fmt.Errorf("%s download failed: %w", storageLabelForClient(a.gcsClient), dlRes.err), preemptActive, countAttempt, agentShutdown, keepPod)
 			latchRestored = !kept
 			return
 		}
@@ -762,7 +794,7 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		duration := time.Since(start).Round(time.Millisecond).String()
 		a.log.Error(compatErr, "Compatibility gate refused restore", "pod", pod.Name, "contentUID", contentUID)
 		preemptActive, agentShutdown, countAttempt, keepPod := a.classifyRestoreFailure(ctx, pod, containerName, isShutdownHandoff, compatErr, true)
-		kept := a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, compatErr, false, preemptActive, countAttempt, agentShutdown, keepPod)
+		kept := a.handlePreRestoreFailureWithGang(ctx, pod, containerID, contentUID, containerName, duration, compatErr, compatErr, preemptActive, countAttempt, agentShutdown, keepPod)
 		latchRestored = !kept
 		return
 	}
@@ -777,23 +809,92 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 			a.reclaimAndRestoreElevatedMemcg(pod, elevatedRestoreMemcg)
 		})
 	}
+
+	gangRestore, gangBeforeErr := a.gangBeforeRestore(restoreCtx, pod, contentUID, containerName)
+	if gangBeforeErr != nil {
+		cleanupRestoreMemcg()
+		stopRestoreHeartbeat()
+		duration := time.Since(start).Round(time.Millisecond).String()
+		a.log.Error(gangBeforeErr, "Gang pre-restore check failed", "pod", pod.Name, "duration", duration)
+		preemptActive, agentShutdown, countAttempt, keepPod := a.classifyRestoreFailure(ctx, pod, containerName, isShutdownHandoff, gangBeforeErr, true)
+		kept := a.handlePreRestoreFailureWithGang(ctx, pod, containerID, contentUID, containerName, duration, gangBeforeErr, fmt.Errorf("gang pre-restore failed: %w", gangBeforeErr), preemptActive, countAttempt, agentShutdown, keepPod)
+		latchRestored = !kept
+		return
+	}
+
+	defer gangRestore.Close()
+	req.DeferredResume = gangRestore.DeferredResume()
+
+	barrierCtx := ctx
+	execCtx := restoreCtx
+	if gangRestore != nil {
+		gangRestore.isShutdownHandoff = isShutdownHandoff
+		if gangRestore.proxyWaitStartedAt.IsZero() {
+			gangRestore.proxyWaitStartedAt = start
+		}
+		var cancelBarrier context.CancelFunc
+		barrierCtx, cancelBarrier = gangRestore.newBarrierContext(ctx)
+		defer cancelBarrier()
+		if stageErr := gangRestore.WaitForRestoreGo(barrierCtx); stageErr != nil {
+			stopRestoreHeartbeat()
+			duration := time.Since(start).Round(time.Millisecond).String()
+			a.log.Error(stageErr, "Gang staged restore barrier failed", "pod", pod.Name, "duration", duration)
+			kept := a.handleGangStagedWaitFailure(ctx, pod, containerID, contentUID, containerName, duration, isShutdownHandoff, stageErr)
+			latchRestored = !kept
+			return
+		}
+		var cancelExec context.CancelFunc
+		execCtx, cancelExec = context.WithTimeout(ctx, restoreBudget)
+		defer cancelExec()
+	}
+
 	if a.shouldRelaxMemcgOnEvacuate(pod) {
-		elevatedRestoreMemcg = a.elevateMemcgForRestore(restoreCtx, pod, containerID, contentUID, containerName, restoreDownloadedBytes)
+		elevatedRestoreMemcg = a.elevateMemcgForRestore(execCtx, pod, containerID, contentUID, containerName, restoreDownloadedBytes)
 		defer cleanupRestoreMemcg()
 	}
 
-	res, err := restoreExecutorFn(restoreCtx, a.rt, a.log.WithValues("pod", pod.Name, "contentUID", contentUID), req, a.mounter)
+	res, err := restoreExecutorFn(execCtx, a.rt, a.log.WithValues("pod", pod.Name, "contentUID", contentUID), req, a.mounter)
 	recordRestorePhaseMetrics(res.Phases)
 	duration := time.Since(start).Round(time.Millisecond).String()
 	if err != nil {
 		if executor.IsPostCRIUSecurityFailure(err) {
-			_ = a.enforcePostCRIUCgroupKillBackstop(restoreCtx, pod, containerID, err)
+			_ = a.enforcePostCRIUCgroupKillBackstop(execCtx, pod, containerID, err)
+		}
+		if gangRestore.DeferredResume() {
+			a.killDeferredStoppedContainer(ctx, pod, containerID)
 		}
 		cleanupRestoreMemcg()
 		stopRestoreHeartbeat()
 		a.log.Error(err, "Restore failed", "pod", pod.Name, "duration", duration)
 		preemptActive, agentShutdown, countAttempt, keepPod := a.classifyRestoreFailure(ctx, pod, containerName, isShutdownHandoff, err, false)
+		if gangRestore != nil {
+			unchargedBarrier := !countAttempt && !preemptActive && !agentShutdown && isGangUnchargedBarrierError(err)
+			cpuFeatRetryable := a.isRetryableZeroGPUCPUFeaturesGangMismatch(ctx, pod, err)
+			snapValid := cpuFeatRetryable || (!isGangNonRetryableRestoreError(err) &&
+				(unchargedBarrier || !a.isGangRestoreAttemptTerminal(ctx, pod, preemptActive || agentShutdown || !countAttempt)))
+			gangRestore.AbortBeforeRestore(ctx, err.Error(), snapValid)
+		}
 		a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, fmt.Errorf("restore failed after %s: %w", duration, err), false, preemptActive, countAttempt, agentShutdown, keepPod)
+		return
+	}
+	cleanupRestoreMemcg()
+	if gangRestore != nil {
+		gangRestore.bindPlaceholderHostPID(res.PlaceholderHostPID)
+	}
+	if gangAfterErr := gangRestore.AfterRestore(barrierCtx, 0); gangAfterErr != nil { // resolved inside containerHostPIDs; res.RestoredPID is container-PIDNS
+		if gangRestore.DeferredResume() {
+			a.killDeferredStoppedContainer(ctx, pod, containerID)
+		} else if a.rt != nil {
+			termCtx, termCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			_ = a.rt.TerminateContainer(termCtx, containerID)
+			termCancel()
+		}
+		cleanupRestoreMemcg()
+		stopRestoreHeartbeat()
+		duration = time.Since(start).Round(time.Millisecond).String()
+		a.log.Error(gangAfterErr, "Gang post-restore barrier failed", "pod", pod.Name, "duration", duration)
+		preemptActive, agentShutdown, countAttempt, keepPod := a.classifyGangPostRestoreFailure(ctx, pod, containerName, isShutdownHandoff, gangAfterErr)
+		a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, fmt.Errorf("gang post-restore failed after %s: %w", duration, gangAfterErr), false, preemptActive, countAttempt, agentShutdown, keepPod)
 		return
 	}
 	cleanupRestoreMemcg()
@@ -810,6 +911,9 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 				"pod", pod.Name, "containerID", containerID, "restoredPID", res.RestoredPID, "duration", duration, "sentinelErr", err.Error())
 		} else {
 			a.log.Error(err, "Failed to write restore-complete sentinel", "pod", pod.Name)
+			if gangRestore.DeferredResume() {
+				a.killDeferredStoppedContainer(ctx, pod, containerID)
+			}
 			preemptActive, agentShutdown, countAttempt, keepPod := a.classifyRestoreFailure(ctx, pod, containerName, isShutdownHandoff, err, false)
 			a.handleRestoreAttemptFailureWithShutdown(ctx, pod, containerID, contentUID, containerName, duration, fmt.Errorf("write restore-complete sentinel: %w", err), false, preemptActive, countAttempt, agentShutdown, keepPod)
 			return
@@ -853,6 +957,9 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 	prunedHostFaultNodes := pruneHostFaultRestoreNodesOnSuccess(existingHostFaultRaw, nodeName, time.Now().UTC())
 	resumedMsg := fmt.Sprintf("Resumed from snapshot %s on node %s in %s (PID %d)%s", contentUID, nodeName, duration, res.RestoredPID, downloadSummary)
 	metrics.Default().ObserveRestore(time.Since(start).Seconds())
+	// Keep restoreAttempts and restoreInterruptions intact on Resumed until the
+	// >= 60s healthy post-restore window in ensureRunningStatus so an immediate
+	// post-restore crash retains its pre-resume retry baseline.
 	statusUpdate := map[string]interface{}{
 		"phase":                   "Resumed",
 		"failureReason":           "",
@@ -863,8 +970,6 @@ func (a *HibernautAgent) restorePodOnce(ctx context.Context, pod *corev1.Pod, co
 		"targetNode":              "",
 		"preemptedNode":           "",
 		"kueueEvicted":            false,
-		"restoreAttempts":         int64(0),
-		"restoreInterruptions":    int64(0),
 		"restoreTargetSnapshotID": "",
 		"exhaustedSnapshotID":     "",
 		"activeRestoreSnapshotID": "",
@@ -1319,6 +1424,11 @@ func (a *HibernautAgent) clearPodRestoreDoneForRetry(ctx context.Context, pod *c
 	delete(a.restoredSnapshotID, uid)
 	delete(a.restoreDoneInFlight, uid)
 	delete(a.lastRestoreDoneRetry, uid)
+	delete(a.healthyResetPersisted, uid)
+	delete(a.healthyResetBackoff, uid)
+	delete(a.healthyResetBaseline, uid)
+	resetJob := a.cancelHealthyResetLocked(uid)
+	delete(a.restoreAttemptEpochs, uid)
 	if a.pendingClearRestoreDone != nil && uid != "" {
 		delete(a.pendingClearRestoreDone, uid)
 	}
@@ -1329,6 +1439,7 @@ func (a *HibernautAgent) clearPodRestoreDoneForRetry(ctx context.Context, pod *c
 		a.unlatchRestorePods[uid] = true
 	}
 	a.mu.Unlock()
+	a.finishCanceledHealthyReset(resetJob)
 
 	if pod.Annotations != nil {
 		delete(pod.Annotations, annRestoreDone)
@@ -1460,6 +1571,8 @@ func (a *HibernautAgent) handleRestoredPodContainerExit(ctx context.Context, pod
 	}
 	a.exitedRestoredPods[exitKey] = true
 	a.mu.Unlock()
+	releaseHealthyReset := a.blockAndCancelHealthyReset(uid)
+	defer releaseHealthyReset()
 
 	var sm *unstructured.Unstructured
 	if target, ok := resolvePodMigrationTarget(pod); ok && target.HibernautName != "" && a.dynClient != nil {
@@ -1784,6 +1897,8 @@ func (a *HibernautAgent) handleRestoredPodContainerExit(ctx context.Context, pod
 			"inProgressSnapshotBucket": "",
 			"activeRestoreSnapshotID":  "",
 			"activeRestoreStartedAt":   "",
+			"restoreAttempts":          int64(0),
+			"restoreInterruptions":     int64(0),
 			"postRestoreCrashCount":    int64(0),
 			"currentNode":              "",
 			"targetNode":               "",
@@ -1808,6 +1923,8 @@ func (a *HibernautAgent) handleRestoredPodContainerExit(ctx context.Context, pod
 		"inProgressSnapshotBucket": "",
 		"activeRestoreSnapshotID":  "",
 		"activeRestoreStartedAt":   "",
+		"restoreAttempts":          int64(0),
+		"restoreInterruptions":     int64(0),
 		"postRestoreCrashCount":    int64(0),
 		"currentNode":              "",
 		"targetNode":               "",
@@ -1816,6 +1933,622 @@ func (a *HibernautAgent) handleRestoredPodContainerExit(ctx context.Context, pod
 	}, preempted)
 	_ = restoreBackoffSleepFn(ctx, computeRestoreBackoffDuration(1))
 	a.disownAndDeletePod(ctx, pod)
+}
+
+const (
+	healthyResetMaxConcurrency = 4
+	healthyResetCancelWaitMax  = 5 * time.Second
+)
+
+var (
+	healthyResetMaxTimeout  = 10 * time.Second
+	healthyResetBackoffBase = 30 * time.Second
+	healthyResetBackoffMax  = 5 * time.Minute
+)
+
+type healthyResetKey struct {
+	podUID      string
+	crUID       string
+	snapshotID  string
+	bucket      string
+	incarnation string
+}
+
+type healthyResetJob struct {
+	key       healthyResetKey // immutable after creation
+	activeKey healthyResetKey // guarded by a.mu; upgraded on missing-to-present identity enrichment
+	cancel    context.CancelFunc
+	done      chan struct{}
+	canceled  bool
+}
+
+// canonicalHealthyResetContainerIdentity normalizes the restored container
+// identity for healthyResetKey without reading live Pod status, omitting mutable
+// last= history and lagging rc= whenever a container ID is known.
+func canonicalHealthyResetContainerIdentity(rawAnn string, fallback *restoredContainerIdentity) string {
+	if raw := strings.TrimSpace(rawAnn); raw != "" {
+		if rc, cid, _, ok := workload.ParseRestoredContainerIdentity(raw); ok {
+			if cleanCID := strings.TrimSpace(cid); cleanCID != "" {
+				return "cid=" + cleanCID
+			}
+			if rc >= 0 {
+				return fmt.Sprintf("rc=%d", rc)
+			}
+		}
+		return raw
+	}
+	if fallback != nil {
+		if cleanCID := workload.StripContainerIDScheme(fallback.ContainerID); cleanCID != "" {
+			return "cid=" + cleanCID
+		}
+		if fallback.RestartCount >= 0 {
+			return fmt.Sprintf("rc=%d", fallback.RestartCount)
+		}
+	}
+	return ""
+}
+
+// isHealthyResetKeyIdentityEnrichment reports whether next matches prev on every
+// identity field and only fills in a previously empty container identity suffix
+// after the restoredAt timestamp delimiter.
+func isHealthyResetKeyIdentityEnrichment(prev, next healthyResetKey) bool {
+	if prev.podUID != next.podUID || prev.crUID != next.crUID ||
+		prev.snapshotID != next.snapshotID || prev.bucket != next.bucket {
+		return false
+	}
+	prevTS, prevID, prevOK := strings.Cut(prev.incarnation, "|")
+	nextTS, nextID, nextOK := strings.Cut(next.incarnation, "|")
+	return prevOK && nextOK && prevTS == nextTS && prevID == "" && nextID != ""
+}
+
+type healthyResetBackoffEntry struct {
+	key    healthyResetKey
+	delay  time.Duration
+	nextAt time.Time
+}
+
+type healthyResetBaselineEntry struct {
+	key     healthyResetKey
+	epoch   uint64
+	hasSlot bool
+	slot    gcsstore.WorkloadStateSlot
+}
+
+func healthyResetBucketMatches(keyBucket, stateBucket string) bool {
+	kb := strings.TrimSpace(keyBucket)
+	sb := strings.TrimSpace(stateBucket)
+	return kb == "" || sb == "" || sb == kb
+}
+
+func healthyResetBucketAliases(keyBucket, stateBucket string) []string {
+	out := make([]string, 0, 3)
+	for _, raw := range []string{keyBucket, stateBucket, ""} {
+		bkt := strings.TrimSpace(raw)
+		dup := false
+		for _, seen := range out {
+			if seen == bkt {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, bkt)
+		}
+	}
+	return out
+}
+
+func healthyResetAlreadyApplied(saved *gcsstore.WorkloadState, key healthyResetKey, expEpoch uint64) bool {
+	if saved == nil || saved.Ext == nil || !saved.V2Verified {
+		return false
+	}
+	if key.snapshotID == "" || strings.TrimSpace(saved.LastSnapshotID) != key.snapshotID {
+		return false
+	}
+	if !healthyResetBucketMatches(key.bucket, saved.SnapshotBucket) {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(saved.Phase), "Failed") {
+		return false
+	}
+	if saved.Ext.ResetEpoch <= expEpoch {
+		return false
+	}
+	for _, bkt := range healthyResetBucketAliases(key.bucket, saved.SnapshotBucket) {
+		slot, ok := saved.Ext.FindSlot(key.snapshotID, bkt)
+		if !ok {
+			continue
+		}
+		if slot.Exhausted || slot.Attempts != 0 || slot.Interruptions != 0 ||
+			slot.PostRestoreCrashCount != 0 || strings.TrimSpace(slot.Reason) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *HibernautAgent) cancelHealthyResetLocked(uid string) *healthyResetJob {
+	if a == nil || uid == "" {
+		return nil
+	}
+	job := a.healthyResetInFlight[uid]
+	if job != nil {
+		job.canceled = true
+	}
+	return job
+}
+
+func (a *HibernautAgent) finishCanceledHealthyReset(job *healthyResetJob) {
+	if job == nil {
+		return
+	}
+	if job.cancel != nil {
+		job.cancel()
+	}
+	waitBudget := healthyResetCancelWaitMax
+	if a != nil && a.agentShuttingDown.Load() {
+		waitBudget = min(waitBudget, 2*time.Second)
+	}
+	timer := time.NewTimer(waitBudget)
+	defer timer.Stop()
+	select {
+	case <-job.done:
+	case <-timer.C:
+	}
+}
+
+func (a *HibernautAgent) cancelAndWaitHealthyReset(uid string, clearPersisted bool) {
+	if a == nil {
+		return
+	}
+	uid = strings.TrimSpace(uid)
+	if uid == "" {
+		return
+	}
+	a.mu.Lock()
+	if clearPersisted {
+		delete(a.healthyResetPersisted, uid)
+		delete(a.healthyResetBaseline, uid)
+	}
+	delete(a.healthyResetBackoff, uid)
+	job := a.cancelHealthyResetLocked(uid)
+	a.mu.Unlock()
+	a.finishCanceledHealthyReset(job)
+}
+
+func (a *HibernautAgent) blockAndCancelHealthyReset(uid string) func() {
+	if a == nil {
+		return func() {}
+	}
+	uid = strings.TrimSpace(uid)
+	if uid == "" {
+		return func() {}
+	}
+	a.mu.Lock()
+	if a.healthyResetBlocked == nil {
+		a.healthyResetBlocked = make(map[string]int)
+	}
+	a.healthyResetBlocked[uid]++
+	delete(a.healthyResetBackoff, uid)
+	job := a.cancelHealthyResetLocked(uid)
+	a.mu.Unlock()
+	a.finishCanceledHealthyReset(job)
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			a.mu.Lock()
+			if n := a.healthyResetBlocked[uid] - 1; n > 0 {
+				a.healthyResetBlocked[uid] = n
+			} else {
+				delete(a.healthyResetBlocked, uid)
+			}
+			a.mu.Unlock()
+		})
+	}
+}
+
+func (a *HibernautAgent) waitHealthyResets() {
+	if a == nil {
+		return
+	}
+	a.healthyResetWG.Wait()
+}
+
+func (a *HibernautAgent) enqueueHealthyReset(
+	ctx context.Context,
+	pod *corev1.Pod,
+	sm *unstructured.Unstructured,
+	target workload.Target,
+	containerName, lastSnap, lastBkt, prevID, prevBkt string,
+	restoredAt time.Time,
+	preAtt, preIntr, preCrash int64,
+) {
+	if a == nil || a.gcsClient == nil || pod == nil || sm == nil || pod.DeletionTimestamp != nil || a.agentShuttingDown.Load() {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	podUID := strings.TrimSpace(string(pod.UID))
+	crUID := strings.TrimSpace(string(sm.GetUID()))
+	lastSnap = strings.TrimSpace(lastSnap)
+	lastBkt = strings.TrimSpace(lastBkt)
+	if podUID == "" || lastSnap == "" || target.LogicalKey == "" {
+		return
+	}
+	rawCtrIdent := strings.TrimSpace(pod.Annotations[workload.AnnotationRestoredContainer])
+	var fallbackIdent *restoredContainerIdentity
+	if rawCtrIdent == "" {
+		fallbackIdent = a.getRestoredContainerIdentity(podUID)
+	}
+	ctrIdent := canonicalHealthyResetContainerIdentity(rawCtrIdent, fallbackIdent)
+	incarnation := restoredAt.UTC().Format(time.RFC3339Nano) + "|" + ctrIdent
+	key := healthyResetKey{
+		podUID:      podUID,
+		crUID:       crUID,
+		snapshotID:  lastSnap,
+		bucket:      lastBkt,
+		incarnation: incarnation,
+	}
+	now := a.flexNow()
+	var (
+		recordedEpoch    restoreAttemptEpoch
+		hasRecordedEpoch bool
+	)
+	a.mu.Lock()
+	if a.agentShuttingDown.Load() || a.healthyResetBlocked[podUID] > 0 ||
+		a.activeCaptures[podUID] != nil || a.capturedPods[podUID] || a.activeRestores[podUID] {
+		a.mu.Unlock()
+		return
+	}
+	if a.healthyResetPersisted != nil && a.healthyResetPersisted[podUID] == lastSnap {
+		a.mu.Unlock()
+		return
+	}
+	if ep, ok := a.restoreAttemptEpochs[podUID]; ok && ep.observed &&
+		ep.key.crUID == crUID && ep.key.snapshotID == lastSnap && ep.key.bucket == lastBkt {
+		if ep.hasSlot {
+			ep.slot.Attempts = max(ep.slot.Attempts, preAtt)
+			ep.slot.Interruptions = max(ep.slot.Interruptions, preIntr)
+			ep.slot.PostRestoreCrashCount = max(ep.slot.PostRestoreCrashCount, preCrash)
+			a.restoreAttemptEpochs[podUID] = ep
+		}
+		recordedEpoch = ep
+		hasRecordedEpoch = true
+	}
+	if bl, ok := a.healthyResetBaseline[podUID]; ok && bl.key != key {
+		if isHealthyResetKeyIdentityEnrichment(bl.key, key) {
+			bl.key = key
+			a.healthyResetBaseline[podUID] = bl
+		} else {
+			delete(a.healthyResetBaseline, podUID)
+		}
+	}
+	if bo, ok := a.healthyResetBackoff[podUID]; ok && bo.key != key {
+		if isHealthyResetKeyIdentityEnrichment(bo.key, key) {
+			bo.key = key
+			a.healthyResetBackoff[podUID] = bo
+		} else {
+			delete(a.healthyResetBackoff, podUID)
+		}
+	}
+	if existing := a.healthyResetInFlight[podUID]; existing != nil {
+		curKey := existing.activeKey
+		if curKey == (healthyResetKey{}) {
+			curKey = existing.key
+		}
+		if (curKey == key || isHealthyResetKeyIdentityEnrichment(curKey, key)) && !existing.canceled {
+			existing.activeKey = key
+			a.mu.Unlock()
+			return
+		}
+		existing.canceled = true
+		cancelOld := existing.cancel
+		a.mu.Unlock()
+		if cancelOld != nil {
+			cancelOld()
+		}
+		return
+	}
+	if bo, ok := a.healthyResetBackoff[podUID]; ok && bo.key == key && now.Before(bo.nextAt) {
+		a.mu.Unlock()
+		return
+	}
+	if len(a.healthyResetInFlight) >= healthyResetMaxConcurrency {
+		a.mu.Unlock()
+		return
+	}
+	workCtx, cancel := context.WithTimeout(ctx, healthyResetMaxTimeout)
+	job := &healthyResetJob{
+		key:       key,
+		activeKey: key,
+		cancel:    cancel,
+		done:      make(chan struct{}),
+	}
+	if a.healthyResetInFlight == nil {
+		a.healthyResetInFlight = make(map[string]*healthyResetJob)
+	}
+	a.healthyResetInFlight[podUID] = job
+	a.healthyResetWG.Add(1)
+	a.mu.Unlock()
+
+	podCopy := pod.DeepCopy()
+	smCopy := sm.DeepCopy()
+	go a.runHealthyReset(workCtx, job, podCopy, smCopy, target, containerName, prevID, prevBkt, recordedEpoch, hasRecordedEpoch)
+}
+
+func (a *HibernautAgent) runHealthyReset(
+	workCtx context.Context,
+	job *healthyResetJob,
+	pod *corev1.Pod,
+	sm *unstructured.Unstructured,
+	target workload.Target,
+	containerName, prevID, prevBkt string,
+	recordedEpoch restoreAttemptEpoch,
+	hasRecordedEpoch bool,
+) {
+	uid := job.key.podUID
+	defer func() {
+		job.cancel()
+		a.mu.Lock()
+		if a.healthyResetInFlight[uid] == job {
+			delete(a.healthyResetInFlight, uid)
+		}
+		a.mu.Unlock()
+		close(job.done)
+		a.healthyResetWG.Done()
+	}()
+
+	isCanceled := func() bool {
+		if errors.Is(workCtx.Err(), context.Canceled) || a.agentShuttingDown.Load() {
+			return true
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return job.canceled || a.healthyResetBlocked[uid] > 0 ||
+			a.activeCaptures[uid] != nil || a.capturedPods[uid] || a.activeRestores[uid]
+	}
+	activeKeyLocked := func() healthyResetKey {
+		if job.activeKey != (healthyResetKey{}) {
+			return job.activeKey
+		}
+		return job.key
+	}
+	recordBackoff := func() {
+		now := a.flexNow()
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if job.canceled || a.agentShuttingDown.Load() || a.healthyResetBlocked[uid] > 0 ||
+			a.activeCaptures[uid] != nil || a.capturedPods[uid] || a.activeRestores[uid] {
+			return
+		}
+		curKey := activeKeyLocked()
+		delay := healthyResetBackoffBase
+		if prev, ok := a.healthyResetBackoff[uid]; ok && (prev.key == curKey || isHealthyResetKeyIdentityEnrichment(curKey, prev.key)) {
+			curKey = prev.key
+			if prev.delay > 0 {
+				delay = min(prev.delay*2, healthyResetBackoffMax)
+			}
+		}
+		if a.healthyResetBackoff == nil {
+			a.healthyResetBackoff = make(map[string]healthyResetBackoffEntry)
+		}
+		a.healthyResetBackoff[uid] = healthyResetBackoffEntry{
+			key:    curKey,
+			delay:  delay,
+			nextAt: now.Add(delay),
+		}
+	}
+	recordSuccess := func(wrote bool) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		noActive := a.activeCaptures[uid] == nil && !a.capturedPods[uid] && !a.activeRestores[uid]
+		stillValid := !job.canceled && !errors.Is(workCtx.Err(), context.Canceled) &&
+			!a.agentShuttingDown.Load() && a.healthyResetBlocked[uid] == 0 && noActive
+		if noActive && (wrote || stillValid) {
+			if ep, has := a.restoreAttemptEpochs[uid]; has && ep.key.snapshotID == job.key.snapshotID &&
+				(stillValid || (hasRecordedEpoch && ep.key == recordedEpoch.key && ep.epoch == recordedEpoch.epoch)) {
+				delete(a.restoreAttemptEpochs, uid)
+			}
+			curKey := activeKeyLocked()
+			if bl, has := a.healthyResetBaseline[uid]; has && (bl.key == curKey || isHealthyResetKeyIdentityEnrichment(curKey, bl.key)) {
+				delete(a.healthyResetBaseline, uid)
+			}
+		}
+		if stillValid {
+			if a.healthyResetPersisted == nil {
+				a.healthyResetPersisted = make(map[string]string)
+			}
+			a.healthyResetPersisted[uid] = job.key.snapshotID
+			delete(a.healthyResetBackoff, uid)
+			delete(a.healthyResetBaseline, uid)
+		}
+	}
+
+	if isCanceled() || a.gcsClient == nil {
+		return
+	}
+
+	a.mu.Lock()
+	curKey := activeKeyLocked()
+	pinned, hasPinned := a.healthyResetBaseline[uid]
+	if hasPinned && pinned.key != curKey && !isHealthyResetKeyIdentityEnrichment(curKey, pinned.key) {
+		pinned = healthyResetBaselineEntry{}
+		hasPinned = false
+	}
+	a.mu.Unlock()
+
+	// Snapshot the stored epoch and slot charges BEFORE re-reading the live CR so
+	// any failure landing after the CR check is rejected by the CAS-loop guard.
+	stateClient := a.clientForPodAndBucket(pod, a.gcsClient.Bucket).WithNamespace("")
+	loaded, loadErr := stateClient.LoadWorkloadState(workCtx, target.LogicalKey)
+	if loadErr != nil {
+		if isCanceled() {
+			return
+		}
+		a.log.Error(loadErr, "Failed to load cross-cluster WorkloadState before healthy reset",
+			"logicalKey", target.LogicalKey, "snapshotID", job.key.snapshotID)
+		a.recordWorkloadStateSyncFailure(workCtx, pod, sm, target.LogicalKey, job.key.snapshotID, loadErr, false)
+		recordBackoff()
+		return
+	}
+	if loaded == nil {
+		recordSuccess(false)
+		return
+	}
+
+	var expEpoch uint64
+	switch {
+	case hasRecordedEpoch:
+		expEpoch = recordedEpoch.epoch
+	case hasPinned:
+		expEpoch = pinned.epoch
+	case loaded.Ext != nil:
+		expEpoch = loaded.Ext.ResetEpoch
+	}
+	var expSlot gcsstore.WorkloadStateSlot
+	switch {
+	case hasRecordedEpoch && recordedEpoch.hasSlot:
+		expSlot = recordedEpoch.slot
+	case hasPinned && pinned.hasSlot:
+		expSlot = pinned.slot
+	case loaded.Ext != nil:
+		for _, bkt := range healthyResetBucketAliases(job.key.bucket, loaded.SnapshotBucket) {
+			if s, ok := loaded.Ext.FindSlot(job.key.snapshotID, bkt); ok {
+				expSlot = s
+				break
+			}
+		}
+	}
+	expSlot.Exhausted = false
+	if expSlot.Attempts >= gcsstore.MaxGlobalRestoreAttemptsPerSnapshot {
+		expSlot.Attempts = gcsstore.MaxGlobalRestoreAttemptsPerSnapshot - 1
+	}
+	// Pin the first observed baseline for this reset key before the live CR read
+	// and first write so retries never rebase onto a newer failure charge and can
+	// recognize a committed reset whose response was lost.
+	if (!hasPinned || !pinned.hasSlot) &&
+		strings.TrimSpace(loaded.LastSnapshotID) == job.key.snapshotID &&
+		healthyResetBucketMatches(job.key.bucket, loaded.SnapshotBucket) &&
+		!strings.EqualFold(strings.TrimSpace(loaded.Phase), "Failed") {
+		a.mu.Lock()
+		noActive := a.activeCaptures[uid] == nil && !a.capturedPods[uid] && !a.activeRestores[uid]
+		if !job.canceled && !a.agentShuttingDown.Load() && a.healthyResetBlocked[uid] == 0 && noActive {
+			curKey := activeKeyLocked()
+			existing, ok := a.healthyResetBaseline[uid]
+			sameKey := ok && (existing.key == curKey || isHealthyResetKeyIdentityEnrichment(curKey, existing.key))
+			if !sameKey || !existing.hasSlot {
+				entry := healthyResetBaselineEntry{
+					key:     curKey,
+					epoch:   expEpoch,
+					hasSlot: true,
+					slot:    expSlot,
+				}
+				if sameKey {
+					entry.key = existing.key
+					entry.epoch = existing.epoch
+				}
+				if a.healthyResetBaseline == nil {
+					a.healthyResetBaseline = make(map[string]healthyResetBaselineEntry)
+				}
+				a.healthyResetBaseline[uid] = entry
+			}
+		}
+		a.mu.Unlock()
+	}
+
+	if isCanceled() || a.dynClient == nil {
+		return
+	}
+	liveSM, gErr := a.dynClient.Resource(hibernautGVR).Namespace(pod.Namespace).Get(workCtx, target.HibernautName, metav1.GetOptions{})
+	if gErr != nil || liveSM == nil {
+		if !apierrors.IsNotFound(gErr) && !isCanceled() {
+			recordBackoff()
+		}
+		return
+	}
+	livePhase, _, _ := unstructured.NestedString(liveSM.Object, "status", "phase")
+	liveLast, _, _ := unstructured.NestedString(liveSM.Object, "status", "lastSnapshotID")
+	liveBkt, _, _ := unstructured.NestedString(liveSM.Object, "status", "snapshotBucket")
+	liveActiveUID, _, _ := unstructured.NestedString(liveSM.Object, "status", "activePodUID")
+	liveInProg, _, _ := unstructured.NestedString(liveSM.Object, "status", "inProgressSnapshotID")
+	liveAtt, _, _ := unstructured.NestedInt64(liveSM.Object, "status", "restoreAttempts")
+	liveIntr, _, _ := unstructured.NestedInt64(liveSM.Object, "status", "restoreInterruptions")
+	liveCrash, _, _ := unstructured.NestedInt64(liveSM.Object, "status", "postRestoreCrashCount")
+	if liveSM.GetDeletionTimestamp() != nil ||
+		strings.TrimSpace(string(liveSM.GetUID())) != job.key.crUID ||
+		strings.TrimSpace(livePhase) != "Resumed" ||
+		strings.TrimSpace(liveLast) != job.key.snapshotID ||
+		strings.TrimSpace(liveBkt) != job.key.bucket ||
+		(strings.TrimSpace(liveActiveUID) != "" && strings.TrimSpace(liveActiveUID) != uid) ||
+		strings.TrimSpace(liveInProg) != "" ||
+		liveAtt != 0 || liveIntr != 0 || liveCrash != 0 {
+		return
+	}
+	if anns := liveSM.GetAnnotations(); anns != nil && anns[workload.AnnotationKueuePreempted] == "true" {
+		return
+	}
+	var (
+		livePod *corev1.Pod
+		pErr    error
+	)
+	if a.podLister != nil && (a.podInformerSynced == nil || a.podInformerSynced()) {
+		livePod, pErr = a.podLister.Pods(pod.Namespace).Get(pod.Name)
+	} else if a.clientset != nil {
+		livePod, pErr = a.clientset.CoreV1().Pods(pod.Namespace).Get(workCtx, pod.Name, metav1.GetOptions{})
+	}
+	if pErr != nil {
+		if !apierrors.IsNotFound(pErr) && !isCanceled() {
+			recordBackoff()
+		}
+		return
+	}
+	if livePod != nil && (strings.TrimSpace(string(livePod.UID)) != uid || livePod.DeletionTimestamp != nil || !isPodNonTerminal(livePod)) {
+		return
+	}
+	if isCanceled() {
+		return
+	}
+
+	prevID, _, _ = unstructured.NestedString(liveSM.Object, "status", "previousSnapshotID")
+	prevBkt, _, _ = unstructured.NestedString(liveSM.Object, "status", "previousSnapshotBucket")
+	var skipped bool
+	saved, ok := a.persistWorkloadStateWithResult(workCtx, pod, liveSM, containerName, job.key.snapshotID, job.key.bucket, prevID, prevBkt, "Resumed", workloadStatePersistOpts{
+		bumpResetEpoch:      true,
+		resetSnapshotID:     job.key.snapshotID,
+		resetSnapshotBucket: job.key.bucket,
+		expectedResetEpoch:  &expEpoch,
+		expectedResetSlot:   &expSlot,
+		resetSkipped:        &skipped,
+		onlyIfExists:        true,
+		respectCancel:       true,
+		maxTimeout:          healthyResetMaxTimeout,
+	})
+	if !ok {
+		if !isCanceled() {
+			recordBackoff()
+		}
+		return
+	}
+	if skipped {
+		if healthyResetAlreadyApplied(saved, job.key, expEpoch) {
+			a.log.Info("Observed already-applied healthy-window WorkloadState reset",
+				"logicalKey", target.LogicalKey, "snapshotID", job.key.snapshotID,
+				"pod", pod.Name, "resetEpoch", saved.Ext.ResetEpoch)
+			recordSuccess(true)
+			return
+		}
+		a.log.Info("Skipped healthy-window WorkloadState reset because stored state changed",
+			"logicalKey", target.LogicalKey, "snapshotID", job.key.snapshotID, "pod", pod.Name)
+		if !isCanceled() {
+			recordBackoff()
+		}
+		return
+	}
+	recordSuccess(saved != nil)
 }
 
 func (a *HibernautAgent) hasActiveOrCompletedCapture(uid string) bool {
@@ -1860,15 +2593,64 @@ func (a *HibernautAgent) ensureRunningStatus(ctx context.Context, pod *corev1.Po
 	currentNode, _, _ := unstructured.NestedString(sm.Object, "status", "currentNode")
 	lastSnap, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
 	crashCount, _, _ := unstructured.NestedInt64(sm.Object, "status", "postRestoreCrashCount")
-	if crashCount > 0 && (pod.Annotations[annRestoreDone] == "true" || a.hasInMemoryCompletedRestore(string(pod.UID))) {
-		if restoredAt := a.resolvePodRestoredAt(ctx, pod, sm); !restoredAt.IsZero() && time.Since(restoredAt) >= 60*time.Second {
-			a.updateHibernaut(ctx, pod, map[string]interface{}{
-				"postRestoreCrashCount": int64(0),
-			}, false)
-		}
-	}
+	restoreAttempts, _, _ := unstructured.NestedInt64(sm.Object, "status", "restoreAttempts")
+	restoreInterruptions, _, _ := unstructured.NestedInt64(sm.Object, "status", "restoreInterruptions")
 	podUIDStr := strings.TrimSpace(string(pod.UID))
 	activePodUID = strings.TrimSpace(activePodUID)
+	if pod.Annotations[annRestoreDone] == "true" || a.hasInMemoryCompletedRestore(podUIDStr) {
+		if restoredAt := a.resolvePodRestoredAt(ctx, pod, sm); !restoredAt.IsZero() && time.Since(restoredAt) >= 60*time.Second {
+			smForReset := sm
+			resetFields := map[string]interface{}{}
+			if crashCount > 0 {
+				resetFields["postRestoreCrashCount"] = int64(0)
+			}
+			if (activePodUID == "" || activePodUID == podUIDStr) && (phase == "Resumed" || phase == "Running") {
+				if restoreAttempts > 0 {
+					resetFields["restoreAttempts"] = int64(0)
+				}
+				if restoreInterruptions > 0 {
+					resetFields["restoreInterruptions"] = int64(0)
+				}
+			}
+			crResetOK := true
+			if len(resetFields) > 0 {
+				updated, uErr := a.updateHibernautWithStatus(ctx, pod, resetFields, false)
+				if uErr != nil || updated == nil {
+					crResetOK = false
+				} else {
+					smForReset = updated
+					upPhase, _, _ := unstructured.NestedString(updated.Object, "status", "phase")
+					upLast, _, _ := unstructured.NestedString(updated.Object, "status", "lastSnapshotID")
+					upActiveUID, _, _ := unstructured.NestedString(updated.Object, "status", "activePodUID")
+					upAtt, _, _ := unstructured.NestedInt64(updated.Object, "status", "restoreAttempts")
+					upIntr, _, _ := unstructured.NestedInt64(updated.Object, "status", "restoreInterruptions")
+					upCrash, _, _ := unstructured.NestedInt64(updated.Object, "status", "postRestoreCrashCount")
+					if (sm.GetUID() != "" && updated.GetUID() != "" && updated.GetUID() != sm.GetUID()) ||
+						strings.TrimSpace(upPhase) != phase ||
+						strings.TrimSpace(upLast) != strings.TrimSpace(lastSnap) ||
+						(strings.TrimSpace(upActiveUID) != "" && strings.TrimSpace(upActiveUID) != podUIDStr) ||
+						upAtt != 0 || upIntr != 0 || upCrash != 0 {
+						crResetOK = false
+					}
+				}
+			}
+			trimmedLast := strings.TrimSpace(lastSnap)
+			restoredSnap := strings.TrimSpace(pod.Annotations[annRestoreFrom])
+			if crResetOK && a.gcsClient != nil && podUIDStr != "" && phase == "Resumed" && trimmedLast != "" &&
+				(restoredSnap == "" || restoredSnap == trimmedLast) &&
+				(activePodUID == "" || activePodUID == podUIDStr) {
+				a.mu.Lock()
+				alreadyReset := a.healthyResetPersisted != nil && a.healthyResetPersisted[podUIDStr] == trimmedLast
+				a.mu.Unlock()
+				if !alreadyReset {
+					lastBkt, _, _ := unstructured.NestedString(smForReset.Object, "status", "snapshotBucket")
+					prevID, _, _ := unstructured.NestedString(smForReset.Object, "status", "previousSnapshotID")
+					prevBkt, _, _ := unstructured.NestedString(smForReset.Object, "status", "previousSnapshotBucket")
+					a.enqueueHealthyReset(ctx, pod, smForReset, target, containerName, trimmedLast, lastBkt, prevID, prevBkt, restoredAt, restoreAttempts, restoreInterruptions, crashCount)
+				}
+			}
+		}
+	}
 	if phase == "" || phase == "Pending" || (phase == "Suspended" && lastSnap == "") {
 		a.updateHibernaut(ctx, pod, map[string]interface{}{
 			"phase":         "Running",

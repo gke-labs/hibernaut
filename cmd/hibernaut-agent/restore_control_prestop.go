@@ -402,6 +402,21 @@ func resolvePodMigrationTarget(pod *corev1.Pod) (workload.Target, bool) {
 		}
 		return t, true
 	}
+	if isGangPod(pod) {
+		if t, ok := workload.ResolveMultiNodeLWSPodTarget(pod); ok {
+			t.LogicalKey = sanitizeTargetLogicalKey(t.Namespace, t.HibernautName, t.ReplicaKey, workload.ExplicitWorkloadKey(pod.Labels, pod.Annotations))
+			return t, true
+		}
+		if t, ok := workload.ResolveMultiNodeRayPodTarget(pod); ok {
+			t.LogicalKey = sanitizeTargetLogicalKey(t.Namespace, t.HibernautName, t.ReplicaKey, workload.ExplicitWorkloadKey(pod.Labels, pod.Annotations))
+			return t, true
+		}
+	} else if workload.IsStampedRayHeadSlotPod(pod) {
+		if t, ok := workload.ResolveMultiNodeRayPodTarget(pod); ok {
+			t.LogicalKey = sanitizeTargetLogicalKey(t.Namespace, t.HibernautName, t.ReplicaKey, workload.ExplicitWorkloadKey(pod.Labels, pod.Annotations))
+			return t, true
+		}
+	}
 	rawMigName := strings.TrimSpace(pod.Annotations[annMigrationName])
 	if rawMigName == "" {
 		rawMigName = strings.TrimSpace(pod.Annotations["hibernaut.gke.io/original-migration"])

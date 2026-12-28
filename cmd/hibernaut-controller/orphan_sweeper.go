@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -526,6 +527,10 @@ func (c *Controller) sweepOrphanSnapshotsWithState(
 		explicitOverride = outerTimeout
 	}
 	computedTimeout := orphanSweepCycleBudgetWithTimeouts(len(allScanBuckets), len(ownedList), explicitOverride, outerTimeout, refBucketTimeout, listBucketTimeout)
+	if !explicitTimeout && c.multiNodeConfigured() {
+		gangWaves := max(1, (len(allScanBuckets)+gangPinScanConcurrency-1)/gangPinScanConcurrency)
+		computedTimeout += time.Duration(gangWaves) * refBucketTimeout
+	}
 	if computedTimeout > outerTimeout || explicitTimeout {
 		outerTimeout = computedTimeout
 	}
@@ -603,6 +608,60 @@ func (c *Controller) sweepOrphanSnapshotsWithState(
 		return
 	}
 
+	// Phase 1b: When multi-node coordination is enabled, fold active local gang
+	// records and strictly read-only gang manifest references across all buckets in A
+	// into referenced and referencedBuckets (preventing premature RetiredBucketDrained).
+	if c.multiNodeConfigured() {
+		localGangRefs, lErr := c.collectLocalGangSnapshotRefs(sweepCtx)
+		if lErr != nil {
+			metrics.RecordOrphanSweepError()
+			c.emitOrphanSweepFailedOnce(ctx, "gang-local-records",
+				fmt.Sprintf("Skipping orphan snapshot sweep across all buckets: reading local gang records failed: %v", lErr),
+				lErr,
+			)
+			return
+		}
+		gangCacheKey := c.gangPinCacheKey(gcs, allScanBuckets)
+		gangRefs, gErr := c.scanGangManifestRefs(sweepCtx, gcs, allScanBuckets, gangCacheKey)
+		if gErr != nil {
+			role := "bucket"
+			warnKey := "gang-manifests"
+			var bktErr *gangPinBucketScanError
+			if errors.As(gErr, &bktErr) && bktErr.bucket != "" {
+				if ownedSet[bktErr.bucket] {
+					role = "owned bucket"
+					warnKey = "gang-owned-bucket:" + bktErr.bucket
+				} else {
+					role = "peer allowed bucket"
+					warnKey = "gang-peer-bucket:" + bktErr.bucket
+				}
+			}
+			metrics.RecordOrphanSweepError()
+			c.emitOrphanSweepFailedOnce(ctx, warnKey,
+				fmt.Sprintf("Skipping orphan snapshot sweep across all buckets: gang manifest scan failed on %s: %v", role, gErr),
+				gErr,
+			)
+			return
+		}
+		for snapID := range localGangRefs.ids {
+			referenced[snapID] = true
+		}
+		for rb := range localGangRefs.buckets {
+			referencedBuckets[rb] = true
+		}
+		for snapID := range gangRefs.ids {
+			referenced[snapID] = true
+		}
+		for rb := range gangRefs.buckets {
+			referencedBuckets[rb] = true
+		}
+		if localGangRefs.unbucketed || gangRefs.unbucketed {
+			for _, bkt := range ownedList {
+				referencedBuckets[bkt] = true
+			}
+		}
+	}
+
 	if len(ownedList) == 0 || sweepCtx.Err() != nil {
 		return
 	}
@@ -658,6 +717,10 @@ func (c *Controller) sweepOrphanSnapshotsWithState(
 		})
 	}
 	_ = egSweep.Wait()
+
+	if c.multiNodeActive() && sweepCtx.Err() == nil {
+		c.pruneExpiredGangTombstones(sweepCtx, gcs, ownedList, nowTime, expectedTerm, enforceLeaderTerm)
+	}
 }
 
 func (c *Controller) getOrInitOrphanCursor(bucket string, now time.Time) orphanBucketCursor {

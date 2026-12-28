@@ -71,6 +71,7 @@ var (
 	quiesceHostCUDAProcessTreeFunc  = cuda.QuiesceRestoredProcessTreeForCuInterpose
 	restoreAndUnlockHostCUDAFunc    = cuda.RestoreAndUnlockProcessTree
 	killHostContainerCgroupFunc     = snapshotruntime.KillContainerCgroup
+	stopHostRestoredTasksFunc       = cuda.StopProcesses
 	killRestoreHostPIDFunc          = func(pid int) {
 		if pid > 1 && pid != os.Getpid() {
 			_ = unix.Kill(pid, unix.SIGKILL)
@@ -369,6 +370,8 @@ type RestoreRequest struct {
 	WithoutProxy bool
 	// AutoDedup enables CRIU --auto-dedup during restore to punch holes in tmpfs pages-*.img files.
 	AutoDedup bool
+	// DeferredResume keeps restored tasks in TASK_STOPPED until the caller signals SIGCONT.
+	DeferredResume bool
 	// BeforeCUDARestore, when non-nil, runs on the host immediately after CRIU
 	// restore completes and before CUDA restore / CuInterpose HtoD load begins,
 	// returning a release callback invoked as soon as CUDA restore finishes.
@@ -1456,6 +1459,9 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	if req.AutoDedup {
 		args = append(args, "--auto-dedup")
 	}
+	if req.DeferredResume {
+		args = append(args, "--deferred-resume")
+	}
 
 	cmd.Args = append(cmd.Args, args...)
 	didEscalate := func() bool { return false }
@@ -1724,6 +1730,12 @@ func attachHostCUDARestoreIPC(
 					// application threads on a failed or aborted RestoreCuInterpose
 					// until leaf cgroup.kill and host SIGKILL have completed.
 					killHostRestoredTasksBeforeUnquiesce()
+				} else if req.DeferredResume {
+					stateMu.Lock()
+					rPIDs := slices.Clone(hostRestorePIDs)
+					wPIDs := slices.Clone(hostWakePIDs)
+					stateMu.Unlock()
+					stopHostRestoredTasksFunc(rPIDs, wPIDs)
 				}
 				fn()
 			}
@@ -1810,7 +1822,7 @@ func attachHostCUDARestoreIPC(
 			}
 
 			resolvedWakePIDs := slices.Clone(resolvedRestorePIDs)
-			if ipcReq.UsesCoordinator && len(ipcReq.StoppedSubtreePIDs) > 0 {
+			if !req.DeferredResume && ipcReq.UsesCoordinator && len(ipcReq.StoppedSubtreePIDs) > 0 {
 				wPIDs, wErr := resolveHostPIDsForCUDAFunc(nsRestoreHostProcPath, containerProc, ipcReq.StoppedSubtreePIDs)
 				if wErr != nil {
 					hErr := fmt.Errorf("resolve stopped subtree host PIDs: %w", wErr)

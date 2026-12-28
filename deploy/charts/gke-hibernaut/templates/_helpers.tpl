@@ -740,6 +740,13 @@ spec:
   "AWS_SESSION_TOKEN"
   "GCS_PROTOCOL"
   "HIBERNAUT_CUINTERPOSE_CARRIERS_FOR_ALL"
+  "HIBERNAUT_MULTI_NODE_ENABLED"
+  "HIBERNAUT_MULTI_NODE_RAY_ENABLED"
+  "HIBERNAUT_MULTI_NODE_VIP_CIDR"
+  "HIBERNAUT_MULTI_NODE_CONNTRACK_PRIMER"
+  "HIBERNAUT_MULTI_NODE_RESTORE_MSS_FIX"
+  "HIBERNAUT_MULTI_NODE_RESTORE_BARRIER_TIMEOUT"
+  "HIBERNAUT_MULTI_NODE_HOLD_POLICY"
   "ENABLE_CAPACITY_ADVISOR"
   "WEBHOOK_NAME"
   "WEBHOOK_SERVICE_NAME"
@@ -867,4 +874,183 @@ spec:
 {{- join "," $out -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.multiNode" -}}
+{{- if and .Values.multiNode (eq (lower (trim (toString (.Values.multiNode.enabled | default false)))) "true") -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.multiNodeRay" -}}
+{{- if and (include "gke-hibernaut.multiNode" .) (kindIs "map" .Values.multiNode) (hasKey .Values.multiNode "ray") -}}
+{{- $ray := index .Values.multiNode "ray" -}}
+{{- if and (kindIs "map" $ray) (hasKey $ray "enabled") (eq (lower (trim (toString (index $ray "enabled")))) "true") -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.multiNodeVIPCIDR" -}}
+{{- $cidr := "198.18.0.0/24" -}}
+{{- if and .Values.multiNode .Values.multiNode.vipCIDR (ne (trim (toString .Values.multiNode.vipCIDR)) "") -}}
+{{- $cidr = trim (toString .Values.multiNode.vipCIDR) -}}
+{{- end -}}
+{{- if not (regexMatch "^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([89]|[12][0-9]|30)$" $cidr) -}}
+{{- fail (printf "multiNode.vipCIDR must be an IPv4 CIDR with prefix /8 to /30 (got %q)" $cidr) -}}
+{{- end -}}
+{{- $cidr -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.multiNodeConntrackPrimer" -}}
+{{- $mode := "auto" -}}
+{{- if and .Values.multiNode .Values.multiNode.conntrackPrimer (ne (trim (toString .Values.multiNode.conntrackPrimer)) "") -}}
+{{- $mode = lower (trim (toString .Values.multiNode.conntrackPrimer)) -}}
+{{- end -}}
+{{- if not (has $mode (list "auto" "off")) -}}
+{{- fail (printf "multiNode.conntrackPrimer must be auto or off (got %q)" $mode) -}}
+{{- end -}}
+{{- $mode -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.multiNodeRestoreMSSFix" -}}
+{{- $mode := "criu" -}}
+{{- if and .Values.multiNode .Values.multiNode.restoreMssFix (ne (trim (toString .Values.multiNode.restoreMssFix)) "") -}}
+{{- $mode = lower (trim (toString .Values.multiNode.restoreMssFix)) -}}
+{{- end -}}
+{{- if not (has $mode (list "criu" "route" "both")) -}}
+{{- fail (printf "multiNode.restoreMssFix must be criu, route, or both (got %q)" $mode) -}}
+{{- end -}}
+{{- $mode -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.multiNodeRestoreBarrierTimeout" -}}
+{{- $val := "15m" -}}
+{{- if and .Values.multiNode (kindIs "map" .Values.multiNode) (hasKey .Values.multiNode "restoreBarrierTimeout") (not (kindIs "invalid" .Values.multiNode.restoreBarrierTimeout)) (ne (trim (toString .Values.multiNode.restoreBarrierTimeout)) "") -}}
+{{- $val = trim (toString .Values.multiNode.restoreBarrierTimeout) -}}
+{{- end -}}
+{{- if not (regexMatch "^([0-9]+(h|m|s))+$" $val) -}}
+{{- fail (printf "multiNode.restoreBarrierTimeout must be a Go duration using h/m/s units (got %q)" $val) -}}
+{{- end -}}
+{{- $sec := int64 (include "gke-hibernaut.multiNodeDurationSeconds" $val) -}}
+{{- if or (lt $sec 10) (gt $sec 7200) -}}
+{{- fail (printf "multiNode.restoreBarrierTimeout must be between 10s and 2h (got %q)" $val) -}}
+{{- end -}}
+{{- $val -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.multiNodeDurationSeconds" -}}
+{{- $input := . -}}
+{{- $total := int64 0 -}}
+{{- range $tok := regexFindAll "[0-9]+[hms]" $input -1 -}}
+{{- $raw := "" -}}
+{{- $mult := int64 1 -}}
+{{- if hasSuffix "h" $tok -}}
+{{- $raw = trimSuffix "h" $tok -}}
+{{- $mult = int64 3600 -}}
+{{- else if hasSuffix "m" $tok -}}
+{{- $raw = trimSuffix "m" $tok -}}
+{{- $mult = int64 60 -}}
+{{- else -}}
+{{- $raw = trimSuffix "s" $tok -}}
+{{- end -}}
+{{- $digits := regexReplaceAll "^0+" $raw "" -}}
+{{- if eq $digits "" -}}
+{{- $digits = "0" -}}
+{{- end -}}
+{{- if gt (len $digits) 9 -}}
+{{- fail (printf "multiNode duration %q overflows supported range" $input) -}}
+{{- end -}}
+{{- $total = add $total (mul (int64 $digits) $mult) -}}
+{{- if gt $total 1000000000000 -}}
+{{- fail (printf "multiNode duration %q overflows supported range" $input) -}}
+{{- end -}}
+{{- end -}}
+{{- printf "%d" $total -}}
+{{- end -}}
+
+{{- define "gke-hibernaut.multiNodeHoldPolicy" -}}
+{{- $hp := dict -}}
+{{- if and .Values.multiNode (kindIs "map" .Values.multiNode) (hasKey .Values.multiNode "holdPolicy") -}}
+{{- $rawHP := index .Values.multiNode "holdPolicy" -}}
+{{- if kindIs "map" $rawHP -}}
+{{- $hp = $rawHP -}}
+{{- end -}}
+{{- end -}}
+{{- $defaults := dict
+  "spotGPU" (dict "mode" "auto" "bindTimeout" "480s" "holdTimeout" "900s" "maxHoldNodes" (int64 8))
+  "nonSpotGPU" (dict "mode" "auto" "bindTimeout" "480s" "holdTimeout" "900s" "maxHoldNodes" (int64 8))
+  "spotCPU" (dict "mode" "auto" "bindTimeout" "180s" "holdTimeout" "300s" "maxHoldNodes" (int64 16))
+  "nonSpotCPU" (dict "mode" "auto" "bindTimeout" "180s" "holdTimeout" "300s" "maxHoldNodes" (int64 16))
+-}}
+{{- $out := dict -}}
+{{- range $clsName := list "spotGPU" "nonSpotGPU" "spotCPU" "nonSpotCPU" -}}
+{{- $def := index $defaults $clsName -}}
+{{- $mode := index $def "mode" -}}
+{{- $bind := index $def "bindTimeout" -}}
+{{- $hold := index $def "holdTimeout" -}}
+{{- $maxNodes := index $def "maxHoldNodes" -}}
+{{- $bindExplicit := false -}}
+{{- if and (hasKey $hp $clsName) (kindIs "map" (index $hp $clsName)) -}}
+{{- $cfg := index $hp $clsName -}}
+{{- if and (hasKey $cfg "mode") (not (kindIs "invalid" (index $cfg "mode"))) (ne (trim (toString (index $cfg "mode"))) "") -}}
+{{- $mode = lower (trim (toString (index $cfg "mode"))) -}}
+{{- if not (has $mode (list "auto" "survivor-hold" "full-gang")) -}}
+{{- fail (printf "multiNode.holdPolicy.%s.mode must be auto, survivor-hold, or full-gang (got %q)" $clsName $mode) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (hasKey $cfg "holdTimeout") (not (kindIs "invalid" (index $cfg "holdTimeout"))) (ne (trim (toString (index $cfg "holdTimeout"))) "") -}}
+{{- $hold = trim (toString (index $cfg "holdTimeout")) -}}
+{{- if not (regexMatch "^([0-9]+(h|m|s))+$" $hold) -}}
+{{- fail (printf "multiNode.holdPolicy.%s.holdTimeout must be a Go duration using h/m/s units (got %q)" $clsName $hold) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (hasKey $cfg "bindTimeout") (not (kindIs "invalid" (index $cfg "bindTimeout"))) (ne (trim (toString (index $cfg "bindTimeout"))) "") -}}
+{{- $bind = trim (toString (index $cfg "bindTimeout")) -}}
+{{- if not (regexMatch "^([0-9]+(h|m|s))+$" $bind) -}}
+{{- fail (printf "multiNode.holdPolicy.%s.bindTimeout must be a Go duration using h/m/s units (got %q)" $clsName $bind) -}}
+{{- end -}}
+{{- $bindExplicit = true -}}
+{{- end -}}
+{{- if and (hasKey $cfg "maxHoldNodes") (not (kindIs "invalid" (index $cfg "maxHoldNodes"))) -}}
+{{- $maxNodes = int64 (index $cfg "maxHoldNodes") -}}
+{{- if or (lt $maxNodes 0) (gt $maxNodes 254) -}}
+{{- fail (printf "multiNode.holdPolicy.%s.maxHoldNodes must be between 0 and 254 (got %d)" $clsName $maxNodes) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $holdSec := int64 (include "gke-hibernaut.multiNodeDurationSeconds" $hold) -}}
+{{- $bindSec := int64 (include "gke-hibernaut.multiNodeDurationSeconds" $bind) -}}
+{{- if or (lt $holdSec 10) (gt $holdSec 1800) -}}
+{{- fail (printf "multiNode.holdPolicy.%s.holdTimeout must be between 10s and 30m (got %q)" $clsName $hold) -}}
+{{- end -}}
+{{- if or (lt $bindSec 10) (gt $bindSec 1800) -}}
+{{- fail (printf "multiNode.holdPolicy.%s.bindTimeout must be between 10s and 30m (got %q)" $clsName $bind) -}}
+{{- end -}}
+{{- if gt $bindSec $holdSec -}}
+{{- if $bindExplicit -}}
+{{- fail (printf "multiNode.holdPolicy.%s.bindTimeout (%s) must not exceed holdTimeout (%s)" $clsName $bind $hold) -}}
+{{- end -}}
+{{- $bind = $hold -}}
+{{- end -}}
+{{- $_ := set $out $clsName (dict "mode" $mode "bindTimeout" $bind "holdTimeout" $hold "maxHoldNodes" $maxNodes) -}}
+{{- end -}}
+{{- $budget := float64 0 -}}
+{{- if and (hasKey $hp "idleBudgetGPUHours") (not (kindIs "invalid" (index $hp "idleBudgetGPUHours"))) (ne (trim (toString (index $hp "idleBudgetGPUHours"))) "") -}}
+{{- $rawBudget := index $hp "idleBudgetGPUHours" -}}
+{{- if kindIs "string" $rawBudget -}}
+{{- $sBudget := trim $rawBudget -}}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?$" $sBudget) -}}
+{{- fail (printf "multiNode.holdPolicy.idleBudgetGPUHours must be a non-negative number (got %q)" $sBudget) -}}
+{{- end -}}
+{{- $budget = float64 $sBudget -}}
+{{- else -}}
+{{- $budget = float64 $rawBudget -}}
+{{- end -}}
+{{- if lt $budget 0.0 -}}
+{{- fail (printf "multiNode.holdPolicy.idleBudgetGPUHours must be non-negative (got %v)" $budget) -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := set $out "idleBudgetGPUHours" $budget -}}
+{{- $out | toJson -}}
 {{- end -}}

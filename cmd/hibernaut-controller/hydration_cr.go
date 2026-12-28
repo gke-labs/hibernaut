@@ -21,13 +21,16 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/dynamic"
 
 	"github.com/gke-labs/hibernaut/pkg/events"
@@ -51,11 +54,13 @@ func (c *Controller) recordHydrationFailure(ctx context.Context, dm desiredMigra
 	}
 	var refs []events.ObjectRef
 	if dm.WorkloadName != "" && dm.WorkloadKind != "" && dm.WorkloadKind != workload.KindPod {
+		ownerKind := cmp.Or(dm.OwnerKind, dm.WorkloadKind)
+		ownerName := cmp.Or(dm.OwnerName, dm.WorkloadName)
 		refs = append(refs, events.ObjectRef{
-			APIVersion: cmp.Or(dm.OwnerAPIVer, defaultOwnerAPIVersionForKind(dm.WorkloadKind)),
-			Kind:       dm.WorkloadKind,
+			APIVersion: cmp.Or(dm.OwnerAPIVer, defaultOwnerAPIVersionForKind(ownerKind)),
+			Kind:       ownerKind,
 			Namespace:  dm.Namespace,
-			Name:       dm.WorkloadName,
+			Name:       ownerName,
 			UID:        dm.OwnerUID,
 		})
 	}
@@ -192,12 +197,14 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 	if len(anns) > 0 {
 		metaMap["annotations"] = anns
 	}
-	if dm.OwnerUID != "" && dm.WorkloadName != "" && dm.OwnerAPIVer != "" && dm.WorkloadKind != workload.KindPod {
+	ownerKind := cmp.Or(dm.OwnerKind, dm.WorkloadKind)
+	ownerName := cmp.Or(dm.OwnerName, dm.WorkloadName)
+	if dm.OwnerUID != "" && ownerKind != "" && ownerName != "" && dm.OwnerAPIVer != "" && dm.WorkloadKind != workload.KindPod {
 		metaMap["ownerReferences"] = []interface{}{
 			map[string]interface{}{
 				"apiVersion": dm.OwnerAPIVer,
-				"kind":       dm.WorkloadKind,
-				"name":       dm.WorkloadName,
+				"kind":       ownerKind,
+				"name":       ownerName,
 				"uid":        string(dm.OwnerUID),
 				"controller": true,
 			},
@@ -231,17 +238,47 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 	phase := "Pending"
 	msg := fmt.Sprintf("Hibernaut created for %s %s", dm.WorkloadKind, dm.WorkloadName)
 	var hydratedSnap, hydratedSnapBucket, hydratedSnapCreatedAt, hydratedPrevSnap, hydratedPrevSnapBucket, hydratedPrevSnapCreatedAt, hydratedContainer, hydratedStateUID, hydratedColdRestartReason string
+	var hydratedExhaustedSnap, hydratedRestoreTarget, hydratedAttemptSnap, hydratedTemplateHashV2 string
 	var hydratedKnownSnapIDs []string
 	var preemptCount, coldCount int64
+	var hydratedAttempts, hydratedInterruptions, hydratedCrashCount int64
+	var hydratedResetEpoch uint64
+	var hasHydratedSlot bool
 	var cleanup hydrationCleanup
 	hydrateMaxAge := c.effectiveMaxSnapshotAge(nil, nil, dm.Annotations)
+	isCrossCluster := dm.CrossCluster || hasCrossClusterMetadata(dm.Labels, dm.Annotations)
+	isDeployment := dm.WorkloadKind == workload.KindDeployment
+	allowDeploymentHydrate := false
+	var deployRSErr error
+	if isDeployment && isCrossCluster {
+		if dm.DeploymentReplicas != nil && *dm.DeploymentReplicas == 1 {
+			allowDeploymentHydrate = true
+			if strings.TrimSpace(dm.TemplateHash) == "" || strings.TrimSpace(dm.TemplateHashV2) == "" {
+				rsHash, rsTH2, rsErr := c.resolveLiveDeploymentReplicaSetTemplateHash(ctx, dm)
+				if rsErr != nil {
+					deployRSErr = rsErr
+				} else if rsHash != "" && rsTH2 != "" {
+					dm.TemplateHash = rsHash
+					dm.TemplateHashV2 = rsTH2
+				}
+			}
+		} else if dm.DeploymentReplicas != nil {
+			warnMsg := fmt.Sprintf("Skipping cross-cluster Deployment WorkloadState hydration for %s/%s: spec.replicas=%d (requires replicas=1); starting cold",
+				dm.Namespace, dm.WorkloadName, *dm.DeploymentReplicas)
+			c.log.Info(warnMsg, "hibernaut", dm.Name, "namespace", dm.Namespace)
+			cleanup = chainHydrationCleanup(cleanup, c.hydrationWarningCleanup(dm, events.ReasonWorkloadStateHydrationSkipped, warnMsg))
+		}
+	}
+	if isDeployment && workload.IsValidTemplateHashV2(strings.TrimSpace(dm.TemplateHashV2)) {
+		hydratedTemplateHashV2 = strings.TrimSpace(dm.TemplateHashV2)
+	}
 
 	// Section 4.2 + Hydrate GCS WorkloadState BEFORE creating the CR in apiserver
 	// and fail closed on any GCS/network/permission/timeout/verification error so transient
 	// GCS outages never create a blank Pending CR that wipes MultiKueue progress to step 0.
-	// Skip WorkloadState hydration for all Deployments in v0.2.1 because WorkloadState does not
-	// carry a signed templateHash yet (adding one would break v0.2.0 HMAC verification during rollback).
-	if gcs := c.currentGCSClient(); gcs != nil && !skipStateHydration && dm.LogicalKey != "" && !dm.Completed && dm.WorkloadKind != workload.KindDeployment {
+	// Deployments hydrate strictly when cross-cluster with replicas=1, a verified hmacV2,
+	// source phase in {Suspended, Migrating}, and a matching portable TemplateHashV2.
+	if gcs := c.currentGCSClient(); gcs != nil && !skipStateHydration && dm.LogicalKey != "" && !dm.Completed && (!isDeployment || allowDeploymentHydrate) {
 		candidateKeys := []string{dm.LogicalKey}
 		if dm.WorkloadKind == workload.KindJobSet {
 			suffix := strings.TrimPrefix(dm.Name, workload.SanitizeDNSName(dm.WorkloadName)+"-")
@@ -330,7 +367,103 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 				if ws.ColdRestartCount > coldCount {
 					coldCount = ws.ColdRestartCount
 				}
+				if isSignedEmptySnapshotFailedHalt(ws, dm) {
+					allowHalt := !isDeployment
+					if isDeployment &&
+						ws.Ext != nil && ws.V2Verified && ws.Ext.V == gcsstore.WorkloadStateExtVersion &&
+						strings.TrimSpace(ws.HMACV2) != "" {
+						wsTH2 := strings.TrimSpace(ws.Ext.TemplateHashV2)
+						if workload.IsValidTemplateHashV2(wsTH2) {
+							dstTH2 := strings.TrimSpace(dm.TemplateHashV2)
+							if deployRSErr != nil && dstTH2 == "" {
+								return nil, nil, "", nil, fmt.Errorf("resolve destination Deployment ReplicaSet for WorkloadState (%s): %w", key, deployRSErr)
+							}
+							if workload.IsValidTemplateHashV2(dstTH2) && wsTH2 == dstTH2 {
+								allowHalt = true
+							}
+						}
+					}
+					if allowHalt {
+						phase = "Failed"
+						label := "signed legacy WorkloadState"
+						if ws.Ext != nil {
+							label = "signed WorkloadState v2"
+						}
+						msg = fmt.Sprintf("hibernaut %s/%s: %s (%s) is in terminal Failed phase under fallback-policy=Fail; halting workload",
+							dm.Namespace, dm.Name, label, key)
+						cleanup = chainHydrationCleanup(cleanup, c.exhaustedFailHaltCleanup(dm, msg))
+						break
+					}
+				}
 				continue
+			}
+			if isDeployment {
+				if deployRSErr != nil && (strings.TrimSpace(dm.TemplateHash) == "" || strings.TrimSpace(dm.TemplateHashV2) == "") {
+					return nil, nil, "", nil, fmt.Errorf("resolve destination Deployment ReplicaSet for WorkloadState (%s): %w", key, deployRSErr)
+				}
+				if strings.EqualFold(strings.TrimSpace(ws.Phase), "Failed") &&
+					dm.DeploymentReplicas != nil && *dm.DeploymentReplicas == 1 &&
+					ws.V2Verified && ws.Ext != nil && ws.Ext.V == gcsstore.WorkloadStateExtVersion &&
+					strings.TrimSpace(ws.HMACV2) != "" &&
+					workload.NormalizeFallbackPolicy(dm.FallbackPolicy) == workload.FallbackFail {
+					wsTH2 := strings.TrimSpace(ws.Ext.TemplateHashV2)
+					dstTH2 := strings.TrimSpace(dm.TemplateHashV2)
+					if deployRSErr != nil && dstTH2 == "" {
+						return nil, nil, "", nil, fmt.Errorf("resolve destination Deployment ReplicaSet for WorkloadState (%s): %w", key, deployRSErr)
+					}
+					if workload.IsValidTemplateHashV2(wsTH2) && workload.IsValidTemplateHashV2(dstTH2) && wsTH2 == dstTH2 {
+						lastID := strings.TrimSpace(ws.LastSnapshotID)
+						wsSnapBkt := strings.TrimSpace(ws.SnapshotBucket)
+						if wsSnapBkt != "" && !c.isAllowedBucket(wsSnapBkt) {
+							c.log.Info("Ignoring unallowlisted snapshotBucket from GCS WorkloadState", "logicalKey", key, "bucket", wsSnapBkt)
+							wsSnapBkt = ""
+						}
+						wsPrevBkt := strings.TrimSpace(ws.PreviousSnapshotBucket)
+						if wsPrevBkt != "" && !c.isAllowedBucket(wsPrevBkt) {
+							c.log.Info("Ignoring unallowlisted previousSnapshotBucket from GCS WorkloadState", "logicalKey", key, "bucket", wsPrevBkt)
+							wsPrevBkt = ""
+						}
+						lastSlot, lastExhausted, lastExhaustReason := evaluateHydratedSnapshotSlot(ws, dm, lastID, cmp.Or(wsSnapBkt, gcs.Bucket), ws.SnapshotBucket)
+						if lastExhausted {
+							hydratedSnap = lastID
+							hydratedSnapBucket = wsSnapBkt
+							hydratedSnapCreatedAt = strings.TrimSpace(ws.LastSnapshotCreatedAt)
+							hydratedPrevSnap = strings.TrimSpace(ws.PreviousSnapshotID)
+							if hydratedPrevSnap != "" {
+								hydratedPrevSnapBucket = wsPrevBkt
+								hydratedPrevSnapCreatedAt = strings.TrimSpace(ws.PreviousSnapshotCreatedAt)
+							}
+							hydratedKnownSnapIDs = append(hydratedKnownSnapIDs, hydratedSnap, hydratedPrevSnap)
+							hydratedContainer = strings.TrimSpace(ws.ContainerName)
+							preemptCount = ws.PreemptionCount
+							coldCount = ws.ColdRestartCount
+							if !dm.ExplicitWorkloadKey && !ws.ExplicitWorkloadKey && strings.TrimSpace(ws.HibernautUID) != "" {
+								hydratedStateUID = strings.TrimSpace(ws.HibernautUID)
+							}
+							hydratedResetEpoch = ws.Ext.ResetEpoch
+							hydratedAttempts = lastSlot.Attempts
+							hydratedInterruptions = lastSlot.Interruptions
+							hydratedCrashCount = lastSlot.PostRestoreCrashCount
+							hydratedAttemptSnap = hydratedSnap
+							hasHydratedSlot = true
+							hydratedExhaustedSnap = hydratedSnap
+							exhaustMsg := fmt.Sprintf("snapshot %s exhausted in WorkloadState (%s: %s; attempts=%d, interruptions=%d)",
+								hydratedSnap, key, lastExhaustReason, lastSlot.Attempts, lastSlot.Interruptions)
+							phase = "Failed"
+							msg = fmt.Sprintf("hibernaut %s/%s: %s under fallback-policy=Fail; refusing step-0 cold restart and halting workload",
+								dm.Namespace, dm.Name, exhaustMsg)
+							cleanup = chainHydrationCleanup(cleanup, c.exhaustedFailHaltCleanup(dm, msg))
+							break
+						}
+					}
+				}
+				if skipReason := validateDeploymentHydrationState(ws, dm); skipReason != "" {
+					warnMsg := fmt.Sprintf("Skipping cross-cluster Deployment WorkloadState hydration for %s/%s (%s): %s; starting cold",
+						dm.Namespace, dm.WorkloadName, key, skipReason)
+					c.log.Info(warnMsg, "hibernaut", dm.Name, "namespace", dm.Namespace, "logicalKey", key)
+					cleanup = chainHydrationCleanup(cleanup, c.hydrationWarningCleanup(dm, events.ReasonWorkloadStateHydrationSkipped, warnMsg))
+					continue
+				}
 			}
 			wsSnapBkt := strings.TrimSpace(ws.SnapshotBucket)
 			if wsSnapBkt != "" && !c.isAllowedBucket(wsSnapBkt) {
@@ -399,6 +532,7 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 						hydratedPrevSnapBucket = ""
 						hydratedPrevSnapCreatedAt = ""
 						prunedWS := *ws
+						prunedWS.Ext = ws.Ext.Clone()
 						prunedWS.LogicalKey = key
 						prunedWS.LastSnapshotID = hydratedSnap
 						prunedWS.SnapshotBucket = hydratedSnapBucket
@@ -407,12 +541,12 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 						prunedWS.PreviousSnapshotBucket = ""
 						prunedWS.PreviousSnapshotCreatedAt = ""
 						prunedWS.ContainerName = hydratedContainer
-						prunedWS.Phase = phase
+						prunedWS.Phase = cmp.Or(strings.TrimSpace(ws.Phase), phase)
 						prunedWS.PreemptionCount = preemptCount
 						prunedWS.ColdRestartCount = coldCount
 						prunedWS.UpdatedAt = c.now().UTC()
-						cleanup = c.expiredSnapshotCleanup(gcs, dm.Namespace, prunedWS, expMsg, []string{prevID},
-							[]snapshotRef{{id: prevID, bucket: expiredPrevBkt}})
+						cleanup = chainHydrationCleanup(cleanup, c.expiredSnapshotCleanup(gcs, dm.Namespace, prunedWS, expMsg, []string{prevID},
+							[]snapshotRef{{id: prevID, bucket: expiredPrevBkt}}))
 					}
 				}
 				scheme := "gs"
@@ -420,6 +554,58 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 					scheme = "s3"
 				}
 				msg = fmt.Sprintf("Hydrated committed checkpoint %s from WorkloadState (%s) in %s://%s for cross-cluster restoration", hydratedSnap, key, scheme, matchedBucket)
+				if ws.Ext != nil && ws.V2Verified {
+					hydratedResetEpoch = ws.Ext.ResetEpoch
+				}
+				lastSlot, lastExhausted, lastExhaustReason := evaluateHydratedSnapshotSlot(ws, dm, hydratedSnap, matchedBucket, wsSnapBkt)
+				hydratedAttempts = lastSlot.Attempts
+				hydratedInterruptions = lastSlot.Interruptions
+				hydratedCrashCount = lastSlot.PostRestoreCrashCount
+				hydratedAttemptSnap = hydratedSnap
+				hasHydratedSlot = ws.Ext != nil && ws.V2Verified
+				if lastExhausted {
+					hydratedExhaustedSnap = hydratedSnap
+					usedPrevFallback := false
+					if prevID := strings.TrimSpace(hydratedPrevSnap); ws.Ext != nil && ws.V2Verified &&
+						lastExhaustReason != workload.EventReasonSecurityFingerprintMismatch &&
+						prevID != "" && prevID != strings.TrimSpace(hydratedSnap) {
+						prevContainer, prevBucket, prevOK, prevVerifyErr := c.resolveCommittedSnapshotContainerAndBucketWithNSChecked(ctx, dm.Namespace, nil, prevID, ws.ContainerName, wsPrevBkt, matchedBucket)
+						if prevVerifyErr != nil {
+							return nil, nil, "", nil, fmt.Errorf("verify fallback snapshot %s from WorkloadState (%s): %w", prevID, key, prevVerifyErr)
+						}
+						if prevOK {
+							prevSlot, prevExhausted, _ := evaluateHydratedSnapshotSlot(ws, dm, prevID, prevBucket, wsPrevBkt)
+							if !prevExhausted {
+								hydratedRestoreTarget = prevID
+								hydratedPrevSnapBucket = prevBucket
+								hydratedContainer = prevContainer
+								hydratedAttempts = prevSlot.Attempts
+								hydratedInterruptions = prevSlot.Interruptions
+								hydratedCrashCount = prevSlot.PostRestoreCrashCount
+								hydratedAttemptSnap = prevID
+								phase = "Migrating"
+								msg = fmt.Sprintf("Hydrated snapshot %s is exhausted (%s); targeting unexhausted fallback snapshot %s from WorkloadState (%s)",
+									hydratedSnap, lastExhaustReason, prevID, key)
+								usedPrevFallback = true
+							}
+						}
+					}
+					if !usedPrevFallback {
+						exhaustMsg := fmt.Sprintf("snapshot %s exhausted in WorkloadState (%s: %s; attempts=%d, interruptions=%d)",
+							hydratedSnap, key, lastExhaustReason, lastSlot.Attempts, lastSlot.Interruptions)
+						if workload.NormalizeFallbackPolicy(dm.FallbackPolicy) == workload.FallbackFail {
+							phase = "Failed"
+							msg = fmt.Sprintf("hibernaut %s/%s: %s under fallback-policy=Fail; refusing step-0 cold restart and halting workload",
+								dm.Namespace, dm.Name, exhaustMsg)
+							cleanup = chainHydrationCleanup(cleanup, c.exhaustedFailHaltCleanup(dm, msg))
+						} else {
+							phase = "Migrating (ColdRestart)"
+							coldCount++
+							hydratedColdRestartReason = exhaustMsg
+							msg = exhaustMsg + "; falling back to ColdRestart from step 0"
+						}
+					}
+				}
 				c.log.Info("Hydrated Hibernaut from WorkloadState for cross-cluster continuation",
 					"hibernaut", dm.Name,
 					"namespace", dm.Namespace,
@@ -427,6 +613,9 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 					"snapshotID", hydratedSnap,
 					"snapshotBucket", hydratedSnapBucket,
 					"containerName", hydratedContainer,
+					"phase", phase,
+					"restoreAttempts", hydratedAttempts,
+					"restoreInterruptions", hydratedInterruptions,
 				)
 				break
 			}
@@ -476,12 +665,38 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 						scheme = "s3"
 					}
 					msg = fmt.Sprintf("Hydrated fallback committed checkpoint %s from WorkloadState (%s) in %s://%s for cross-cluster restoration", hydratedSnap, key, scheme, prevBucket)
+					if ws.Ext != nil && ws.V2Verified {
+						hydratedResetEpoch = ws.Ext.ResetEpoch
+					}
+					prevSlot, prevExhausted, prevExhaustReason := evaluateHydratedSnapshotSlot(ws, dm, prevID, prevBucket, wsPrevBkt)
+					hydratedAttempts = prevSlot.Attempts
+					hydratedInterruptions = prevSlot.Interruptions
+					hydratedCrashCount = prevSlot.PostRestoreCrashCount
+					hydratedAttemptSnap = prevID
+					hasHydratedSlot = ws.Ext != nil && ws.V2Verified
+					if prevExhausted {
+						hydratedExhaustedSnap = prevID
+						exhaustMsg := fmt.Sprintf("fallback snapshot %s exhausted in WorkloadState (%s: %s; attempts=%d, interruptions=%d)",
+							prevID, key, prevExhaustReason, prevSlot.Attempts, prevSlot.Interruptions)
+						if workload.NormalizeFallbackPolicy(dm.FallbackPolicy) == workload.FallbackFail {
+							phase = "Failed"
+							msg = fmt.Sprintf("hibernaut %s/%s: %s under fallback-policy=Fail; refusing step-0 cold restart and halting workload",
+								dm.Namespace, dm.Name, exhaustMsg)
+							cleanup = chainHydrationCleanup(cleanup, c.exhaustedFailHaltCleanup(dm, msg))
+						} else {
+							phase = "Migrating (ColdRestart)"
+							coldCount++
+							hydratedColdRestartReason = exhaustMsg
+							msg = exhaustMsg + "; falling back to ColdRestart from step 0"
+						}
+					}
 					if lastHydrateExpired {
 						expiredLastID := strings.TrimSpace(ws.LastSnapshotID)
 						expiredAge := c.now().Sub(lastHydrateCreatedAt).Round(time.Second)
 						expMsg := fmt.Sprintf("Snapshot %s expired (age %s exceeds maxSnapshotAge %s); falling back to previous snapshot %s",
 							expiredLastID, expiredAge, hydrateMaxAge, prevID)
 						promotedWS := *ws
+						promotedWS.Ext = ws.Ext.Clone()
 						promotedWS.LogicalKey = key
 						promotedWS.LastSnapshotID = prevID
 						promotedWS.SnapshotBucket = prevBucket
@@ -495,8 +710,8 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 						promotedWS.PreemptionCount = preemptCount
 						promotedWS.ColdRestartCount = coldCount
 						promotedWS.UpdatedAt = c.now().UTC()
-						cleanup = c.expiredSnapshotCleanup(gcs, dm.Namespace, promotedWS, expMsg, []string{expiredLastID},
-							[]snapshotRef{{id: expiredLastID, bucket: cmp.Or(matchedBucket, wsSnapBkt)}})
+						cleanup = chainHydrationCleanup(cleanup, c.expiredSnapshotCleanup(gcs, dm.Namespace, promotedWS, expMsg, []string{expiredLastID},
+							[]snapshotRef{{id: expiredLastID, bucket: cmp.Or(matchedBucket, wsSnapBkt)}}))
 					}
 					c.log.Info("Hydrated fallback N-1 Hibernaut snapshot from WorkloadState for cross-cluster continuation",
 						"hibernaut", dm.Name,
@@ -520,15 +735,18 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 				}
 				expiredAge := c.now().Sub(expiredCreatedAt).Round(time.Second)
 				expMsg := fmt.Sprintf("Snapshot %s expired (age %s exceeds maxSnapshotAge %s)", expiredID, expiredAge, hydrateMaxAge)
-				if workload.NormalizeFallbackPolicy(dm.FallbackPolicy) == workload.FallbackFail {
+				expiredFailHalt := workload.NormalizeFallbackPolicy(dm.FallbackPolicy) == workload.FallbackFail
+				if expiredFailHalt {
 					phase = "Failed"
 					msg = fmt.Sprintf("hibernaut %s/%s: %s under fallback-policy=Fail; refusing step-0 cold restart", dm.Namespace, dm.Name, expMsg)
+					cleanup = chainHydrationCleanup(cleanup, c.exhaustedFailHaltCleanup(dm, msg))
 				} else {
 					coldCount++
 					hydratedColdRestartReason = expMsg
 					msg = expMsg + "; falling back to ColdRestart from step 0"
 				}
 				clearedWS := *ws
+				clearedWS.Ext = ws.Ext.Clone()
 				clearedWS.LogicalKey = key
 				clearedWS.LastSnapshotID = ""
 				clearedWS.SnapshotBucket = ""
@@ -538,6 +756,9 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 				clearedWS.PreviousSnapshotCreatedAt = ""
 				clearedWS.ActiveRestoreSnapshotID = ""
 				clearedWS.Phase = phase
+				if expiredFailHalt {
+					clearedWS.FallbackPolicy = workload.FallbackFail
+				}
 				clearedWS.PreemptionCount = preemptCount
 				clearedWS.ColdRestartCount = coldCount
 				clearedWS.UpdatedAt = c.now().UTC()
@@ -551,7 +772,7 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 				if delPrevID != "" && delPrevID != delLastID {
 					expired = append(expired, snapshotRef{id: delPrevID, bucket: cmp.Or(prevExpiredBucket, wsPrevBkt)})
 				}
-				cleanup = c.expiredSnapshotCleanup(gcs, dm.Namespace, clearedWS, expMsg, []string{delLastID, delPrevID}, expired)
+				cleanup = chainHydrationCleanup(cleanup, c.expiredSnapshotCleanup(gcs, dm.Namespace, clearedWS, expMsg, []string{delLastID, delPrevID}, expired))
 				break
 			}
 			// Neither referenced snapshot verified as committed, so this
@@ -617,6 +838,38 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 	if hydratedStateUID != "" {
 		status["hydratedStateUID"] = hydratedStateUID
 	}
+	if hydratedRestoreTarget != "" {
+		status["restoreTargetSnapshotID"] = hydratedRestoreTarget
+	}
+	if hydratedExhaustedSnap != "" {
+		status["exhaustedSnapshotID"] = hydratedExhaustedSnap
+	}
+	if hydratedAttempts > 0 {
+		status["restoreAttempts"] = hydratedAttempts
+	}
+	if hydratedInterruptions > 0 {
+		status["restoreInterruptions"] = hydratedInterruptions
+	}
+	if hydratedCrashCount > 0 {
+		status["postRestoreCrashCount"] = hydratedCrashCount
+	}
+	if hydratedTemplateHashV2 != "" || (hasHydratedSlot && (hydratedAttempts > 0 || hydratedResetEpoch > 0)) {
+		smAnns := newSM.GetAnnotations()
+		if smAnns == nil {
+			smAnns = make(map[string]string, 4)
+		}
+		if hydratedTemplateHashV2 != "" {
+			smAnns[workload.AnnotationTemplateHashV2] = hydratedTemplateHashV2
+		}
+		if hasHydratedSlot && hydratedAttempts > 0 && hydratedAttemptSnap != "" {
+			smAnns[workload.AnnotationHydratedRestoreSnapshot] = hydratedAttemptSnap
+			smAnns[workload.AnnotationHydratedRestoreAttempts] = strconv.FormatInt(hydratedAttempts, 10)
+		}
+		if hasHydratedSlot && hydratedResetEpoch > 0 {
+			smAnns[workload.AnnotationHydratedResetEpoch] = strconv.FormatUint(hydratedResetEpoch, 10)
+		}
+		newSM.SetAnnotations(smAnns)
+	}
 	if dm.WorkloadKind == workload.KindPod {
 		if ap := strings.TrimSpace(dm.ActivePodName); ap != "" {
 			status["activePod"] = ap
@@ -642,6 +895,262 @@ func (c *Controller) buildHydratedHibernautDeferringCleanup(ctx context.Context,
 // snapshotRef identifies a snapshot and the bucket recorded for it.
 type snapshotRef struct {
 	id, bucket string
+}
+
+const deploymentHydrationRSWaitWindow = 30 * time.Second
+
+func chainHydrationCleanup(a, b hydrationCleanup) hydrationCleanup {
+	if a == nil {
+		return b
+	}
+	if b == nil {
+		return a
+	}
+	return func(ctx context.Context, cr *unstructured.Unstructured, pod *corev1.Pod) {
+		a(ctx, cr, pod)
+		b(ctx, cr, pod)
+	}
+}
+
+func matchesLegacyFailedOwnerOrPrebuilt(ws *gcsstore.WorkloadState, dm desiredMigration) bool {
+	if ws == nil {
+		return false
+	}
+	if wsOwner := strings.TrimSpace(ws.OwnerUID); wsOwner != "" && dm.OwnerUID != "" && wsOwner == string(dm.OwnerUID) {
+		return true
+	}
+	if wsPB := strings.TrimSpace(ws.PrebuiltWorkloadName); wsPB != "" && strings.TrimSpace(dm.PrebuiltWorkloadName) != "" && wsPB == strings.TrimSpace(dm.PrebuiltWorkloadName) {
+		return true
+	}
+	return false
+}
+
+func isLegacySignedV1FailedHalt(ws *gcsstore.WorkloadState, dm desiredMigration) bool {
+	if ws == nil || ws.Ext != nil || !ws.V1Verified {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(ws.Phase), "Failed") {
+		return false
+	}
+	if workload.NormalizeFallbackPolicy(ws.FallbackPolicy) != workload.FallbackFail ||
+		workload.NormalizeFallbackPolicy(dm.FallbackPolicy) != workload.FallbackFail {
+		return false
+	}
+	return matchesLegacyFailedOwnerOrPrebuilt(ws, dm)
+}
+
+func isSignedEmptySnapshotFailedHalt(ws *gcsstore.WorkloadState, dm desiredMigration) bool {
+	if ws == nil || strings.TrimSpace(ws.LastSnapshotID) != "" {
+		return false
+	}
+	if ws.Ext == nil {
+		return isLegacySignedV1FailedHalt(ws, dm)
+	}
+	if !ws.V2Verified {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(ws.Phase), "Failed") {
+		return false
+	}
+	if workload.NormalizeFallbackPolicy(ws.FallbackPolicy) != workload.FallbackFail ||
+		workload.NormalizeFallbackPolicy(dm.FallbackPolicy) != workload.FallbackFail {
+		return false
+	}
+	return matchesLegacyFailedOwnerOrPrebuilt(ws, dm)
+}
+
+func evaluateHydratedSnapshotSlot(ws *gcsstore.WorkloadState, dm desiredMigration, snapID, matchedBucket, recordedBucket string) (gcsstore.WorkloadStateSlot, bool, string) {
+	if ws == nil {
+		return gcsstore.WorkloadStateSlot{}, false, ""
+	}
+	if ws.Ext == nil {
+		if isLegacySignedV1FailedHalt(ws, dm) {
+			return gcsstore.WorkloadStateSlot{SnapshotID: snapID, Bucket: matchedBucket, Exhausted: true, Reason: "legacy-v1-failed"}, true, "legacy-v1-failed"
+		}
+		return gcsstore.WorkloadStateSlot{}, false, ""
+	}
+	if !ws.V2Verified {
+		return gcsstore.WorkloadStateSlot{}, false, ""
+	}
+	slot, found := ws.Ext.FindSlot(snapID, matchedBucket)
+	if !found && strings.TrimSpace(recordedBucket) == "" && strings.TrimSpace(matchedBucket) != "" {
+		slot, found = ws.Ext.FindSlot(snapID, "")
+	}
+	if !found {
+		return gcsstore.WorkloadStateSlot{}, false, ""
+	}
+	if slot.Exhausted {
+		return slot, true, cmp.Or(strings.TrimSpace(slot.Reason), "exhausted")
+	}
+	if slot.Attempts >= gcsstore.MaxGlobalRestoreAttemptsPerSnapshot {
+		return slot, true, cmp.Or(strings.TrimSpace(slot.Reason), "global-attempts-exhausted")
+	}
+	return slot, false, ""
+}
+
+func validateDeploymentHydrationState(ws *gcsstore.WorkloadState, dm desiredMigration) string {
+	if dm.DeploymentReplicas == nil || *dm.DeploymentReplicas != 1 {
+		return "Deployment spec.replicas is not 1"
+	}
+	if ws == nil || !ws.V2Verified || ws.Ext == nil || ws.Ext.V != gcsstore.WorkloadStateExtVersion || strings.TrimSpace(ws.HMACV2) == "" {
+		return "missing verified WorkloadState v2 hmacV2 signature"
+	}
+	wsPhase := strings.TrimSpace(ws.Phase)
+	if wsPhase != "Suspended" && wsPhase != "Migrating" {
+		return fmt.Sprintf("source phase %q is not Suspended or Migrating", wsPhase)
+	}
+	wsTH2 := strings.TrimSpace(ws.Ext.TemplateHashV2)
+	if !workload.IsValidTemplateHashV2(wsTH2) {
+		return "source WorkloadState lacks a valid templateHashV2"
+	}
+	dstHash := strings.TrimSpace(dm.TemplateHash)
+	dstTH2 := strings.TrimSpace(dm.TemplateHashV2)
+	if dstHash == "" || !workload.IsValidTemplateHashV2(dstTH2) {
+		return "destination ReplicaSet pod-template-hash or templateHashV2 is unavailable"
+	}
+	if wsTH2 != dstTH2 {
+		return fmt.Sprintf("templateHashV2 mismatch (source=%s destination=%s)", wsTH2, dstTH2)
+	}
+	return ""
+}
+
+func (c *Controller) resolveLiveDeploymentReplicaSetTemplateHash(ctx context.Context, dm desiredMigration) (string, string, error) {
+	if c == nil || dm.Namespace == "" || dm.WorkloadName == "" {
+		return "", "", nil
+	}
+	kubeClient := c.webhookKubeClient()
+	if kubeClient == nil {
+		kubeClient = c.clientset
+	}
+	if kubeClient == nil {
+		return "", "", nil
+	}
+	c.informersMu.RLock()
+	rsLister := c.rsLister
+	c.informersMu.RUnlock()
+	if rsLister == nil || !c.listersReady() {
+		return "", "", nil
+	}
+	rsList, err := rsLister.ReplicaSets(dm.Namespace).List(labels.Everything())
+	if err != nil {
+		return "", "", err
+	}
+	var best *appsv1.ReplicaSet
+	var bestRev int64 = -1
+	for _, rs := range rsList {
+		if rs == nil || rs.DeletionTimestamp != nil {
+			continue
+		}
+		depRef, hasDep := findControllerOwnerRefInSlice(rs.OwnerReferences, workload.KindDeployment)
+		if !hasDep || depRef.Name != dm.WorkloadName || (dm.OwnerUID != "" && depRef.UID != "" && depRef.UID != dm.OwnerUID) {
+			continue
+		}
+		reps := int32(1)
+		if rs.Spec.Replicas != nil {
+			reps = *rs.Spec.Replicas
+		}
+		if reps != 1 {
+			continue
+		}
+		rev, _ := strconv.ParseInt(strings.TrimSpace(rs.Annotations["deployment.kubernetes.io/revision"]), 10, 64)
+		if best == nil || rev > bestRev {
+			best = rs
+			bestRev = rev
+		}
+	}
+	if best == nil {
+		return "", "", nil
+	}
+	// Always read the live unslimmed ReplicaSet because slimReplicaSetForCache strips PodSpec fields.
+	liveRS, err := kubeClient.AppsV1().ReplicaSets(dm.Namespace).Get(ctx, best.Name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", "", nil
+		}
+		return "", "", err
+	}
+	if liveRS == nil || liveRS.DeletionTimestamp != nil {
+		return "", "", nil
+	}
+	if best.UID != "" && liveRS.UID != "" && liveRS.UID != best.UID {
+		return "", "", nil
+	}
+	liveDepRef, hasLiveDep := findControllerOwnerRefInSlice(liveRS.OwnerReferences, workload.KindDeployment)
+	if !hasLiveDep || liveDepRef.Name != dm.WorkloadName || (dm.OwnerUID != "" && liveDepRef.UID != "" && liveDepRef.UID != dm.OwnerUID) {
+		return "", "", nil
+	}
+	liveReps := int32(1)
+	if liveRS.Spec.Replicas != nil {
+		liveReps = *liveRS.Spec.Replicas
+	}
+	if liveReps != 1 {
+		return "", "", nil
+	}
+	rsHash := strings.TrimSpace(liveRS.Labels[workload.LabelPodTemplateHash])
+	if rsHash == "" {
+		return "", "", nil
+	}
+	th2, err := workload.ComputeTemplateHashV2(&liveRS.Spec.Template)
+	if err != nil {
+		return "", "", err
+	}
+	return rsHash, th2, nil
+}
+
+func (c *Controller) hydrationWarningCleanup(dm desiredMigration, reason, msg string) hydrationCleanup {
+	return func(ctx context.Context, cr *unstructured.Unstructured, pod *corev1.Pod) {
+		if !c.canEmitEvents() {
+			return
+		}
+		var refs []events.ObjectRef
+		if cr != nil {
+			refs = append(refs, events.RefFromUnstructured(cr, "hibernaut.gke.io/v1alpha1", "Hibernaut"))
+		}
+		if dm.WorkloadName != "" && dm.WorkloadKind != "" && dm.WorkloadKind != workload.KindPod {
+			ownerKind := cmp.Or(dm.OwnerKind, dm.WorkloadKind)
+			ownerName := cmp.Or(dm.OwnerName, dm.WorkloadName)
+			refs = append(refs, events.ObjectRef{
+				APIVersion: cmp.Or(dm.OwnerAPIVer, defaultOwnerAPIVersionForKind(ownerKind)),
+				Kind:       ownerKind,
+				Namespace:  dm.Namespace,
+				Name:       ownerName,
+				UID:        dm.OwnerUID,
+			})
+		}
+		if pod != nil && pod.Name != "" {
+			refs = append(refs, events.RefFromPod(pod))
+		}
+		evCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		c.emitEvent(evCtx, corev1.EventTypeWarning, reason, msg, refs...)
+	}
+}
+
+func (c *Controller) exhaustedFailHaltCleanup(dm desiredMigration, msg string) hydrationCleanup {
+	return func(ctx context.Context, cr *unstructured.Unstructured, pod *corev1.Pod) {
+		haltCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = c.deactivateKueueWorkloadForMigration(haltCtx, dm)
+		var refs []events.ObjectRef
+		if cr != nil {
+			refs = append(refs, events.RefFromUnstructured(cr, "hibernaut.gke.io/v1alpha1", "Hibernaut"))
+		}
+		if dm.WorkloadName != "" && dm.WorkloadKind != "" && dm.WorkloadKind != workload.KindPod {
+			ownerKind := cmp.Or(dm.OwnerKind, dm.WorkloadKind)
+			ownerName := cmp.Or(dm.OwnerName, dm.WorkloadName)
+			refs = append(refs, events.ObjectRef{
+				APIVersion: cmp.Or(dm.OwnerAPIVer, defaultOwnerAPIVersionForKind(ownerKind)),
+				Kind:       ownerKind,
+				Namespace:  dm.Namespace,
+				Name:       ownerName,
+				UID:        dm.OwnerUID,
+			})
+		}
+		if pod != nil && pod.Name != "" {
+			refs = append(refs, events.RefFromPod(pod))
+		}
+		c.emitFallbackFailHaltedOnce(haltCtx, dm.Namespace+"/"+dm.Name, msg, refs...)
+	}
 }
 
 // expiredSnapshotCleanup returns the hydrationCleanup for a maxSnapshotAge expiry found
@@ -897,6 +1406,9 @@ func (c *Controller) checkZeroGPUNewCRGate(ctx context.Context, dm desiredMigrat
 	if isStaticBypass {
 		return &cpuOnlyAdmissionBypassError{reason: bypassReason}
 	}
+	if dm.SkipZeroGPUDynamicGate {
+		return nil
+	}
 	lastSnap, _ := status["lastSnapshotID"].(string)
 	inProgSnap, _ := status["inProgressSnapshotID"].(string)
 	if strings.TrimSpace(lastSnap) != "" || strings.TrimSpace(inProgSnap) != "" {
@@ -918,6 +1430,7 @@ func (c *Controller) createHibernautWithClientAndTimeout(
 	if pod == nil && !bypassCache {
 		if u, authoritative := c.getCachedHibernautReadOnly(dm.Namespace, dm.Name); authoritative && u != nil && u.GetDeletionTimestamp() == nil {
 			c.clearHydrationBackoff(migKey)
+			c.clearDeployRSWait(migKey)
 			return u, nil
 		}
 	}
@@ -933,6 +1446,7 @@ func (c *Controller) createHibernautWithClientAndTimeout(
 	sm, err := dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).Get(ctx, dm.Name, metav1.GetOptions{})
 	if err == nil {
 		c.clearHydrationBackoff(migKey)
+		c.clearDeployRSWait(migKey)
 		return sm, nil
 	}
 	if !apierrors.IsNotFound(err) {
@@ -942,6 +1456,23 @@ func (c *Controller) createHibernautWithClientAndTimeout(
 	if pod == nil && !skipStateHydration {
 		if inBackoff, waitRem := c.shouldBackoffReconcileHydration(migKey, dm.OwnerUID, c.now()); inBackoff {
 			return nil, fmt.Errorf("skipping WorkloadState hydration for %s during negative backoff (%s remaining)", migKey, waitRem.Round(time.Millisecond))
+		}
+		if dm.WorkloadKind == workload.KindDeployment && dm.DeploymentReplicas != nil && *dm.DeploymentReplicas != 1 {
+			c.clearDeployRSWait(migKey)
+		}
+		if dm.WorkloadKind == workload.KindDeployment &&
+			(dm.CrossCluster || hasCrossClusterMetadata(dm.Labels, dm.Annotations)) &&
+			dm.DeploymentReplicas != nil && *dm.DeploymentReplicas == 1 &&
+			c.currentGCSClient() != nil &&
+			(strings.TrimSpace(dm.TemplateHash) == "" || strings.TrimSpace(dm.TemplateHashV2) == "") {
+			rsHash, rsTH2, rsErr := c.resolveLiveDeploymentReplicaSetTemplateHash(ctx, dm)
+			if rsErr == nil && rsHash != "" && rsTH2 != "" {
+				dm.TemplateHash = rsHash
+				dm.TemplateHashV2 = rsTH2
+				c.clearDeployRSWait(migKey)
+			} else if c.withinDeploymentRSWaitWindow(migKey, dm.OwnerUID, c.now()) {
+				return nil, fmt.Errorf("deferring cross-cluster Deployment %s hydration until destination ReplicaSet is ready", migKey)
+			}
 		}
 	}
 
@@ -971,6 +1502,7 @@ func (c *Controller) createHibernautWithClientAndTimeout(
 		return nil, bypassErr
 	}
 	c.clearHydrationBackoff(migKey)
+	c.clearDeployRSWait(migKey)
 
 	created, createErr := dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).Create(ctx, newSM, metav1.CreateOptions{})
 	if createErr != nil {

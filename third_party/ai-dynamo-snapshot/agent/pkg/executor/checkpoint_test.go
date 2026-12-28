@@ -1628,6 +1628,7 @@ func TestMultiCgroupSeizeBarrierThawAndExtraFilesCloexec(t *testing.T) {
 	assert.True(t, parentCloexecPreserved, "parent PageServerFile FD must keep FD_CLOEXEC set when passed via ExtraFiles")
 	require.NotNil(t, gotRunOpts)
 	assert.Equal(t, w, gotRunOpts.PageServerFile)
+	assert.False(t, gotRunOpts.SkipOrphanEpoll, "captureCheckpointWithRunOptions must leave SkipOrphanEpoll false by default")
 	require.NotNil(t, gotRunOpts.SeizeThaw)
 	assert.Len(t, gotRunOpts.SeizeThaw.FrozenCgroupDirs, 2)
 
@@ -1905,4 +1906,113 @@ func TestCheckpointRefusesSelfOrAncestorCgroupFreeze(t *testing.T) {
 	rawFreeze, readErr := os.ReadFile(freezeFile)
 	require.NoError(t, readErr)
 	assert.Equal(t, "0", strings.TrimSpace(string(rawFreeze)), "cgroup.freeze must remain 0 when self-cgroup freeze is refused")
+}
+
+func TestCaptureCheckpointWithDumpOptionsForwardsSkipOrphanEpoll(t *testing.T) {
+	origGPU := captureGPUFunc
+	origDump := executeCRIUDumpFunc
+	origDumpOpts := executeCRIUDumpWithOptsFunc
+	t.Cleanup(func() {
+		captureGPUFunc = origGPU
+		executeCRIUDumpFunc = origDump
+		executeCRIUDumpWithOptsFunc = origDumpOpts
+	})
+	captureGPUFunc = func(context.Context, *types.CheckpointManifest, *types.CheckpointContainerSnapshot, string, string, logr.Logger, *pagebroker.CustomStorageExecution) (time.Duration, error) {
+		return 0, nil
+	}
+	executeCRIUDumpFunc = nil
+
+	var got bool
+	executeCRIUDumpWithOptsFunc = func(_ context.Context, _ *criurpc.CriuOpts, _ string, _ *types.CRIUSettings, runOpts *criu.DumpRunOptions, _ logr.Logger) (time.Duration, error) {
+		require.NotNil(t, runOpts)
+		got = runOpts.SkipOrphanEpoll
+		return 0, nil
+	}
+	for _, want := range []bool{false, true} {
+		got = !want
+		_, err := captureCheckpointWithDumpOptions(t.Context(), &criurpc.CriuOpts{}, &types.CRIUSettings{}, &types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 100}, t.TempDir(), "", logr.Discard(), nil, nil, nil, nil, want, true)
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	}
+}
+
+func TestCheckpointGangManifestRewriteOnHookRefreshAndSocketCountOverride(t *testing.T) {
+	origGPU := captureGPUFunc
+	origDump := executeCRIUDumpFunc
+	origCount := countPreservedGangSocketsFunc
+	t.Cleanup(func() {
+		captureGPUFunc = origGPU
+		executeCRIUDumpFunc = origDump
+		countPreservedGangSocketsFunc = origCount
+	})
+	captureGPUFunc = func(context.Context, *types.CheckpointManifest, *types.CheckpointContainerSnapshot, string, string, logr.Logger, *pagebroker.CustomStorageExecution) (time.Duration, error) {
+		return 0, nil
+	}
+	executeCRIUDumpFunc = func(*criurpc.CriuOpts, string, *types.CRIUSettings, logr.Logger) (time.Duration, error) {
+		return 0, nil
+	}
+
+	makeGangManifest := func() *types.CheckpointManifest {
+		return &types.CheckpointManifest{
+			Artifact: types.ArtifactManifest{ContentUID: "gang-snap-1", ContainerName: "trainer"},
+			Gang: &types.GangManifest{
+				ID:           "g1",
+				Gen:          2,
+				VIPCIDR:      "198.18.0.0/24",
+				OwnVIP:       "198.18.0.1",
+				PeerVIPs:     []string{"198.18.0.2"},
+				SocketCount:  3,
+				SocketTuples: []string{"198.18.0.1:1000->198.18.0.2:2000", "198.18.0.1:1001->198.18.0.2:2001", "198.18.0.1:1002->198.18.0.2:2002"},
+			},
+		}
+	}
+
+	t.Run("rewrites manifest when BeforeCRIUDump refreshes sockets matching files.img", func(t *testing.T) {
+		dir := t.TempDir()
+		m := makeGangManifest()
+		require.NoError(t, types.WriteManifest(dir, m))
+		countPreservedGangSocketsFunc = func(string, *criu.GangSocketFilter) (int, error) {
+			return 2, nil
+		}
+		_, err := captureCheckpointWithHook(
+			t.Context(), &criurpc.CriuOpts{}, &types.CRIUSettings{}, m,
+			&types.CheckpointContainerSnapshot{PID: 42}, dir, "", logr.Discard(), nil, nil,
+			func(context.Context) error {
+				m.Gang.SocketCount = 2
+				m.Gang.SocketTuples = []string{"198.18.0.1:1000->198.18.0.2:2000", "198.18.0.1:1001->198.18.0.2:2001"}
+				return nil
+			},
+			false,
+		)
+		require.NoError(t, err)
+		got, err := types.ReadManifest(dir)
+		require.NoError(t, err)
+		require.NotNil(t, got.Gang)
+		assert.Equal(t, 2, got.Gang.SocketCount)
+		assert.Equal(t, []string{"198.18.0.1:1000->198.18.0.2:2000", "198.18.0.1:1001->198.18.0.2:2001"}, got.Gang.SocketTuples)
+	})
+
+	t.Run("invalidates stale SocketTuples and warns without aborting on files.img count override", func(t *testing.T) {
+		dir := t.TempDir()
+		m := makeGangManifest()
+		m.Gang.SocketTuplesTruncated = true
+		require.NoError(t, types.WriteManifest(dir, m))
+		countPreservedGangSocketsFunc = func(string, *criu.GangSocketFilter) (int, error) {
+			return 1, nil
+		}
+		var logs []string
+		logger := funcr.New(func(_, args string) { logs = append(logs, args) }, funcr.Options{})
+		_, err := captureCheckpointWithHook(
+			t.Context(), &criurpc.CriuOpts{}, &types.CRIUSettings{}, m,
+			&types.CheckpointContainerSnapshot{PID: 42}, dir, "", logger, nil, nil, nil, false,
+		)
+		require.NoError(t, err)
+		got, err := types.ReadManifest(dir)
+		require.NoError(t, err)
+		require.NotNil(t, got.Gang)
+		assert.Equal(t, 1, got.Gang.SocketCount)
+		assert.Empty(t, got.Gang.SocketTuples)
+		assert.False(t, got.Gang.SocketTuplesTruncated)
+		assert.Contains(t, strings.Join(logs, "\n"), "invalidating stale socket tuples")
+	})
 }

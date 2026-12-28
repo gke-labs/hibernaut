@@ -638,11 +638,28 @@ func TestLeaderPassMuContextCancelUIDMemoAndWebhookHydrationBudget(t *testing.T)
 			t.Fatalf("passMu regression: observed %d concurrent reconcile passes across leader terms", got)
 		}
 
-		// 2. Cancelled context stops sweepDisownedStuckPendingPods and retryPendingRecreate before starting items.
+		// 2. Cancelled context stops sweepDisownedStuckPendingPods before starting items.
+		// Use a fresh fake client and pods after wg.Wait so step 1's reconcile passes cannot delete them first.
+		cancelJob := pendingRecreateJob("overlap-job")
+		cancelJob.Labels = map[string]string{labelEnabled: "true"}
+		co1 := pendingRecreateDisownedOrphan("overlap-job", "canceled-overlap-0", pendingRecreateUnschedulable(now, 40*time.Second))
+		co2 := pendingRecreateDisownedOrphan("overlap-job", "canceled-overlap-1", pendingRecreateUnschedulable(now, 40*time.Second))
+		cancelK8s := k8sfake.NewSimpleClientset(cancelJob, co1, co2)
+		cancelSM := pendingRecreateHibernaut("overlap-job", workload.KindJob, map[string]interface{}{"workloadName": "overlap-job"}, map[string]interface{}{
+			"phase":          "Running",
+			"lastSnapshotID": "1234-snap-overlap",
+		})
+		cancelDyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, cancelSM)
+		cancelCtrl := &Controller{
+			clientset: cancelK8s,
+			dynClient: cancelDyn,
+			nowFn:     func() time.Time { return now },
+			log:       logr.Discard(),
+		}
 		canceledCtx, cancelNow := context.WithCancel(context.Background())
 		cancelNow()
-		ctrl.sweepDisownedStuckPendingPods(canceledCtx, gate1bNS, "overlap-job")
-		if pendingRecreatePodGone(t, k8s, "overlap-0") || pendingRecreatePodGone(t, k8s, "overlap-1") {
+		cancelCtrl.sweepDisownedStuckPendingPods(canceledCtx, gate1bNS, "overlap-job")
+		if pendingRecreatePodGone(t, cancelK8s, "canceled-overlap-0") || pendingRecreatePodGone(t, cancelK8s, "canceled-overlap-1") {
 			t.Fatalf("cancelled leader context must stop sweepDisownedStuckPendingPods before starting detached items")
 		}
 	})

@@ -107,6 +107,16 @@ var (
 		Version:  "v1",
 		Resource: "pytorchjobs",
 	}
+	rayClusterGVR = schema.GroupVersionResource{
+		Group:    "ray.io",
+		Version:  "v1",
+		Resource: "rayclusters",
+	}
+	rayJobGVR = schema.GroupVersionResource{
+		Group:    "ray.io",
+		Version:  "v1",
+		Resource: "rayjobs",
+	}
 	kueueWorkloadV1Beta2GVR = schema.GroupVersionResource{
 		Group:    "kueue.x-k8s.io",
 		Version:  "v1beta2",
@@ -315,6 +325,8 @@ type HibernautAgent struct {
 	uncordonCheckedBoot      bool
 	preemptionDetectedAt     time.Time
 	spotPreempted            bool
+	gcePreemptedTrue         bool
+	gceHostMaintenance       bool
 	liveMigrateActive        map[string]bool
 	liveMigrateLoggedBoot    map[string]string
 	liveMigrateLoggedAt      map[string]time.Time
@@ -328,6 +340,12 @@ type HibernautAgent struct {
 	activeCaptures           map[string]chan struct{}
 	activeCapturePods        map[string]*corev1.Pod
 	activeCaptureSnapshots   map[string]int
+	restoreAttemptEpochs     map[string]restoreAttemptEpoch
+	healthyResetPersisted    map[string]string
+	healthyResetInFlight     map[string]*healthyResetJob
+	healthyResetBackoff      map[string]healthyResetBackoffEntry
+	healthyResetBaseline     map[string]healthyResetBaselineEntry
+	healthyResetBlocked      map[string]int
 	activeRestoreSnapshots   map[string]int
 	activeRestores           map[string]bool
 	capturedPods             map[string]bool
@@ -375,6 +393,7 @@ type HibernautAgent struct {
 	loggedMissingMemcgMax bool
 	restoreWG             sync.WaitGroup
 	bgDeleteWG            sync.WaitGroup
+	healthyResetWG        sync.WaitGroup
 
 	slotMu           sync.Mutex
 	activeSlotLeases map[string]*agentRestoreSlotLease
@@ -395,15 +414,27 @@ type HibernautAgent struct {
 	kubeletGraceEventMu     sync.Mutex
 	lastKubeletGraceEvAt    map[string]time.Time
 	cpuGraceNodeWarnEmitted bool
+
+	runtimeNameCacheMu    sync.Mutex
+	runtimeNameCache      map[string]string
+	runtimeWarmInFlight   map[string]context.CancelFunc
+	runtimeWarmRetryAfter map[string]time.Time
+	runtimeWarmPodCID     map[string]string
+	runtimeWarmWG         sync.WaitGroup
+
+	gangMgr            *gangManager
+	gangDegradedReason string
 }
 
 type captureIntent struct {
-	shouldCapture  bool
-	isKueueSuspend bool
-	disownPod      bool
-	preemptedNode  string
-	postPhase      string
-	reasonLabel    string
+	shouldCapture     bool
+	isKueueSuspend    bool
+	isHostMaintenance bool
+	isPendingStop     bool
+	disownPod         bool
+	preemptedNode     string
+	postPhase         string
+	reasonLabel       string
 }
 
 func resolveAgentBucketConfig(rawBucket, rawLocalBucket string) (string, string, error) {
@@ -647,6 +678,10 @@ func main() {
 	}
 	gcsstore.SetXMLTransitionLogger(func(bucket, endpoint string) {
 		log.Info("Bucket transitioned to GCS XML API mode", "bucket", bucket, "endpoint", endpoint)
+	})
+	gcsstore.SetWorkloadStateWarnLogger(func(bucket, logicalKey, reason string, err error) {
+		log.Info("WARNING: Malformed or unverified prior WorkloadState encountered during save",
+			"bucket", bucket, "logicalKey", logicalKey, "reason", reason, "error", err.Error())
 	})
 	log.Info("Starting GKE Hibernaut node agent",
 		"version", buildinfo.EffectiveVersion(),
@@ -899,6 +934,14 @@ func main() {
 	if lnErr != nil {
 		os.Exit(1)
 	}
+	// Initialize gangMgr before serving preStop hooks so incoming capture requests
+	// never race with agent.gangMgr assignment or observe a nil manager during startup.
+	if err := agent.initGangManagerWithRetry(ctx); err != nil {
+		agent.recordGangManagerInitDegraded(ctx, err)
+	} else if agent.gangMgr != nil {
+		agent.gangMgr.startNCCLInterceptionWatch(ctx)
+	}
+	defer agent.gangMgr.close()
 	go func() {
 		log.Info("Listening for preStop hooks on 127.0.0.1:18443")
 		if err := srv.Serve(prestopLn); err != nil && err != http.ErrServerClosed {

@@ -184,6 +184,84 @@ diff --git a/criu/cr-restore.c b/criu/cr-restore.c
  	if (exe_fd < 0)
  		goto out;
  
+diff --git a/criu/eventpoll.c b/criu/eventpoll.c
+--- a/criu/eventpoll.c
++++ b/criu/eventpoll.c
+@@ -110,7 +110,8 @@
+ 	ssize_t i;
+ 
+ 	for (i = 0; i < dinfo->e->n_tfd; i++)
+-		eventpoll_tfd_entry__free_unpacked(dinfo->e->tfd[i], NULL);
++		if (dinfo->e->tfd[i])
++			eventpoll_tfd_entry__free_unpacked(dinfo->e->tfd[i], NULL);
+ 
+ 	xfree(dinfo->fe);
+ 	xfree(dinfo->e->tfd);
+@@ -125,10 +126,13 @@
+ int flush_eventpoll_dinfo_queue(void)
+ {
+ 	struct eventpoll_dinfo *dinfo, *t;
+-	ssize_t i;
++	const char *skip_env = getenv("HIBERNAUT_SKIP_ORPHAN_EPOLL");
++	int skip_orphan_epoll = skip_env && strcmp(skip_env, "1") == 0;
++	size_t i;
+ 
+ 	list_for_each_entry_safe(dinfo, t, &dinfo_list, list) {
+ 		EventpollFileEntry *e = dinfo->e;
++		size_t out_n = 0;
+ 
+ 		for (i = 0; i < e->n_tfd; i++) {
+ 			EventpollTfdEntry *tfde = e->tfd[i];
+@@ -143,24 +147,38 @@
+ 				.toff = dinfo->toff[i].off,
+ 			};
+ 			struct kid_elem *t = kid_lookup_epoll_tfd(&fd_tree, &ke, &slot);
+-			if (!t) {
+-				pr_debug("kid_lookup_epoll: no match pid %d efd %d tfd %d toff %u\n", dinfo->pid,
+-					 dinfo->efd, tfde->tfd, dinfo->toff[i].off);
++			if (!t || t->pid != dinfo->pid) {
++				if (skip_orphan_epoll && !t) {
++					long kret = syscall(SYS_kcmp, dinfo->pid, dinfo->pid, KCMP_EPOLL_TFD,
++							    tfde->tfd, &slot);
++					if (kret == 1 || kret == 2 || (kret < 0 && errno == EBADF)) {
++						pr_warn("skipping orphaned target pid %d efd %d tfd %d toff %u (not open in owner)\n",
++							dinfo->pid, dinfo->efd, tfde->tfd, dinfo->toff[i].off);
++						eventpoll_tfd_entry__free_unpacked(tfde, NULL);
++						e->tfd[i] = NULL;
++						continue;
++					}
++				}
++				if (!t)
++					pr_debug("kid_lookup_epoll: no match pid %d efd %d tfd %d toff %u\n",
++						 dinfo->pid, dinfo->efd, tfde->tfd, dinfo->toff[i].off);
++				else
++					pr_debug("kid_lookup_epoll: pid mismatch %d %d efd %d tfd %d toff %u\n",
++						 dinfo->pid, t->pid, dinfo->efd, tfde->tfd, dinfo->toff[i].off);
+ 				goto err;
+ 			}
+ 
+ 			pr_debug("kid_lookup_epoll: rbsearch match pid %d efd %d tfd %d toff %u -> %d\n", dinfo->pid,
+ 				 dinfo->efd, tfde->tfd, dinfo->toff[i].off, t->idx);
+ 
+-			/* Make sure the pid matches */
+-			if (t->pid != dinfo->pid) {
+-				pr_debug("kid_lookup_epoll: pid mismatch %d %d efd %d tfd %d toff %u\n", dinfo->pid,
+-					 t->pid, dinfo->efd, tfde->tfd, dinfo->toff[i].off);
+-				goto err;
+-			}
+-
+ 			tfde->tfd = t->idx;
++			if (out_n != i) {
++				e->tfd[out_n] = tfde;
++				e->tfd[i] = NULL;
++			}
++			out_n++;
+ 		}
++		e->n_tfd = out_n;
+ 
+ 		pr_info_eventpoll("Dumping ", e);
+ 		if (pb_write_one(img_from_set(glob_imgset, CR_FD_FILES), dinfo->fe, PB_FILE))
+
 diff --git a/criu/file-ids.c b/criu/file-ids.c
 --- a/criu/file-ids.c
 +++ b/criu/file-ids.c
@@ -762,3 +840,28 @@ diff --git a/criu/util.c b/criu/util.c
  	sigemptyset(&blockmask);
  	sigaddset(&blockmask, SIGCHLD);
  	if (sigprocmask(SIG_BLOCK, &blockmask, &oldmask) == -1) {
+diff --git a/soccr/soccr.c b/soccr/soccr.c
+--- a/soccr/soccr.c
++++ b/soccr/soccr.c
+@@ -525,6 +525,21 @@
+ 	if (data->state == TCP_SYN_SENT && tcp_repair_off(sk->fd))
+ 		return -1;
+ 
++	/*
++	 * GKE Hibernaut: connect() in repair mode sizes mss_cache from the default
++	 * clamp (536 for IPv4, 1220 for IPv6) and TCP_REPAIR_OPTIONS below raises
++	 * rx_opt.mss_clamp without resyncing it, so busy senders stay at MSS 524.
++	 * Seeding user_mss with the saved clamp makes tcp_connect_init() compute the
++	 * final MSS. TCP_MAXSEG accepts 88..32767 only; clamps above 32767 (such as
++	 * loopback) are capped to 32767, while values below 88 and TCP_SYN_SENT keep stock behaviour.
++	 */
++	if (data->state != TCP_SYN_SENT && data->mss_clamp >= 88) {
++		int mss = data->mss_clamp > 32767 ? 32767 : data->mss_clamp;
++
++		if (setsockopt(sk->fd, SOL_TCP, TCP_MAXSEG, &mss, sizeof(mss)) < 0)
++			logd("\tTCP_MAXSEG %d before repair connect failed (errno %d), continuing\n", mss, errno);
++	}
++
+ 	if (connect(sk->fd, &sk->dst_addr->sa, addr_size) == -1 && errno != EINPROGRESS) {
+ 		logerr("Can't connect inet socket back");
+ 		return -1;

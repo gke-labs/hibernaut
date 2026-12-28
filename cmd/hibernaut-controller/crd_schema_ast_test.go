@@ -310,6 +310,7 @@ func TestASTScanControllerAndAgentHibernautFieldsExistInCRD(t *testing.T) {
 		"js":      true,
 		"jsCopy":  true,
 		"liveJS":  true,
+		"lws":     true,
 		"rj":      true,
 		"ptj":     true,
 		"ptjCopy": true,

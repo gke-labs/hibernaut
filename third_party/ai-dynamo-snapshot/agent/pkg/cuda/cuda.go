@@ -1296,6 +1296,9 @@ func pidMapsDefinitelyNonCUDA(pid int, procRoots []string) bool {
 // thread, failing explicitly if the installed NVIDIA driver lacks the R580+
 // cuCheckpointProcess* symbols instead of silently returning an empty list.
 func FilterProcessesChecked(ctx context.Context, allPIDs []int, log logr.Logger) ([]int, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if len(allPIDs) == 0 {
 		return []int{}, nil
 	}
@@ -1339,6 +1342,11 @@ func FilterProcessesChecked(ctx context.Context, allPIDs []int, log logr.Logger)
 		})
 	}
 	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	// Check the parent context (not gctx, which g.Wait cancels) so a timeout or
+	// cancellation never returns a partial or empty CUDA PID list as success.
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 

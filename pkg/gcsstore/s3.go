@@ -720,7 +720,7 @@ type s3ListCommonPrefix struct {
 	Prefix string `xml:"Prefix"`
 }
 
-func parseListObjectsV2XML(body []byte) (gcsListResponse, error) {
+func parseListObjectsV2XML(body []byte, useETagAsGeneration bool) (gcsListResponse, error) {
 	var parsed s3ListBucketResult
 	if err := xml.Unmarshal(body, &parsed); err != nil {
 		return gcsListResponse{}, fmt.Errorf("decode ListObjectsV2 XML: %w", err)
@@ -733,9 +733,14 @@ func parseListObjectsV2XML(body []byte) (gcsListResponse, error) {
 		out.NextPageToken = strings.TrimSpace(parsed.NextContinuationToken)
 	}
 	for _, item := range parsed.Contents {
+		gen := strings.TrimSpace(item.Generation)
+		if useETagAsGeneration {
+			gen = strings.TrimSpace(item.ETag)
+		}
 		out.Items = append(out.Items, gcsListItem{
 			Name:        item.Key,
 			Size:        strconv.FormatInt(item.Size, 10),
+			Generation:  gen,
 			TimeCreated: item.LastModified,
 			Updated:     item.LastModified,
 		})
@@ -1208,10 +1213,10 @@ func validateRangeDownloadResponse(resp *http.Response, rangeHeader string, body
 	return nil
 }
 
-func (c *Client) downloadBytesS3OnceStatus(ctx context.Context, objectName, rangeHeader string) ([]byte, int, error) {
+func (c *Client) downloadBytesS3OnceStatus(ctx context.Context, objectName, rangeHeader string) ([]byte, string, int, error) {
 	u, err := c.s3ObjectURL(c.Bucket, objectName, nil)
 	if err != nil {
-		return nil, 0, c.redactClientError(err)
+		return nil, "", 0, c.redactClientError(err)
 	}
 	watchdog := newStallWatchdog(ctx, c.effectiveDownloadStallTimeout())
 	defer watchdog.Stop()
@@ -1219,19 +1224,19 @@ func (c *Client) downloadBytesS3OnceStatus(ctx context.Context, objectName, rang
 
 	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, 0, c.redactClientError(err)
+		return nil, "", 0, c.redactClientError(err)
 	}
 	if rangeHeader != "" {
 		req.Header.Set("Range", rangeHeader)
 	}
 	if err := c.signS3Request(req, emptyPayloadSHA256); err != nil {
-		return nil, 0, c.redactClientError(err)
+		return nil, "", 0, c.redactClientError(err)
 	}
 	resp, err := c.pickHTTPClient().Do(req)
 	if err != nil {
 		err = c.redactClientError(watchdog.NormalizeError(err))
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, err))
-		return nil, 0, err
+		return nil, "", 0, err
 	}
 	defer resp.Body.Close()
 	watchdog.Touch()
@@ -1239,7 +1244,7 @@ func (c *Client) downloadBytesS3OnceStatus(ctx context.Context, objectName, rang
 	if resp.StatusCode == http.StatusNotFound {
 		_, _ = io.Copy(io.Discard, io.LimitReader(&progressReader{r: resp.Body, watchdog: watchdog}, 4096))
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
-		return nil, http.StatusNotFound, nil
+		return nil, "", http.StatusNotFound, nil
 	}
 	okStatus := (rangeHeader == "" && resp.StatusCode == http.StatusOK) ||
 		(rangeHeader != "" && resp.StatusCode == http.StatusPartialContent)
@@ -1247,7 +1252,7 @@ func (c *Client) downloadBytesS3OnceStatus(ctx context.Context, objectName, rang
 		body, _ := io.ReadAll(io.LimitReader(&progressReader{r: resp.Body, watchdog: watchdog}, maxGCSMetadataResponseBytes))
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
 		ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
-		return nil, resp.StatusCode, &gcsHTTPStatusError{
+		return nil, "", resp.StatusCode, &gcsHTTPStatusError{
 			Backend:    s3StorageLabel,
 			Op:         "download",
 			ObjectName: objectName,
@@ -1261,17 +1266,17 @@ func (c *Client) downloadBytesS3OnceStatus(ctx context.Context, objectName, rang
 	if readErr != nil {
 		readErr = c.redactClientError(watchdog.NormalizeError(readErr))
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, readErr))
-		return nil, resp.StatusCode, readErr
+		return nil, "", resp.StatusCode, readErr
 	}
 	if resp.ContentLength >= 0 && int64(len(body)) != resp.ContentLength {
 		metrics.Default().RecordGCSRequest("download", "transport_error")
-		return nil, resp.StatusCode, watchdog.NormalizeError(
+		return nil, "", resp.StatusCode, watchdog.NormalizeError(
 			fmt.Errorf("short read on %s: got %d bytes, Content-Length %d", objectName, len(body), resp.ContentLength))
 	}
 	if rangeHeader != "" {
 		if rErr := validateRangeDownloadResponse(resp, rangeHeader, body, objectName); rErr != nil {
 			metrics.Default().RecordGCSRequest("download", "transport_error")
-			return nil, resp.StatusCode, rErr
+			return nil, "", resp.StatusCode, rErr
 		}
 	}
 	metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
@@ -1280,12 +1285,12 @@ func (c *Client) downloadBytesS3OnceStatus(ctx context.Context, objectName, rang
 			if hdrCRC, ok := decodeCRC32CBase64(crcHdr); ok {
 				gotCRC := crc32.Checksum(body, castagnoliTable)
 				if gotCRC != hdrCRC {
-					return nil, resp.StatusCode, fmt.Errorf("CRC32C mismatch on %s: got %#08x, X-Amz-Checksum-Crc32c %#08x", objectName, gotCRC, hdrCRC)
+					return nil, "", resp.StatusCode, fmt.Errorf("CRC32C mismatch on %s: got %#08x, X-Amz-Checksum-Crc32c %#08x", objectName, gotCRC, hdrCRC)
 				}
 			}
 		}
 	}
-	return body, resp.StatusCode, nil
+	return body, strings.TrimSpace(resp.Header.Get("ETag")), resp.StatusCode, nil
 }
 
 func (c *Client) downloadSliceS3Once(ctx context.Context, t downloadTask, buf []byte) (int64, error) {
@@ -1494,7 +1499,7 @@ func (c *Client) listObjectsV2S3Once(ctx context.Context, prefix, delimiter stri
 	}
 	metrics.Default().RecordGCSRequest("list", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
 	if resp.StatusCode == http.StatusOK {
-		return parseListObjectsV2XML(body)
+		return parseListObjectsV2XML(body, true)
 	}
 	ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 	return gcsListResponse{}, &gcsHTTPStatusError{

@@ -145,6 +145,20 @@ spec:
         {{- with .Values.controller.extraEnv }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+        {{- if include "gke-hibernaut.multiNode" . }}
+        - name: HIBERNAUT_MULTI_NODE_ENABLED
+          value: "true"
+        {{- if include "gke-hibernaut.multiNodeRay" . }}
+        - name: HIBERNAUT_MULTI_NODE_RAY_ENABLED
+          value: "true"
+        {{- end }}
+        - name: HIBERNAUT_MULTI_NODE_VIP_CIDR
+          value: {{ include "gke-hibernaut.multiNodeVIPCIDR" . | quote }}
+        - name: HIBERNAUT_MULTI_NODE_RESTORE_BARRIER_TIMEOUT
+          value: {{ include "gke-hibernaut.multiNodeRestoreBarrierTimeout" . | quote }}
+        - name: HIBERNAUT_MULTI_NODE_HOLD_POLICY
+          value: {{ include "gke-hibernaut.multiNodeHoldPolicy" . | quote }}
+        {{- end }}
         - name: POD_NAME
           valueFrom:
             fieldRef:

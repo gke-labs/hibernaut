@@ -427,13 +427,17 @@ func nextRawTarEntry(r *bufio.Reader, globalPAX map[string]string) (*rawTarEntry
 		nextLongLink    string
 		hasNextLongLink bool
 		blk             [tarBlockSize]byte
-		sawZeroEOFBlock bool
+		zeroEOFBlocks   int
 	)
 
 	for {
 		_, err := io.ReadFull(r, blk[:])
 		if errors.Is(err, io.EOF) {
-			if len(nextPAX) > 0 || hasNextLongName || hasNextLongLink {
+			// Require the full two-block (1024-byte) GNU tar EOF marker so a stream
+			// truncated cleanly between concatenated gzip members (or between the two
+			// zero blocks) is rejected, and keep reading to io.EOF so gzip verifies
+			// the final CRC32/ISIZE trailer.
+			if zeroEOFBlocks < 2 || len(nextPAX) > 0 || hasNextLongName || hasNextLongLink {
 				return nil, io.ErrUnexpectedEOF
 			}
 			return nil, io.EOF
@@ -448,11 +452,11 @@ func nextRawTarEntry(r *bufio.Reader, globalPAX map[string]string) (*rawTarEntry
 			if len(nextPAX) > 0 || hasNextLongName || hasNextLongLink {
 				return nil, io.ErrUnexpectedEOF
 			}
-			sawZeroEOFBlock = true
+			zeroEOFBlocks++
 			continue
 		}
-		if sawZeroEOFBlock {
-			return nil, io.EOF
+		if zeroEOFBlocks > 0 {
+			return nil, fmt.Errorf("unexpected non-zero trailing data after %d zero tar EOF block(s)", zeroEOFBlocks)
 		}
 		if err := verifyTarHeaderChecksum(&blk); err != nil {
 			return nil, err

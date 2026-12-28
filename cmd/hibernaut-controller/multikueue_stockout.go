@@ -18,11 +18,16 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -33,6 +38,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gang"
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
@@ -248,25 +254,92 @@ func hasKueueQueueOrPrebuiltLabel(dm desiredMigration) bool {
 		strings.TrimSpace(dm.Labels[workload.LabelKueuePrebuiltWorkload]) != ""
 }
 
+func hasKueueWorkloadMetadata(dm desiredMigration) bool {
+	return hasKueueQueueOrPrebuiltLabel(dm) ||
+		strings.TrimSpace(dm.Labels[workload.LabelKueuePodGroupName]) != ""
+}
+
+// kueueMatchView returns a copy of dm with match-only Kueue owner identity
+// applied (used for multi-group LWS leaders so CR ownerReferences stay on the
+// StatefulSet while Kueue Workload matching checks the owning LeaderWorkerSet).
+func kueueMatchView(dm desiredMigration) desiredMigration {
+	if dm.KueueOwnerKind == "" && dm.KueueOwnerName == "" && dm.KueueOwnerUID == "" {
+		return dm
+	}
+	out := dm
+	if dm.KueueOwnerKind != "" {
+		out.OwnerKind = dm.KueueOwnerKind
+	}
+	if dm.KueueOwnerName != "" {
+		out.OwnerName = dm.KueueOwnerName
+	}
+	out.OwnerUID = dm.KueueOwnerUID
+	return out
+}
+
+// kueueParentMatchView returns a match-only copy of dm targeting the verified
+// parent root (TrainJob for a TrainJob-owned JobSet, or LeaderWorkerSet for a
+// single-group LWS leader) without replacing the child owner identity.
+func kueueParentMatchView(dm desiredMigration) (desiredMigration, bool) {
+	if dm.KueueParentOwnerKind == "" && dm.KueueParentOwnerName == "" && dm.KueueParentOwnerUID == "" {
+		return desiredMigration{}, false
+	}
+	out := dm
+	out.KueueOwnerKind = ""
+	out.KueueOwnerName = ""
+	out.KueueOwnerUID = ""
+	out.KueueParentOwnerKind = ""
+	out.KueueParentOwnerName = ""
+	out.KueueParentOwnerUID = ""
+	if dm.KueueParentOwnerKind != "" {
+		out.WorkloadKind = dm.KueueParentOwnerKind
+		out.OwnerKind = dm.KueueParentOwnerKind
+	}
+	if dm.KueueParentOwnerName != "" {
+		out.WorkloadName = dm.KueueParentOwnerName
+		out.OwnerName = dm.KueueParentOwnerName
+	}
+	out.OwnerUID = dm.KueueParentOwnerUID
+	return out, true
+}
+
+func stockoutMatchMigrationForPod(dm desiredMigration, pod *corev1.Pod) desiredMigration {
+	if !dm.MultiGroupLWS || pod == nil {
+		return dm
+	}
+	out := dm
+	if out.ActivePodUID == "" && pod.UID != "" {
+		out.ActivePodUID = pod.UID
+	}
+	if pg := strings.TrimSpace(pod.Labels[workload.LabelKueuePodGroupName]); pg != "" &&
+		strings.TrimSpace(out.Labels[workload.LabelKueuePodGroupName]) != pg {
+		lbls := maps.Clone(out.Labels)
+		if lbls == nil {
+			lbls = make(map[string]string, 1)
+		}
+		lbls[workload.LabelKueuePodGroupName] = pg
+		out.Labels = lbls
+	}
+	return out
+}
+
 func (c *Controller) hasMatchingKueueWorkload(ctx context.Context, dm desiredMigration) bool {
 	if c == nil || c.dynClient == nil {
 		return false
 	}
-	for _, wl := range c.listKueueWorkloadsReadOnly(ctx, dm.Namespace) {
-		if wl != nil && wl.GetNamespace() == dm.Namespace && matchesKueueWorkload(wl, dm) {
-			return true
-		}
-	}
-	return false
+	return c.matchKueueWorkloads(ctx, dm).state == kueueMatchStateMatch
 }
 
 func (c *Controller) hasMultiKueueOriginWorkload(ctx context.Context, dm desiredMigration) bool {
 	if c == nil || c.dynClient == nil {
 		return false
 	}
-	for _, wl := range c.listKueueWorkloadsReadOnly(ctx, dm.Namespace) {
-		if wl != nil && wl.GetNamespace() == dm.Namespace && matchesKueueWorkload(wl, dm) &&
-			strings.TrimSpace(wl.GetLabels()[workload.LabelKueueMultiKueueOrigin]) != "" {
+	res := c.matchKueueWorkloads(ctx, dm)
+	if res.state != kueueMatchStateMatch {
+		return false
+	}
+	for _, wl := range res.matches {
+		if strings.TrimSpace(wl.GetLabels()[workload.LabelKueueMultiKueueOrigin]) != "" {
 			return true
 		}
 	}
@@ -320,28 +393,32 @@ func (c *Controller) emitStockoutAnnotationIgnoredOnce(ctx context.Context, sm *
 }
 
 func (c *Controller) checkStockoutFailover(ctx context.Context, sm *unstructured.Unstructured, dm desiredMigration) {
+	_ = c.checkStockoutFailoverChecked(ctx, sm, dm)
+}
+
+func (c *Controller) checkStockoutFailoverChecked(ctx context.Context, sm *unstructured.Unstructured, dm desiredMigration) bool {
 	if dm.Suspended || dm.Completed {
-		return
+		return false
 	}
 	timeout, ok := c.resolveEffectiveStockoutTimeout(dm)
 	if !ok || timeout <= 0 {
-		return
+		return false
 	}
 	if strings.TrimSpace(dm.Annotations[workload.AnnotationStockoutEvict]) != "" &&
-		!hasKueueQueueOrPrebuiltLabel(dm) && !c.hasMatchingKueueWorkload(ctx, dm) {
+		!hasKueueWorkloadMetadata(dm) && !dm.MultiGroupLWS && !c.hasMatchingKueueWorkload(ctx, dm) {
 		c.emitStockoutAnnotationIgnoredOnce(ctx, sm, dm, nil)
-		return
+		return false
 	}
 	if sm != nil {
 		curPhase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
 		inProg, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotID")
 		if curPhase == "Suspended" || curPhase == "Snapshotting" || curPhase == "Failed" || strings.TrimSpace(inProg) != "" {
-			return
+			return false
 		}
 	}
 	pods, err := c.listPodsForMigrationReadOnly(ctx, dm.Namespace, dm.Name)
 	if err != nil {
-		return
+		return false
 	}
 	for _, p := range pods {
 		if p == nil {
@@ -357,15 +434,19 @@ func (c *Controller) checkStockoutFailover(ctx context.Context, sm *unstructured
 		for _, cond := range p.Status.Conditions {
 			if cond.Type == corev1.PodScheduled && cond.Status == corev1.ConditionFalse && cond.Reason == corev1.PodReasonUnschedulable {
 				if !cond.LastTransitionTime.IsZero() && time.Since(cond.LastTransitionTime.Time) >= timeout {
-					c.evictWorkloadOnStockout(ctx, sm, dm, p.DeepCopy(), time.Since(cond.LastTransitionTime.Time))
-					return
+					return c.evictWorkloadOnStockoutChecked(ctx, sm, dm, p.DeepCopy(), time.Since(cond.LastTransitionTime.Time))
 				}
 			}
 		}
 	}
+	return false
 }
 
 func (c *Controller) evictWorkloadOnStockout(ctx context.Context, sm *unstructured.Unstructured, dm desiredMigration, pod *corev1.Pod, waited time.Duration) {
+	_ = c.evictWorkloadOnStockoutChecked(ctx, sm, dm, pod, waited)
+}
+
+func (c *Controller) evictWorkloadOnStockoutChecked(ctx context.Context, sm *unstructured.Unstructured, dm desiredMigration, pod *corev1.Pod, waited time.Duration) bool {
 	stockoutMsg := fmt.Sprintf("Regional Spot capacity stockout after %s; suspending workload for MultiKueue failover", waited.Round(time.Second))
 
 	// Only evict workloads managed by a Kueue Workload CR. Never fall back to raw
@@ -374,9 +455,195 @@ func (c *Controller) evictWorkloadOnStockout(ctx context.Context, sm *unstructur
 	// Omit status.requeueState.requeueAt for single-cluster Kueue workloads and when the
 	// LocalQueue stopPolicy=Hold mechanism is enabled, so UpdateStatus does not assign
 	// field-manager ownership of requeueAt to hibernaut-controller against Kueue SSA.
-	includeRequeueBackoff := c != nil && !c.multiKueueStockoutHoldEnabled &&
-		(isCrossClusterOrMultiKueueMigration(dm) || c.hasMultiKueueOriginWorkload(ctx, dm) || smIsCrossCluster(sm))
-	if !c.evictKueueWorkloadForMigrationWithBackoff(ctx, dm, stockoutMsg, includeRequeueBackoff) {
+	matchDM := stockoutMatchMigrationForPod(dm, pod)
+	isCrossCluster := isCrossClusterOrMultiKueueMigration(matchDM) || c.hasMultiKueueOriginWorkload(ctx, matchDM) || smIsCrossCluster(sm)
+	var origUID types.UID
+	var origLastSnap, smMigKey string
+	if sm != nil {
+		origUID = sm.GetUID()
+		origLastSnap, _, _ = unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
+		origLastSnap = strings.TrimSpace(origLastSnap)
+		smMigKey = cmp.Or(hibernautMigKey(sm), dm.Namespace+"/"+dm.Name)
+	}
+	gotLiveSM := false
+	if sm != nil && (isCrossCluster || c.currentGCSClient() != nil) {
+		if c.dynClient != nil {
+			preEntry, hadPreEntry := c.getPendingNewSnapshotCommit(smMigKey)
+			liveSM, gErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).Get(ctx, sm.GetName(), metav1.GetOptions{})
+			if gErr != nil {
+				if apierrors.IsNotFound(gErr) {
+					c.clearContradictedPendingNewSnapshotCommit(smMigKey, origUID, preEntry, hadPreEntry, "")
+					return true
+				}
+				if isCrossCluster {
+					c.log.Error(gErr, "Deferring voluntary cross-cluster stockout eviction because live Hibernaut GET failed",
+						"hibernaut", sm.GetName(), "namespace", dm.Namespace)
+					return false
+				}
+			} else if liveSM == nil {
+				if isCrossCluster {
+					return false
+				}
+			} else {
+				liveUID := liveSM.GetUID()
+				if hibernautUIDChanged(origUID, liveUID) {
+					c.clearContradictedPendingNewSnapshotCommit(smMigKey, origUID, preEntry, hadPreEntry, "")
+					c.log.Info("Aborting voluntary stockout eviction because Hibernaut UID changed",
+						"hibernaut", sm.GetName(), "namespace", dm.Namespace,
+						"expectedUID", string(origUID), "liveUID", string(liveUID))
+					return true
+				}
+				liveLast, _, _ := unstructured.NestedString(liveSM.Object, "status", "lastSnapshotID")
+				liveInProg, _, _ := unstructured.NestedString(liveSM.Object, "status", "inProgressSnapshotID")
+				if origLastSnap != "" && strings.TrimSpace(liveLast) == "" {
+					c.clearContradictedPendingNewSnapshotCommit(smMigKey, origUID, preEntry, hadPreEntry, liveInProg)
+				}
+				if isCrossCluster || smIsCrossCluster(liveSM) {
+					isCrossCluster = true
+					livePhase, _, _ := unstructured.NestedString(liveSM.Object, "status", "phase")
+					if livePhase == "Suspended" || livePhase == "Snapshotting" || livePhase == "Failed" || livePhase == "Completed" || strings.TrimSpace(liveInProg) != "" {
+						return false
+					}
+				}
+				sm = liveSM
+				gotLiveSM = true
+			}
+		} else if isCrossCluster {
+			return false
+		}
+	}
+	includeRequeueBackoff := c != nil && !c.multiKueueStockoutHoldEnabled && isCrossCluster
+	if sm != nil {
+		liveLastSnap, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
+		liveLastSnap = strings.TrimSpace(liveLastSnap)
+		livePrevSnap, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotID")
+		livePrevSnap = strings.TrimSpace(livePrevSnap)
+		nowSync := c.now()
+		gcs := c.currentGCSClient()
+		hasSigningKey := gcs != nil && len(gcs.ManifestHMACKey) > 0
+		hasPendingSlot := isCrossCluster && hasSigningKey && workloadStateSlotSignature(sm, nowSync) != ""
+		if isCrossCluster && (liveLastSnap != "" || hasPendingSlot) {
+			keyToCheck := strings.TrimSpace(dm.LogicalKey)
+			var crKey string
+			var keyOK bool
+			if keyToCheck != "" {
+				crKey, keyOK = validatedCRLogicalKey(sm, keyToCheck)
+				keyOK = keyOK && crKey == keyToCheck
+			} else {
+				keyToCheck, keyOK = validatedCRLogicalKey(sm, "")
+				crKey = keyToCheck
+			}
+			if !keyOK {
+				if crKey == "" {
+					raw, _, _ := unstructured.NestedString(sm.Object, "spec", "logicalKey")
+					crKey = strings.TrimSpace(raw)
+				}
+				if c.allowRateLimitedWarning("workload-state-sync:"+smMigKey+"/stockout-key-mismatch", 10*time.Minute) {
+					c.log.Info("Deferring voluntary cross-cluster stockout eviction because logicalKey is invalid or does not match CR logicalKey",
+						"hibernaut", sm.GetName(), "namespace", sm.GetNamespace(),
+						"logicalKey", keyToCheck, "crLogicalKey", crKey)
+				}
+				return false
+			}
+		}
+		if gcs != nil {
+			migKey := dm.Namespace + "/" + dm.Name
+			pendingPrevOnly := liveLastSnap == "" && livePrevSnap != "" && hasPendingSlot
+			syncRes, syncErr := c.syncWorkloadStateToGCSWithOptions(ctx, sm, dm.LogicalKey, workloadStateSyncOptions{
+				pendingPrevSlotOnly: pendingPrevOnly,
+				verifyLiveSelection: !gotLiveSM,
+			})
+			if syncRes.notFound {
+				c.log.Info("Aborting voluntary stockout eviction because Hibernaut was not found during sync",
+					"hibernaut", sm.GetName(), "namespace", dm.Namespace)
+				return true
+			}
+			if syncRes.liveSM != nil {
+				liveUID := syncRes.liveSM.GetUID()
+				if hibernautUIDChanged(origUID, liveUID) {
+					c.log.Info("Aborting voluntary stockout eviction because Hibernaut UID changed during sync",
+						"hibernaut", syncRes.liveSM.GetName(), "namespace", dm.Namespace,
+						"expectedUID", string(origUID), "liveUID", string(liveUID))
+					return true
+				}
+			}
+			if syncErr != nil {
+				c.markWorkloadStateSyncRetry(migKey, nowSync)
+				if isCrossCluster {
+					c.log.Error(syncErr, "Deferring voluntary cross-cluster stockout eviction because WorkloadState sync failed",
+						"hibernaut", dm.Name, "namespace", dm.Namespace, "logicalKey", dm.LogicalKey)
+					return false
+				}
+			} else if isCrossCluster && (liveLastSnap != "" || hasPendingSlot) && (syncRes.skipped || syncRes.epochSuperseded) {
+				delete(c.lastStateSlotSig, migKey)
+				c.log.Info("Deferring voluntary cross-cluster stockout eviction because WorkloadState sync was skipped or superseded",
+					"hibernaut", dm.Name, "namespace", dm.Namespace, "logicalKey", dm.LogicalKey,
+					"skipped", syncRes.skipped, "epochSuperseded", syncRes.epochSuperseded)
+				return false
+			} else if !syncRes.skipped && !syncRes.epochSuperseded {
+				c.clearWorkloadStateSyncRetry(migKey)
+				if syncRes.signed && syncRes.syncedSlotSig != "" {
+					if c.lastStateSlotSig == nil {
+						c.lastStateSlotSig = make(map[string]string)
+					}
+					c.lastStateSlotSig[migKey] = syncRes.syncedSlotSig
+				} else {
+					delete(c.lastStateSlotSig, migKey)
+				}
+			} else if gotLiveSM && liveLastSnap == "" && !hasPendingSlot {
+				c.clearWorkloadStateSyncRetryIfNoPendingCommit(migKey, sm.GetUID())
+			}
+			if syncRes.liveSM != nil {
+				sm = syncRes.liveSM
+				if isCrossCluster || smIsCrossCluster(sm) {
+					isCrossCluster = true
+					includeRequeueBackoff = c != nil && !c.multiKueueStockoutHoldEnabled && isCrossCluster
+					if syncErr != nil || syncRes.epochSuperseded || (syncRes.skipped && (liveLastSnap != "" || hasPendingSlot)) {
+						return false
+					}
+					livePhase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
+					liveInProg, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotID")
+					livePhase = strings.TrimSpace(livePhase)
+					if livePhase == "Suspended" || livePhase == "Snapshotting" || livePhase == "Failed" || livePhase == "Completed" || strings.TrimSpace(liveInProg) != "" {
+						return false
+					}
+				}
+			}
+		}
+	}
+	matchRes := c.matchKueueWorkloads(ctx, matchDM)
+	if matchRes.isAmbiguousOrUnavailable() {
+		if c.allowRateLimitedWarning("kueue-stockout-ambiguous:"+dm.Namespace+"/"+dm.Name, time.Minute) {
+			c.log.Info("Deferring stockout eviction because Kueue Workload match is ambiguous or unavailable",
+				"hibernaut", dm.Name, "namespace", dm.Namespace, "workloadKind", dm.WorkloadKind, "workloadName", dm.WorkloadName)
+		}
+		return false
+	}
+	var gangID string
+	var observedGangClaim *gangClaimRef
+	if pod != nil && c.multiNodeActive() {
+		gangID = strings.TrimSpace(pod.Annotations[gang.AnnGangID])
+	}
+	if isCrossCluster && gangID != "" && matchRes.state == kueueMatchStateMatch {
+		rec, gErr := c.getGangRecord(ctx, types.UID(gangID))
+		if gErr != nil {
+			c.log.Info("Deferring voluntary cross-cluster gang stockout eviction because gang record read failed",
+				"gang", gangID, "hibernaut", dm.Name, "namespace", dm.Namespace, "error", gErr.Error())
+			return false
+		}
+		if rec != nil {
+			if rec.ClaimClusterID != "" {
+				ref := gangClaimRefFromRecord(rec)
+				observedGangClaim = &ref
+			}
+			if reason := c.gangStockoutDirtySiblingReason(ctx, rec, dm.Namespace, dm.Name, sm); reason != "" {
+				c.log.Info("Deferring voluntary cross-cluster gang stockout eviction because a gang sibling is not ready",
+					"gang", gangID, "hibernaut", dm.Name, "namespace", dm.Namespace, "reason", reason)
+				return false
+			}
+		}
+	}
+	if matchRes.state != kueueMatchStateMatch || !c.evictKueueWorkloadForMigrationWithBackoff(ctx, matchDM, stockoutMsg, includeRequeueBackoff) {
 		c.emitStockoutAnnotationIgnoredOnce(ctx, sm, dm, pod)
 		if sm != nil && c.dynClient != nil {
 			curPhase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
@@ -393,12 +660,24 @@ func (c *Controller) evictWorkloadOnStockout(ctx context.Context, sm *unstructur
 					status["phase"] = "Pending"
 				}
 				status["kueueEvicted"] = false
+				preTS := parseHibernautStatusTime(sm, "lastTransitionTime")
 				status["lastTransitionTime"] = c.now().UTC().Format(time.RFC3339)
 				_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
-				_, _ = c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{})
+				if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil && updated != nil {
+					if hibernautUIDChanged(origUID, updated.GetUID()) {
+						return true
+					}
+					c.recordPhaseOnlyTransition(sm.GetUID(), preTS, updated)
+				}
 			}
 		}
-		return
+		return false
+	}
+
+	if gangID != "" && observedGangClaim != nil {
+		if rErr := c.releaseGangClaimPreOpenFor(ctx, types.UID(gangID), observedGangClaim, "stockout"); rErr != nil {
+			c.log.Info("Failed to release gang claim on stockout; tick loop will retry", "gang", gangID, "error", rErr.Error())
+		}
 	}
 
 	c.log.Info("Triggering regional Spot stockout suspension/eviction for MultiKueue failover",
@@ -406,6 +685,7 @@ func (c *Controller) evictWorkloadOnStockout(ctx context.Context, sm *unstructur
 		"namespace", dm.Namespace,
 		"waited", waited.Round(time.Second).String(),
 	)
+	postReplaced := false
 	if sm != nil && c.dynClient != nil {
 		smCopy := sm.DeepCopy()
 		status, _, _ := unstructured.NestedMap(smCopy.Object, "status")
@@ -417,11 +697,27 @@ func (c *Controller) evictWorkloadOnStockout(ctx context.Context, sm *unstructur
 		status["currentNode"] = ""
 		status["targetNode"] = ""
 		status["message"] = stockoutMsg
-		status["lastTransitionTime"] = time.Now().UTC().Format(time.RFC3339)
+		preTS := parseHibernautStatusTime(sm, "lastTransitionTime")
+		status["lastTransitionTime"] = c.now().UTC().Format(time.RFC3339)
 		_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
-		if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil {
-			sm = updated
-			c.syncWorkloadStateToGCS(ctx, sm, dm.LogicalKey)
+		if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil && updated != nil {
+			if hibernautUIDChanged(origUID, updated.GetUID()) {
+				postReplaced = true
+			} else {
+				preSyncOpts := c.recordPhaseOnlyTransition(sm.GetUID(), preTS, updated)
+				sm = updated
+				migKey := dm.Namespace + "/" + dm.Name
+				syncRes, syncErr := c.syncWorkloadStateToGCSWithOptions(ctx, sm, dm.LogicalKey, preSyncOpts)
+				if syncRes.notFound || (syncRes.liveSM != nil && hibernautUIDChanged(origUID, syncRes.liveSM.GetUID())) {
+					postReplaced = true
+				} else if syncErr != nil {
+					c.markWorkloadStateSyncRetry(migKey, c.now())
+				} else if !syncRes.skipped {
+					c.clearWorkloadStateSyncRetry(migKey)
+				} else if syncRes.liveSM == nil || syncRes.liveSM.GetUID() == sm.GetUID() {
+					c.clearWorkloadStateSyncRetryIfNoPendingCommit(migKey, sm.GetUID())
+				}
+			}
 		}
 	}
 	var refs []events.ObjectRef
@@ -435,6 +731,307 @@ func (c *Controller) evictWorkloadOnStockout(ctx context.Context, sm *unstructur
 		refs = append(refs, events.ObjectRef{APIVersion: dm.OwnerAPIVer, Kind: dm.WorkloadKind, Namespace: dm.Namespace, Name: dm.WorkloadName, UID: dm.OwnerUID})
 	}
 	c.emitEvent(ctx, corev1.EventTypeWarning, events.ReasonStockoutSuspended, stockoutMsg, refs...)
+	return postReplaced
+}
+
+const (
+	gangStockoutSiblingGetConcurrency = 6
+	gangStockoutSiblingGetTimeout     = 3 * time.Second
+	gangStockoutMaxInlineSyncsPerPass = 8
+)
+
+var errGangStockoutSiblingVeto = errors.New("gang stockout sibling veto")
+
+func canInlineSyncGangStockoutSibling(hasDesired, inDesired bool, sibSM *unstructured.Unstructured) bool {
+	if hasDesired && !inDesired {
+		return true
+	}
+	if !hasDesired {
+		if _, hasLWS := controllerLWSOwnerRef(sibSM); hasLWS {
+			return true
+		}
+	}
+	if !smIsCrossCluster(sibSM) {
+		return true
+	}
+	lastSnap, _, _ := unstructured.NestedString(sibSM.Object, "status", "lastSnapshotID")
+	prevSnap, _, _ := unstructured.NestedString(sibSM.Object, "status", "previousSnapshotID")
+	return strings.TrimSpace(lastSnap) == "" && strings.TrimSpace(prevSnap) != ""
+}
+
+func (c *Controller) gangStockoutDirtySiblingReason(
+	ctx context.Context,
+	rec *gang.Record,
+	selfNS, selfName string,
+	selfSM *unstructured.Unstructured,
+) string {
+	if c == nil || rec == nil {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if c.passGangStockoutChecks != nil && rec.ID != "" {
+		if prevReason, ok := c.passGangStockoutChecks[rec.ID]; ok && prevReason != "" {
+			return prevReason
+		}
+	}
+	finish := func(reason string) string {
+		if c.passGangStockoutChecks != nil && rec.ID != "" {
+			c.passGangStockoutChecks[rec.ID] = reason
+		}
+		return reason
+	}
+	now := c.now()
+	gcs := c.currentGCSClient()
+	checkSlotSig := gcs != nil && len(gcs.ManifestHMACKey) > 0
+	hasDesired := c.passDesiredKeys != nil
+	selfSMName := ""
+	if selfSM != nil {
+		selfSMName = strings.TrimSpace(selfSM.GetName())
+	}
+
+	type sibTarget struct {
+		index      int
+		ns         string
+		name       string
+		key        string
+		logicalKey string
+		lastSig    string
+		inDesired  bool
+		isRetained bool
+		retryDue   bool
+	}
+	targets := make([]sibTarget, 0, len(rec.Members))
+	needsPass2 := false
+	// Pass 1: fast 0-RPC cached veto and snapshot of reconcile-owned maps.
+	for idx, m := range rec.Members {
+		if m == nil {
+			continue
+		}
+		sibName := strings.TrimSpace(m.HibernautName)
+		if sibName == "" {
+			continue
+		}
+		sibNS := cmp.Or(strings.TrimSpace(m.Namespace), strings.TrimSpace(rec.Namespace), selfNS)
+		if sibNS == selfNS && (sibName == selfName || (selfSMName != "" && sibName == selfSMName)) {
+			continue
+		}
+		sibKey := sibNS + "/" + sibName
+		inDesired := hasDesired && c.passDesiredKeys[sibKey]
+		sibSM, cachedOK := c.getCachedHibernautReadOnly(sibNS, sibName)
+		isRetained := hasDesired && !inDesired
+		if !hasDesired && cachedOK && sibSM != nil {
+			_, isRetained = controllerLWSOwnerRef(sibSM)
+		}
+		cachedLastSnap := ""
+		if cachedOK && sibSM != nil {
+			cachedLastSnap, _, _ = unstructured.NestedString(sibSM.Object, "status", "lastSnapshotID")
+		}
+		canCheckDueRetry := isRetained || !cachedOK || sibSM == nil || strings.TrimSpace(cachedLastSnap) == ""
+		pending, due := c.workloadStateSyncRetryState(sibKey, now)
+		if pending && (!due || !canCheckDueRetry) {
+			return finish(fmt.Sprintf("sibling %s has a pending WorkloadState sync retry", sibKey))
+		}
+		retryDue := pending && due && canCheckDueRetry
+		if retryDue {
+			if _, drained := c.passDrainedEmptySiblings[sibKey]; !drained {
+				needsPass2 = true
+			}
+		}
+		lastSig := c.lastStateSlotSig[sibKey]
+		if cachedOK && sibSM != nil {
+			sibPhase, _, _ := unstructured.NestedString(sibSM.Object, "status", "phase")
+			sibInProg, _, _ := unstructured.NestedString(sibSM.Object, "status", "inProgressSnapshotID")
+			if strings.TrimSpace(sibPhase) == "Snapshotting" || strings.TrimSpace(sibInProg) != "" {
+				return finish(fmt.Sprintf("sibling %s has an active snapshot capture", sibKey))
+			}
+			if checkSlotSig {
+				if sibSig := workloadStateSlotSignature(sibSM, now); sibSig != "" && lastSig != sibSig {
+					if !canInlineSyncGangStockoutSibling(hasDesired, inDesired, sibSM) {
+						return finish(fmt.Sprintf("sibling %s has an unsynced WorkloadState slot charge", sibKey))
+					}
+					needsPass2 = true
+				}
+			}
+		}
+		targets = append(targets, sibTarget{
+			index:      idx,
+			ns:         sibNS,
+			name:       sibName,
+			key:        sibKey,
+			logicalKey: strings.TrimSpace(m.LogicalKey),
+			lastSig:    lastSig,
+			inDesired:  inDesired,
+			isRetained: isRetained,
+			retryDue:   retryDue,
+		})
+	}
+	if len(targets) == 0 {
+		return finish("")
+	}
+	if !needsPass2 && c.passGangStockoutChecks != nil && rec.ID != "" {
+		if prevReason, ok := c.passGangStockoutChecks[rec.ID]; ok && prevReason == "" {
+			return ""
+		}
+	}
+	if c.dynClient == nil {
+		return finish(fmt.Sprintf("dynamic client unavailable to verify gang %s siblings", rec.ID))
+	}
+	slices.SortFunc(targets, func(a, b sibTarget) int { return cmp.Compare(a.index, b.index) })
+
+	// Pass 2: bounded concurrent live GETs with a per-GET timeout (never one
+	// short overall timeout, so 254-member gangs fit under client QPS limits).
+	// Workers never touch reconcile-owned maps; dirty inline-sync candidates are
+	// collected and flushed sequentially after g.Wait().
+	dirty := make([]*unstructured.Unstructured, len(targets))
+	notFound := make([]bool, len(targets))
+	var (
+		vetoMu    sync.Mutex
+		firstVeto string
+	)
+	recordVeto := func(msg string) error {
+		vetoMu.Lock()
+		if firstVeto == "" {
+			firstVeto = msg
+		}
+		vetoMu.Unlock()
+		return errGangStockoutSiblingVeto
+	}
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(gangStockoutSiblingGetConcurrency)
+	for i := range targets {
+		tgt := targets[i]
+		g.Go(func() error {
+			if gCtx.Err() != nil {
+				return nil
+			}
+			getCtx, cancelGet := context.WithTimeout(gCtx, gangStockoutSiblingGetTimeout)
+			fetched, gErr := c.dynClient.Resource(hibernautGVR).Namespace(tgt.ns).Get(getCtx, tgt.name, metav1.GetOptions{})
+			cancelGet()
+			if gErr != nil {
+				if apierrors.IsNotFound(gErr) {
+					notFound[i] = true
+					return nil
+				}
+				return recordVeto(fmt.Sprintf("sibling %s read failed: %v", tgt.key, gErr))
+			}
+			if fetched == nil {
+				return nil
+			}
+			sibPhase, _, _ := unstructured.NestedString(fetched.Object, "status", "phase")
+			sibInProg, _, _ := unstructured.NestedString(fetched.Object, "status", "inProgressSnapshotID")
+			if strings.TrimSpace(sibPhase) == "Snapshotting" || strings.TrimSpace(sibInProg) != "" {
+				return recordVeto(fmt.Sprintf("sibling %s has an active snapshot capture", tgt.key))
+			}
+			if tgt.retryDue {
+				isRetained := tgt.isRetained
+				if !isRetained && !hasDesired {
+					_, isRetained = controllerLWSOwnerRef(fetched)
+				}
+				liveLast, _, _ := unstructured.NestedString(fetched.Object, "status", "lastSnapshotID")
+				if !isRetained && strings.TrimSpace(liveLast) != "" {
+					return recordVeto(fmt.Sprintf("sibling %s has a pending WorkloadState sync retry", tgt.key))
+				}
+			}
+			if checkSlotSig {
+				if sibSig := workloadStateSlotSignature(fetched, now); sibSig != "" && sibSig != tgt.lastSig {
+					if !canInlineSyncGangStockoutSibling(hasDesired, tgt.inDesired, fetched) {
+						return recordVeto(fmt.Sprintf("sibling %s has an unsynced WorkloadState slot charge", tgt.key))
+					}
+					dirty[i] = fetched
+					return nil
+				}
+			}
+			if tgt.retryDue {
+				dirty[i] = fetched
+			}
+			return nil
+		})
+	}
+	_ = g.Wait()
+	if firstVeto != "" {
+		return finish(firstVeto)
+	}
+	if err := ctx.Err(); err != nil {
+		return finish(fmt.Sprintf("sibling verification canceled: %v", err))
+	}
+	if c.passDrainedEmptySiblings != nil {
+		for i, nf := range notFound {
+			if nf {
+				c.passDrainedEmptySiblings[targets[i].key] = struct{}{}
+			}
+		}
+	}
+
+	localInlineSyncs := 0
+	for i, dirtySM := range dirty {
+		if dirtySM == nil {
+			continue
+		}
+		tgt := targets[i]
+		if pending, due := c.workloadStateSyncRetryState(tgt.key, c.now()); pending && (!due || !tgt.retryDue) {
+			return finish(fmt.Sprintf("sibling %s has a pending WorkloadState sync retry", tgt.key))
+		}
+		sibLast, _, _ := unstructured.NestedString(dirtySM.Object, "status", "lastSnapshotID")
+		sibPrev, _, _ := unstructured.NestedString(dirtySM.Object, "status", "previousSnapshotID")
+		sibLast = strings.TrimSpace(sibLast)
+		sibPrev = strings.TrimSpace(sibPrev)
+		if sibLast == "" && (!checkSlotSig || sibPrev == "" || workloadStateSlotSignature(dirtySM, now) == "") {
+			c.clearWorkloadStateSyncRetryIfNoPendingCommit(tgt.key, dirtySM.GetUID())
+			if c.passDrainedEmptySiblings != nil {
+				c.passDrainedEmptySiblings[tgt.key] = struct{}{}
+			}
+			continue
+		}
+		used := localInlineSyncs
+		if c.passGangStockoutChecks != nil {
+			used = c.passGangStockoutInlineSyncs
+		}
+		if used >= gangStockoutMaxInlineSyncsPerPass {
+			return finish(fmt.Sprintf("sibling %s has an unsynced WorkloadState slot charge (inline sync limit reached)", tgt.key))
+		}
+		sibKey, keyOK := validatedCRLogicalKey(dirtySM, tgt.logicalKey)
+		if !keyOK {
+			return finish(fmt.Sprintf("sibling %s has an invalid logicalKey for WorkloadState sync", tgt.key))
+		}
+		if c.passGangStockoutChecks != nil {
+			c.passGangStockoutInlineSyncs++
+		} else {
+			localInlineSyncs++
+		}
+		syncRes, syncErr := c.syncWorkloadStateToGCSWithOptions(ctx, dirtySM, sibKey, workloadStateSyncOptions{
+			pendingPrevSlotOnly: sibLast == "" && sibPrev != "",
+		})
+		if syncErr != nil {
+			c.markWorkloadStateSyncRetry(tgt.key, c.now())
+			return finish(fmt.Sprintf("sibling %s inline WorkloadState sync failed: %v", tgt.key, syncErr))
+		}
+		if syncRes.skipped || syncRes.epochSuperseded || (checkSlotSig && !syncRes.signed) {
+			delete(c.lastStateSlotSig, tgt.key)
+			return finish(fmt.Sprintf("sibling %s inline WorkloadState sync was skipped or superseded", tgt.key))
+		}
+		c.clearWorkloadStateSyncRetry(tgt.key)
+		if syncRes.signed && syncRes.syncedSlotSig != "" {
+			if c.lastStateSlotSig == nil {
+				c.lastStateSlotSig = make(map[string]string)
+			}
+			c.lastStateSlotSig[tgt.key] = syncRes.syncedSlotSig
+		} else {
+			delete(c.lastStateSlotSig, tgt.key)
+		}
+		if syncRes.liveSM != nil {
+			if dirtySM.GetUID() != "" && syncRes.liveSM.GetUID() != dirtySM.GetUID() {
+				return finish(fmt.Sprintf("sibling %s UID changed during WorkloadState sync", tgt.key))
+			}
+			livePhase, _, _ := unstructured.NestedString(syncRes.liveSM.Object, "status", "phase")
+			liveInProg, _, _ := unstructured.NestedString(syncRes.liveSM.Object, "status", "inProgressSnapshotID")
+			if strings.TrimSpace(livePhase) == "Snapshotting" || strings.TrimSpace(liveInProg) != "" {
+				return finish(fmt.Sprintf("sibling %s has an active snapshot capture", tgt.key))
+			}
+		}
+	}
+	return finish("")
 }
 
 func isKueueShortHexHash(s string) bool {
@@ -464,17 +1061,119 @@ func podGroupNameFromKueueWorkloadName(wlName string) (string, bool) {
 	return rest[:dash], true
 }
 
-func matchesKueueWorkload(wl *unstructured.Unstructured, dm desiredMigration) bool {
+type kueueWorkloadMatchTier uint8
+
+const (
+	kueueMatchNone kueueWorkloadMatchTier = iota
+	kueueMatchPrebuilt
+	kueueMatchPodGroup
+	kueueMatchOwnerUID
+)
+
+func ownerRefMatchesDesiredMigration(ref metav1.OwnerReference, dm desiredMigration) bool {
+	matchPair := func(kind, name string) bool {
+		if ref.Kind != "" && kind != "" && ref.Kind != kind {
+			return false
+		}
+		if ref.Name != "" && name != "" && ref.Name != name {
+			return false
+		}
+		return true
+	}
+	if matchPair(dm.WorkloadKind, dm.WorkloadName) {
+		return true
+	}
+	if dm.OwnerKind != "" || dm.OwnerName != "" {
+		return matchPair(dm.OwnerKind, dm.OwnerName)
+	}
+	return false
+}
+
+func kueueWorkloadReferencesOwnerUID(wl *unstructured.Unstructured, uid types.UID) bool {
+	if wl == nil || uid == "" {
+		return false
+	}
+	want := string(uid)
+	if jobUID := strings.TrimSpace(wl.GetLabels()["kueue.x-k8s.io/job-uid"]); jobUID != "" && jobUID != "unknown" && jobUID == want {
+		return true
+	}
+	for _, ref := range wl.GetOwnerReferences() {
+		if ref.UID == uid {
+			return true
+		}
+	}
+	return false
+}
+
+func kueueWorkloadReferencesLWSOwnerName(wl *unstructured.Unstructured, dm desiredMigration) bool {
 	if wl == nil {
 		return false
 	}
+	for _, ref := range wl.GetOwnerReferences() {
+		if ref.Kind != workload.KindLWS || ref.Name == "" {
+			continue
+		}
+		if dm.WorkloadKind == workload.KindLWS && dm.WorkloadName != "" && ref.Name == dm.WorkloadName {
+			return true
+		}
+		if dm.OwnerKind == workload.KindLWS && dm.OwnerName != "" && ref.Name == dm.OwnerName {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesKueuePodGroup(wl *unstructured.Unstructured, podGroupName, wlJobUID string, hasPodOwnerRef bool, dm desiredMigration) bool {
+	if podGroupName == "" {
+		return false
+	}
+	// Reject Workloads explicitly bound to another Job or standalone Pod UID
+	// (Kueue PodGroup Workloads carry job-uid="unknown" or omit job-uid).
+	foreignJobUID := wlJobUID != "" &&
+		wlJobUID != "unknown" &&
+		(dm.ActivePodUID == "" || wlJobUID != string(dm.ActivePodUID)) &&
+		(dm.OwnerUID == "" || wlJobUID != string(dm.OwnerUID))
+	if foreignJobUID {
+		return false
+	}
+	wlName := wl.GetName()
+	if strings.TrimSpace(wl.GetLabels()[workload.LabelKueuePodGroupName]) == podGroupName ||
+		strings.TrimSpace(wl.GetAnnotations()[workload.LabelKueuePodGroupName]) == podGroupName {
+		return true
+	}
+	// A single-Pod Workload owned exclusively by another Pod (without job-uid="unknown"
+	// PodGroup marker or pod-group-name metadata) must not be hijacked by a forged
+	// pod-group-name label on a different Pod.
+	if hasPodOwnerRef && wlJobUID != "unknown" {
+		return false
+	}
+	if wlName == podGroupName {
+		return true
+	}
+	if suffix, ok := strings.CutPrefix(wlName, "pod-"+podGroupName+"-"); ok && isKueueShortHexHash(suffix) {
+		return true
+	}
+	return false
+}
+
+// matchKueueWorkloadTier classifies how wl matches dm in strict precedence order:
+// (1) owner-verified prebuilt-workload-name, (2) pod-group-name, (3) ownerUID
+// (disallowed for multi-group LeaderWorkerSet).
+func matchKueueWorkloadTier(wl *unstructured.Unstructured, dm desiredMigration) kueueWorkloadMatchTier {
+	if wl == nil {
+		return kueueMatchNone
+	}
+	dm = kueueMatchView(dm)
 	wlJobUID := strings.TrimSpace(wl.GetLabels()["kueue.x-k8s.io/job-uid"])
 	prebuilt := strings.TrimSpace(dm.Labels[workload.LabelKueuePrebuiltWorkload])
+	podGroupName := ""
+	if dm.Labels != nil {
+		podGroupName = strings.TrimSpace(dm.Labels[workload.LabelKueuePodGroupName])
+	}
 
-	// Kueue Pod and PodGroup matching: match by verified Pod or custom-CRD OwnerReference,
-	// PodGroup name (refusing Workloads bound to another controller/Job or another standalone Pod),
-	// or job-uid. Prebuilt Workloads without a verified OwnerReference remain blocked for KindPod
-	// so standalone Pods cannot forge prebuilt-workload-name to evict an unrelated Workload.
+	// Kueue Pod and PodGroup matching: prebuilt Workloads without a verified
+	// OwnerReference remain blocked for KindPod so standalone Pods cannot forge
+	// prebuilt-workload-name to evict an unrelated Workload.
 	if dm.WorkloadKind == workload.KindPod {
 		hasVerifiedOwnerMatch := false
 		hasForeignNonPodOwner := false
@@ -503,87 +1202,370 @@ func matchesKueueWorkload(wl *unstructured.Unstructured, dm desiredMigration) bo
 				hasForeignNonPodOwner = true
 			}
 		}
-		if hasVerifiedOwnerMatch {
-			return true
-		}
-		podGroupName := ""
-		if dm.Labels != nil {
-			podGroupName = strings.TrimSpace(dm.Labels[workload.LabelKueuePodGroupName])
-		}
-		if podGroupName != "" && !hasForeignNonPodOwner {
-			// Reject Workloads explicitly bound to another Job or standalone Pod UID
-			// (Kueue PodGroup Workloads carry job-uid="unknown" or omit job-uid).
-			foreignJobUID := wlJobUID != "" &&
-				wlJobUID != "unknown" &&
-				(dm.ActivePodUID == "" || wlJobUID != string(dm.ActivePodUID)) &&
-				(dm.OwnerUID == "" || wlJobUID != string(dm.OwnerUID))
-			if !foreignJobUID {
-				wlName := wl.GetName()
-				hasPGMetadata := strings.TrimSpace(wl.GetLabels()[workload.LabelKueuePodGroupName]) == podGroupName ||
-					strings.TrimSpace(wl.GetAnnotations()[workload.LabelKueuePodGroupName]) == podGroupName
-				if hasPGMetadata {
-					return true
-				}
-				// A single-Pod Workload owned exclusively by another Pod (without job-uid="unknown"
-				// PodGroup marker or pod-group-name metadata) must not be hijacked by a forged
-				// pod-group-name label on a different Pod.
-				foreignSinglePodOwner := hasPodOwnerRef && wlJobUID != "unknown"
-				if !foreignSinglePodOwner {
-					if wlName == podGroupName {
-						return true
-					}
-					if suffix, ok := strings.CutPrefix(wlName, "pod-"+podGroupName+"-"); ok && isKueueShortHexHash(suffix) {
-						return true
-					}
-				}
-			}
-		}
 		if prebuilt != "" && wl.GetName() == prebuilt {
-			return false
+			if hasVerifiedOwnerMatch {
+				return kueueMatchPrebuilt
+			}
+			return kueueMatchNone
+		}
+		if podGroupName != "" && !hasForeignNonPodOwner && matchesKueuePodGroup(wl, podGroupName, wlJobUID, hasPodOwnerRef, dm) {
+			return kueueMatchPodGroup
+		}
+		if dm.MultiGroupLWS {
+			return kueueMatchNone
+		}
+		if hasVerifiedOwnerMatch {
+			return kueueMatchOwnerUID
 		}
 		if wlJobUID != "" {
 			if (dm.ActivePodUID != "" && wlJobUID == string(dm.ActivePodUID)) ||
 				(dm.OwnerUID != "" && wlJobUID == string(dm.OwnerUID)) {
-				return true
+				return kueueMatchOwnerUID
 			}
 		}
-		return false
+		return kueueMatchNone
 	}
 
 	if prebuilt != "" && wl.GetName() == prebuilt {
 		if wlJobUID != "" && (dm.OwnerUID == "" || wlJobUID != string(dm.OwnerUID)) {
-			return false
+			return kueueMatchNone
 		}
 		for _, ref := range wl.GetOwnerReferences() {
 			if ref.UID != "" && dm.OwnerUID != "" && ref.UID != dm.OwnerUID {
-				return false
+				return kueueMatchNone
 			}
-			if (ref.Kind != "" && dm.WorkloadKind != "" && ref.Kind != dm.WorkloadKind) ||
-				(ref.Name != "" && dm.WorkloadName != "" && ref.Name != dm.WorkloadName) {
-				return false
+			if !ownerRefMatchesDesiredMigration(ref, dm) {
+				return kueueMatchNone
 			}
 		}
-		return true
+		return kueueMatchPrebuilt
+	}
+	if podGroupName != "" {
+		hasForeignNonPodOwner := false
+		hasPodOwnerRef := false
+		for _, ref := range wl.GetOwnerReferences() {
+			if ref.Kind == workload.KindPod {
+				hasPodOwnerRef = true
+				continue
+			}
+			if dm.OwnerUID != "" && ref.UID != "" {
+				if ref.UID != dm.OwnerUID {
+					hasForeignNonPodOwner = true
+				}
+				continue
+			}
+			if !ownerRefMatchesDesiredMigration(ref, dm) {
+				hasForeignNonPodOwner = true
+			}
+		}
+		if !hasForeignNonPodOwner && matchesKueuePodGroup(wl, podGroupName, wlJobUID, hasPodOwnerRef, dm) {
+			return kueueMatchPodGroup
+		}
+	}
+	if dm.MultiGroupLWS {
+		return kueueMatchNone
 	}
 	if dm.OwnerUID != "" && wlJobUID == string(dm.OwnerUID) {
-		return true
+		return kueueMatchOwnerUID
 	}
 	for _, ref := range wl.GetOwnerReferences() {
 		if dm.OwnerUID != "" && ref.UID != "" {
 			if ref.UID == dm.OwnerUID {
-				return true
+				return kueueMatchOwnerUID
 			}
 			continue
 		}
+		if dm.OwnerUID != "" && wlJobUID != "" && wlJobUID != "unknown" && wlJobUID != string(dm.OwnerUID) {
+			continue
+		}
 		if ref.Kind == dm.WorkloadKind && ref.Name == dm.WorkloadName && dm.WorkloadName != "" {
-			return true
+			return kueueMatchOwnerUID
+		}
+		if dm.OwnerKind != "" && dm.OwnerName != "" && ref.Kind == dm.OwnerKind && ref.Name == dm.OwnerName {
+			return kueueMatchOwnerUID
 		}
 	}
-	return false
+	return kueueMatchNone
+}
+
+func matchesKueueWorkload(wl *unstructured.Unstructured, dm desiredMigration) bool {
+	return matchKueueWorkloadTier(wl, dm) != kueueMatchNone
+}
+
+type kueueMatchState int
+
+const (
+	kueueMatchStateNone kueueMatchState = iota
+	kueueMatchStateMatch
+	kueueMatchStateAmbiguous
+	kueueMatchStateUnavailable
+)
+
+type kueueMatchResult struct {
+	state      kueueMatchState
+	tier       kueueWorkloadMatchTier
+	matches    []*unstructured.Unstructured
+	candidates []*unstructured.Unstructured
+}
+
+func (r kueueMatchResult) isAmbiguousOrUnavailable() bool {
+	return r.state == kueueMatchStateAmbiguous || r.state == kueueMatchStateUnavailable
+}
+
+// selectMatchingKueueWorkloadsTriState resolves matching Kueue Workloads from
+// the full (evicted and non-evicted) candidate set in strict order:
+// (1) owner-verified prebuilt-workload-name (keeping the no-conflicting-owner
+// rule for ownerless prebuilt Workloads), (2) pod-group-name, (3) ownerUID only
+// when total matching Workloads is exactly 1 and dm is not a multi-group
+// LeaderWorkerSet.
+func selectMatchingKueueWorkloadsTriState(items []*unstructured.Unstructured, dm desiredMigration) kueueMatchResult {
+	dm = kueueMatchView(dm)
+	var (
+		prebuiltMatches    []*unstructured.Unstructured
+		podGroupMatches    []*unstructured.Unstructured
+		ownerMatches       []*unstructured.Unstructured
+		ownerUIDCandidates []*unstructured.Unstructured
+	)
+	for _, wl := range items {
+		if wl == nil {
+			continue
+		}
+		if dm.Namespace != "" && wl.GetNamespace() != dm.Namespace {
+			continue
+		}
+		if dm.OwnerUID != "" && kueueWorkloadReferencesOwnerUID(wl, dm.OwnerUID) {
+			ownerUIDCandidates = append(ownerUIDCandidates, wl)
+		} else if dm.MultiGroupLWS && dm.OwnerUID == "" && kueueWorkloadReferencesLWSOwnerName(wl, dm) {
+			ownerUIDCandidates = append(ownerUIDCandidates, wl)
+		}
+		switch matchKueueWorkloadTier(wl, dm) {
+		case kueueMatchPrebuilt:
+			prebuiltMatches = append(prebuiltMatches, wl)
+		case kueueMatchPodGroup:
+			podGroupMatches = append(podGroupMatches, wl)
+		case kueueMatchOwnerUID:
+			ownerMatches = append(ownerMatches, wl)
+		}
+	}
+	if len(prebuiltMatches) == 1 {
+		return kueueMatchResult{state: kueueMatchStateMatch, tier: kueueMatchPrebuilt, matches: prebuiltMatches}
+	}
+	if len(prebuiltMatches) > 1 {
+		return kueueMatchResult{state: kueueMatchStateAmbiguous, candidates: prebuiltMatches}
+	}
+	if len(podGroupMatches) == 1 {
+		return kueueMatchResult{state: kueueMatchStateMatch, tier: kueueMatchPodGroup, matches: podGroupMatches}
+	}
+	if len(podGroupMatches) > 1 {
+		return kueueMatchResult{state: kueueMatchStateAmbiguous, candidates: podGroupMatches}
+	}
+	if dm.MultiGroupLWS {
+		if len(ownerUIDCandidates) > 0 {
+			return kueueMatchResult{state: kueueMatchStateAmbiguous, candidates: ownerUIDCandidates}
+		}
+		return kueueMatchResult{state: kueueMatchStateNone}
+	}
+	if len(ownerMatches) == 1 && (dm.OwnerUID == "" || len(ownerUIDCandidates) <= 1) {
+		return kueueMatchResult{state: kueueMatchStateMatch, tier: kueueMatchOwnerUID, matches: ownerMatches}
+	}
+	if len(ownerMatches) > 1 || (dm.OwnerUID != "" && len(ownerUIDCandidates) > 1) {
+		cands := append([]*unstructured.Unstructured(nil), ownerUIDCandidates...)
+		for _, wl := range ownerMatches {
+			if !slices.Contains(cands, wl) {
+				cands = append(cands, wl)
+			}
+		}
+		return kueueMatchResult{state: kueueMatchStateAmbiguous, candidates: cands}
+	}
+	return kueueMatchResult{state: kueueMatchStateNone}
+}
+
+// selectMatchingKueueWorkloads returns the unambiguous matching Kueue Workloads
+// from selectMatchingKueueWorkloadsTriState, or nil on none/ambiguity.
+func selectMatchingKueueWorkloads(items []*unstructured.Unstructured, dm desiredMigration) []*unstructured.Unstructured {
+	res := selectMatchingKueueWorkloadsTriState(items, dm)
+	if res.state != kueueMatchStateMatch {
+		return nil
+	}
+	return res.matches
 }
 
 func (c *Controller) evictKueueWorkloadForMigration(ctx context.Context, dm desiredMigration, stockoutMsg string) bool {
 	return c.evictKueueWorkloadForMigrationWithBackoff(ctx, dm, stockoutMsg, true)
+}
+
+func sameKueueWorkloadIdentity(a, b *unstructured.Unstructured) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.GetUID() != "" || b.GetUID() != "" {
+		return a.GetUID() == b.GetUID()
+	}
+	return a.GetNamespace() == b.GetNamespace() && a.GetName() == b.GetName()
+}
+
+func mergeUniqueKueueWorkloads(lists ...[]*unstructured.Unstructured) []*unstructured.Unstructured {
+	var out []*unstructured.Unstructured
+	for _, list := range lists {
+		for _, wl := range list {
+			if wl == nil {
+				continue
+			}
+			dup := false
+			for _, existing := range out {
+				if existing == wl || sameKueueWorkloadIdentity(existing, wl) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out = append(out, wl)
+			}
+		}
+	}
+	return out
+}
+
+func combineKueueMatchResults(child, parent kueueMatchResult) kueueMatchResult {
+	if child.state == kueueMatchStateUnavailable || parent.state == kueueMatchStateUnavailable {
+		return kueueMatchResult{state: kueueMatchStateUnavailable}
+	}
+	if child.state == kueueMatchStateAmbiguous || parent.state == kueueMatchStateAmbiguous {
+		return kueueMatchResult{
+			state:      kueueMatchStateAmbiguous,
+			candidates: mergeUniqueKueueWorkloads(child.candidates, child.matches, parent.candidates, parent.matches),
+		}
+	}
+	if child.state == kueueMatchStateMatch && parent.state == kueueMatchStateMatch {
+		if len(child.matches) == 1 && len(parent.matches) == 1 && sameKueueWorkloadIdentity(child.matches[0], parent.matches[0]) {
+			tier := child.tier
+			if parent.tier != kueueMatchNone && (tier == kueueMatchNone || parent.tier < tier) {
+				tier = parent.tier
+			}
+			return kueueMatchResult{state: kueueMatchStateMatch, tier: tier, matches: child.matches}
+		}
+		return kueueMatchResult{
+			state:      kueueMatchStateAmbiguous,
+			candidates: mergeUniqueKueueWorkloads(child.matches, parent.matches),
+		}
+	}
+	if child.state == kueueMatchStateMatch {
+		return child
+	}
+	if parent.state == kueueMatchStateMatch {
+		return parent
+	}
+	return kueueMatchResult{state: kueueMatchStateNone}
+}
+
+func selectMatchingKueueWorkloadsWithParent(items []*unstructured.Unstructured, dm desiredMigration) kueueMatchResult {
+	child := selectMatchingKueueWorkloadsTriState(items, dm)
+	parentDM, ok := kueueParentMatchView(dm)
+	if !ok {
+		return child
+	}
+	return combineKueueMatchResults(child, selectMatchingKueueWorkloadsTriState(items, parentDM))
+}
+
+func matchKueueWorkloadTierWithParent(wl *unstructured.Unstructured, dm desiredMigration) kueueWorkloadMatchTier {
+	childTier := matchKueueWorkloadTier(wl, dm)
+	parentDM, ok := kueueParentMatchView(dm)
+	if !ok {
+		return childTier
+	}
+	parentTier := matchKueueWorkloadTier(wl, parentDM)
+	if childTier == kueueMatchNone {
+		return parentTier
+	}
+	if parentTier != kueueMatchNone && parentTier < childTier {
+		return parentTier
+	}
+	return childTier
+}
+
+func (c *Controller) forEachMatchingKueueWorkloadForMutation(ctx context.Context, dm desiredMigration, fn func(gvr schema.GroupVersionResource, wl *unstructured.Unstructured) bool) {
+	_ = c.forEachMatchingKueueWorkloadForMutationWithStatus(ctx, dm, fn)
+}
+
+func (c *Controller) forEachMatchingKueueWorkloadForMutationWithStatus(ctx context.Context, dm desiredMigration, fn func(gvr schema.GroupVersionResource, wl *unstructured.Unstructured) bool) (deferred bool) {
+	if c == nil || c.dynClient == nil || fn == nil {
+		return false
+	}
+	if c.listersReady() || c.informerGen.Load() > 0 || c.isStandby() {
+		res := c.matchKueueWorkloads(ctx, dm)
+		if res.state == kueueMatchStateAmbiguous {
+			return true
+		}
+		if res.state == kueueMatchStateUnavailable {
+			return hasKueueWorkloadMetadata(dm)
+		}
+		if res.state != kueueMatchStateMatch {
+			return false
+		}
+		for _, item := range res.matches {
+			wantTier := res.tier
+			gvr := kueueWorkloadV1Beta2GVR
+			if strings.HasSuffix(item.GetAPIVersion(), "/v1beta1") {
+				gvr = kueueWorkloadV1Beta1GVR
+			}
+			live, err := c.dynClient.Resource(gvr).Namespace(dm.Namespace).Get(ctx, item.GetName(), metav1.GetOptions{})
+			if err != nil {
+				if !apierrors.IsNotFound(err) {
+					deferred = true
+				}
+				continue
+			}
+			if live == nil {
+				continue
+			}
+			if item.GetUID() != "" && live.GetUID() != "" && live.GetUID() != item.GetUID() {
+				continue
+			}
+			liveTier := matchKueueWorkloadTierWithParent(live, dm)
+			if liveTier == kueueMatchNone || (liveTier == kueueMatchOwnerUID && wantTier != kueueMatchOwnerUID) {
+				continue
+			}
+			if fn(gvr, live.DeepCopy()) {
+				return deferred
+			}
+		}
+		return deferred
+	}
+	for _, gvr := range []schema.GroupVersionResource{kueueWorkloadV1Beta2GVR, kueueWorkloadV1Beta1GVR} {
+		list, err := c.dynClient.Resource(gvr).Namespace(dm.Namespace).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			if !apierrors.IsNotFound(err) && !meta.IsNoMatchError(err) && hasKueueWorkloadMetadata(dm) {
+				deferred = true
+			}
+			continue
+		}
+		if len(list.Items) == 0 {
+			if gvr == kueueWorkloadV1Beta2GVR {
+				return deferred
+			}
+			continue
+		}
+		ptrs := make([]*unstructured.Unstructured, len(list.Items))
+		for i := range list.Items {
+			ptrs[i] = &list.Items[i]
+		}
+		res := selectMatchingKueueWorkloadsWithParent(ptrs, dm)
+		if res.state != kueueMatchStateMatch {
+			if res.state == kueueMatchStateAmbiguous {
+				return true
+			}
+			if res.state == kueueMatchStateUnavailable {
+				return hasKueueWorkloadMetadata(dm)
+			}
+			continue
+		}
+		for _, wl := range res.matches {
+			if fn(gvr, wl.DeepCopy()) {
+				return deferred
+			}
+		}
+	}
+	return deferred
 }
 
 func (c *Controller) evictKueueWorkloadForMigrationWithBackoff(ctx context.Context, dm desiredMigration, stockoutMsg string, includeRequeueBackoff bool) bool {
@@ -593,100 +1575,87 @@ func (c *Controller) evictKueueWorkloadForMigrationWithBackoff(ctx context.Conte
 	nowTime := c.now().UTC()
 	now := nowTime.Format(time.RFC3339)
 	requeueAt := nowTime.Add(90 * time.Second).Format(time.RFC3339)
-	for _, gvr := range []schema.GroupVersionResource{kueueWorkloadV1Beta2GVR, kueueWorkloadV1Beta1GVR} {
-		list, err := c.dynClient.Resource(gvr).Namespace(dm.Namespace).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			continue
-		}
-		if len(list.Items) == 0 {
-			if gvr == kueueWorkloadV1Beta2GVR {
-				return false
-			}
-			continue
-		}
-		for i := range list.Items {
-			wl := list.Items[i].DeepCopy()
-			if !matchesKueueWorkload(wl, dm) {
-				continue
-			}
-			// Apply opt-in LocalQueue stopPolicy=Hold BEFORE patching Evicted=True
-			// onto the Kueue Workload so MultiKueue manager cannot recreate and re-admit a
-			// replacement Workload in the gap before the hold lands; roll back if UpdateStatus fails.
-			rollbackHold := c.applyLocalQueueStockoutHold(ctx, dm, wl)
+	evicted := false
+	c.forEachMatchingKueueWorkloadForMutation(ctx, dm, func(gvr schema.GroupVersionResource, wl *unstructured.Unstructured) bool {
+		// Apply opt-in LocalQueue stopPolicy=Hold BEFORE patching Evicted=True
+		// onto the Kueue Workload so MultiKueue manager cannot recreate and re-admit a
+		// replacement Workload in the gap before the hold lands; roll back if UpdateStatus fails.
+		rollbackHold := c.applyLocalQueueStockoutHold(ctx, dm, wl)
 
-			conds, _, _ := unstructured.NestedSlice(wl.Object, "status", "conditions")
-			evictedCond := map[string]interface{}{
-				"type":               "Evicted",
-				"status":             "True",
-				"reason":             "PodsReadyTimeout",
-				"message":            stockoutMsg,
-				"lastTransitionTime": now,
-				"observedGeneration": wl.GetGeneration(),
-			}
-			replaced := false
-			for idx, raw := range conds {
-				if cm, ok := raw.(map[string]interface{}); ok {
-					if t, _ := cm["type"].(string); t == "Evicted" {
-						conds[idx] = evictedCond
-						replaced = true
-						break
-					}
+		conds, _, _ := unstructured.NestedSlice(wl.Object, "status", "conditions")
+		evictedCond := map[string]interface{}{
+			"type":               "Evicted",
+			"status":             "True",
+			"reason":             "PodsReadyTimeout",
+			"message":            stockoutMsg,
+			"lastTransitionTime": now,
+			"observedGeneration": wl.GetGeneration(),
+		}
+		replaced := false
+		for idx, raw := range conds {
+			if cm, ok := raw.(map[string]interface{}); ok {
+				if t, _ := cm["type"].(string); t == "Evicted" {
+					conds[idx] = evictedCond
+					replaced = true
+					break
 				}
 			}
-			if !replaced {
-				conds = append(conds, evictedCond)
-			}
-			_ = unstructured.SetNestedSlice(wl.Object, conds, "status", "conditions")
+		}
+		if !replaced {
+			conds = append(conds, evictedCond)
+		}
+		_ = unstructured.SetNestedSlice(wl.Object, conds, "status", "conditions")
 
-			// Set status.requeueState.requeueAt in the future ONLY when includeRequeueBackoff is
-			// true (matching Kueue's own WaitForPodsReady eviction path) so the local worker Kueue
-			// scheduler holds Evicted=True in backoff long enough for MultiKueue Manager to observe
-			// it across cross-region WAN links and reset AdmissionCheck to Retry.
-			// Single-cluster and held-LocalQueue workloads omit status.requeueState entirely and
-			// leave any existing Kueue-managed entry untouched: writing requeueAt via UpdateStatus
-			// assigns field-manager ownership to hibernaut-controller, preventing Kueue's SSA
-			// PatchAdmissionStatus from clearing it via omitempty once elapsed.
+		// Set status.requeueState.requeueAt in the future ONLY when includeRequeueBackoff is
+		// true (matching Kueue's own WaitForPodsReady eviction path) so the local worker Kueue
+		// scheduler holds Evicted=True in backoff long enough for MultiKueue Manager to observe
+		// it across cross-region WAN links and reset AdmissionCheck to Retry.
+		// Single-cluster and held-LocalQueue workloads omit status.requeueState entirely and
+		// leave any existing Kueue-managed entry untouched: writing requeueAt via UpdateStatus
+		// assigns field-manager ownership to hibernaut-controller, preventing Kueue's SSA
+		// PatchAdmissionStatus from clearing it via omitempty once elapsed.
+		if includeRequeueBackoff {
+			// Preserve existing requeueState.count (capped at max(prevCount, 1)) instead of
+			// incrementing on every stockout probe cycle so Kueue backoffLimitCount never permanently
+			// deactivates long-running Spot waits.
+			prevCount, _, _ := unstructured.NestedInt64(wl.Object, "status", "requeueState", "count")
+			nextCount := max(prevCount, int64(1))
+			_ = unstructured.SetNestedMap(wl.Object, map[string]interface{}{
+				"count":     nextCount,
+				"requeueAt": requeueAt,
+			}, "status", "requeueState")
+		}
+
+		if _, uErr := c.dynClient.Resource(gvr).Namespace(dm.Namespace).UpdateStatus(ctx, wl, metav1.UpdateOptions{}); uErr == nil {
 			if includeRequeueBackoff {
-				// Preserve existing requeueState.count (capped at max(prevCount, 1)) instead of
-				// incrementing on every stockout probe cycle so Kueue backoffLimitCount never permanently
-				// deactivates long-running Spot waits.
-				prevCount, _, _ := unstructured.NestedInt64(wl.Object, "status", "requeueState", "count")
-				nextCount := max(prevCount, int64(1))
-				_ = unstructured.SetNestedMap(wl.Object, map[string]interface{}{
-					"count":     nextCount,
-					"requeueAt": requeueAt,
-				}, "status", "requeueState")
-			}
-
-			if _, uErr := c.dynClient.Resource(gvr).Namespace(dm.Namespace).UpdateStatus(ctx, wl, metav1.UpdateOptions{}); uErr == nil {
-				if includeRequeueBackoff {
-					c.log.Info("Evicted Kueue Workload on stockout for MultiKueue failover",
-						"workload", wl.GetName(),
-						"namespace", dm.Namespace,
-						"gvr", gvr.Version,
-						"requeueAt", requeueAt,
-					)
-				} else {
-					c.log.Info("Evicted Kueue Workload on stockout for MultiKueue failover",
-						"workload", wl.GetName(),
-						"namespace", dm.Namespace,
-						"gvr", gvr.Version,
-						"includeRequeueBackoff", false,
-					)
-				}
-				return true
-			} else {
-				if rollbackHold != nil {
-					rollbackHold()
-				}
-				c.log.Error(uErr, "Failed to update Kueue Workload status for stockout eviction; rolled back LocalQueue hold",
+				c.log.Info("Evicted Kueue Workload on stockout for MultiKueue failover",
 					"workload", wl.GetName(),
 					"namespace", dm.Namespace,
+					"gvr", gvr.Version,
+					"requeueAt", requeueAt,
+				)
+			} else {
+				c.log.Info("Evicted Kueue Workload on stockout for MultiKueue failover",
+					"workload", wl.GetName(),
+					"namespace", dm.Namespace,
+					"gvr", gvr.Version,
+					"includeRequeueBackoff", false,
 				)
 			}
+			evicted = true
+			return true
+		} else {
+			if rollbackHold != nil {
+				rollbackHold()
+			}
+			c.log.Error(uErr, "Failed to update Kueue Workload status for stockout eviction; attempted LocalQueue hold rollback",
+				"workload", wl.GetName(),
+				"namespace", dm.Namespace,
+			)
 		}
-	}
-	return false
+		return false
+	})
+	return evicted
 }
 
 func (c *Controller) applyLocalQueueStockoutHold(ctx context.Context, dm desiredMigration, wl *unstructured.Unstructured) func() {
@@ -774,7 +1743,7 @@ func (c *Controller) applyLocalQueueStockoutHold(ctx context.Context, dm desired
 		}
 		lqCopy.SetAnnotations(anns)
 		_ = unstructured.SetNestedField(lqCopy.Object, "Hold", "spec", "stopPolicy")
-		if _, uErr := c.dynClient.Resource(gvr).Namespace(dm.Namespace).Update(ctx, lqCopy, metav1.UpdateOptions{}); uErr == nil {
+		if updated, uErr := c.dynClient.Resource(gvr).Namespace(dm.Namespace).Update(ctx, lqCopy, metav1.UpdateOptions{}); uErr == nil {
 			c.disabledStockoutHoldCleaned.Store(false)
 			c.invalidateStockoutHoldIdleScan()
 			if backoffFactor > 1.0 {
@@ -789,16 +1758,82 @@ func (c *Controller) applyLocalQueueStockoutHold(ctx context.Context, dm desired
 				"localQueue", queueName, "namespace", dm.Namespace, "holdUntil", holdUntil,
 				"holdDuration", holdDur.String(), "streak", nextStreak)
 			capturedGVR := gvr
+			appliedObj := updated
+			if appliedObj == nil {
+				appliedObj = lqCopy
+			}
+			appliedUID := cmp.Or(appliedObj.GetUID(), lq.GetUID())
+			appliedRV := appliedObj.GetResourceVersion()
+			appliedHoldUntil := holdUntil
+			stockoutKeys := []string{
+				annStockoutHoldUntil,
+				annStockoutPrevStopPolicy,
+				annStockoutLastReleasedAt,
+				annStockoutHoldStreak,
+				annStockoutPrevHoldDuration,
+			}
+			appliedRawAnns := appliedObj.GetAnnotations()
+			appliedStockoutAnns := make(map[string]string, len(stockoutKeys))
+			for _, k := range stockoutKeys {
+				if v, ok := appliedRawAnns[k]; ok {
+					appliedStockoutAnns[k] = v
+				}
+			}
 			return func() {
 				curLQ, gErr := c.dynClient.Resource(capturedGVR).Namespace(dm.Namespace).Get(ctx, queueName, metav1.GetOptions{})
 				if gErr != nil || curLQ == nil {
 					return
 				}
+				if curLQ.GetUID() != appliedUID || curLQ.GetDeletionTimestamp() != nil {
+					c.log.Info("Skipping LocalQueue stockout hold rollback because queue identity changed or is deleting",
+						"localQueue", queueName, "namespace", dm.Namespace,
+						"appliedUID", appliedUID, "currentUID", curLQ.GetUID(), "appliedRV", appliedRV)
+					return
+				}
+				curRV := curLQ.GetResourceVersion()
+				if appliedRV != "" && curRV == "" {
+					c.log.Info("Skipping LocalQueue stockout hold rollback because current resourceVersion is empty",
+						"localQueue", queueName, "namespace", dm.Namespace, "appliedRV", appliedRV)
+					return
+				}
+				curStop, _, _ := unstructured.NestedString(curLQ.Object, "spec", "stopPolicy")
+				curAnns := curLQ.GetAnnotations()
+				if strings.TrimSpace(curStop) != "Hold" || strings.TrimSpace(curAnns[annStockoutHoldUntil]) != appliedHoldUntil {
+					c.log.Info("Skipping LocalQueue stockout hold rollback due to concurrent stopPolicy or hold change",
+						"localQueue", queueName, "namespace", dm.Namespace,
+						"appliedRV", appliedRV, "currentRV", curRV,
+						"currentStopPolicy", curStop, "appliedHoldUntil", appliedHoldUntil)
+					return
+				}
+				for _, k := range stockoutKeys {
+					curVal, curOK := curAnns[k]
+					appVal, appOK := appliedStockoutAnns[k]
+					if curOK != appOK || curVal != appVal {
+						c.log.Info("Skipping LocalQueue stockout hold rollback due to concurrent stockout annotation change",
+							"localQueue", queueName, "namespace", dm.Namespace,
+							"annotation", k, "appliedRV", appliedRV, "currentRV", curRV)
+						return
+					}
+				}
 				revert := curLQ.DeepCopy()
-				if len(origAnns) == 0 {
+				if rv := cmp.Or(curRV, appliedRV); rv != "" {
+					revert.SetResourceVersion(rv)
+				}
+				revertAnns := revert.GetAnnotations()
+				if revertAnns == nil {
+					revertAnns = make(map[string]string, len(stockoutKeys))
+				}
+				for _, k := range stockoutKeys {
+					if v, ok := origAnns[k]; ok {
+						revertAnns[k] = v
+					} else {
+						delete(revertAnns, k)
+					}
+				}
+				if len(revertAnns) == 0 {
 					revert.SetAnnotations(nil)
 				} else {
-					revert.SetAnnotations(origAnns)
+					revert.SetAnnotations(revertAnns)
 				}
 				if hadOrigStopPolicy {
 					_ = unstructured.SetNestedField(revert.Object, origStopPolicy, "spec", "stopPolicy")
@@ -807,7 +1842,13 @@ func (c *Controller) applyLocalQueueStockoutHold(ctx context.Context, dm desired
 				}
 				if _, rErr := c.dynClient.Resource(capturedGVR).Namespace(dm.Namespace).Update(ctx, revert, metav1.UpdateOptions{}); rErr == nil {
 					c.log.Info("Rolled back LocalQueue stopPolicy=Hold after Kueue Workload UpdateStatus failure",
-						"localQueue", queueName, "namespace", dm.Namespace)
+						"localQueue", queueName, "namespace", dm.Namespace, "appliedRV", appliedRV, "currentRV", curRV)
+				} else if apierrors.IsConflict(rErr) {
+					c.log.Info("Skipping LocalQueue stockout hold rollback after concurrent update conflict",
+						"localQueue", queueName, "namespace", dm.Namespace, "appliedRV", appliedRV, "currentRV", curRV)
+				} else {
+					c.log.Error(rErr, "Failed to roll back LocalQueue stopPolicy=Hold after Kueue Workload UpdateStatus failure",
+						"localQueue", queueName, "namespace", dm.Namespace, "appliedRV", appliedRV, "currentRV", curRV)
 				}
 			}
 		}
@@ -1293,46 +2334,38 @@ func (c *Controller) clearExpiredControllerRequeueAt(ctx context.Context, gvr sc
 }
 
 func (c *Controller) deactivateKueueWorkloadForMigration(ctx context.Context, dm desiredMigration) (matched bool, deactivated bool) {
+	matched, deactivated, _ = c.deactivateKueueWorkloadForMigrationDetailed(ctx, dm)
+	return matched, deactivated
+}
+
+func (c *Controller) deactivateKueueWorkloadForMigrationDetailed(ctx context.Context, dm desiredMigration) (matched bool, deactivated bool, deferred bool) {
 	if c == nil || c.dynClient == nil {
-		return false, false
+		return false, false, false
 	}
-	for _, gvr := range []schema.GroupVersionResource{kueueWorkloadV1Beta2GVR, kueueWorkloadV1Beta1GVR} {
-		list, err := c.dynClient.Resource(gvr).Namespace(dm.Namespace).List(ctx, metav1.ListOptions{})
-		if err != nil {
-			continue
+	deferred = c.forEachMatchingKueueWorkloadForMutationWithStatus(ctx, dm, func(gvr schema.GroupVersionResource, wl *unstructured.Unstructured) bool {
+		matched = true
+		if active, found, _ := unstructured.NestedBool(wl.Object, "spec", "active"); found && !active {
+			deactivated = true
+			return true
 		}
-		if len(list.Items) == 0 {
-			if gvr == kueueWorkloadV1Beta2GVR {
-				return false, false
-			}
-			continue
+		_ = unstructured.SetNestedField(wl.Object, false, "spec", "active")
+		if _, uErr := c.dynClient.Resource(gvr).Namespace(dm.Namespace).Update(ctx, wl, metav1.UpdateOptions{}); uErr == nil {
+			c.log.Info("Deactivated Kueue Workload after terminal Hibernaut failure under fallback-policy=Fail",
+				"workload", wl.GetName(),
+				"namespace", dm.Namespace,
+				"gvr", gvr.Version,
+			)
+			deactivated = true
+			return true
+		} else {
+			c.log.Error(uErr, "Failed to set spec.active=false on Kueue Workload after terminal failure",
+				"workload", wl.GetName(),
+				"namespace", dm.Namespace,
+			)
 		}
-		for i := range list.Items {
-			wl := list.Items[i].DeepCopy()
-			if !matchesKueueWorkload(wl, dm) {
-				continue
-			}
-			matched = true
-			if active, found, _ := unstructured.NestedBool(wl.Object, "spec", "active"); found && !active {
-				return true, true
-			}
-			_ = unstructured.SetNestedField(wl.Object, false, "spec", "active")
-			if _, uErr := c.dynClient.Resource(gvr).Namespace(dm.Namespace).Update(ctx, wl, metav1.UpdateOptions{}); uErr == nil {
-				c.log.Info("Deactivated Kueue Workload after terminal Hibernaut failure under fallback-policy=Fail",
-					"workload", wl.GetName(),
-					"namespace", dm.Namespace,
-					"gvr", gvr.Version,
-				)
-				return true, true
-			} else {
-				c.log.Error(uErr, "Failed to set spec.active=false on Kueue Workload after terminal failure",
-					"workload", wl.GetName(),
-					"namespace", dm.Namespace,
-				)
-			}
-		}
-	}
-	return matched, false
+		return false
+	})
+	return matched, deactivated, deferred
 }
 
 var rc15RequiredStatusSchemaKeys = []string{
@@ -1455,13 +2488,23 @@ func (c *Controller) haltParentWorkloadOnTerminalFailure(ctx context.Context, sm
 		return
 	}
 	failReason, _, _ := unstructured.NestedString(sm.Object, "status", "message")
-	ownerRef := events.ObjectRef{APIVersion: dm.OwnerAPIVer, Kind: dm.WorkloadKind, Namespace: dm.Namespace, Name: dm.WorkloadName, UID: dm.OwnerUID}
+	ownerRef := events.ObjectRef{
+		APIVersion: dm.OwnerAPIVer,
+		Kind:       cmp.Or(dm.OwnerKind, dm.WorkloadKind),
+		Namespace:  dm.Namespace,
+		Name:       cmp.Or(dm.OwnerName, dm.WorkloadName),
+		UID:        dm.OwnerUID,
+	}
+	isMultiNodeLWS := dm.WorkloadKind == workload.KindStatefulSet &&
+		(dm.MultiNodeLWS ||
+			(c.multiNodeConfigured() && gang.IsMultiNodeOptedIn(dm.Annotations) &&
+				(dm.OwnerKind == workload.KindLWS || dm.KueueOwnerKind == workload.KindLWS || dm.KueueParentOwnerKind == workload.KindLWS)))
 
 	// FixedPodIdentity workloads (opt-in StatefulSet) and
 	// multi-replica independent-tasks workloads (JobSet, Indexed Job) isolate
 	// terminal failures per replica: mutatePod denies replacement pods for this failed
 	// replica CR while healthy sibling replicas continue running uninterrupted.
-	if dm.WorkloadKind == workload.KindStatefulSet || dm.WorkloadKind == workload.KindDeployment {
+	if (dm.WorkloadKind == workload.KindStatefulSet && !isMultiNodeLWS) || dm.WorkloadKind == workload.KindDeployment {
 		isoMsg := fmt.Sprintf("Isolated terminal Failed state on %s replica %s/%s under fallback-policy=Fail (%s); healthy sibling ordinals continue running",
 			dm.WorkloadKind, dm.Namespace, dm.Name, cmp.Or(strings.TrimSpace(failReason), "checkpoint or restore failed"))
 		c.emitFallbackFailHaltedOnce(ctx, dm.Namespace+"/"+dm.Name, isoMsg,
@@ -1484,11 +2527,12 @@ func (c *Controller) haltParentWorkloadOnTerminalFailure(ctx context.Context, sm
 	haltMsg := fmt.Sprintf("Halting %s %s/%s via spec.suspend=true because Hibernaut entered terminal Failed phase under fallback-policy=Fail (%s)",
 		dm.WorkloadKind, dm.Namespace, dm.WorkloadName, cmp.Or(strings.TrimSpace(failReason), "checkpoint or restore failed"))
 
-	matchedKueue, kueueDeactivated := c.deactivateKueueWorkloadForMigration(ctx, dm)
+	matchedKueue, kueueDeactivated, kueueDeferred := c.deactivateKueueWorkloadForMigrationDetailed(ctx, dm)
 	suspendedParent := false
 	// Only mutate spec.suspend directly when either no Kueue Workload CR owns this workload
+	// (and lookup was not deferred by ambiguity, unavailability, or a live Get error)
 	// or Kueue deactivation (spec.active=false) succeeded, preventing admission-loop fights.
-	if !matchedKueue || kueueDeactivated {
+	if (!matchedKueue && !kueueDeferred) || kueueDeactivated {
 		switch dm.WorkloadKind {
 		case workload.KindJobSet:
 			if c.dynClient != nil {
@@ -1535,7 +2579,15 @@ func (c *Controller) haltParentWorkloadOnTerminalFailure(ctx context.Context, sm
 		}
 	}
 
+	isReadOnlyGangParent := isMultiNodeLWS ||
+		dm.WorkloadKind == workload.KindRayCluster ||
+		dm.WorkloadKind == workload.KindRayJob ||
+		dm.WorkloadKind == workload.KindLWS
 	if suspendedParent || kueueDeactivated {
+		if kueueDeactivated && !suspendedParent && isReadOnlyGangParent {
+			haltMsg = fmt.Sprintf("Halting %s %s/%s via Kueue Workload spec.active=false because Hibernaut entered terminal Failed phase under fallback-policy=Fail (%s)",
+				cmp.Or(dm.OwnerKind, dm.WorkloadKind), dm.Namespace, cmp.Or(dm.OwnerName, dm.WorkloadName), cmp.Or(strings.TrimSpace(failReason), "checkpoint or restore failed"))
+		}
 		c.log.Info("Halted parent workload after terminal Hibernaut failure under fallback-policy=Fail",
 			"hibernaut", dm.Name,
 			"namespace", dm.Namespace,
@@ -1546,7 +2598,25 @@ func (c *Controller) haltParentWorkloadOnTerminalFailure(ctx context.Context, sm
 		)
 		c.emitFallbackFailHaltedOnce(ctx, dm.Namespace+"/"+dm.Name, haltMsg,
 			events.RefFromUnstructured(sm, "hibernaut.gke.io/v1alpha1", "Hibernaut"),
-			events.ObjectRef{APIVersion: dm.OwnerAPIVer, Kind: dm.WorkloadKind, Namespace: dm.Namespace, Name: dm.WorkloadName, UID: dm.OwnerUID},
+			ownerRef,
+		)
+	} else if kueueDeferred {
+		if c.allowRateLimitedWarning("halt-kueue-defer:"+dm.Namespace+"/"+dm.Name, time.Minute) {
+			c.log.Info("Deferring direct parent suspension because Kueue Workload lookup is ambiguous, unavailable, or failed",
+				"hibernaut", dm.Name, "namespace", dm.Namespace, "workloadKind", dm.WorkloadKind, "workloadName", dm.WorkloadName)
+		}
+	} else if !matchedKueue && isReadOnlyGangParent {
+		parentKind := cmp.Or(dm.OwnerKind, dm.WorkloadKind)
+		parentName := cmp.Or(dm.OwnerName, dm.WorkloadName)
+		if isMultiNodeLWS {
+			parentKind = workload.KindLWS
+			parentName = cmp.Or(dm.KueueParentOwnerName, dm.KueueOwnerName, dm.OwnerName, dm.WorkloadName)
+		}
+		manualMsg := fmt.Sprintf("Hibernaut %s/%s entered terminal Failed phase under fallback-policy=Fail (%s); replacement pods are blocked, and Hibernaut has read-only RBAC on %s %s/%s (suspend, scale down, or delete it manually to stop remaining members)",
+			dm.Namespace, dm.Name, cmp.Or(strings.TrimSpace(failReason), "checkpoint or restore failed"), parentKind, dm.Namespace, parentName)
+		c.emitFallbackFailHaltedOnce(ctx, dm.Namespace+"/"+dm.Name, manualMsg,
+			events.RefFromUnstructured(sm, "hibernaut.gke.io/v1alpha1", "Hibernaut"),
+			ownerRef,
 		)
 	}
 }

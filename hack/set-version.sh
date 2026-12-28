@@ -76,7 +76,7 @@ replace_checked(
 )
 replace_checked(
     tp_notices,
-    r"^(GKE Hibernaut[^\n`]*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
+    r"^(Hibernaut[^\n`]*\(`)v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(`\))",
     rf"\g<1>{tag}\g<2>",
 )
 cloudbuild = root / "cloudbuild.yaml"

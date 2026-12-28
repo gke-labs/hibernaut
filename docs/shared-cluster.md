@@ -44,7 +44,7 @@ Store your shared-cluster configuration in `my-values.yaml` so subsequent Helm u
 # my-values.yaml
 image:
   repository: "us-central1-docker.pkg.dev/<YOUR_GCP_PROJECT_ID>/gke-hibernaut/gke-hibernaut"
-  tag: "v0.2.2"
+  tag: "v0.3.0"
   digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 gcs:
   bucket: "<YOUR_GCS_SNAPSHOT_BUCKET>"
@@ -172,4 +172,4 @@ Even when cooperative namespaces on a cluster share a single regional `gcs.bucke
   - `hibernaut-agent-node-scope-status` (`hibernaut-agent-node-scope-status-binding`) restricts `hibernaut-agent-sa` `hibernauts/status` updates strictly to `Hibernaut` CRs whose `status.currentNode` or `status.targetNode` matches the caller's bound `authentication.kubernetes.io/node-name`.
   - `hibernaut-spec-guard` (`hibernaut-spec-guard-binding`) blocks non-controller principals from creating `Hibernaut` CRs, modifying/removing `Hibernaut.spec`, or adding/modifying/deleting controller-owned `hibernaut.gke.io/*` annotations (except `hibernaut.gke.io/trigger-preemption` and `hibernaut.gke.io/purge-on-delete`), `kueue.x-k8s.io/*` annotations, or `hibernaut.gke.io/*` / `kueue.x-k8s.io/*` labels on `Hibernaut` CRs (protecting controller-locked GC/retention metadata such as `authorized-gc`, `recorded-gc-snapshots`, `expired-snapshot-id`, `owner-uid`, and mirrored retention overrides alongside `Hibernaut.status`).
 - **Fail-Open Bypass of Unsafe, Slurm & Unsupported Multi-Pod Workloads:**
-  - Pods with unsafe security settings, Slinky `NodeSet` / `slurmd` workers (`Warning SlurmUnsupported`), multi-Pod `PyTorchJob`s, and `NonIndexed` multi-pod `Job`s with `independent-tasks: "true"` are bypassed fail-open at admission (`hibernaut.gke.io/bypassed: "true"`, `hibernaut_webhook_bypassed_total{reason}`) with zero `Hibernaut` CR creation, while GPU pods with `readOnlyRootFilesystem: true` are **supported** and same-namespace parent references enforce `blockOwnerDeletion: true` + `SpecFingerprint` anti-hijack verification (see [`docs/security-model.md`](./security-model.md)).
+  - Pods with unsafe security settings, Slinky `NodeSet` / `slurmd` workers (`Warning SlurmUnsupported`), multi-Pod `PyTorchJob`s (unless opted into multi-node via `multiNode.enabled=true` and `hibernaut.gke.io/multi-node: "true"`), and `NonIndexed` multi-pod `Job`s with `independent-tasks: "true"` are bypassed fail-open at admission (`hibernaut.gke.io/bypassed: "true"`, `hibernaut_webhook_bypassed_total{reason}`) with zero `Hibernaut` CR creation, while GPU pods with `readOnlyRootFilesystem: true` are **supported** and same-namespace parent references enforce `blockOwnerDeletion: true` + `SpecFingerprint` anti-hijack verification (see [`docs/security-model.md`](./security-model.md)).

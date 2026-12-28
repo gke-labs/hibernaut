@@ -106,6 +106,19 @@ rules:
 - apiGroups: ["kubeflow.org"]
   resources: ["pytorchjobs"]
   verbs: ["get", "list", "watch", "update"]
+{{- if include "gke-hibernaut.multiNode" . }}
+- apiGroups: ["trainer.kubeflow.org"]
+  resources: ["trainjobs"]
+  verbs: ["get", "list", "watch"]
+- apiGroups: ["leaderworkerset.x-k8s.io"]
+  resources: ["leaderworkersets"]
+  verbs: ["get", "list", "watch"]
+{{- end }}
+{{- if include "gke-hibernaut.multiNodeRay" . }}
+- apiGroups: ["ray.io"]
+  resources: ["rayclusters", "rayjobs"]
+  verbs: ["get", "list", "watch"]
+{{- end }}
 - apiGroups: ["kueue.x-k8s.io"]
   resources: ["workloads", "workloads/status"]
   verbs: ["get", "list", "watch", "update"]
@@ -172,8 +185,13 @@ rules:
   verbs: ["create"]
 - apiGroups: [""]
   resources: ["configmaps"]
-  resourceNames: ["hibernaut-restore-slots"]
+  resourceNames: ["hibernaut-restore-slots"{{- if include "gke-hibernaut.multiNode" . }}, "hibernaut-gang-state-0", "hibernaut-gang-state-1", "hibernaut-gang-state-2", "hibernaut-gang-state-3", "hibernaut-gang-state-4", "hibernaut-gang-state-5", "hibernaut-gang-state-6", "hibernaut-gang-state-7"{{- end }}]
   verbs: ["get", "update"]
+{{- if include "gke-hibernaut.multiNode" . }}
+- apiGroups: [""]
+  resources: ["configmaps"]
+  verbs: ["list", "watch"]
+{{- end }}
 - apiGroups: [""]
   resources: ["serviceaccounts/token"]
   resourceNames: ["hibernaut-controller-sa", "hibernaut-agent-sa"]
@@ -228,6 +246,11 @@ rules:
 - apiGroups: ["kubeflow.org"]
   resources: ["pytorchjobs"]
   verbs: ["get"]
+{{- if include "gke-hibernaut.multiNodeRay" . }}
+- apiGroups: ["ray.io"]
+  resources: ["rayclusters", "rayjobs"]
+  verbs: ["get"]
+{{- end }}
 - apiGroups: ["kueue.x-k8s.io"]
   resources: ["workloads"]
   verbs: ["get", "list"]

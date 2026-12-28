@@ -96,45 +96,47 @@ type HibernautKey struct {
 // without introducing extra external module dependencies. All label sets are strictly bounded
 // (no pod, node, or snapshot_id labels).
 type Registry struct {
-	mu                           sync.RWMutex
-	checkpointDuration           *histogramState
-	restoreDuration              *histogramState
-	restoreBytes                 *histogramState
-	restoreThroughputMBps        *histogramState
-	nvmlCollectorPauseDuration   *histogramState
-	phaseDurations               map[labelPair]*histogramState
-	gcsRequestsTotal             map[labelPair]uint64
-	gcsRetriesTotal              map[labelPair]uint64
-	k8sClientRequestsTotal       map[labelPair]uint64
-	agentActionForbiddenTotal    map[labelPair]uint64
-	checkpointBytesTotal         uint64
-	lastCheckpointBytes          uint64
-	lastCheckpointMBps           float64
-	carrierRawFallbacksTotal     uint64
-	prestopLiveGetFailures       uint64
-	orphanSweepErrorsTotal       uint64
-	eventsDroppedTotal           uint64
-	capacityAdvisorErrorsTotal   uint64
-	preemptionsByReason          map[string]uint64
-	coldRestartsByStage          map[string]uint64
-	tokenRefreshFailures         map[string]uint64
-	nvmlCollectorPausesByPhase   map[string]uint64
-	workloadStateSyncFailures    map[string]uint64
-	activeMigrationsByPhase      map[string]int64
-	lastSnapshotAgeSeconds       map[labelPair]float64
-	orphanSweepDurations         map[labelPair]*histogramState
-	orphanSweepCandidatesTotal   map[labelPair]uint64
-	orphanSweepFullPassesTotal   map[string]uint64
-	orphanSweepSkippedTotal      map[string]uint64
-	ownedBucketSnapshots         map[string]int64
-	cpuStartupTaintRemovals      uint64
-	gceLiveMigrationIgnoredTotal map[string]uint64
-	runtimeInfoErrorsTotal       map[string]uint64
-	runtimeNameRefusedTotal      map[string]uint64
-	includeControllerGauges      bool
-	hasKubeletGraceGauge         bool
-	kubeletNonCritGraceSeconds   float64
-	kubeletGraceInsufficient     bool
+	mu                               sync.RWMutex
+	checkpointDuration               *histogramState
+	restoreDuration                  *histogramState
+	restoreBytes                     *histogramState
+	restoreThroughputMBps            *histogramState
+	nvmlCollectorPauseDuration       *histogramState
+	phaseDurations                   map[labelPair]*histogramState
+	gcsRequestsTotal                 map[labelPair]uint64
+	gcsRetriesTotal                  map[labelPair]uint64
+	k8sClientRequestsTotal           map[labelPair]uint64
+	agentActionForbiddenTotal        map[labelPair]uint64
+	checkpointBytesTotal             uint64
+	lastCheckpointBytes              uint64
+	lastCheckpointMBps               float64
+	carrierRawFallbacksTotal         uint64
+	prestopLiveGetFailures           uint64
+	orphanSweepErrorsTotal           uint64
+	eventsDroppedTotal               uint64
+	capacityAdvisorErrorsTotal       uint64
+	preemptionsByReason              map[string]uint64
+	coldRestartsByStage              map[string]uint64
+	tokenRefreshFailures             map[string]uint64
+	nvmlCollectorPausesByPhase       map[string]uint64
+	workloadStateSyncFailures        map[string]uint64
+	activeMigrationsByPhase          map[string]int64
+	lastSnapshotAgeSeconds           map[labelPair]float64
+	orphanSweepDurations             map[labelPair]*histogramState
+	orphanSweepCandidatesTotal       map[labelPair]uint64
+	orphanSweepFullPassesTotal       map[string]uint64
+	orphanSweepSkippedTotal          map[string]uint64
+	ownedBucketSnapshots             map[string]int64
+	cpuStartupTaintRemovals          uint64
+	gceLiveMigrationIgnoredTotal     map[string]uint64
+	runtimeInfoErrorsTotal           map[string]uint64
+	runtimeNameRefusedTotal          map[string]uint64
+	workloadStateMalformedPriorTotal map[string]uint64
+	gangCutsTotal                    map[labelPair]uint64
+	includeControllerGauges          bool
+	hasKubeletGraceGauge             bool
+	kubeletNonCritGraceSeconds       float64
+	kubeletGraceInsufficient         bool
 }
 
 var defaultRegistry = NewRegistry(false)
@@ -145,32 +147,34 @@ func Default() *Registry {
 
 func NewRegistry(includeControllerGauges bool) *Registry {
 	return &Registry{
-		checkpointDuration:           newHistogramState(defaultDurationBuckets),
-		restoreDuration:              newHistogramState(defaultDurationBuckets),
-		restoreBytes:                 newHistogramState(defaultBytesBuckets),
-		restoreThroughputMBps:        newHistogramState(defaultThroughputMBpsBuckets),
-		nvmlCollectorPauseDuration:   newHistogramState(phaseDurationBuckets),
-		phaseDurations:               make(map[labelPair]*histogramState),
-		gcsRequestsTotal:             make(map[labelPair]uint64),
-		gcsRetriesTotal:              make(map[labelPair]uint64),
-		k8sClientRequestsTotal:       make(map[labelPair]uint64),
-		agentActionForbiddenTotal:    make(map[labelPair]uint64),
-		preemptionsByReason:          make(map[string]uint64),
-		coldRestartsByStage:          make(map[string]uint64),
-		tokenRefreshFailures:         make(map[string]uint64),
-		nvmlCollectorPausesByPhase:   make(map[string]uint64),
-		workloadStateSyncFailures:    make(map[string]uint64),
-		activeMigrationsByPhase:      make(map[string]int64),
-		lastSnapshotAgeSeconds:       make(map[labelPair]float64),
-		orphanSweepDurations:         make(map[labelPair]*histogramState),
-		orphanSweepCandidatesTotal:   make(map[labelPair]uint64),
-		orphanSweepFullPassesTotal:   make(map[string]uint64),
-		orphanSweepSkippedTotal:      make(map[string]uint64),
-		ownedBucketSnapshots:         make(map[string]int64),
-		gceLiveMigrationIgnoredTotal: make(map[string]uint64),
-		runtimeInfoErrorsTotal:       make(map[string]uint64),
-		runtimeNameRefusedTotal:      make(map[string]uint64),
-		includeControllerGauges:      includeControllerGauges,
+		checkpointDuration:               newHistogramState(defaultDurationBuckets),
+		restoreDuration:                  newHistogramState(defaultDurationBuckets),
+		restoreBytes:                     newHistogramState(defaultBytesBuckets),
+		restoreThroughputMBps:            newHistogramState(defaultThroughputMBpsBuckets),
+		nvmlCollectorPauseDuration:       newHistogramState(phaseDurationBuckets),
+		phaseDurations:                   make(map[labelPair]*histogramState),
+		gcsRequestsTotal:                 make(map[labelPair]uint64),
+		gcsRetriesTotal:                  make(map[labelPair]uint64),
+		k8sClientRequestsTotal:           make(map[labelPair]uint64),
+		agentActionForbiddenTotal:        make(map[labelPair]uint64),
+		preemptionsByReason:              make(map[string]uint64),
+		coldRestartsByStage:              make(map[string]uint64),
+		tokenRefreshFailures:             make(map[string]uint64),
+		nvmlCollectorPausesByPhase:       make(map[string]uint64),
+		workloadStateSyncFailures:        make(map[string]uint64),
+		activeMigrationsByPhase:          make(map[string]int64),
+		lastSnapshotAgeSeconds:           make(map[labelPair]float64),
+		orphanSweepDurations:             make(map[labelPair]*histogramState),
+		orphanSweepCandidatesTotal:       make(map[labelPair]uint64),
+		orphanSweepFullPassesTotal:       make(map[string]uint64),
+		orphanSweepSkippedTotal:          make(map[string]uint64),
+		ownedBucketSnapshots:             make(map[string]int64),
+		gceLiveMigrationIgnoredTotal:     make(map[string]uint64),
+		runtimeInfoErrorsTotal:           make(map[string]uint64),
+		runtimeNameRefusedTotal:          make(map[string]uint64),
+		workloadStateMalformedPriorTotal: make(map[string]uint64),
+		gangCutsTotal:                    make(map[labelPair]uint64),
+		includeControllerGauges:          includeControllerGauges,
 	}
 }
 
@@ -448,10 +452,26 @@ func (r *Registry) RecordRuntimeNameRefused(runtimeCategory string) {
 	r.runtimeNameRefusedTotal[cat]++
 }
 
+func (r *Registry) RecordGangCut(reason, mode string) {
+	key := labelPair{
+		first:  sanitizeLabelValue(reason),
+		second: sanitizeLabelValue(mode),
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.gangCutsTotal[key]++
+}
+
 func (r *Registry) RecordWorkloadStateSyncFailure(component string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.workloadStateSyncFailures[sanitizeLabelValue(component)]++
+}
+
+func (r *Registry) RecordWorkloadStateMalformedPrior(reason string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.workloadStateMalformedPriorTotal[sanitizeLabelValue(reason)]++
 }
 
 // RecordWorkloadStateSyncFailure records a GCS WorkloadState persistence or hydration failure on the default registry.
@@ -937,6 +957,21 @@ func (r *Registry) RenderText() string {
 		}
 	}
 
+	fmt.Fprintln(&buf, "# HELP hibernaut_workload_state_malformed_prior_total Total malformed, empty, or signature-invalid prior WorkloadState objects encountered during SaveWorkloadState.")
+	fmt.Fprintln(&buf, "# TYPE hibernaut_workload_state_malformed_prior_total counter")
+	if len(r.workloadStateMalformedPriorTotal) == 0 {
+		fmt.Fprintln(&buf, `hibernaut_workload_state_malformed_prior_total{reason="none"} 0`)
+	} else {
+		reasons := make([]string, 0, len(r.workloadStateMalformedPriorTotal))
+		for k := range r.workloadStateMalformedPriorTotal {
+			reasons = append(reasons, k)
+		}
+		sort.Strings(reasons)
+		for _, k := range reasons {
+			fmt.Fprintf(&buf, "hibernaut_workload_state_malformed_prior_total{reason=\"%s\"} %d\n", k, r.workloadStateMalformedPriorTotal[k])
+		}
+	}
+
 	if r.includeControllerGauges {
 		fmt.Fprintln(&buf, "# HELP hibernaut_active_workloads Current count of Hibernaut resources by phase.")
 		fmt.Fprintln(&buf, "# TYPE hibernaut_active_workloads gauge")
@@ -971,6 +1006,14 @@ func (r *Registry) RenderText() string {
 			"bucket",
 			"result",
 			r.orphanSweepCandidatesTotal,
+		)
+
+		writeLabeledCounterPairs(&buf,
+			"hibernaut_gang_cuts_total",
+			"Total multi-node gang cuts initiated or upgraded to full-gang by verified reason and cut mode.",
+			"reason",
+			"mode",
+			r.gangCutsTotal,
 		)
 
 		fmt.Fprintln(&buf, "# HELP hibernaut_orphan_sweep_full_passes_total Total completed full orphan sweep listing passes per owned bucket.")

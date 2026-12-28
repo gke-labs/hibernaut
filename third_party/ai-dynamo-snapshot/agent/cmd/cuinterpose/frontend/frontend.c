@@ -95,10 +95,12 @@ enum {
 typedef void *(*DlsymFunction)(void *, const char *);
 typedef int (*IoctlFunction)(int, unsigned long, void *);
 static _Atomic(DlsymFunction) real_dlsym;
+static _Atomic(DlsymFunction) chained_dlsym;
 static _Atomic(IoctlFunction) real_ioctl;
 static _Atomic(const struct BackendAbi *) backend_api;
 static atomic_bool failed, backend_unavailable;
 static _Thread_local bool loading_backend;
+static _Thread_local bool in_next_dlsym;
 
 // Remap stale userspace deviceInstance lookups during cross-GPU POSIX VMM handle import.
 // When cuda-checkpoint --action restore --device-map migrates a process to different
@@ -189,6 +191,27 @@ static DlsymFunction glibc_dlsym(void) {
     if (!function) {
         function = (DlsymFunction)dlvsym(RTLD_NEXT, "dlsym", GLIBC_DLSYM_VERSION);
         atomic_store(&real_dlsym, function);
+    }
+    return function;
+}
+
+// Resolve the next dlsym in LD_PRELOAD order, including unversioned interposers
+// that dlvsym with an explicit GLIBC version skips. Used only for out-of-scope
+// explicit-handle lookups so internal lookups and RTLD_DEFAULT/RTLD_NEXT stay on glibc.
+static DlsymFunction next_dlsym(void) {
+    DlsymFunction function = atomic_load(&chained_dlsym);
+    if (!function) {
+        DlsymFunction raw = glibc_dlsym();
+        if (!raw)
+            return NULL;
+        function = (DlsymFunction)raw(RTLD_NEXT, "dlsym");
+        if (!function) {
+            (void)dlerror();
+            function = raw;
+        } else if (function == (DlsymFunction)dlsym) {
+            function = raw;
+        }
+        atomic_store(&chained_dlsym, function);
     }
     return function;
 }
@@ -550,14 +573,57 @@ static void *replacement(const char *name) {
     return NULL;
 }
 
+static bool is_base_cuda_handle(void *handle) {
+    struct link_map *map = NULL;
+    Lmid_t namespace;
+    if (dlinfo(handle, RTLD_DI_LINKMAP, &map) != 0) {
+        (void)dlerror();
+        return false;
+    }
+    if (!map || !map->l_name)
+        return false;
+    if (dlinfo(handle, RTLD_DI_LMID, &namespace) != 0) {
+        (void)dlerror();
+        return false;
+    }
+    return namespace == LM_ID_BASE && cuda_library_family(map->l_name) != 0;
+}
+
 // An explicit handle's search scope does not depend on the caller, so the frontend can
 // perform the lookup and substitute a wrapper itself.
 static void *dlsym_handle(void *handle, const char *name) {
+    // Restrict downstream chaining to nccl* symbols so every other lookup stays on the
+    // unmodified single-lookup base path. For non-CUDA handles, invoke the downstream
+    // interposer once directly to preserve NULL/dlerror() and single IFUNC resolution.
+    bool is_nccl = name && strncmp(name, "nccl", 4) == 0;
+    if (is_nccl && !in_next_dlsym) {
+        DlsymFunction raw = glibc_dlsym();
+        DlsymFunction next = next_dlsym();
+        if (next && next != raw && !is_base_cuda_handle(handle)) {
+            in_next_dlsym = true;
+            void *chained = next(handle, name);
+            in_next_dlsym = false;
+            return chained;
+        }
+    }
     void *address = lookup(handle, name);
     enum CudaRetention retained = retain_cuda_library(handle, address);
     // A shim failure must not affect lookups outside the supported CUDA libraries.
-    if (retained == CUDA_OUT_OF_SCOPE)
+    // For a base-namespace CUDA handle exposing an out-of-scope nccl* symbol, chain
+    // non-NULL results while returning NULL directly so dlerror() stays intact.
+    if (retained == CUDA_OUT_OF_SCOPE) {
+        if (is_nccl && address && !in_next_dlsym) {
+            DlsymFunction raw = glibc_dlsym();
+            DlsymFunction next = next_dlsym();
+            if (next && next != raw) {
+                in_next_dlsym = true;
+                void *chained = next(handle, name);
+                in_next_dlsym = false;
+                return chained;
+            }
+        }
         return address;
+    }
     if (retained == CUDA_UNAVAILABLE || atomic_load(&failed))
         return is_optional_driver_hook(name) ? address : NULL;
     if (is_optional_driver_hook(name) && atomic_load(&backend_unavailable))

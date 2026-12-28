@@ -99,7 +99,7 @@ if makefile_path.is_file():
 tp_notices = (root / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
 if (
     f"# Third-Party Notices (`{tag}`)" not in tp_notices
-    or not re.search(rf"^GKE Hibernaut[^\n]*\(`{re.escape(tag)}`\)", tp_notices, flags=re.MULTILINE)
+    or not re.search(rf"^Hibernaut[^\n]*\(`{re.escape(tag)}`\)", tp_notices, flags=re.MULTILINE)
 ):
     errors.append(f"THIRD_PARTY_NOTICES.md out of sync with VERSION ({tag})")
 
@@ -929,6 +929,27 @@ if live_py_dir.is_dir():
         if internal_truncated_prefix_re is not None and internal_truncated_prefix_re.search(py_text):
             errors.append(f"{rel_pyf}: contains truncated internal identifier prefix")
 
+nccl_gate_src = root / "third_party/ai-dynamo-snapshot/agent/cmd/nccl-gate/libhibernaut_nccl_gate.c"
+if nccl_gate_src.is_file():
+    allowed_nccl_gate_headers = {
+        "dlfcn.h", "errno.h", "fcntl.h", "link.h", "linux/futex.h",
+        "pthread.h", "sched.h", "stdatomic.h", "stdbool.h", "stddef.h",
+        "stdint.h", "stdlib.h", "string.h", "sys/mman.h", "sys/stat.h",
+        "sys/syscall.h", "time.h", "unistd.h",
+    }
+    rel_gate = nccl_gate_src.relative_to(root).as_posix()
+    for lineno, line in enumerate(nccl_gate_src.read_text(encoding="utf-8").splitlines(), 1):
+        m = re.match(r"^\s*#\s*include(?:_next)?\s*(.+?)\s*$", line)
+        if not m:
+            continue
+        inc_target = m.group(1)
+        if not (inc_target.startswith("<") and inc_target.endswith(">")):
+            errors.append(f"{rel_gate}:{lineno}: disallowed non-system include {inc_target}")
+            continue
+        hdr = inc_target[1:-1]
+        if hdr not in allowed_nccl_gate_headers:
+            errors.append(f"{rel_gate}:{lineno}: include <{hdr}> is outside the standard POSIX/Linux header allowlist")
+
 if errors:
     print("Compliance check FAILED:", file=sys.stderr)
     for e in errors:
@@ -951,4 +972,7 @@ if [[ -f "${REPO_ROOT}/test/live/sdk_compat_gate_test.py" ]]; then
 fi
 if [[ -f "${REPO_ROOT}/hack/release/legal_source_resolver_test.py" ]]; then
   python3 -B "${REPO_ROOT}/hack/release/legal_source_resolver_test.py"
+fi
+if [[ -f "${REPO_ROOT}/hack/release/release_scripts_test.py" ]]; then
+  python3 -B "${REPO_ROOT}/hack/release/release_scripts_test.py"
 fi

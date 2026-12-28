@@ -1372,6 +1372,7 @@ type gcsUploadResponse struct {
 	Size        string `json:"size"`
 	Generation  string `json:"generation"`
 	TimeCreated string `json:"timeCreated"`
+	Updated     string `json:"updated"`
 }
 
 // ObjectMetadata represents parsed GCS object metadata returned by the JSON API
@@ -1385,6 +1386,7 @@ type ObjectMetadata struct {
 	HasCRC32C   bool
 	Generation  string
 	TimeCreated time.Time
+	Updated     time.Time
 }
 
 type uploadConditionMode int

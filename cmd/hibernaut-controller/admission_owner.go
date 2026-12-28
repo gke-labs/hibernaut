@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gang"
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
@@ -561,6 +562,63 @@ func verifyPodMatchesTemplateAndCR(target workload.Target, pod *corev1.Pod, owne
 	return ""
 }
 
+func controllerLWSOwnerRef(sm *unstructured.Unstructured) (metav1.OwnerReference, bool) {
+	if sm == nil {
+		return metav1.OwnerReference{}, false
+	}
+	for _, ref := range sm.GetOwnerReferences() {
+		if ref.Kind == workload.KindLWS &&
+			ref.Controller != nil && *ref.Controller &&
+			strings.HasPrefix(ref.APIVersion, "leaderworkerset.x-k8s.io/") &&
+			strings.TrimSpace(ref.Name) != "" && ref.UID != "" {
+			return ref, true
+		}
+	}
+	return metav1.OwnerReference{}, false
+}
+
+func (c *Controller) resolveLiveLWSForStatefulSetName(ctx context.Context, ns, stsName string, wantSTSUID types.UID, wantLWSName string) (*unstructured.Unstructured, bool, error) {
+	sts, err := (controllerGangReader{c: c}).GetStatefulSet(ctx, ns, stsName, wantSTSUID)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if sts == nil || (wantSTSUID != "" && sts.UID != "" && sts.UID != wantSTSUID) {
+		return nil, false, nil
+	}
+	lws, isWorker, _, err := gang.ResolveLWSForStatefulSet(ctx, controllerGangReader{c: c}, sts, wantLWSName)
+	if err != nil {
+		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return lws, isWorker, nil
+}
+
+func (c *Controller) evaluateLWSWorkerOwnerMatch(ctx context.Context, sm *unstructured.Unstructured, target workload.Target, liveUID types.UID, lwsRef metav1.OwnerReference) (bool, bool, string, error) {
+	lws, isWorker, rErr := c.resolveLiveLWSForStatefulSetName(ctx, target.Namespace, target.WorkloadName, liveUID, lwsRef.Name)
+	if rErr != nil {
+		return false, false, "", rErr
+	}
+	if lws != nil && isWorker {
+		if lwsRef.UID != "" && lws.GetUID() != "" && lws.GetUID() != lwsRef.UID {
+			return false, true, "", nil
+		}
+		return true, false, "", nil
+	}
+	prevLWS, gErr := (controllerGangReader{c: c}).GetLWS(ctx, target.Namespace, lwsRef.Name, lwsRef.UID)
+	if gErr != nil && !apierrors.IsNotFound(gErr) && !meta.IsNoMatchError(gErr) {
+		return false, false, "", gErr
+	}
+	if prevLWS != nil && prevLWS.GetDeletionTimestamp() == nil && (lwsRef.UID == "" || prevLWS.GetUID() == lwsRef.UID) {
+		return false, false, fmt.Sprintf("Hibernaut %s/%s is already bound to active %s %q", target.Namespace, sm.GetName(), workload.KindLWS, lwsRef.Name), nil
+	}
+	return false, true, "", nil
+}
+
 func existingSMBelongsToLiveOwner(existingSM *unstructured.Unstructured, kind, name string, liveUID types.UID) bool {
 	if existingSM == nil {
 		return false
@@ -805,13 +863,31 @@ func (c *Controller) verifyIncomingPodOwnerChainCore(ctx context.Context, target
 		}
 		if foundLive {
 			if liveUID != "" && liveUID != podRef.UID {
-				return "", fmt.Sprintf("Pod controller %s %s/%s UID %q does not match live %s UID %q", target.WorkloadKind, target.Namespace, target.WorkloadName, podRef.UID, target.WorkloadKind, liveUID), false, nil
+				// Allow terminating LWS worker claim fallback when leader replacement creates a new worker StatefulSet UID.
+				lwsWorkerReplaced := false
+				if pod.DeletionTimestamp != nil && target.WorkloadKind == workload.KindStatefulSet {
+					if lwsRef, hasLWSRef := controllerLWSOwnerRef(existingSM); hasLWSRef &&
+						lwsRef.Name != target.WorkloadName &&
+						strings.TrimSpace(pod.Labels[workload.LabelLWSName]) == lwsRef.Name {
+						lwsWorkerReplaced = true
+					}
+				}
+				return "", fmt.Sprintf("Pod controller %s %s/%s UID %q does not match live %s UID %q", target.WorkloadKind, target.Namespace, target.WorkloadName, podRef.UID, target.WorkloadKind, liveUID), lwsWorkerReplaced, nil
 			}
 			if target.WorkloadKind == workload.KindJob && jsOwner != "" {
 				return "", fmt.Sprintf("Job %s/%s belongs to JobSet %q rather than standalone Job", target.Namespace, target.WorkloadName, jsOwner), false, nil
 			}
 			resolvedUID := cmp.Or(liveUID, podRef.UID)
 			sameExisting := existingSMBelongsToLiveOwner(existingSM, target.WorkloadKind, target.WorkloadName, resolvedUID)
+			if target.WorkloadKind == workload.KindStatefulSet {
+				if lwsRef, hasLWSRef := controllerLWSOwnerRef(existingSM); hasLWSRef {
+					lws, isWorker, rErr := c.resolveLiveLWSForStatefulSetName(ctx, target.Namespace, target.WorkloadName, resolvedUID, lwsRef.Name)
+					if rErr != nil {
+						return "", "", false, rErr
+					}
+					sameExisting = lws != nil && isWorker && (lwsRef.UID == "" || lws.GetUID() == lwsRef.UID)
+				}
+			}
 			if mismatch := verifyPodMatchesTemplateAndCR(target, pod, ownerSpec, existingSM, sameExisting); mismatch != "" {
 				return "", mismatch, false, nil
 			}
@@ -930,6 +1006,9 @@ func (c *Controller) verifyIncomingPodOwnerChainCore(ctx context.Context, target
 		}
 		return "", "", false, nil
 
+	case workload.KindRayCluster, workload.KindRayJob:
+		return c.verifyIncomingRayPodOwnerChain(ctx, target, pod, existingSM)
+
 	case workload.KindPod:
 		if len(pod.OwnerReferences) > 0 {
 			if unsup, _, _, unsupReason := workload.DetectUnsupportedPodOwner(pod); unsup {
@@ -1000,6 +1079,8 @@ func (c *Controller) resolveLiveWorkloadOwnerUID(ctx context.Context, target wor
 				return js.GetUID(), nil
 			}
 		}
+	case workload.KindRayCluster, workload.KindRayJob:
+		return c.resolveLiveRayWorkloadOwnerUID(ctx, target)
 	default:
 		uid, found, _, _, err := c.lookupLiveDirectOwner(ctx, target, ownerAPIVersion)
 		if err != nil {
@@ -1048,6 +1129,11 @@ func (c *Controller) evaluateHibernautWorkloadOwnerMatchWithDeploy(ctx context.C
 		}
 		return true, false, "", nil
 	}
+	if target.WorkloadKind == workload.KindStatefulSet {
+		if lwsRef, hasLWSRef := controllerLWSOwnerRef(sm); hasLWSRef {
+			return c.evaluateLWSWorkerOwnerMatch(ctx, sm, target, liveUID, lwsRef)
+		}
+	}
 	if specKind != "" && specKind != target.WorkloadKind {
 		// Previous CR had a different kind; check if previous owner still exists before resetting.
 		prevTarget := workload.Target{
@@ -1090,6 +1176,10 @@ func (c *Controller) resetStaleHibernautForRecreatedWorkload(ctx context.Context
 }
 
 func (c *Controller) resetStaleHibernautForRecreatedWorkloadWithDeploy(ctx context.Context, sm *unstructured.Unstructured, target workload.Target, pod *corev1.Pod, isDryRun bool, preloadedDeploy *appsv1.Deployment) (*unstructured.Unstructured, error) {
+	return c.resetStaleHibernautForRecreatedWorkloadWithOptions(ctx, sm, target, pod, isDryRun, preloadedDeploy, false)
+}
+
+func (c *Controller) resetStaleHibernautForRecreatedWorkloadWithOptions(ctx context.Context, sm *unstructured.Unstructured, target workload.Target, pod *corev1.Pod, isDryRun bool, preloadedDeploy *appsv1.Deployment, skipZeroGPUDynamicGate bool) (*unstructured.Unstructured, error) {
 	dynClient := c.webhookDynamicClient()
 	if c == nil || (dynClient == nil && !isDryRun) {
 		return nil, fmt.Errorf("missing dynamic client")
@@ -1101,7 +1191,7 @@ func (c *Controller) resetStaleHibernautForRecreatedWorkloadWithDeploy(ctx conte
 				skipStateHydration = true
 			}
 		}
-		return c.synthesizeHibernautFromPodWithDeploy(ctx, target, pod, skipStateHydration, preloadedDeploy)
+		return c.synthesizeHibernautFromPodWithOptions(ctx, target, pod, skipStateHydration, preloadedDeploy, skipZeroGPUDynamicGate)
 	}
 	ns := strings.TrimSpace(target.Namespace)
 	if ns == "" && sm != nil {
@@ -1207,7 +1297,7 @@ func (c *Controller) resetStaleHibernautForRecreatedWorkloadWithDeploy(ctx conte
 		c.forgetKindPodCompletion(ns, sm.GetName(), kindPodEffectiveOwnerUID(pod))
 		c.pruneRateLimitedWarningsForHibernaut(ns, sm.GetName())
 	}
-	return c.ensureHibernautFromPodWithHydrationAndDeploy(ctx, target, pod, false, skipStateHydration, preloadedDeploy)
+	return c.ensureHibernautFromPodWithOptions(ctx, target, pod, false, skipStateHydration, preloadedDeploy, skipZeroGPUDynamicGate)
 }
 
 func (c *Controller) buildDesiredMigrationFromPod(ctx context.Context, target workload.Target, pod *corev1.Pod) (desiredMigration, error) {
@@ -1218,11 +1308,19 @@ func (c *Controller) buildDesiredMigrationFromPodWithDeploy(ctx context.Context,
 	dynClient := c.webhookDynamicClient()
 	kubeClient := c.webhookKubeClient()
 	var ownerAPIVer string
+	var ownerKind string
+	var ownerName string
 	var ownerUID types.UID
+	var kueueOwnerKind, kueueOwnerName string
+	var kueueOwnerUID types.UID
+	var kueueParentOwnerKind, kueueParentOwnerName string
+	var kueueParentOwnerUID types.UID
+	var multiGroupLWS, multiNodeLWS bool
 	parentLabels := map[string]string{}
 	parentAnns := map[string]string{}
 
 	var ownerTemplateLabels, ownerTemplateAnns map[string]string
+	var deploymentReplicas *int32
 	switch target.WorkloadKind {
 	case workload.KindJobSet:
 		var wantUID types.UID
@@ -1254,6 +1352,17 @@ func (c *Controller) buildDesiredMigrationFromPodWithDeploy(ctx context.Context,
 			ownerUID = js.GetUID()
 			parentLabels = js.GetLabels()
 			parentAnns = js.GetAnnotations()
+			ownerTJ, tjErr := c.owningTrainJobForJobSet(ctx, js)
+			if tjErr != nil {
+				return desiredMigration{}, fmt.Errorf("resolve owning TrainJob for JobSet %s/%s: %w", target.Namespace, target.WorkloadName, tjErr)
+			}
+			if ownerTJ != nil {
+				parentLabels = mergeStringMaps(ownerTJ.GetLabels(), parentLabels)
+				parentAnns = mergeStringMaps(ownerTJ.GetAnnotations(), parentAnns)
+				kueueParentOwnerKind = workload.KindTrainJob
+				kueueParentOwnerName = ownerTJ.GetName()
+				kueueParentOwnerUID = ownerTJ.GetUID()
+			}
 		}
 	case workload.KindPyTorchJob:
 		var wantUID types.UID
@@ -1343,6 +1452,31 @@ func (c *Controller) buildDesiredMigrationFromPodWithDeploy(ctx context.Context,
 			parentAnns = sts.Annotations
 			ownerTemplateLabels = sts.Spec.Template.Labels
 			ownerTemplateAnns = sts.Spec.Template.Annotations
+			ownerLWS, isWorkerLWS, lwsErr := c.resolveMultiNodeOptedInLWSStatefulSet(ctx, sts)
+			if lwsErr != nil {
+				return desiredMigration{}, fmt.Errorf("resolve owning LeaderWorkerSet for StatefulSet %s/%s: %w", target.Namespace, target.WorkloadName, lwsErr)
+			}
+			if ownerLWS != nil {
+				parentLabels = mergeStringMaps(ownerLWS.GetLabels(), parentLabels)
+				parentAnns = mergeStringMaps(ownerLWS.GetAnnotations(), parentAnns)
+				multiNodeLWS = true
+				if isWorkerLWS {
+					ownerAPIVer = cmp.Or(strings.TrimSpace(ownerLWS.GetAPIVersion()), "leaderworkerset.x-k8s.io/v1")
+					ownerKind = workload.KindLWS
+					ownerName = ownerLWS.GetName()
+					ownerUID = ownerLWS.GetUID()
+				}
+				if gang.LWSReplicas(ownerLWS) != 1 || (!isWorkerLWS && sts.Spec.Replicas != nil && *sts.Spec.Replicas > 1) {
+					multiGroupLWS = true
+					kueueOwnerKind = workload.KindLWS
+					kueueOwnerName = ownerLWS.GetName()
+					kueueOwnerUID = ownerLWS.GetUID()
+				} else if !isWorkerLWS && stsMatchesLWSOwnerUID(sts, ownerLWS) {
+					kueueParentOwnerKind = workload.KindLWS
+					kueueParentOwnerName = ownerLWS.GetName()
+					kueueParentOwnerUID = ownerLWS.GetUID()
+				}
+			}
 		}
 	case workload.KindDeployment:
 		var dep *appsv1.Deployment
@@ -1369,6 +1503,17 @@ func (c *Controller) buildDesiredMigrationFromPodWithDeploy(ctx context.Context,
 			parentAnns = dep.Annotations
 			ownerTemplateLabels = dep.Spec.Template.Labels
 			ownerTemplateAnns = dep.Spec.Template.Annotations
+			reps := int32(1)
+			if dep.Spec.Replicas != nil {
+				reps = *dep.Spec.Replicas
+			}
+			deploymentReplicas = &reps
+		}
+	case workload.KindRayCluster, workload.KindRayJob:
+		var err error
+		ownerAPIVer, ownerUID, parentLabels, parentAnns, err = c.populateRayDesiredMigrationOwner(ctx, target, pod)
+		if err != nil {
+			return desiredMigration{}, err
 		}
 	case workload.KindPod:
 		ownerAPIVer = "v1"
@@ -1411,9 +1556,29 @@ func (c *Controller) buildDesiredMigrationFromPodWithDeploy(ctx context.Context,
 	}
 	fb := workload.NormalizeFallbackPolicy(mergedAnns[workload.AnnotationFallbackPolicy])
 
-	var templateHash string
+	crossCluster := hasCrossClusterMetadata(tLabels, tAnns)
+	var templateHash, templateHashV2 string
 	if target.WorkloadKind == workload.KindDeployment && pod != nil && pod.Labels != nil {
 		templateHash = strings.TrimSpace(pod.Labels[workload.LabelPodTemplateHash])
+	}
+	if target.WorkloadKind == workload.KindDeployment && crossCluster && deploymentReplicas != nil && *deploymentReplicas == 1 && pod != nil && kubeClient != nil {
+		if rsRef, hasRS := workload.FindControllerOwnerRef(pod, workload.KindReplicaSet); hasRS {
+			// Always read the live unslimmed ReplicaSet because slimReplicaSetForCache strips PodSpec fields.
+			liveRS, rsErr := kubeClient.AppsV1().ReplicaSets(target.Namespace).Get(ctx, rsRef.Name, metav1.GetOptions{})
+			if rsErr != nil {
+				if !apierrors.IsNotFound(rsErr) {
+					return desiredMigration{}, fmt.Errorf("get live owning ReplicaSet %s/%s: %w", target.Namespace, rsRef.Name, rsErr)
+				}
+			} else if liveRS != nil && (rsRef.UID == "" || liveRS.UID == "" || liveRS.UID == rsRef.UID) {
+				rsHash := strings.TrimSpace(liveRS.Labels[workload.LabelPodTemplateHash])
+				if rsHash != "" && (templateHash == "" || templateHash == rsHash) {
+					templateHash = rsHash
+					if th2, thErr := workload.ComputeTemplateHashV2(&liveRS.Spec.Template); thErr == nil {
+						templateHashV2 = th2
+					}
+				}
+			}
+		}
 	}
 
 	return desiredMigration{
@@ -1423,7 +1588,15 @@ func (c *Controller) buildDesiredMigrationFromPodWithDeploy(ctx context.Context,
 		WorkloadKind:         target.WorkloadKind,
 		WorkloadName:         target.WorkloadName,
 		OwnerAPIVer:          ownerAPIVer,
+		OwnerKind:            ownerKind,
+		OwnerName:            ownerName,
 		OwnerUID:             ownerUID,
+		KueueOwnerKind:       kueueOwnerKind,
+		KueueOwnerName:       kueueOwnerName,
+		KueueOwnerUID:        kueueOwnerUID,
+		KueueParentOwnerKind: kueueParentOwnerKind,
+		KueueParentOwnerName: kueueParentOwnerName,
+		KueueParentOwnerUID:  kueueParentOwnerUID,
 		ActivePodName:        activePodName,
 		ActivePodUID:         activePodUID,
 		FallbackPolicy:       fb,
@@ -1431,7 +1604,11 @@ func (c *Controller) buildDesiredMigrationFromPodWithDeploy(ctx context.Context,
 		ExplicitWorkloadKey:  hasExplicitKey,
 		SpecFingerprint:      specFP,
 		TemplateHash:         templateHash,
-		CrossCluster:         hasCrossClusterMetadata(tLabels, tAnns),
+		TemplateHashV2:       templateHashV2,
+		DeploymentReplicas:   deploymentReplicas,
+		MultiGroupLWS:        multiGroupLWS,
+		MultiNodeLWS:         multiNodeLWS,
+		CrossCluster:         crossCluster,
 		Labels:               tLabels,
 		Annotations:          tAnns,
 		TemplatePod:          pod,
@@ -1443,10 +1620,15 @@ func (c *Controller) synthesizeHibernautFromPod(ctx context.Context, target work
 }
 
 func (c *Controller) synthesizeHibernautFromPodWithDeploy(ctx context.Context, target workload.Target, pod *corev1.Pod, skipStateHydration bool, preloadedDeploy *appsv1.Deployment) (*unstructured.Unstructured, error) {
+	return c.synthesizeHibernautFromPodWithOptions(ctx, target, pod, skipStateHydration, preloadedDeploy, false)
+}
+
+func (c *Controller) synthesizeHibernautFromPodWithOptions(ctx context.Context, target workload.Target, pod *corev1.Pod, skipStateHydration bool, preloadedDeploy *appsv1.Deployment, skipZeroGPUDynamicGate bool) (*unstructured.Unstructured, error) {
 	dm, dmErr := c.buildDesiredMigrationFromPodWithDeploy(ctx, target, pod, preloadedDeploy)
 	if dmErr != nil {
 		return nil, dmErr
 	}
+	dm.SkipZeroGPUDynamicGate = skipZeroGPUDynamicGate
 	hydCtx, cancel := context.WithTimeout(ctx, webhookHydrationTimeout)
 	defer cancel()
 	newSM, status, _, err := c.buildHydratedHibernautInMemory(hydCtx, dm, skipStateHydration)
@@ -1473,6 +1655,10 @@ func (c *Controller) ensureHibernautFromPodWithHydration(ctx context.Context, ta
 }
 
 func (c *Controller) ensureHibernautFromPodWithHydrationAndDeploy(ctx context.Context, target workload.Target, pod *corev1.Pod, isDryRun, skipStateHydration bool, preloadedDeploy *appsv1.Deployment) (*unstructured.Unstructured, error) {
+	return c.ensureHibernautFromPodWithOptions(ctx, target, pod, isDryRun, skipStateHydration, preloadedDeploy, false)
+}
+
+func (c *Controller) ensureHibernautFromPodWithOptions(ctx context.Context, target workload.Target, pod *corev1.Pod, isDryRun, skipStateHydration bool, preloadedDeploy *appsv1.Deployment, skipZeroGPUDynamicGate bool) (*unstructured.Unstructured, error) {
 	if !isDryRun {
 		c.clearHydrationBackoff(target.Namespace + "/" + target.HibernautName)
 	}
@@ -1489,12 +1675,13 @@ func (c *Controller) ensureHibernautFromPodWithHydrationAndDeploy(ctx context.Co
 		return nil, fmt.Errorf("missing webhook dynamic client")
 	}
 	if isDryRun {
-		return c.synthesizeHibernautFromPodWithDeploy(ctx, target, pod, skipStateHydration, preloadedDeploy)
+		return c.synthesizeHibernautFromPodWithOptions(ctx, target, pod, skipStateHydration, preloadedDeploy, skipZeroGPUDynamicGate)
 	}
 	dm, dmErr := c.buildDesiredMigrationFromPodWithDeploy(ctx, target, pod, preloadedDeploy)
 	if dmErr != nil {
 		return nil, dmErr
 	}
+	dm.SkipZeroGPUDynamicGate = skipZeroGPUDynamicGate
 	return c.createHibernautWithClientAndTimeout(ctx, dynClient, dm, pod, webhookHydrationTimeout, skipStateHydration, false)
 }
 

@@ -356,6 +356,65 @@ func TestRenderedRBACLeastPrivilegeAndAbsence(t *testing.T) {
 	if !rbacRulesAllow(holdOn.controllerClusterRole.Rules, "kueue.x-k8s.io", "localqueues", "", "update", "") {
 		t.Error("hibernaut-controller-role MUST grant localqueues:update when multiKueueStockoutHold.enabled=true")
 	}
+
+	multiOn := renderChartRBAC(t, "--set", "multiNode.enabled=true")
+	for _, gvr := range []struct{ group, resource string }{
+		{"trainer.kubeflow.org", "trainjobs"},
+		{"leaderworkerset.x-k8s.io", "leaderworkersets"},
+	} {
+		for _, verb := range []string{"get", "list", "watch"} {
+			if rbacRulesAllow(holdOff.controllerClusterRole.Rules, gvr.group, gvr.resource, "", verb, "") {
+				t.Errorf("hibernaut-controller-role must NOT grant (%s, %s, %s) when multiNode.enabled=false", gvr.group, gvr.resource, verb)
+			}
+			if !rbacRulesAllow(multiOn.controllerClusterRole.Rules, gvr.group, gvr.resource, "", verb, "") {
+				t.Errorf("hibernaut-controller-role MUST grant (%s, %s, %s) when multiNode.enabled=true", gvr.group, gvr.resource, verb)
+			}
+		}
+		for _, verb := range []string{"create", "update", "patch", "delete"} {
+			if rbacRulesAllow(multiOn.controllerClusterRole.Rules, gvr.group, gvr.resource, "", verb, "") {
+				t.Errorf("hibernaut-controller-role must NOT grant (%s, %s, %s) when multiNode.enabled=true", gvr.group, gvr.resource, verb)
+			}
+		}
+	}
+	rayOnly := renderChartRBAC(t, "--set", "multiNode.enabled=false", "--set", "multiNode.ray.enabled=true")
+	rayOn := renderChartRBAC(t, "--set", "multiNode.enabled=true", "--set", "multiNode.ray.enabled=true")
+	for _, res := range []string{"rayclusters", "rayjobs"} {
+		for _, tc := range []struct {
+			name string
+			rbac renderedRBACSet
+		}{
+			{"default", holdOff},
+			{"multiNodeOnly", multiOn},
+			{"rayWithoutMultiNode", rayOnly},
+		} {
+			for _, verb := range []string{"get", "list", "watch", "create", "update", "patch", "delete"} {
+				if rbacRulesAllow(tc.rbac.controllerClusterRole.Rules, "ray.io", res, "", verb, "") {
+					t.Errorf("[%s] hibernaut-controller-role must NOT grant (ray.io, %s, %s)", tc.name, res, verb)
+				}
+				if rbacRulesAllow(tc.rbac.agentClusterRole.Rules, "ray.io", res, "", verb, "") {
+					t.Errorf("[%s] hibernaut-agent-role must NOT grant (ray.io, %s, %s)", tc.name, res, verb)
+				}
+			}
+		}
+		for _, verb := range []string{"get", "list", "watch"} {
+			if !rbacRulesAllow(rayOn.controllerClusterRole.Rules, "ray.io", res, "", verb, "") {
+				t.Errorf("[rayOn] hibernaut-controller-role MUST grant (ray.io, %s, %s)", res, verb)
+			}
+		}
+		for _, verb := range []string{"create", "update", "patch", "delete"} {
+			if rbacRulesAllow(rayOn.controllerClusterRole.Rules, "ray.io", res, "", verb, "") {
+				t.Errorf("[rayOn] hibernaut-controller-role must NOT grant (ray.io, %s, %s)", res, verb)
+			}
+		}
+		if !rbacRulesAllow(rayOn.agentClusterRole.Rules, "ray.io", res, "", "get", "") {
+			t.Errorf("[rayOn] hibernaut-agent-role MUST grant (ray.io, %s, get)", res)
+		}
+		for _, verb := range []string{"list", "watch", "create", "update", "patch", "delete"} {
+			if rbacRulesAllow(rayOn.agentClusterRole.Rules, "ray.io", res, "", verb, "") {
+				t.Errorf("[rayOn] hibernaut-agent-role must NOT grant (ray.io, %s, %s)", res, verb)
+			}
+		}
+	}
 }
 
 func TestControllerActionsCoveredByRenderedRBAC(t *testing.T) {
@@ -468,7 +527,7 @@ func TestControllerActionsCoveredByRenderedRBAC(t *testing.T) {
 		}
 
 		// Also exercise wakeParentBatchJobAfterDisown (requires batch/jobs:patch).
-		wakeParentBatchJobAfterDisown(ctx, k8sClient, ns, "train-job", "train-job-abc")
+		wakeParentBatchJobAfterDisown(ctx, logr.Discard(), k8sClient, ns, "train-job", "train-job-abc")
 
 		allActions := append(append([]k8stesting.Action{}, k8sClient.Actions()...), dynClient.Actions()...)
 		assertFakeActionsCoveredByRBAC(t, "FallbackFailHalting(hold=false)", holdOff, allActions)
@@ -652,6 +711,10 @@ var dynamicGVRIdentMap = map[string][2]string{
 	"hibernautGVR":              {"hibernaut.gke.io", "hibernauts"},
 	"jobSetGVR":                 {"jobset.x-k8s.io", "jobsets"},
 	"pyTorchJobGVR":             {"kubeflow.org", "pytorchjobs"},
+	"trainJobGVR":               {"trainer.kubeflow.org", "trainjobs"},
+	"lwsGVR":                    {"leaderworkerset.x-k8s.io", "leaderworkersets"},
+	"rayClusterGVR":             {"ray.io", "rayclusters"},
+	"rayJobGVR":                 {"ray.io", "rayjobs"},
 	"computeClassGVR":           {"cloud.google.com", "computeclasses"},
 	"ccGVR":                     {"cloud.google.com", "computeclasses"},
 	"kueueWorkloadV1Beta2GVR":   {"kueue.x-k8s.io", "workloads"},
@@ -892,6 +955,8 @@ func extractCall(fset *token.FileSet, relPath string, ce *ast.CallExpr, lookupGV
 func TestStaticASTClientCallsMatchRenderedRBAC(t *testing.T) {
 	holdOff := renderChartRBAC(t, "--set", "controller.multiKueueStockoutHold.enabled=false")
 	holdOn := renderChartRBAC(t, "--set", "controller.multiKueueStockoutHold.enabled=true")
+	multiNodeOn := renderChartRBAC(t, "--set", "multiNode.enabled=true")
+	rayOn := renderChartRBAC(t, "--set", "multiNode.enabled=true", "--set", "multiNode.ray.enabled=true")
 
 	// 1. Controller + pkg calls: EVERY call must be covered by rendered controller RBAC.
 	// Only kueue.x-k8s.io/localqueues:update may require multiKueueStockoutHold.enabled=true.
@@ -906,6 +971,11 @@ func TestStaticASTClientCallsMatchRenderedRBAC(t *testing.T) {
 		targetRBAC := holdOff
 		if c.apiGroup == "kueue.x-k8s.io" && c.resource == "localqueues" && c.verb == "update" {
 			targetRBAC = holdOn
+		} else if (c.apiGroup == "" && c.resource == "configmaps" && (c.verb == "list" || c.verb == "watch")) ||
+			((c.apiGroup == "trainer.kubeflow.org" || c.apiGroup == "leaderworkerset.x-k8s.io") && (c.verb == "get" || c.verb == "list" || c.verb == "watch")) {
+			targetRBAC = multiNodeOn
+		} else if c.apiGroup == "ray.io" && (c.verb == "get" || c.verb == "list" || c.verb == "watch") {
+			targetRBAC = rayOn
 		}
 		if !targetRBAC.controllerAllows("", c.apiGroup, c.resource, c.subresource, c.verb, "") {
 			t.Errorf("controller AST call at %s:%d (%q, %q, sub=%q, verb=%q) is NOT covered by rendered RBAC",
@@ -935,6 +1005,9 @@ func TestStaticASTClientCallsMatchRenderedRBAC(t *testing.T) {
 	}
 	for _, c := range agentCalls {
 		if holdOff.agentAllows("", c.apiGroup, c.resource, c.subresource, c.verb, "") {
+			continue
+		}
+		if c.apiGroup == "ray.io" && c.verb == "get" && rayOn.agentAllows("", c.apiGroup, c.resource, c.subresource, c.verb, "") {
 			continue
 		}
 		if _, ok := agentLegacyFallbackAllowlist[agentLegacyKey{c.apiGroup, c.resource, c.subresource, c.verb}]; ok {

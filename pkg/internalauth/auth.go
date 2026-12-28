@@ -77,6 +77,8 @@ const (
 	ActionCheckPoolKernelDriverCompat = "check-pool-kernel-driver-compat"
 	ActionReportNodeGPUDriver         = "report-node-gpu-driver"
 	ActionRecordSnapshotGC            = "record-snapshot-gc"
+	ActionGangCutRequest              = "gang-cut-request"
+	ActionGangReport                  = "gang-report"
 )
 
 // AgentActionRequest describes a node-scoped mutation requested by hibernaut-agent

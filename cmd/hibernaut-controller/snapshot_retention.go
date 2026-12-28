@@ -17,6 +17,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gang"
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
@@ -283,14 +285,24 @@ func (c *Controller) pruneFallbackSnapshotIfZeroOnResume(
 	sm *unstructured.Unstructured,
 	dm desiredMigration,
 ) *unstructured.Unstructured {
+	out, _ := c.pruneFallbackSnapshotIfZeroOnResumeChecked(ctx, sm, dm)
+	return out
+}
+
+func (c *Controller) pruneFallbackSnapshotIfZeroOnResumeChecked(
+	ctx context.Context,
+	sm *unstructured.Unstructured,
+	dm desiredMigration,
+) (*unstructured.Unstructured, bool) {
 	if c == nil || c.dynClient == nil || c.clientset == nil || c.currentGCSClient() == nil || sm == nil {
-		return sm
+		return sm, false
 	}
 	if c.effectiveMaxFallbackSnapshots(sm, dm) != 0 {
-		return sm
+		return sm, false
 	}
 	ns := sm.GetNamespace()
 	name := sm.GetName()
+	origUID := sm.GetUID()
 	phase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
 	lastSnapshotID, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
 	snapshotBucket, _, _ := unstructured.NestedString(sm.Object, "status", "snapshotBucket")
@@ -311,7 +323,7 @@ func (c *Controller) pruneFallbackSnapshotIfZeroOnResume(
 		strings.TrimSpace(restoreTargetSnapshotID) == lastSnapshotID ||
 		isSnapshotActivelyRestoring(sm, lastSnapshotID, now) ||
 		isWithinFailedSnapshotTTL(sm, c.effectiveFailedSnapshotTTL(), now) {
-		return sm
+		return sm, false
 	}
 
 	// Confirm the restored Pod is genuinely live, Running, Ready, non-terminating,
@@ -319,38 +331,41 @@ func (c *Controller) pruneFallbackSnapshotIfZeroOnResume(
 	// scheduled on a healthy (non-preempting) node via fresh apiserver Get.
 	livePod, pErr := c.clientset.CoreV1().Pods(ns).Get(ctx, activePod, metav1.GetOptions{})
 	if pErr != nil || livePod == nil || livePod.DeletionTimestamp != nil || livePod.Status.Phase != corev1.PodRunning || podHasEvictionSignal(livePod) || isPodDisowned(livePod) {
-		return sm
+		return sm, false
 	}
 	if strings.TrimSpace(livePod.Annotations[annRestoreFrom]) != "" && livePod.Annotations["hibernaut.gke.io/restored"] != "true" {
-		return sm
+		return sm, false
 	}
 	if activePodUID != "" && livePod.UID != "" && string(livePod.UID) != activePodUID {
-		return sm
+		return sm, false
 	}
 	if len(livePod.Status.ContainerStatuses) == 0 ||
 		(len(livePod.Spec.Containers) > 0 && len(livePod.Status.ContainerStatuses) < len(livePod.Spec.Containers)) {
-		return sm
+		return sm, false
 	}
 	for i := range livePod.Status.ContainerStatuses {
 		if !livePod.Status.ContainerStatuses[i].Ready {
-			return sm
+			return sm, false
 		}
 	}
 	nodeName := strings.TrimSpace(livePod.Spec.NodeName)
 	if nodeName == "" {
-		return sm
+		return sm, false
 	}
 	// Fail closed on any Nodes().Get error, cordoned/draining node (Unschedulable),
 	// or confirmed preemption/shutdown signal before deleting the last snapshot.
 	liveNode, nErr := c.clientset.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
 	if nErr != nil || liveNode == nil || liveNode.DeletionTimestamp != nil || liveNode.Spec.Unschedulable || c.isNodeDeletedOrConfirmedPreempted(ctx, nodeName) {
-		return sm
+		return sm, false
 	}
 
 	// Perform a fresh live Get on Hibernaut to close watch-cache races before clearing.
 	liveSM, lErr := c.dynClient.Resource(hibernautGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 	if lErr != nil || liveSM == nil {
-		return sm
+		return sm, false
+	}
+	if hibernautUIDChanged(origUID, liveSM.GetUID()) {
+		return liveSM, true
 	}
 	livePhase, _, _ := unstructured.NestedString(liveSM.Object, "status", "phase")
 	liveLast, _, _ := unstructured.NestedString(liveSM.Object, "status", "lastSnapshotID")
@@ -373,7 +388,23 @@ func (c *Controller) pruneFallbackSnapshotIfZeroOnResume(
 		strings.TrimSpace(liveRT) == liveLast ||
 		isSnapshotActivelyRestoring(liveSM, liveLast, now) ||
 		isWithinFailedSnapshotTTL(liveSM, c.effectiveFailedSnapshotTTL(), now) {
-		return liveSM
+		return liveSM, false
+	}
+
+	// Defer clearing status snapshot references while active gang state still pins
+	// either snapshot (or while pin verification fails closed) so a later workload
+	// deletion or controller restart cannot orphan a pinned snapshot.
+	liveLastBkt := cmp.Or(strings.TrimSpace(liveSnapBkt), strings.TrimSpace(snapshotBucket))
+	if pinned, pinErr := c.isSnapshotPinnedByGang(ctx, liveLastBkt, ns, liveLast); pinned || pinErr != nil {
+		c.logGangPinPruneDeferred(ns, name, liveLast, liveLastBkt, "maxFallbackSnapshots=0 lastSnapshotID", pinErr)
+		return liveSM, false
+	}
+	livePrevBktEff := cmp.Or(strings.TrimSpace(livePrevBkt), strings.TrimSpace(previousSnapshotBucket))
+	if livePrev != "" && livePrev != liveLast {
+		if pinned, pinErr := c.isSnapshotPinnedByGang(ctx, livePrevBktEff, ns, livePrev); pinned || pinErr != nil {
+			c.logGangPinPruneDeferred(ns, name, livePrev, livePrevBktEff, "maxFallbackSnapshots=0 previousSnapshotID", pinErr)
+			return liveSM, false
+		}
 	}
 
 	smCopy := liveSM.DeepCopy()
@@ -408,16 +439,20 @@ func (c *Controller) pruneFallbackSnapshotIfZeroOnResume(
 	_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
 
 	updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{})
-	if uErr != nil {
-		return liveSM
+	if uErr != nil || updated == nil {
+		return liveSM, false
 	}
-	if refreshed := c.persistAuthorizedGCOnHibernautWithClient(ctx, c.dynClient, ns, name, nodeName, liveLast, livePrev); refreshed != nil {
+	if refreshed, replaced, _ := c.persistAuthorizedGCOnHibernautForUIDWithClient(ctx, c.dynClient, ns, name, origUID, nodeName, liveLast, livePrev); replaced {
+		return cmp.Or(refreshed, updated), true
+	} else if refreshed != nil {
 		updated = refreshed
 	}
-	c.syncWorkloadStateToGCSAllowEmpty(ctx, updated, dm.LogicalKey, true, liveLast, livePrev)
-	c.enqueueAsyncSnapshotDelete(ctx, ns, liveLast, cmp.Or(strings.TrimSpace(liveSnapBkt), strings.TrimSpace(snapshotBucket)))
+	if live, stop := c.syncWorkloadStateToGCSAllowEmptyChecked(ctx, updated, origUID, dm.LogicalKey, true, liveLast, livePrev); stop {
+		return cmp.Or(live, updated), live == nil || hibernautUIDChanged(origUID, live.GetUID())
+	}
+	c.enqueueAsyncSnapshotDelete(ctx, ns, liveLast, liveLastBkt)
 	if livePrev != "" && livePrev != liveLast {
-		c.enqueueAsyncSnapshotDelete(ctx, ns, livePrev, cmp.Or(strings.TrimSpace(livePrevBkt), strings.TrimSpace(previousSnapshotBucket)))
+		c.enqueueAsyncSnapshotDelete(ctx, ns, livePrev, livePrevBktEff)
 	}
 	c.log.Info("Pruned fallback snapshot after healthy Resumed verification (maxFallbackSnapshots=0)",
 		"hibernaut", name,
@@ -426,7 +461,29 @@ func (c *Controller) pruneFallbackSnapshotIfZeroOnResume(
 		"activePod", activePod,
 		"node", nodeName,
 	)
-	return updated
+	return updated, false
+}
+
+func (c *Controller) logGangPinPruneDeferred(ns, name, snapID, bucket, reason string, pinErr error) {
+	if pinErr != nil {
+		if c.allowRateLimitedWarning("gang-pin-prune-deferred:"+ns+"/"+name, time.Minute) {
+			c.log.Error(pinErr, "Deferring snapshot prune because gang pin verification failed",
+				"hibernaut", name,
+				"namespace", ns,
+				"snapshotID", snapID,
+				"bucket", bucket,
+				"reason", reason,
+			)
+		}
+		return
+	}
+	c.log.V(1).Info("Deferring snapshot prune because snapshot is pinned by active gang state",
+		"hibernaut", name,
+		"namespace", ns,
+		"snapshotID", snapID,
+		"bucket", bucket,
+		"reason", reason,
+	)
 }
 
 // formatExpiredSnapshotAnnotation returns a deduplicated comma-separated list of
@@ -467,9 +524,29 @@ func (c *Controller) expireStaleSnapshotsIfNeeded(
 	dm *desiredMigration,
 	isDryRun bool,
 ) (*unstructured.Unstructured, bool, bool, string) {
-	if c == nil || sm == nil {
-		return sm, false, false, ""
+	updated, expired, failClosed, denyMsg, _ := c.expireStaleSnapshotsIfNeededChecked(ctx, sm, ns, pod, dm, isDryRun)
+	return updated, expired, failClosed, denyMsg
+}
+
+func expirySyncStopError(origUID types.UID, live *unstructured.Unstructured, ns, name, action, snapID string) error {
+	if live == nil || hibernautUIDChanged(origUID, live.GetUID()) {
+		return newHibernautUIDReplacedError(live, "Hibernaut %s/%s UID changed or was deleted after %s %s", ns, name, action, snapID)
 	}
+	return fmt.Errorf("Hibernaut %s/%s logicalKey mismatch during WorkloadState sync after %s %s", ns, name, action, snapID)
+}
+
+func (c *Controller) expireStaleSnapshotsIfNeededChecked(
+	ctx context.Context,
+	sm *unstructured.Unstructured,
+	ns string,
+	pod *corev1.Pod,
+	dm *desiredMigration,
+	isDryRun bool,
+) (*unstructured.Unstructured, bool, bool, string, error) {
+	if c == nil || sm == nil {
+		return sm, false, false, "", nil
+	}
+	origUID := sm.GetUID()
 	var podAnns, dmAnns map[string]string
 	if pod != nil {
 		podAnns = pod.Annotations
@@ -479,17 +556,17 @@ func (c *Controller) expireStaleSnapshotsIfNeeded(
 	}
 	maxAge := c.effectiveMaxSnapshotAge(sm, podAnns, dmAnns)
 	if maxAge <= 0 {
-		return sm, false, false, ""
+		return sm, false, false, "", nil
 	}
 	phase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
 	inProg, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotID")
 	if phase == "Snapshotting" || phase == "Restoring" || phase == "Completed" || phase == "Failed" || strings.TrimSpace(inProg) != "" {
-		return sm, false, false, ""
+		return sm, false, false, "", nil
 	}
 	if pod != nil && pod.Status.Phase == corev1.PodRunning &&
 		(strings.TrimSpace(pod.Annotations[annRestoreFrom]) == "" ||
 			phase == "Resumed" || phase == "Running" || strings.HasPrefix(phase, "Running ")) {
-		return sm, false, false, ""
+		return sm, false, false, "", nil
 	}
 	lastSnap, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
 	snapBucket, _, _ := unstructured.NestedString(sm.Object, "status", "snapshotBucket")
@@ -501,13 +578,13 @@ func (c *Controller) expireStaleSnapshotsIfNeeded(
 	prevSnap = strings.TrimSpace(prevSnap)
 	restoreTargetSnap = strings.TrimSpace(restoreTargetSnap)
 	if lastSnap == "" && prevSnap == "" {
-		return sm, false, false, ""
+		return sm, false, false, "", nil
 	}
 
 	now := c.now()
 	if (lastSnap != "" && isSnapshotActivelyRestoring(sm, lastSnap, now)) ||
 		(prevSnap != "" && isSnapshotActivelyRestoring(sm, prevSnap, now)) {
-		return sm, false, false, ""
+		return sm, false, false, "", nil
 	}
 	// Writes go through the webhook client on the Pod admission path (pod set without dm).
 	dynClient := c.dynClient
@@ -530,7 +607,7 @@ func (c *Controller) expireStaleSnapshotsIfNeeded(
 
 	if !lastExpired {
 		if prevSnap == "" || prevSnap == lastSnap || !prevExpired {
-			return sm, false, false, ""
+			return sm, false, false, "", nil
 		}
 		// lastSnapshotID is still fresh, but previousSnapshotID has exceeded maxSnapshotAge.
 		prevAge := now.Sub(prevCreatedAt).Round(time.Second)
@@ -614,24 +691,28 @@ func (c *Controller) expireStaleSnapshotsIfNeeded(
 						status["message"] = msg + "; falling back to ColdRestart from step 0"
 					}
 					_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
-					if updated, uErr := dynClient.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil {
+					if updated, uErr := dynClient.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil && updated != nil {
 						sm = updated
 						statusUpdated = true
-						if refreshed := c.persistAuthorizedGCOnHibernautWithClient(ctx, dynClient, ns, sm.GetName(), "", prevSnap); refreshed != nil {
+						if refreshed, replaced, _ := c.persistAuthorizedGCOnHibernautForUIDWithClient(ctx, dynClient, ns, sm.GetName(), origUID, "", prevSnap); replaced {
+							return sm, false, false, "", newHibernautUIDReplacedError(refreshed, "Hibernaut %s/%s UID changed or was deleted after expiring snapshot %s", ns, sm.GetName(), prevSnap)
+						} else if refreshed != nil {
 							sm = refreshed
 						}
 						logicalKey := ""
 						if dm != nil {
 							logicalKey = dm.LogicalKey
 						}
-						c.syncWorkloadStateToGCSAllowEmpty(ctx, sm, logicalKey, false, prevSnap)
+						if live, stop := c.syncWorkloadStateToGCSAllowEmptyChecked(ctx, sm, origUID, logicalKey, false, prevSnap); stop {
+							return sm, false, false, "", expirySyncStopError(origUID, live, ns, sm.GetName(), "expiring snapshot", prevSnap)
+						}
 					}
 				}
 				if statusUpdated {
 					c.enqueueAsyncSnapshotDelete(ctx, ns, prevSnap, prevBucket)
 				}
 			}
-			return sm, true, isFailClosed, denyMsg
+			return sm, true, isFailClosed, denyMsg, nil
 		}
 
 		// Prune expired previousSnapshotID while preserving fresh lastSnapshotID so a later
@@ -648,7 +729,7 @@ func (c *Controller) expireStaleSnapshotsIfNeeded(
 		status["gcDeletedSnapshots"] = prevDeleted + 1
 		_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
 		if isDryRun {
-			return smCopy, false, false, ""
+			return smCopy, false, false, "", nil
 		}
 		if c.canEmitEvents() {
 			expMsg := fmt.Sprintf("Previous snapshot %s expired (age %s exceeds maxSnapshotAge %s); pruning stale fallback while keeping %s",
@@ -661,77 +742,176 @@ func (c *Controller) expireStaleSnapshotsIfNeeded(
 			c.emitEvent(ctx, corev1.EventTypeWarning, events.ReasonSnapshotExpired, expMsg, refs...)
 		}
 		if dynClient != nil {
-			if updated, uErr := dynClient.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil {
+			if updated, uErr := dynClient.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil && updated != nil {
 				sm = updated
-				if refreshed := c.persistAuthorizedGCOnHibernautWithClient(ctx, dynClient, ns, sm.GetName(), "", prevSnap); refreshed != nil {
+				if refreshed, replaced, _ := c.persistAuthorizedGCOnHibernautForUIDWithClient(ctx, dynClient, ns, sm.GetName(), origUID, "", prevSnap); replaced {
+					return sm, false, false, "", newHibernautUIDReplacedError(refreshed, "Hibernaut %s/%s UID changed or was deleted after pruning expired snapshot %s", ns, sm.GetName(), prevSnap)
+				} else if refreshed != nil {
 					sm = refreshed
 				}
 				logicalKey := ""
 				if dm != nil {
 					logicalKey = dm.LogicalKey
 				}
-				c.syncWorkloadStateToGCSAllowEmpty(ctx, sm, logicalKey, false, prevSnap)
+				if live, stop := c.syncWorkloadStateToGCSAllowEmptyChecked(ctx, sm, origUID, logicalKey, false, prevSnap); stop {
+					return sm, false, false, "", expirySyncStopError(origUID, live, ns, sm.GetName(), "pruning expired snapshot", prevSnap)
+				}
 				c.enqueueAsyncSnapshotDelete(ctx, ns, prevSnap, prevBucket)
 			}
 		}
-		return sm, false, false, ""
+		return sm, false, false, "", nil
 	}
+	prevExhausted := false
+	prevExhaustedReason := ""
 	if !prevExpired && prevSnap != "" {
-		smCopy := sm.DeepCopy()
-		status, _, _ := unstructured.NestedMap(smCopy.Object, "status")
-		if status == nil {
-			status = map[string]interface{}{}
+		logicalKey := ""
+		if dm != nil {
+			logicalKey = dm.LogicalKey
 		}
-		status["lastSnapshotID"] = prevSnap
-		status["snapshotBucket"] = prevBucket
-		if !prevCreatedAt.IsZero() {
-			status["lastSnapshotCreatedAt"] = prevCreatedAt.UTC().Format(time.RFC3339)
+		switchFB := ""
+		if podAnns != nil && strings.TrimSpace(podAnns[workload.AnnotationFallbackPolicy]) != "" {
+			switchFB = strings.TrimSpace(podAnns[workload.AnnotationFallbackPolicy])
+		} else if dm != nil && strings.TrimSpace(dm.FallbackPolicy) != "" {
+			switchFB = strings.TrimSpace(dm.FallbackPolicy)
 		} else {
-			status["lastSnapshotCreatedAt"] = ""
+			switchFB, _, _ = unstructured.NestedString(sm.Object, "spec", "fallbackPolicy")
 		}
-		status["previousSnapshotID"] = ""
-		status["previousSnapshotBucket"] = ""
-		status["previousSnapshotCreatedAt"] = ""
-		if restoreTargetSnap == lastSnap {
-			status["restoreTargetSnapshotID"] = ""
+		prevSlot, slotExh, slotReason, slotErr := c.evaluatePreviousSnapshotSlotForSwitch(
+			ctx, sm, dm, logicalKey, switchFB, prevSnap, prevBucket, prevBucket,
+		)
+		if slotErr != nil {
+			c.log.Info("Deferring expiry promotion of previousSnapshotID after WorkloadState read error",
+				"hibernaut", sm.GetName(), "namespace", ns, "previousSnapshotID", prevSnap, "error", slotErr.Error())
+			return sm, false, false, "", slotErr
 		}
-		if lastSnap != "" {
-			prevDeleted, _, _ := unstructured.NestedInt64(smCopy.Object, "status", "gcDeletedSnapshots")
-			status["gcDeletedSnapshots"] = prevDeleted + 1
-		}
-		_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
-		if isDryRun {
-			return smCopy, false, false, ""
-		}
-		if lastSnap != "" && c.canEmitEvents() {
-			expMsg := fmt.Sprintf("Snapshot %s expired (age %s exceeds maxSnapshotAge %s); falling back to previous snapshot %s",
-				lastSnap, now.Sub(lastCreatedAt).Round(time.Second), maxAge, prevSnap)
-			var refs []events.ObjectRef
-			refs = append(refs, events.RefFromUnstructured(sm, "hibernaut.gke.io/v1alpha1", "Hibernaut"))
-			if pod != nil && pod.Name != "" {
-				refs = append(refs, events.RefFromPod(pod))
-			}
-			c.emitEvent(ctx, corev1.EventTypeWarning, events.ReasonSnapshotExpired, expMsg, refs...)
-		}
-		if dynClient != nil {
-			if updated, uErr := dynClient.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil {
-				sm = updated
+		if slotExh {
+			prevExhausted = true
+			prevExhaustedReason = slotReason
+			c.log.Info("Rejecting expiry promotion of globally exhausted previousSnapshotID",
+				"hibernaut", sm.GetName(), "namespace", ns, "previousSnapshotID", prevSnap,
+				"attempts", prevSlot.Attempts, "reason", slotReason)
+		} else {
+			alreadyTargeted := restoreTargetSnap == prevSnap
+			seededAttempts := max(0, prevSlot.Attempts)
+			seededInterruptions := max(0, prevSlot.Interruptions)
+			seededCrashes := max(0, prevSlot.PostRestoreCrashCount)
+			buildPromoted := func(base *unstructured.Unstructured) *unstructured.Unstructured {
+				smCopy := base.DeepCopy()
+				status, _, _ := unstructured.NestedMap(smCopy.Object, "status")
+				if status == nil {
+					status = map[string]interface{}{}
+				}
+				att, intr, crash := seededAttempts, seededInterruptions, seededCrashes
+				if alreadyTargeted {
+					crAtt, _, _ := unstructured.NestedInt64(smCopy.Object, "status", "restoreAttempts")
+					crIntr, _, _ := unstructured.NestedInt64(smCopy.Object, "status", "restoreInterruptions")
+					crCrash, _, _ := unstructured.NestedInt64(smCopy.Object, "status", "postRestoreCrashCount")
+					att = max(att, crAtt)
+					intr = max(intr, crIntr)
+					crash = max(crash, crCrash)
+				} else {
+					status["failureReason"] = ""
+				}
+				status["lastSnapshotID"] = prevSnap
+				status["snapshotBucket"] = prevBucket
+				if !prevCreatedAt.IsZero() {
+					status["lastSnapshotCreatedAt"] = prevCreatedAt.UTC().Format(time.RFC3339)
+				} else {
+					status["lastSnapshotCreatedAt"] = ""
+				}
+				status["previousSnapshotID"] = ""
+				status["previousSnapshotBucket"] = ""
+				status["previousSnapshotCreatedAt"] = ""
+				if restoreTargetSnap != "" {
+					status["restoreTargetSnapshotID"] = ""
+				}
+				status["restoreAttempts"] = att
+				status["restoreInterruptions"] = intr
+				status["postRestoreCrashCount"] = crash
 				if lastSnap != "" {
-					if refreshed := c.persistAuthorizedGCOnHibernautWithClient(ctx, dynClient, ns, sm.GetName(), "", lastSnap); refreshed != nil {
+					prevDeleted, _, _ := unstructured.NestedInt64(smCopy.Object, "status", "gcDeletedSnapshots")
+					status["gcDeletedSnapshots"] = prevDeleted + 1
+				}
+				_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
+				return smCopy
+			}
+			if isDryRun {
+				return buildPromoted(sm), false, false, "", nil
+			}
+			emitExpiredEvent := func(refSM *unstructured.Unstructured) {
+				if lastSnap == "" || !c.canEmitEvents() {
+					return
+				}
+				expMsg := fmt.Sprintf("Snapshot %s expired (age %s exceeds maxSnapshotAge %s); falling back to previous snapshot %s",
+					lastSnap, now.Sub(lastCreatedAt).Round(time.Second), maxAge, prevSnap)
+				var refs []events.ObjectRef
+				refs = append(refs, events.RefFromUnstructured(refSM, "hibernaut.gke.io/v1alpha1", "Hibernaut"))
+				if pod != nil && pod.Name != "" {
+					refs = append(refs, events.RefFromPod(pod))
+				}
+				c.emitEvent(ctx, corev1.EventTypeWarning, events.ReasonSnapshotExpired, expMsg, refs...)
+			}
+			if dynClient != nil {
+				wantSeed := !alreadyTargeted && seededAttempts > 0
+				if wantSeed {
+					decision := captureRollbackDecisionState(sm)
+					validatePre := validatePrePromotionSnapshot(ns, sm.GetName(), lastSnap, snapBucket, prevSnap, prevBucket, decision, false)
+					updated, uErr := c.updateStatusWithBaselineFirst(
+						ctx, dynClient, ns, sm, prevSnap, seededAttempts, "expiry promotion",
+						validatePre, buildPromoted,
+					)
+					if uErr != nil {
+						if updated != nil {
+							sm = updated
+						}
+						return sm, false, false, "", uErr
+					}
+					sm = updated
+				} else {
+					updated, uErr := dynClient.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, buildPromoted(sm), metav1.UpdateOptions{})
+					if uErr != nil {
+						return sm, false, false, "", fmt.Errorf("persist expiry promotion of %s on Hibernaut %s/%s: %w", prevSnap, ns, sm.GetName(), uErr)
+					}
+					if updated == nil {
+						return sm, false, false, "", fmt.Errorf("persist expiry promotion of %s on Hibernaut %s/%s returned nil", prevSnap, ns, sm.GetName())
+					}
+					sm = updated
+				}
+				promotedState := captureRollbackDecisionState(sm)
+				emitExpiredEvent(sm)
+				if lastSnap != "" {
+					if refreshed, replaced, _ := c.persistAuthorizedGCOnHibernautForUIDWithClient(ctx, dynClient, ns, sm.GetName(), origUID, "", lastSnap); replaced {
+						return sm, false, false, "", newHibernautUIDReplacedError(refreshed, "Hibernaut %s/%s UID changed or was deleted after expiry promotion of %s", ns, sm.GetName(), prevSnap)
+					} else if refreshed != nil {
 						sm = refreshed
 					}
 				}
-				logicalKey := ""
-				if dm != nil {
-					logicalKey = dm.LogicalKey
+				var baseErr error
+				if !alreadyTargeted && !wantSeed {
+					// An already-targeted N-1 keeps any existing matching baseline (including "0")
+					// and must not seed a new baseline from local CR restoreAttempts.
+					sm, baseErr = c.persistHydratedRestoreAttemptBaseline(
+						ctx, dynClient, ns, sm, prevSnap, seededAttempts, false, false,
+						validatePromotedSnapshotForBaseline(ns, sm.GetName(), prevSnap, prevBucket, promotedState),
+					)
+					if errors.Is(baseErr, errHibernautUIDReplaced) || apierrors.IsNotFound(baseErr) {
+						return sm, false, false, "", baseErr
+					}
 				}
-				c.syncWorkloadStateToGCSAllowEmpty(ctx, sm, logicalKey, false, lastSnap)
+				if live, stop := c.syncWorkloadStateToGCSAllowEmptyChecked(ctx, sm, origUID, logicalKey, false, lastSnap); stop {
+					return sm, false, false, "", expirySyncStopError(origUID, live, ns, sm.GetName(), "expiry promotion of", prevSnap)
+				}
 				if lastSnap != "" {
 					c.enqueueAsyncSnapshotDelete(ctx, ns, lastSnap, snapBucket)
 				}
+				if baseErr != nil {
+					return sm, false, false, "", baseErr
+				}
+			} else {
+				emitExpiredEvent(sm)
 			}
+			return sm, false, false, "", nil
 		}
-		return sm, false, false, ""
 	}
 
 	// All candidate snapshots are expired.
@@ -751,13 +931,26 @@ func (c *Controller) expireStaleSnapshotsIfNeeded(
 	if lastCreatedAt.IsZero() && !prevCreatedAt.IsZero() {
 		expiredAge = now.Sub(prevCreatedAt)
 	}
-	if restoreTargetSnap != "" && restoreTargetSnap == prevSnap && !prevCreatedAt.IsZero() {
+	if prevExpired && restoreTargetSnap != "" && restoreTargetSnap == prevSnap && !prevCreatedAt.IsZero() {
 		expiredID = prevSnap
 		expiredAge = now.Sub(prevCreatedAt)
 	}
-	expiredAnnVal := formatExpiredSnapshotAnnotation(expiredID, lastSnap, prevSnap)
+	expiredPrevForDelete := ""
+	if prevExpired && prevSnap != "" && prevSnap != lastSnap {
+		expiredPrevForDelete = prevSnap
+	}
+	expiredAnnVal := formatExpiredSnapshotAnnotation(expiredID, lastSnap, expiredPrevForDelete)
 	msg := fmt.Sprintf("Snapshot %s expired (age %s exceeds maxSnapshotAge %s)",
 		expiredID, expiredAge.Round(time.Second), maxAge)
+	if prevExhausted {
+		if lastSnap != "" {
+			msg = fmt.Sprintf("Snapshot %s expired (age %s exceeds maxSnapshotAge %s) and previous snapshot %s is globally exhausted (%s)",
+				lastSnap, expiredAge.Round(time.Second), maxAge, prevSnap, cmp.Or(prevExhaustedReason, "exhausted"))
+		} else {
+			msg = fmt.Sprintf("Previous snapshot %s is globally exhausted (%s)",
+				prevSnap, cmp.Or(prevExhaustedReason, "exhausted"))
+		}
+	}
 	denyMsg := fmt.Sprintf("hibernaut %s/%s: %s under fallback-policy=Fail; refusing step-0 cold restart",
 		ns, sm.GetName(), msg)
 
@@ -810,7 +1003,7 @@ func (c *Controller) expireStaleSnapshotsIfNeeded(
 			if lastSnap != "" {
 				delInc++
 			}
-			if prevSnap != "" && prevSnap != lastSnap {
+			if expiredPrevForDelete != "" {
 				delInc++
 			}
 			prevLTT, _, _ := unstructured.NestedString(smCopy.Object, "status", "lastTransitionTime")
@@ -849,25 +1042,29 @@ func (c *Controller) expireStaleSnapshotsIfNeeded(
 				status["message"] = msg + "; falling back to ColdRestart from step 0"
 			}
 			_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
-			if updated, uErr := dynClient.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil {
+			if updated, uErr := dynClient.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil && updated != nil {
 				sm = updated
 				statusUpdated = true
-				if refreshed := c.persistAuthorizedGCOnHibernautWithClient(ctx, dynClient, ns, sm.GetName(), "", lastSnap, prevSnap); refreshed != nil {
+				if refreshed, replaced, _ := c.persistAuthorizedGCOnHibernautForUIDWithClient(ctx, dynClient, ns, sm.GetName(), origUID, "", lastSnap, expiredPrevForDelete); replaced {
+					return sm, false, false, "", newHibernautUIDReplacedError(refreshed, "Hibernaut %s/%s UID changed or was deleted after expiring snapshot %s", ns, sm.GetName(), expiredID)
+				} else if refreshed != nil {
 					sm = refreshed
 				}
 				logicalKey := ""
 				if dm != nil {
 					logicalKey = dm.LogicalKey
 				}
-				c.syncWorkloadStateToGCSAllowEmpty(ctx, sm, logicalKey, true, lastSnap, prevSnap)
+				if live, stop := c.syncWorkloadStateToGCSAllowEmptyChecked(ctx, sm, origUID, logicalKey, true, lastSnap, prevSnap); stop {
+					return sm, false, false, "", expirySyncStopError(origUID, live, ns, sm.GetName(), "expiring snapshot", expiredID)
+				}
 			}
 		}
 		if statusUpdated {
 			if lastSnap != "" {
 				c.enqueueAsyncSnapshotDelete(ctx, ns, lastSnap, snapBucket)
 			}
-			if prevSnap != "" && prevSnap != lastSnap {
-				c.enqueueAsyncSnapshotDelete(ctx, ns, prevSnap, prevBucket)
+			if expiredPrevForDelete != "" {
+				c.enqueueAsyncSnapshotDelete(ctx, ns, expiredPrevForDelete, prevBucket)
 			}
 		}
 		c.log.Info("Expired stale snapshot exceeding maxSnapshotAge",
@@ -879,7 +1076,7 @@ func (c *Controller) expireStaleSnapshotsIfNeeded(
 			"fallbackPolicy", effectiveFB,
 		)
 	}
-	return sm, true, isFailClosed, denyMsg
+	return sm, true, isFailClosed, denyMsg, nil
 }
 
 type parentOwnerRefsFunc func(ns, kind, name string, wantUID types.UID) []metav1.OwnerReference
@@ -907,28 +1104,38 @@ func filterOutOwnerRefKind(refs []metav1.OwnerReference, kind string) []metav1.O
 	return out
 }
 
-// lookupMultiGroupLWSOrdinalEviction resolves Kueue eviction strictly for a single ordinal
-// Pod of a multi-group (replicas > 1) LeaderWorkerSet StatefulSet using only keys registered
-// in kueueEvictionIndex (ns/Pod/<name>, ns/uid/<uid>, and ns/workload/<prebuilt-label>).
-func lookupMultiGroupLWSOrdinalEviction(kueueEvictions map[string]kueueEvictionInfo, ns, podName string, ordPod *corev1.Pod) kueueEvictionInfo {
-	if len(kueueEvictions) == 0 || ns == "" || podName == "" {
+// lookupMultiGroupLWSOrdinalEvictionFromIndex resolves Kueue eviction strictly
+// for a single ordinal Pod of a multi-group (replicas > 1) LeaderWorkerSet
+// StatefulSet through the unified tri-state matcher, never falling back to a
+// shared LWS ownerUID across groups.
+func lookupMultiGroupLWSOrdinalEvictionFromIndex(idx *kueueEvictionIndex, ns, podName string, ordPod *corev1.Pod, lwsOwnerName string, lwsOwnerUID types.UID) kueueEvictionInfo {
+	if idx == nil || ns == "" || podName == "" {
 		return kueueEvictionInfo{}
 	}
-	if info, ok := kueueEvictions[fmt.Sprintf("%s/Pod/%s", ns, podName)]; ok {
+	podDM := desiredMigration{
+		Namespace:     ns,
+		WorkloadKind:  workload.KindPod,
+		WorkloadName:  podName,
+		ActivePodName: podName,
+	}
+	if ordPod != nil {
+		podDM.ActivePodUID = ordPod.UID
+		podDM.Labels = ordPod.Labels
+		podDM.Annotations = ordPod.Annotations
+	}
+	if info := lookupEvictionFromIndex(idx, podDM, nil, nil); info.evicted {
 		return info
 	}
-	if ordPod == nil {
-		return kueueEvictionInfo{}
-	}
-	if ordPod.UID != "" {
-		if info, ok := kueueEvictions[fmt.Sprintf("%s/uid/%s", ns, string(ordPod.UID))]; ok {
-			return info
-		}
-	}
-	if prebuilt := strings.TrimSpace(ordPod.Labels[workload.LabelKueuePrebuiltWorkload]); prebuilt != "" {
-		if info, ok := kueueEvictions[ns+"/workload/"+prebuilt]; ok {
-			return info
-		}
+	if ordPod != nil && (lwsOwnerName != "" || lwsOwnerUID != "") {
+		return lookupEvictionFromIndex(idx, desiredMigration{
+			Namespace:     ns,
+			WorkloadKind:  workload.KindLWS,
+			WorkloadName:  lwsOwnerName,
+			OwnerUID:      lwsOwnerUID,
+			MultiGroupLWS: true,
+			Labels:        ordPod.Labels,
+			Annotations:   ordPod.Annotations,
+		}, nil, nil)
 	}
 	return kueueEvictionInfo{}
 }
@@ -975,11 +1182,24 @@ func lookupOwnerRefsKueueEviction(
 	refs []metav1.OwnerReference,
 	resolveParent parentOwnerRefsFunc,
 ) kueueEvictionInfo {
+	return lookupOwnerRefsKueueEvictionWithCounts(kueueEvictions, nil, ns, refs, resolveParent)
+}
+
+func lookupOwnerRefsKueueEvictionWithCounts(
+	kueueEvictions map[string]kueueEvictionInfo,
+	ownerUIDCounts map[string]int,
+	ns string,
+	refs []metav1.OwnerReference,
+	resolveParent parentOwnerRefsFunc,
+) kueueEvictionInfo {
 	if len(kueueEvictions) == 0 || len(refs) == 0 {
 		return kueueEvictionInfo{}
 	}
 	matchRefs := func(list []metav1.OwnerReference) (kueueEvictionInfo, bool) {
 		for _, ref := range list {
+			if ownerUIDCounts != nil && ref.UID != "" && ownerUIDCounts[ns+"/uid/"+string(ref.UID)] != 1 {
+				continue
+			}
 			kind := strings.TrimSpace(ref.Kind)
 			name := strings.TrimSpace(ref.Name)
 			if kind != "" && name != "" {
@@ -1051,11 +1271,118 @@ func lookupKindPodKueueEvictionWithResolver(
 	return lookupOwnerRefsKueueEviction(kueueEvictions, ns, p.OwnerReferences, resolveParent)
 }
 
+func lookupOwnerRefsKueueEvictionFromIndex(
+	idx *kueueEvictionIndex,
+	ns string,
+	refs []metav1.OwnerReference,
+	resolveParent parentOwnerRefsFunc,
+) kueueEvictionInfo {
+	if idx == nil || len(refs) == 0 {
+		return kueueEvictionInfo{}
+	}
+	matchRefs := func(list []metav1.OwnerReference) (kueueEvictionInfo, bool) {
+		for _, ref := range list {
+			refDM := desiredMigration{
+				Namespace:    ns,
+				WorkloadKind: strings.TrimSpace(ref.Kind),
+				WorkloadName: strings.TrimSpace(ref.Name),
+				OwnerUID:     ref.UID,
+			}
+			if !idx.hasAnyEvictedCandidate(refDM) {
+				continue
+			}
+			res := idx.Match(refDM)
+			if res.state == kueueMatchStateMatch && len(res.matches) == 1 {
+				if ev, info := extractKueueWorkloadEvictionInfo(res.matches[0]); ev {
+					return info, true
+				}
+			}
+		}
+		return kueueEvictionInfo{}, false
+	}
+	if info, ok := matchRefs(refs); ok {
+		return info
+	}
+	if resolveParent == nil {
+		return kueueEvictionInfo{}
+	}
+	for _, ref := range refs {
+		kind := strings.TrimSpace(ref.Kind)
+		name := strings.TrimSpace(ref.Name)
+		if kind == "" || name == "" {
+			continue
+		}
+		if parentRefs := resolveParent(ns, kind, name, ref.UID); len(parentRefs) > 0 {
+			if info, ok := matchRefs(parentRefs); ok {
+				return info
+			}
+		}
+	}
+	return kueueEvictionInfo{}
+}
+
+func lookupEvictionFromIndex(
+	idx *kueueEvictionIndex,
+	dm desiredMigration,
+	ownerRefs []metav1.OwnerReference,
+	resolveParent parentOwnerRefsFunc,
+) kueueEvictionInfo {
+	if idx == nil {
+		return kueueEvictionInfo{}
+	}
+	checkedSelf := false
+	if idx.hasAnyEvictedCandidate(dm) {
+		checkedSelf = true
+		res := idx.Match(dm)
+		switch res.state {
+		case kueueMatchStateMatch:
+			if len(res.matches) == 1 {
+				if ev, info := extractKueueWorkloadEvictionInfo(res.matches[0]); ev {
+					return info
+				}
+			}
+			return kueueEvictionInfo{}
+		case kueueMatchStateAmbiguous, kueueMatchStateUnavailable:
+			return kueueEvictionInfo{}
+		}
+	}
+	parentInfo := lookupOwnerRefsKueueEvictionFromIndex(idx, dm.Namespace, ownerRefs, resolveParent)
+	if !parentInfo.evicted {
+		return kueueEvictionInfo{}
+	}
+	if !checkedSelf && idx.Match(dm).state != kueueMatchStateNone {
+		return kueueEvictionInfo{}
+	}
+	return parentInfo
+}
+
+func lookupKindPodKueueEvictionFromIndex(
+	idx *kueueEvictionIndex,
+	p *corev1.Pod,
+	ownerUID types.UID,
+	resolveParent parentOwnerRefsFunc,
+) kueueEvictionInfo {
+	if idx == nil || p == nil {
+		return kueueEvictionInfo{}
+	}
+	dm := desiredMigration{
+		Namespace:     p.Namespace,
+		WorkloadKind:  workload.KindPod,
+		WorkloadName:  p.Name,
+		OwnerUID:      ownerUID,
+		ActivePodName: p.Name,
+		ActivePodUID:  p.UID,
+		Labels:        p.Labels,
+		Annotations:   p.Annotations,
+	}
+	return lookupEvictionFromIndex(idx, dm, p.OwnerReferences, resolveParent)
+}
+
 func (c *Controller) hasUnfinishedKueueWorkloadForHibernaut(ctx context.Context, sm *unstructured.Unstructured) bool {
 	if c == nil || sm == nil {
 		return false
 	}
-	if c.dynClient == nil && c.webhookDynamicClient() == nil {
+	if c.dynClient == nil && c.webhookDynamicClient() == nil && c.readyKueueEvictionIndex() == nil {
 		return false
 	}
 	ns := sm.GetNamespace()
@@ -1067,29 +1394,71 @@ func (c *Controller) hasUnfinishedKueueWorkloadForHibernaut(ctx context.Context,
 	}
 	activePod, _, _ := unstructured.NestedString(sm.Object, "status", "activePod")
 	activePodUID, _, _ := unstructured.NestedString(sm.Object, "status", "activePodUID")
+	multiGroupLWS := false
+	var ownerKind, ownerName string
+	if wlKind == workload.KindLWS || wlKind == workload.KindLeaderWorkerSet {
+		multiGroupLWS = c.isMultiGroupLWSForHibernaut(ctx, ns, wlName, ownerUID, sm.GetLabels())
+	} else if lwsRef, hasLWS := controllerLWSOwnerRef(sm); hasLWS {
+		ownerKind = workload.KindLWS
+		ownerName = lwsRef.Name
+		if ownerUID == "" {
+			ownerUID = lwsRef.UID
+		}
+		multiGroupLWS = c.isMultiGroupLWSForHibernaut(ctx, ns, lwsRef.Name, lwsRef.UID, sm.GetLabels())
+	}
 	dm := desiredMigration{
 		Namespace:     ns,
 		Name:          sm.GetName(),
 		WorkloadKind:  wlKind,
 		WorkloadName:  wlName,
+		OwnerKind:     ownerKind,
+		OwnerName:     ownerName,
 		OwnerUID:      ownerUID,
+		MultiGroupLWS: multiGroupLWS,
 		ActivePodName: strings.TrimSpace(activePod),
 		ActivePodUID:  types.UID(strings.TrimSpace(activePodUID)),
 		Labels:        sm.GetLabels(),
 		Annotations:   sm.GetAnnotations(),
 	}
-	for _, wl := range c.listKueueWorkloadsReadOnly(ctx, ns) {
-		if wl == nil || wl.GetNamespace() != ns || wl.GetDeletionTimestamp() != nil {
-			continue
+	anyUnfinished := func(list []*unstructured.Unstructured) bool {
+		for _, wl := range list {
+			if wl == nil || wl.GetDeletionTimestamp() != nil {
+				continue
+			}
+			if !isUnstructuredConditionTrue(wl, "Finished") {
+				return true
+			}
 		}
-		if isUnstructuredConditionTrue(wl, "Finished") {
-			continue
-		}
-		if matchesKueueWorkload(wl, dm) {
-			return true
+		return false
+	}
+	res := c.matchKueueWorkloads(ctx, dm)
+	switch res.state {
+	case kueueMatchStateMatch:
+		return anyUnfinished(res.matches)
+	case kueueMatchStateAmbiguous:
+		// Fail closed to retain on ambiguity whenever any plausible candidate is unfinished.
+		return len(res.candidates) == 0 || anyUnfinished(res.candidates)
+	case kueueMatchStateUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Controller) isMultiGroupLWSForHibernaut(ctx context.Context, ns, lwsName string, lwsUID types.UID, lbls map[string]string) bool {
+	var groupIdx *int
+	if raw := strings.TrimSpace(lbls[workload.LabelLWSGroupIndex]); raw != "" {
+		if g, err := strconv.Atoi(raw); err == nil {
+			groupIdx = &g
 		}
 	}
-	return false
+	return c.isMultiGroupLWSSpecWithContext(ctx, &gang.Spec{
+		Namespace:  ns,
+		RootKind:   workload.KindLWS,
+		RootName:   lwsName,
+		RootUID:    lwsUID,
+		GroupIndex: groupIdx,
+	})
 }
 
 // shouldRetainSuspendedKindPod protects Kueue-evicted or preempted KindPod Hibernaut

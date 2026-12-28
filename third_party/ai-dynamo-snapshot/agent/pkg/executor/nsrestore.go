@@ -849,6 +849,8 @@ type RestoreOptions struct {
 	BundleDir string
 	// AutoDedup enables CRIU --auto-dedup so tmpfs pages-*.img blocks are hole-punched as pages are restored.
 	AutoDedup bool
+	// DeferredResume keeps restored tasks in TASK_STOPPED instead of sending SIGCONT when restore finishes.
+	DeferredResume bool
 	// BeforeCUDARestore, when non-nil and the checkpoint includes CUDA state, runs
 	// immediately after CRIU restore completes and before CUDA restore / CuInterpose
 	// HtoD load begins, returning a release callback invoked once CUDA restore finishes.
@@ -1784,7 +1786,7 @@ func executeRestore(
 		releaseFn(true)
 	}
 
-	if !m.CuInterpose.UsesCoordinator() {
+	if !m.CuInterpose.UsesCoordinator() && !opts.DeferredResume {
 		cgProcsDir := ""
 		if opts.CgroupRoot != "" && opts.HostCgroupDir != "" {
 			cgProcsDir = filepath.Join(opts.HostCgroupDir, opts.CgroupRoot)

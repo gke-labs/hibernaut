@@ -120,6 +120,12 @@ func ExecuteRestoreWithOptions(
 	prepareStart := time.Now()
 	var imageDirPath string
 	var removeImageDir func() error
+	gangFilter, err := GangSocketFilterFromManifest(m)
+	if err != nil {
+		prepare = time.Since(prepareStart)
+		removeScratch()
+		return 0, nil, prepare, 0, fmt.Errorf("failed to build gang socket filter: %w", err)
+	}
 	if opts.StagingMntNS != nil {
 		var nsStat unix.Stat_t
 		if stErr := unix.Fstat(int(opts.StagingMntNS.Fd()), &nsStat); stErr != nil {
@@ -127,9 +133,9 @@ func ExecuteRestoreWithOptions(
 			removeScratch()
 			return 0, nil, prepare, 0, fmt.Errorf("failed to stat staging mount namespace: %w", stErr)
 		}
-		imageDirPath, removeImageDir, err = prepareRestoreImageDirForRestoreID(checkpointPath, nsStat.Ino, scratchDir)
+		imageDirPath, removeImageDir, err = prepareRestoreImageDirForRestoreIDGang(checkpointPath, nsStat.Ino, scratchDir, gangFilter)
 	} else {
-		imageDirPath, removeImageDir, err = prepareRestoreImageDir(checkpointPath, scratchDir)
+		imageDirPath, removeImageDir, err = prepareRestoreImageDirGang(checkpointPath, scratchDir, gangFilter)
 	}
 	if err != nil {
 		prepare = time.Since(prepareStart)

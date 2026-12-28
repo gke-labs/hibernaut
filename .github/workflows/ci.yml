@@ -113,6 +113,11 @@ jobs:
           echo "${CTRL_VER}" | grep -Eq "^hibernaut-controller ${VER} \(commit=[0-9a-f]{12}\)$"
           echo "${AGENT_VER}" | grep -Eq "^hibernaut-agent ${VER} \(commit=[0-9a-f]{12}\)$"
 
+      - name: Build and test NCCL gate preload library (header allowlist, glibc, DT_NEEDED)
+        run: |
+          set -euo pipefail
+          bash test/gang/run_nccl_gate_test.sh
+
       - name: Run Go race tests with skip-budget gate
         run: |
           set -euo pipefail
@@ -127,6 +132,11 @@ jobs:
           if [ "${rc}" -ne 0 ] || [ "${gate_rc}" -ne 0 ]; then
             exit 1
           fi
+
+      - name: Run standalone non-race gang scale gate
+        run: |
+          set -euo pipefail
+          go test -count=1 -v -timeout=10m -run='^TestGangScaleGate$' ./cmd/hibernaut-controller
 
   repo:
     name: Helm Lint, Manifests, Compliance, and Customer Bundle

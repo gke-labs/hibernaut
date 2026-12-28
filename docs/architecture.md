@@ -35,7 +35,7 @@ When a Pod with the label `hibernaut.gke.io/enabled: "true"` is created, the `z-
 
 The webhook then admits the Pod in one of three ways:
 
-- **Bypass:** Unsupported, privileged, or multi-node Pods are admitted unchanged with `hibernaut.gke.io/bypassed: "true"`, a warning event, and the `hibernaut_webhook_bypassed_total{reason}` metric. Hibernaut creates no `Hibernaut` resource for them. See [Unsupported workloads and bypass](./workloads.md#unsupported-workloads-and-bypass).
+- **Bypass:** Unsupported or privileged Pods, and multi-node Pods unless opted into multi-node via `multiNode.enabled=true` and `hibernaut.gke.io/multi-node: "true"` (see [`multi-node.md`](./multi-node.md)), are admitted unchanged with `hibernaut.gke.io/bypassed: "true"`, a warning event, and the `hibernaut_webhook_bypassed_total{reason}` metric. Hibernaut creates no `Hibernaut` resource for them. See [Unsupported workloads and bypass](./workloads.md#unsupported-workloads-and-bypass).
 - **Fresh launch (no committed snapshot):**
   - A non-root init container stages the CuInterpose libraries (`libcuinterpose.so`, `libcuinterpose_core.so`) and `cuinterpose-launch` into `/tmp/snapshot-cuda`. For Pods without CuInterpose, a smaller control init container runs instead.
   - The container command runs under `cuinterpose-launch` (or with `LD_PRELOAD` for images that only define an `ENTRYPOINT`), so that CUDA memory allocations and NVLink or PCIe peer mappings can be remapped onto different physical GPUs after a restore. `libcuinterpose.so` loads its core only after `cuInit` succeeds, so non-CUDA helper processes stay untouched.

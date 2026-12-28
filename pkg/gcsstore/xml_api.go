@@ -516,9 +516,9 @@ func (c *Client) getObjectMetadataGCSXMLOnce(ctx context.Context, objectName str
 	}
 }
 
-func (c *Client) downloadBytesGCSXMLOnceStatus(ctx context.Context, objectName, rangeHeader string) ([]byte, int, error) {
+func (c *Client) downloadBytesGCSXMLOnceStatus(ctx context.Context, objectName, rangeHeader string) ([]byte, string, int, error) {
 	if err := c.ValidateEndpoint(); err != nil {
-		return nil, 0, c.redactClientError(err)
+		return nil, "", 0, c.redactClientError(err)
 	}
 	watchdog := newStallWatchdog(ctx, c.effectiveDownloadStallTimeout())
 	defer watchdog.Stop()
@@ -526,12 +526,12 @@ func (c *Client) downloadBytesGCSXMLOnceStatus(ctx context.Context, objectName, 
 
 	tok, err := c.getAccessToken(attemptCtx)
 	if err != nil {
-		return nil, 0, watchdog.NormalizeError(err)
+		return nil, "", 0, watchdog.NormalizeError(err)
 	}
 	u := c.gcsXMLObjectURL(c.Bucket, objectName, nil)
 	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, "", 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	if rangeHeader != "" {
@@ -541,7 +541,7 @@ func (c *Client) downloadBytesGCSXMLOnceStatus(ctx context.Context, objectName, 
 	if err != nil {
 		err = c.redactClientError(watchdog.NormalizeError(err))
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, err))
-		return nil, 0, err
+		return nil, "", 0, err
 	}
 	defer resp.Body.Close()
 	watchdog.Touch()
@@ -549,7 +549,7 @@ func (c *Client) downloadBytesGCSXMLOnceStatus(ctx context.Context, objectName, 
 	if resp.StatusCode == http.StatusNotFound {
 		_, _ = io.Copy(io.Discard, io.LimitReader(&progressReader{r: resp.Body, watchdog: watchdog}, 4096))
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
-		return nil, http.StatusNotFound, nil
+		return nil, "", http.StatusNotFound, nil
 	}
 	okStatus := (rangeHeader == "" && resp.StatusCode == http.StatusOK) ||
 		(rangeHeader != "" && resp.StatusCode == http.StatusPartialContent)
@@ -557,7 +557,7 @@ func (c *Client) downloadBytesGCSXMLOnceStatus(ctx context.Context, objectName, 
 		body, _ := io.ReadAll(io.LimitReader(&progressReader{r: resp.Body, watchdog: watchdog}, maxGCSMetadataResponseBytes))
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
 		ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
-		return nil, resp.StatusCode, &gcsHTTPStatusError{
+		return nil, "", resp.StatusCode, &gcsHTTPStatusError{
 			Op:         "download",
 			ObjectName: objectName,
 			StatusCode: resp.StatusCode,
@@ -570,17 +570,17 @@ func (c *Client) downloadBytesGCSXMLOnceStatus(ctx context.Context, objectName, 
 	if readErr != nil {
 		readErr = c.redactClientError(watchdog.NormalizeError(readErr))
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, readErr))
-		return nil, resp.StatusCode, readErr
+		return nil, "", resp.StatusCode, readErr
 	}
 	if resp.ContentLength >= 0 && int64(len(body)) != resp.ContentLength {
 		metrics.Default().RecordGCSRequest("download", "transport_error")
-		return nil, resp.StatusCode, watchdog.NormalizeError(
+		return nil, "", resp.StatusCode, watchdog.NormalizeError(
 			fmt.Errorf("short read on %s: got %d bytes, Content-Length %d", objectName, len(body), resp.ContentLength))
 	}
 	if rangeHeader != "" {
 		if rErr := validateRangeDownloadResponse(resp, rangeHeader, body, objectName); rErr != nil {
 			metrics.Default().RecordGCSRequest("download", "transport_error")
-			return nil, resp.StatusCode, rErr
+			return nil, "", resp.StatusCode, rErr
 		}
 	}
 	metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
@@ -588,11 +588,11 @@ func (c *Client) downloadBytesGCSXMLOnceStatus(ctx context.Context, objectName, 
 		if hdrCRC, ok := extractGoogHashCRC32C(resp.Header.Values("X-Goog-Hash")); ok {
 			gotCRC := crc32.Checksum(body, castagnoliTable)
 			if gotCRC != hdrCRC {
-				return nil, resp.StatusCode, fmt.Errorf("CRC32C mismatch on %s: got %#08x, X-Goog-Hash %#08x", objectName, gotCRC, hdrCRC)
+				return nil, "", resp.StatusCode, fmt.Errorf("CRC32C mismatch on %s: got %#08x, X-Goog-Hash %#08x", objectName, gotCRC, hdrCRC)
 			}
 		}
 	}
-	return body, resp.StatusCode, nil
+	return body, strings.TrimSpace(resp.Header.Get("X-Goog-Generation")), resp.StatusCode, nil
 }
 
 func (c *Client) downloadSliceGCSXMLOnce(ctx context.Context, t downloadTask, buf []byte) (int64, error) {
@@ -692,7 +692,7 @@ func (c *Client) listObjectsV2GCSXMLOnce(ctx context.Context, prefix, delimiter 
 	}
 	metrics.Default().RecordGCSRequest("list", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
 	if resp.StatusCode == http.StatusOK {
-		return parseListObjectsV2XML(body)
+		return parseListObjectsV2XML(body, false)
 	}
 	ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
 	return gcsListResponse{}, &gcsHTTPStatusError{

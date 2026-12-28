@@ -15,6 +15,8 @@
 package gcsstore
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -24,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	stdlog "log"
 	"net"
 	"net/http"
 	"net/url"
@@ -38,13 +41,39 @@ import (
 	"github.com/gke-labs/hibernaut/pkg/metrics"
 )
 
-// ComputeWorkloadStateHMAC returns the hex-encoded HMAC-SHA256 digest over the
-// canonical WorkloadState fields.
-func ComputeWorkloadStateHMAC(st WorkloadState, key []byte) (string, error) {
-	if len(key) == 0 {
-		return "", fmt.Errorf("empty manifest HMAC key")
+var (
+	workloadStateWarnLogMu sync.RWMutex
+	workloadStateWarnLogFn = defaultWorkloadStateWarnLog
+)
+
+func defaultWorkloadStateWarnLog(bucket, logicalKey, reason string, err error) {
+	stdlog.Printf("WARNING: malformed prior WorkloadState bucket=%q logicalKey=%q reason=%q err=%v", bucket, logicalKey, reason, err)
+}
+
+// SetWorkloadStateWarnLogger registers a callback invoked when SaveWorkloadState
+// encounters malformed, empty, or signature-invalid prior bytes. Passing nil restores
+// the default logger.
+func SetWorkloadStateWarnLogger(fn func(bucket, logicalKey, reason string, err error)) {
+	workloadStateWarnLogMu.Lock()
+	if fn == nil {
+		workloadStateWarnLogFn = defaultWorkloadStateWarnLog
+	} else {
+		workloadStateWarnLogFn = fn
 	}
-	canon := canonicalWorkloadState{
+	workloadStateWarnLogMu.Unlock()
+}
+
+func logWorkloadStateMalformedPrior(bucket, logicalKey, reason string, err error) {
+	workloadStateWarnLogMu.RLock()
+	fn := workloadStateWarnLogFn
+	workloadStateWarnLogMu.RUnlock()
+	if fn != nil {
+		fn(bucket, logicalKey, reason, err)
+	}
+}
+
+func toCanonicalWorkloadState(st WorkloadState) canonicalWorkloadState {
+	return canonicalWorkloadState{
 		LogicalKey:                st.LogicalKey,
 		Namespace:                 st.Namespace,
 		WorkloadKind:              st.WorkloadKind,
@@ -68,7 +97,15 @@ func ComputeWorkloadStateHMAC(st WorkloadState, key []byte) (string, error) {
 		FallbackPolicy:            st.FallbackPolicy,
 		SourceCluster:             st.SourceCluster,
 	}
-	payload, err := json.Marshal(canon)
+}
+
+// ComputeWorkloadStateHMAC returns the hex-encoded HMAC-SHA256 digest over the
+// canonical WorkloadState v1 fields.
+func ComputeWorkloadStateHMAC(st WorkloadState, key []byte) (string, error) {
+	if len(key) == 0 {
+		return "", fmt.Errorf("empty manifest HMAC key")
+	}
+	payload, err := json.Marshal(toCanonicalWorkloadState(st))
 	if err != nil {
 		return "", fmt.Errorf("marshal canonical workload state: %w", err)
 	}
@@ -77,22 +114,135 @@ func ComputeWorkloadStateHMAC(st WorkloadState, key []byte) (string, error) {
 	return hex.EncodeToString(mac.Sum(nil)), nil
 }
 
+// ComputeWorkloadStateHMACV2 returns the hex-encoded domain-separated HMAC-SHA256 digest
+// over (v1, updatedAt UTC, keyId, ext) for a WorkloadState carrying a v2 extension.
+func ComputeWorkloadStateHMACV2(st WorkloadState, key []byte) (string, error) {
+	if len(key) == 0 {
+		return "", fmt.Errorf("empty manifest HMAC key")
+	}
+	if st.Ext == nil || st.Ext.V != WorkloadStateExtVersion {
+		return "", fmt.Errorf("workload state v2 extension missing or unsupported version")
+	}
+	canon := canonicalWorkloadStateV2{
+		V1:        toCanonicalWorkloadState(st),
+		UpdatedAt: st.UpdatedAt.UTC(),
+		KeyID:     strings.TrimSpace(st.HMACKeyID),
+		Ext:       *st.Ext,
+	}
+	payload, err := json.Marshal(canon)
+	if err != nil {
+		return "", fmt.Errorf("marshal canonical workload state v2: %w", err)
+	}
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write([]byte(WorkloadStateHMACV2Domain))
+	_, _ = mac.Write(payload)
+	return hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+type workloadStateIntegrityError struct {
+	msg string
+	err error
+}
+
+func (e *workloadStateIntegrityError) Error() string { return e.msg }
+func (e *workloadStateIntegrityError) Unwrap() error { return e.err }
+
+// IsWorkloadStateIntegrityError reports whether err indicates a WorkloadState
+// signature, tamper, logicalKey-mismatch, or malformed-payload failure rather
+// than a transient transport or HTTP error.
+func IsWorkloadStateIntegrityError(err error) bool {
+	var target *workloadStateIntegrityError
+	return errors.As(err, &target)
+}
+
+func workloadStateTamperedError(logicalKey string) error {
+	return &workloadStateIntegrityError{
+		msg: fmt.Sprintf("workload state %q HMAC-SHA256 verification failed: state.json tampered", logicalKey),
+	}
+}
+
+func isValidWorkloadStateExt(ext *WorkloadStateExt) bool {
+	if ext == nil || ext.V != WorkloadStateExtVersion || len(ext.Slots) > MaxWorkloadStateSlots {
+		return false
+	}
+	for _, s := range ext.Slots {
+		if strings.TrimSpace(s.SnapshotID) == "" || s.Attempts < 0 || s.Interruptions < 0 || s.PostRestoreCrashCount < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeWorkloadState(data []byte) (WorkloadState, error) {
+	var st WorkloadState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return WorkloadState{}, err
+	}
+	var presence struct {
+		Ext    json.RawMessage `json:"ext"`
+		HMACV2 json.RawMessage `json:"hmacV2"`
+	}
+	if err := json.Unmarshal(data, &presence); err != nil {
+		return WorkloadState{}, err
+	}
+	st.rawHasExt = len(presence.Ext) > 0
+	st.rawHasHMACV2 = len(presence.HMACV2) > 0
+	if st.rawHasExt {
+		trimmed := bytes.TrimSpace(presence.Ext)
+		if bytes.Equal(trimmed, []byte("null")) {
+			st.rawExtInvalid = true
+		} else {
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			dec.DisallowUnknownFields()
+			var strict WorkloadStateExt
+			if err := dec.Decode(&strict); err != nil {
+				st.rawExtInvalid = true
+			}
+		}
+	}
+	return st, nil
+}
+
 func (c *Client) verifyWorkloadStateSignature(st WorkloadState, allowUnsignedLegacy bool) error {
+	return c.verifyWorkloadStateSignatureWithResult(&st, allowUnsignedLegacy)
+}
+
+func (c *Client) verifyWorkloadStateSignatureWithResult(st *WorkloadState, allowUnsignedLegacy bool) error {
+	if st == nil {
+		return nil
+	}
+	st.V1Verified = false
+	st.V2Verified = false
 	if c == nil {
 		return nil
 	}
 	sig := strings.ToLower(strings.TrimSpace(st.HMACSHA256))
+	sigV2 := strings.ToLower(strings.TrimSpace(st.HMACV2))
+	hasExt := st.Ext != nil || st.rawHasExt
+	hasV2 := sigV2 != "" || st.rawHasHMACV2
+	extValid := !st.rawExtInvalid && isValidWorkloadStateExt(st.Ext)
+	hasPrimary := len(c.ManifestHMACKey) > 0
+	hasPrev := len(c.PreviousManifestHMACKey) > 0
+
 	if sig == "" {
 		if c.RequireSignedManifests && !allowUnsignedLegacy {
-			return fmt.Errorf("workload state %q missing required HMAC-SHA256 signature", st.LogicalKey)
+			return &workloadStateIntegrityError{
+				msg: fmt.Sprintf("workload state %q missing required HMAC-SHA256 signature", st.LogicalKey),
+			}
+		}
+		if hasV2 || hasExt {
+			return workloadStateTamperedError(st.LogicalKey)
 		}
 		return nil
 	}
-	hasPrimary := len(c.ManifestHMACKey) > 0
-	hasPrev := len(c.PreviousManifestHMACKey) > 0
 	if !hasPrimary && !hasPrev {
 		if c.RequireSignedManifests {
-			return fmt.Errorf("workload state %q requires HMAC-SHA256 verification, but no manifest HMAC key is configured", st.LogicalKey)
+			return &workloadStateIntegrityError{
+				msg: fmt.Sprintf("workload state %q requires HMAC-SHA256 verification, but no manifest HMAC key is configured", st.LogicalKey),
+			}
+		}
+		if (hasExt || hasV2) && (!hasExt || !hasV2 || sigV2 == "" || !extValid) {
+			return workloadStateTamperedError(st.LogicalKey)
 		}
 		return nil
 	}
@@ -114,7 +264,9 @@ func (c *Client) verifyWorkloadStateSignature(st WorkloadState, allowUnsignedLeg
 			candidates = append(candidates, c.PreviousManifestHMACKey)
 		}
 		if len(candidates) == 0 {
-			return fmt.Errorf("workload state %q signed with untrusted keyId %q", st.LogicalKey, keyID)
+			return &workloadStateIntegrityError{
+				msg: fmt.Sprintf("workload state %q signed with untrusted keyId %q", st.LogicalKey, keyID),
+			}
 		}
 	} else {
 		if hasPrimary {
@@ -124,16 +276,36 @@ func (c *Client) verifyWorkloadStateSignature(st WorkloadState, allowUnsignedLeg
 			candidates = append(candidates, c.PreviousManifestHMACKey)
 		}
 	}
+	var matchedKey []byte
 	for _, key := range candidates {
-		expected, err := ComputeWorkloadStateHMAC(st, key)
+		expected, err := ComputeWorkloadStateHMAC(*st, key)
 		if err != nil {
 			return err
 		}
 		if hmac.Equal([]byte(sig), []byte(expected)) {
-			return nil
+			matchedKey = key
+			break
 		}
 	}
-	return fmt.Errorf("workload state %q HMAC-SHA256 verification failed: state.json tampered", st.LogicalKey)
+	if matchedKey == nil {
+		return workloadStateTamperedError(st.LogicalKey)
+	}
+	if !hasExt && !hasV2 {
+		st.V1Verified = true
+		return nil
+	}
+	if !hasExt || !hasV2 || sigV2 == "" || !extValid {
+		st.V1Verified = false
+		return workloadStateTamperedError(st.LogicalKey)
+	}
+	expectedV2, err := ComputeWorkloadStateHMACV2(*st, matchedKey)
+	if err != nil || !hmac.Equal([]byte(sigV2), []byte(expectedV2)) {
+		st.V1Verified = false
+		return workloadStateTamperedError(st.LogicalKey)
+	}
+	st.V1Verified = true
+	st.V2Verified = true
+	return nil
 }
 
 // SanitizeLogicalKey converts a logical workload key (such as "default/spot-job")
@@ -172,8 +344,39 @@ func mergeWorkloadState(existing *WorkloadState, incoming WorkloadState) Workloa
 // incoming checkpoint, so a snapshot that definitively no longer exists is never carried
 // into a newer run's state. Counters still take the maximum of both.
 func mergeWorkloadStateWith(existing *WorkloadState, incoming WorkloadState, existingSnapshotUsable func(*WorkloadState) bool) WorkloadState {
+	return mergeWorkloadStateWithOptions(existing, incoming, existingSnapshotUsable, WorkloadStateSaveOptions{}, nil)
+}
+
+func mergeWorkloadStateWithOptions(
+	existing *WorkloadState,
+	incoming WorkloadState,
+	existingSnapshotUsable func(*WorkloadState) bool,
+	opts WorkloadStateSaveOptions,
+	excludedSet map[string]bool,
+) WorkloadState {
 	if existing == nil {
-		return incoming
+		merged := incoming
+		if len(excludedSet) > 0 && excludedSet[strings.TrimSpace(merged.PreviousSnapshotID)] {
+			merged.PreviousSnapshotID = ""
+			merged.PreviousSnapshotBucket = ""
+			merged.PreviousSnapshotCreatedAt = ""
+		}
+		merged.Ext = mergeWorkloadStateExt(nil, incoming, &merged, false, opts, excludedSet)
+		return merged
+	}
+	staleWriter := isStaleEpochWriter(existing, incoming, opts)
+	if staleWriter && (len(excludedSet) == 0 || !excludedSet[strings.TrimSpace(existing.LastSnapshotID)]) {
+		// Preserve the CAS-current record intact (clearing only an excluded
+		// previous snapshot) and let mergeWorkloadStateExt merge only surviving
+		// SecurityFingerprintMismatch slots.
+		merged := *existing
+		if len(excludedSet) > 0 && excludedSet[strings.TrimSpace(merged.PreviousSnapshotID)] {
+			merged.PreviousSnapshotID = ""
+			merged.PreviousSnapshotBucket = ""
+			merged.PreviousSnapshotCreatedAt = ""
+		}
+		merged.Ext = mergeWorkloadStateExt(existing, incoming, &merged, true, opts, excludedSet)
+		return merged
 	}
 	merged := incoming
 	if existing.PreemptionCount > merged.PreemptionCount {
@@ -192,10 +395,12 @@ func mergeWorkloadStateWith(existing *WorkloadState, incoming WorkloadState, exi
 		merged.ExplicitWorkloadKey = true
 	}
 
-	existingNewer := existing.PreemptionCount > incoming.PreemptionCount ||
+	existingNewer := staleWriter || existing.PreemptionCount > incoming.PreemptionCount ||
 		(!existing.UpdatedAt.IsZero() && !incoming.UpdatedAt.IsZero() && existing.UpdatedAt.After(incoming.UpdatedAt))
+	keptExistingSnap := false
 	if existingNewer && strings.TrimSpace(existing.LastSnapshotID) != "" && existing.LastSnapshotID != incoming.LastSnapshotID &&
 		(existingSnapshotUsable == nil || existingSnapshotUsable(existing)) {
+		keptExistingSnap = true
 		merged.LastSnapshotID = existing.LastSnapshotID
 		merged.SnapshotBucket = existing.SnapshotBucket
 		merged.LastSnapshotCreatedAt = existing.LastSnapshotCreatedAt
@@ -225,8 +430,328 @@ func mergeWorkloadStateWith(existing *WorkloadState, incoming WorkloadState, exi
 			merged.UpdatedAt = existing.UpdatedAt
 		}
 	}
+	if staleWriter {
+		merged.HibernautUID = existing.HibernautUID
+		merged.OwnerUID = existing.OwnerUID
+		merged.Phase = existing.Phase
+		if !existing.UpdatedAt.IsZero() {
+			merged.UpdatedAt = existing.UpdatedAt
+		}
+	}
+	if len(excludedSet) > 0 && excludedSet[strings.TrimSpace(merged.PreviousSnapshotID)] {
+		merged.PreviousSnapshotID = ""
+		merged.PreviousSnapshotBucket = ""
+		merged.PreviousSnapshotCreatedAt = ""
+	}
 	fillKnownSnapshotCreatedAts(&merged, existing)
+	merged.Ext = mergeWorkloadStateExt(existing, incoming, &merged, keptExistingSnap, opts, excludedSet)
 	return merged
+}
+
+// isStaleEpochWriter reports whether a non-bump incoming write observed a
+// strictly older ResetEpoch than existing and carries either a different
+// HibernautUID or slot charges. Its identity, phase, and UpdatedAt must not
+// overwrite the newer-epoch record (which would disarm delayed-writer checks
+// on subsequent syncs).
+func isStaleEpochWriter(existing *WorkloadState, incoming WorkloadState, opts WorkloadStateSaveOptions) bool {
+	if existing == nil {
+		return false
+	}
+	if opts.SecuritySlotOnly {
+		return true
+	}
+	if opts.NewSnapshotCommit || opts.BumpResetEpoch || existing.Ext == nil || incoming.Ext == nil {
+		return false
+	}
+	if existing.Ext.ResetEpoch <= incoming.Ext.ResetEpoch {
+		return false
+	}
+	if opts.InheritResetEpoch && incoming.Ext.ResetEpoch == 0 {
+		return false
+	}
+	exUID := strings.TrimSpace(existing.HibernautUID)
+	inUID := strings.TrimSpace(incoming.HibernautUID)
+	return (exUID != "" && exUID != inUID) || len(incoming.Ext.Slots) > 0
+}
+
+func isSecurityExhaustionSlot(s WorkloadStateSlot) bool {
+	return s.Exhausted && s.Reason == WorkloadStateReasonSecurityFingerprintMismatch
+}
+
+func hasSurvivingSecuritySlot(existing *WorkloadState, incoming WorkloadState, opts WorkloadStateSaveOptions) bool {
+	if existing == nil || incoming.Ext == nil {
+		return false
+	}
+	lastID := strings.TrimSpace(existing.LastSnapshotID)
+	lastBkt := strings.TrimSpace(existing.SnapshotBucket)
+	var exEpoch uint64
+	if existing.Ext != nil {
+		exEpoch = existing.Ext.ResetEpoch
+	}
+	inEpoch := incoming.Ext.ResetEpoch
+	if opts.InheritResetEpoch && inEpoch == 0 {
+		inEpoch = exEpoch
+	}
+	prevID := ""
+	prevBkt := ""
+	if exEpoch <= inEpoch {
+		prevID = strings.TrimSpace(existing.PreviousSnapshotID)
+		prevBkt = strings.TrimSpace(existing.PreviousSnapshotBucket)
+	}
+	if lastID == "" && prevID == "" {
+		return false
+	}
+	for _, raw := range incoming.Ext.Slots {
+		s := normalizeWorkloadStateSlot(raw)
+		if !isSecurityExhaustionSlot(s) {
+			continue
+		}
+		if (lastID != "" && s.SnapshotID == lastID && s.Bucket == lastBkt) ||
+			(prevID != "" && s.SnapshotID == prevID && s.Bucket == prevBkt) {
+			return true
+		}
+	}
+	return false
+}
+
+type workloadStateSlotKey struct {
+	snapshotID string
+	bucket     string
+}
+
+func normalizeWorkloadStateSlot(s WorkloadStateSlot) WorkloadStateSlot {
+	s.SnapshotID = strings.TrimSpace(s.SnapshotID)
+	s.Bucket = strings.TrimSpace(s.Bucket)
+	if s.Attempts < 0 {
+		s.Attempts = 0
+	}
+	if s.Interruptions < 0 {
+		s.Interruptions = 0
+	}
+	if s.PostRestoreCrashCount < 0 {
+		s.PostRestoreCrashCount = 0
+	}
+	s.Reason = strings.TrimSpace(s.Reason)
+	if len(s.Reason) > maxWorkloadStateSlotReasonBytes {
+		cut := maxWorkloadStateSlotReasonBytes
+		for cut > 0 && (s.Reason[cut]&0xc0) == 0x80 {
+			cut--
+		}
+		s.Reason = s.Reason[:cut]
+	}
+	if s.Attempts >= MaxGlobalRestoreAttemptsPerSnapshot {
+		s.Exhausted = true
+		if s.Reason == "" {
+			s.Reason = "global-attempts-exhausted"
+		}
+	}
+	return s
+}
+
+func mergeWorkloadStateSlot(a, b WorkloadStateSlot) WorkloadStateSlot {
+	a = normalizeWorkloadStateSlot(a)
+	b = normalizeWorkloadStateSlot(b)
+	reason := cmp.Or(b.Reason, a.Reason)
+	switch {
+	case (a.Exhausted && a.Reason == WorkloadStateReasonSecurityFingerprintMismatch) ||
+		(b.Exhausted && b.Reason == WorkloadStateReasonSecurityFingerprintMismatch):
+		reason = WorkloadStateReasonSecurityFingerprintMismatch
+	case b.Exhausted && b.Reason != "":
+		reason = b.Reason
+	case a.Exhausted && a.Reason != "":
+		reason = a.Reason
+	}
+	return normalizeWorkloadStateSlot(WorkloadStateSlot{
+		SnapshotID:            cmp.Or(a.SnapshotID, b.SnapshotID),
+		Bucket:                cmp.Or(a.Bucket, b.Bucket),
+		Attempts:              max(a.Attempts, b.Attempts),
+		Interruptions:         max(a.Interruptions, b.Interruptions),
+		PostRestoreCrashCount: max(a.PostRestoreCrashCount, b.PostRestoreCrashCount),
+		Exhausted:             a.Exhausted || b.Exhausted,
+		Reason:                reason,
+	})
+}
+
+func mergeWorkloadStateExt(
+	existing *WorkloadState,
+	incoming WorkloadState,
+	merged *WorkloadState,
+	keptExistingSnap bool,
+	opts WorkloadStateSaveOptions,
+	excludedSet map[string]bool,
+) *WorkloadStateExt {
+	var exExt *WorkloadStateExt
+	if existing != nil {
+		exExt = existing.Ext
+	}
+	inExt := incoming.Ext
+	if exExt == nil && inExt == nil && !opts.NewSnapshotCommit && !opts.BumpResetEpoch {
+		return nil
+	}
+	out := &WorkloadStateExt{V: WorkloadStateExtVersion}
+
+	mergedLastID := strings.TrimSpace(merged.LastSnapshotID)
+	mergedLastBkt := strings.TrimSpace(merged.SnapshotBucket)
+	mergedPrevID := strings.TrimSpace(merged.PreviousSnapshotID)
+	mergedPrevBkt := strings.TrimSpace(merged.PreviousSnapshotBucket)
+	exLastID := ""
+	if existing != nil {
+		exLastID = strings.TrimSpace(existing.LastSnapshotID)
+	}
+
+	switch {
+	case keptExistingSnap:
+		if exExt != nil {
+			out.TemplateHashV2 = strings.TrimSpace(exExt.TemplateHashV2)
+		}
+	case mergedLastID == "":
+		if strings.EqualFold(strings.TrimSpace(merged.Phase), "Failed") {
+			if inExt != nil && strings.TrimSpace(inExt.TemplateHashV2) != "" {
+				out.TemplateHashV2 = strings.TrimSpace(inExt.TemplateHashV2)
+			} else if exExt != nil {
+				out.TemplateHashV2 = strings.TrimSpace(exExt.TemplateHashV2)
+			}
+		} else {
+			out.TemplateHashV2 = ""
+		}
+	case inExt != nil && strings.TrimSpace(inExt.TemplateHashV2) != "":
+		out.TemplateHashV2 = strings.TrimSpace(inExt.TemplateHashV2)
+	case exExt != nil && exLastID == mergedLastID:
+		out.TemplateHashV2 = strings.TrimSpace(exExt.TemplateHashV2)
+	}
+
+	var exEpoch, inEpoch uint64
+	if exExt != nil {
+		exEpoch = exExt.ResetEpoch
+	}
+	if inExt != nil {
+		inEpoch = inExt.ResetEpoch
+	}
+
+	slotMap := make(map[workloadStateSlotKey]WorkloadStateSlot, 4)
+	addSlots := func(slots []WorkloadStateSlot) {
+		for _, raw := range slots {
+			s := normalizeWorkloadStateSlot(raw)
+			if s.SnapshotID == "" || (len(excludedSet) > 0 && excludedSet[s.SnapshotID]) {
+				continue
+			}
+			k := workloadStateSlotKey{snapshotID: s.SnapshotID, bucket: s.Bucket}
+			if prev, ok := slotMap[k]; ok {
+				slotMap[k] = mergeWorkloadStateSlot(prev, s)
+			} else {
+				slotMap[k] = s
+			}
+		}
+	}
+
+	addIncomingSlots := func(slots []WorkloadStateSlot) {
+		if !opts.SecuritySlotOnly {
+			addSlots(slots)
+			return
+		}
+		for _, raw := range slots {
+			s := normalizeWorkloadStateSlot(raw)
+			if isSecurityExhaustionSlot(s) {
+				addSlots([]WorkloadStateSlot{s})
+			}
+		}
+	}
+
+	isNewSnap := opts.NewSnapshotCommit && !opts.SecuritySlotOnly && !keptExistingSnap && mergedLastID != "" && (existing == nil || exLastID != mergedLastID)
+	switch {
+	case isNewSnap:
+		if exExt != nil {
+			out.ResetEpoch = exEpoch + 1
+		} else {
+			out.ResetEpoch = inEpoch + 1
+		}
+		if exExt != nil {
+			addSlots(exExt.Slots)
+		}
+		delete(slotMap, workloadStateSlotKey{snapshotID: mergedLastID, bucket: mergedLastBkt})
+		if inExt != nil {
+			addSlots(inExt.Slots)
+		}
+	case opts.BumpResetEpoch && !opts.SecuritySlotOnly && !keptExistingSnap:
+		if exExt != nil {
+			out.ResetEpoch = exEpoch + 1
+		} else {
+			out.ResetEpoch = inEpoch + 1
+		}
+		if exExt != nil {
+			addSlots(exExt.Slots)
+		}
+		if inExt != nil {
+			addSlots(inExt.Slots)
+		}
+		resetID := cmp.Or(strings.TrimSpace(opts.ResetSnapshotID), mergedLastID)
+		resetBkt := strings.TrimSpace(opts.ResetSnapshotBucket)
+		if strings.TrimSpace(opts.ResetSnapshotID) == "" {
+			resetBkt = mergedLastBkt
+		}
+		if resetID != "" {
+			delete(slotMap, workloadStateSlotKey{snapshotID: resetID, bucket: resetBkt})
+		}
+	case inExt == nil:
+		out.ResetEpoch = exEpoch
+		if exExt != nil {
+			addSlots(exExt.Slots)
+		}
+	case exExt == nil:
+		if opts.SecuritySlotOnly {
+			out.ResetEpoch = 0
+		} else {
+			out.ResetEpoch = inEpoch
+		}
+		addIncomingSlots(inExt.Slots)
+	default:
+		if opts.InheritResetEpoch && inEpoch == 0 {
+			inEpoch = exEpoch
+		}
+		switch {
+		case inEpoch > exEpoch:
+			// Non-bump writes must not advance ResetEpoch or wipe durable slots;
+			// only NewSnapshotCommit or BumpResetEpoch advances the epoch.
+			out.ResetEpoch = exEpoch
+			addSlots(exExt.Slots)
+			addIncomingSlots(inExt.Slots)
+		case exEpoch > inEpoch:
+			out.ResetEpoch = exEpoch
+			addSlots(exExt.Slots)
+			// Never drop a SecurityFingerprintMismatch exhaustion for the current
+			// snapshot even when the writer observed an older ResetEpoch.
+			if mergedLastID != "" {
+				for _, raw := range inExt.Slots {
+					s := normalizeWorkloadStateSlot(raw)
+					if s.SnapshotID == mergedLastID && s.Bucket == mergedLastBkt && isSecurityExhaustionSlot(s) {
+						addSlots([]WorkloadStateSlot{s})
+					}
+				}
+			}
+		default:
+			out.ResetEpoch = exEpoch
+			addSlots(exExt.Slots)
+			addIncomingSlots(inExt.Slots)
+		}
+	}
+
+	// Keep at most 2 slots ordered [newest, previous] keyed by (snapshotID, bucket).
+	var ordered []WorkloadStateSlot
+	if mergedLastID != "" && !excludedSet[mergedLastID] {
+		if s, ok := slotMap[workloadStateSlotKey{snapshotID: mergedLastID, bucket: mergedLastBkt}]; ok {
+			ordered = append(ordered, s)
+		}
+	}
+	if mergedPrevID != "" && !excludedSet[mergedPrevID] && (mergedPrevID != mergedLastID || mergedPrevBkt != mergedLastBkt) {
+		if s, ok := slotMap[workloadStateSlotKey{snapshotID: mergedPrevID, bucket: mergedPrevBkt}]; ok {
+			ordered = append(ordered, s)
+		}
+	}
+	if len(ordered) > MaxWorkloadStateSlots {
+		ordered = ordered[:MaxWorkloadStateSlots]
+	}
+	out.Slots = ordered
+	return out
 }
 
 // fillKnownSnapshotCreatedAts copies the commit timestamps that existing records for a snapshot
@@ -280,75 +805,250 @@ func (c *Client) SaveWorkloadState(ctx context.Context, st WorkloadState) error 
 // asynchronous object deletion completes. Concurrent newer preemptions referencing a different
 // snapshot ID remain protected by the merge check.
 func (c *Client) SaveWorkloadStateExcludingSnapshots(ctx context.Context, st WorkloadState, excludedSnapshotIDs ...string) error {
+	_, err := c.SaveWorkloadStateWithOptions(ctx, st, WorkloadStateSaveOptions{
+		ExcludedSnapshotIDs: excludedSnapshotIDs,
+	})
+	return err
+}
+
+func workloadStateSlotHasNewCharge(cur, base WorkloadStateSlot) bool {
+	cur = normalizeWorkloadStateSlot(cur)
+	base = normalizeWorkloadStateSlot(base)
+	if cur.Exhausted && !base.Exhausted {
+		return true
+	}
+	if isSecurityExhaustionSlot(cur) && !isSecurityExhaustionSlot(base) {
+		return true
+	}
+	return cur.Attempts > base.Attempts ||
+		cur.Interruptions > base.Interruptions ||
+		cur.PostRestoreCrashCount > base.PostRestoreCrashCount
+}
+
+func evaluateHealthyResetGuard(
+	existing *WorkloadState,
+	st WorkloadState,
+	opts WorkloadStateSaveOptions,
+	hasBaseline bool,
+	baseEpoch uint64,
+	baseSlot WorkloadStateSlot,
+) (skip bool, exEpoch uint64, exSlot WorkloadStateSlot) {
+	if existing == nil {
+		return opts.OnlyIfExists || opts.ExpectedResetEpoch != nil || opts.ExpectedResetSlot != nil || hasBaseline, 0, WorkloadStateSlot{}
+	}
+	resetID := cmp.Or(strings.TrimSpace(opts.ResetSnapshotID), strings.TrimSpace(st.LastSnapshotID))
+	resetBkt := strings.TrimSpace(opts.ResetSnapshotBucket)
+	if strings.TrimSpace(opts.ResetSnapshotID) == "" {
+		resetBkt = strings.TrimSpace(st.SnapshotBucket)
+	}
+	exLastID := strings.TrimSpace(existing.LastSnapshotID)
+	exLastBkt := strings.TrimSpace(existing.SnapshotBucket)
+	if existing.Ext != nil {
+		exEpoch = existing.Ext.ResetEpoch
+		if s, ok := existing.Ext.FindSlot(resetID, resetBkt); ok {
+			exSlot = normalizeWorkloadStateSlot(s)
+		} else if resetBkt != exLastBkt {
+			if s, ok := existing.Ext.FindSlot(resetID, exLastBkt); ok {
+				exSlot = normalizeWorkloadStateSlot(s)
+			}
+		}
+	}
+	// Never compare UpdatedAt here: routine controller syncs advance UpdatedAt
+	// without changing the snapshot, epoch, phase, or failure charges.
+	if resetID == "" || exLastID != resetID {
+		return true, exEpoch, exSlot
+	}
+	if resetBkt != "" && exLastBkt != "" && exLastBkt != resetBkt {
+		return true, exEpoch, exSlot
+	}
+	if strings.EqualFold(strings.TrimSpace(existing.Phase), "Failed") {
+		return true, exEpoch, exSlot
+	}
+	if opts.ExpectedResetEpoch != nil && exEpoch != *opts.ExpectedResetEpoch {
+		return true, exEpoch, exSlot
+	}
+	if opts.ExpectedResetSlot != nil && workloadStateSlotHasNewCharge(exSlot, *opts.ExpectedResetSlot) {
+		return true, exEpoch, exSlot
+	}
+	if hasBaseline && (exEpoch != baseEpoch || workloadStateSlotHasNewCharge(exSlot, baseSlot)) {
+		return true, exEpoch, exSlot
+	}
+	return false, exEpoch, exSlot
+}
+
+// SaveWorkloadStateWithOptions writes the logical workload checkpoint state using
+// ifGenerationMatch CAS with up to 3 read-modify-merge attempts, returning the persisted
+// state (or (nil, nil) when OnlyIfExists is set and no prior object exists).
+func (c *Client) SaveWorkloadStateWithOptions(ctx context.Context, st WorkloadState, opts WorkloadStateSaveOptions) (*WorkloadState, error) {
+	if opts.ResetSkipped != nil {
+		*opts.ResetSkipped = false
+	}
 	if SanitizeLogicalKey(st.LogicalKey) == "" {
-		return fmt.Errorf("empty WorkloadState.LogicalKey")
+		return nil, fmt.Errorf("empty WorkloadState.LogicalKey")
+	}
+	if st.Ext != nil {
+		if st.Ext.V != 0 && st.Ext.V != WorkloadStateExtVersion {
+			return nil, fmt.Errorf("unsupported WorkloadState.Ext.V %d (want %d)", st.Ext.V, WorkloadStateExtVersion)
+		}
+		st.Ext = st.Ext.Clone()
+		st.Ext.V = WorkloadStateExtVersion
 	}
 	if st.UpdatedAt.IsZero() {
 		st.UpdatedAt = time.Now().UTC()
+	} else {
+		st.UpdatedAt = st.UpdatedAt.UTC()
+	}
+	if opts.SecuritySlotOnly {
+		opts.OnlyIfExists = true
+	}
+	if opts.SecuritySlotOnly || opts.PreserveExistingSelection {
+		opts.NewSnapshotCommit = false
+		opts.BumpResetEpoch = false
 	}
 	var excludedSet map[string]bool
-	for _, rawID := range excludedSnapshotIDs {
+	for _, rawID := range opts.ExcludedSnapshotIDs {
 		if id := strings.TrimSpace(rawID); id != "" {
 			if excludedSet == nil {
-				excludedSet = make(map[string]bool, len(excludedSnapshotIDs))
+				excludedSet = make(map[string]bool, len(opts.ExcludedSnapshotIDs))
 			}
 			excludedSet[id] = true
 		}
 	}
 	objName := c.workloadStateObjectName(st.LogicalKey)
 
-	var lastErr error
+	var (
+		lastErr          error
+		hasResetBaseline bool
+		resetBaseEpoch   uint64
+		resetBaseSlot    WorkloadStateSlot
+	)
 	for attempt := 0; attempt < 3; attempt++ {
 		meta, notFound, metaErr := c.getOptionalObjectMetadata(ctx, objName)
 		if metaErr != nil {
-			return metaErr
+			return nil, metaErr
 		}
 
 		var existing *WorkloadState
+		priorSignedV2 := false
+		priorUnverified := false
+		dlNotFound := false
 		ifGen := ""
 		if notFound {
+			if opts.OnlyIfExists {
+				return nil, nil
+			}
 			ifGen = "0"
 		} else {
 			if meta != nil && strings.TrimSpace(meta.Generation) != "" {
 				ifGen = strings.TrimSpace(meta.Generation)
 			}
-			rawExisting, dlNotFound, dlErr := c.downloadOptionalBytesWithRetry(ctx, objName)
+			var rawExisting []byte
+			var dlErr error
+			rawExisting, dlNotFound, dlErr = c.downloadOptionalBytesWithRetry(ctx, objName)
 			if dlErr != nil {
-				return dlErr
+				return nil, dlErr
 			}
 			if dlNotFound {
+				if opts.OnlyIfExists {
+					return nil, nil
+				}
 				ifGen = "0"
-			} else if len(rawExisting) > 0 {
-				var parsed WorkloadState
-				if uErr := json.Unmarshal(rawExisting, &parsed); uErr == nil {
-					if vErr := c.verifyWorkloadStateSignature(parsed, !c.RequireSignedManifests); vErr == nil {
+			} else if len(rawExisting) == 0 {
+				priorUnverified = true
+				emptyErr := errors.New("empty state.json body")
+				metrics.Default().RecordWorkloadStateMalformedPrior("empty")
+				logWorkloadStateMalformedPrior(c.Bucket, st.LogicalKey, "empty", emptyErr)
+				if c.RequireSignedManifests && !opts.NewSnapshotCommit {
+					return nil, fmt.Errorf("prior workload state %q is empty: %w", st.LogicalKey, emptyErr)
+				}
+			} else {
+				parsed, uErr := decodeWorkloadState(rawExisting)
+				if uErr != nil {
+					priorUnverified = true
+					metrics.Default().RecordWorkloadStateMalformedPrior("unmarshal")
+					logWorkloadStateMalformedPrior(c.Bucket, st.LogicalKey, "unmarshal", uErr)
+					if c.RequireSignedManifests && !opts.NewSnapshotCommit {
+						return nil, fmt.Errorf("prior workload state %q is malformed JSON: %w", st.LogicalKey, uErr)
+					}
+				} else {
+					if strings.TrimSpace(parsed.HMACV2) != "" && strings.TrimSpace(parsed.HMACSHA256) != "" {
+						priorSignedV2 = true
+					}
+					if vErr := c.verifyWorkloadStateSignatureWithResult(&parsed, !c.RequireSignedManifests); vErr != nil {
+						priorUnverified = true
+						metrics.Default().RecordWorkloadStateMalformedPrior("signature")
+						logWorkloadStateMalformedPrior(c.Bucket, st.LogicalKey, "signature", vErr)
+						if c.RequireSignedManifests && !opts.NewSnapshotCommit {
+							return nil, fmt.Errorf("prior workload state %q failed signature verification: %w", st.LogicalKey, vErr)
+						}
+					} else {
 						existing = &parsed
 					}
 				}
 			}
 		}
 
-		candidate := mergeWorkloadStateWith(existing, st, func(ex *WorkloadState) bool {
-			if ex != nil && len(excludedSet) > 0 && excludedSet[strings.TrimSpace(ex.LastSnapshotID)] {
-				return false
+		if opts.SecuritySlotOnly && existing == nil {
+			return nil, nil
+		}
+		if opts.SecuritySlotOnly && len(c.ManifestHMACKey) == 0 && len(excludedSet) == 0 {
+			return existing, nil
+		}
+		if opts.BumpResetEpoch {
+			skip, exEpoch, exSlot := evaluateHealthyResetGuard(existing, st, opts, hasResetBaseline, resetBaseEpoch, resetBaseSlot)
+			if skip {
+				if opts.ResetSkipped != nil {
+					*opts.ResetSkipped = true
+				}
+				return existing, nil
 			}
-			missing, mErr := c.workloadStateSnapshotMissing(ctx, ex)
-			return mErr != nil || !missing
-		})
-		if len(excludedSet) > 0 && excludedSet[strings.TrimSpace(candidate.PreviousSnapshotID)] {
-			candidate.PreviousSnapshotID = ""
-			candidate.PreviousSnapshotBucket = ""
-			candidate.PreviousSnapshotCreatedAt = ""
+			if !notFound && !dlNotFound && (strings.TrimSpace(ifGen) == "" || strings.TrimSpace(ifGen) == "0") {
+				return nil, fmt.Errorf("refusing unversioned healthy reset write for %q: missing object generation", st.LogicalKey)
+			}
+			if existing != nil && !hasResetBaseline {
+				hasResetBaseline = true
+				resetBaseEpoch = exEpoch
+				resetBaseSlot = exSlot
+			}
+		}
+		staleWriter := isStaleEpochWriter(existing, st, opts)
+		if len(c.ManifestHMACKey) > 0 && staleWriter &&
+			len(excludedSet) == 0 && !hasSurvivingSecuritySlot(existing, st, opts) {
+			return existing, nil
+		}
+		var candidate WorkloadState
+		if opts.PreserveExistingSelection && !staleWriter {
+			if len(c.ManifestHMACKey) == 0 || (existing == nil && priorUnverified) {
+				return existing, nil
+			}
+			var write bool
+			var pErr error
+			candidate, write, pErr = c.mergeWorkloadStatePreservingSelection(ctx, existing, st, opts, excludedSet)
+			if pErr != nil {
+				return nil, pErr
+			}
+			if !write {
+				return existing, nil
+			}
+		} else {
+			candidate = mergeWorkloadStateWithOptions(existing, st, func(ex *WorkloadState) bool {
+				if ex != nil && len(excludedSet) > 0 && excludedSet[strings.TrimSpace(ex.LastSnapshotID)] {
+					return false
+				}
+				missing, mErr := c.workloadStateSnapshotMissing(ctx, ex)
+				return mErr != nil || !missing
+			}, opts, excludedSet)
 		}
 		if existing != nil && len(excludedSet) > 0 &&
 			(excludedSet[strings.TrimSpace(existing.LastSnapshotID)] || excludedSet[strings.TrimSpace(existing.PreviousSnapshotID)]) &&
 			!existing.UpdatedAt.IsZero() && !candidate.UpdatedAt.After(existing.UpdatedAt) {
 			candidate.UpdatedAt = existing.UpdatedAt.Add(time.Millisecond)
 		}
+		candidate.UpdatedAt = candidate.UpdatedAt.UTC()
 		if len(c.ManifestHMACKey) > 0 {
 			sig, sigErr := ComputeWorkloadStateHMAC(candidate, c.ManifestHMACKey)
 			if sigErr != nil {
-				return fmt.Errorf("sign WorkloadState: %w", sigErr)
+				return nil, fmt.Errorf("sign WorkloadState: %w", sigErr)
 			}
 			keyID := c.ManifestHMACKeyID
 			if keyID == "" {
@@ -356,23 +1056,267 @@ func (c *Client) SaveWorkloadStateExcludingSnapshots(ctx context.Context, st Wor
 			}
 			candidate.HMACKeyID = keyID
 			candidate.HMACSHA256 = sig
+			if candidate.Ext != nil {
+				sigV2, sigV2Err := ComputeWorkloadStateHMACV2(candidate, c.ManifestHMACKey)
+				if sigV2Err != nil {
+					return nil, fmt.Errorf("sign WorkloadState v2: %w", sigV2Err)
+				}
+				candidate.HMACV2 = sigV2
+			} else {
+				candidate.HMACV2 = ""
+			}
+		} else {
+			// Without a signing key, emit legacy-only v1 (omit both ext and hmacV2)
+			// and refuse to silently downgrade an existing signed v2 record to unsigned.
+			if priorSignedV2 || (existing != nil && (existing.V2Verified ||
+				(strings.TrimSpace(existing.HMACV2) != "" && strings.TrimSpace(existing.HMACSHA256) != ""))) {
+				return nil, fmt.Errorf("refusing to overwrite signed WorkloadState v2 %q without a configured manifest HMAC key", st.LogicalKey)
+			}
+			candidate.Ext = nil
+			candidate.HMACKeyID = ""
+			candidate.HMACSHA256 = ""
+			candidate.HMACV2 = ""
+			candidate.V1Verified = false
+			candidate.V2Verified = false
 		}
 		data, mErr := json.Marshal(candidate)
 		if mErr != nil {
-			return fmt.Errorf("marshal WorkloadState: %w", mErr)
+			return nil, fmt.Errorf("marshal WorkloadState: %w", mErr)
 		}
 		_, upErr := c.uploadBytesWithGenerationMatch(ctx, objName, data, "application/json", ifGen)
 		if upErr == nil {
-			return nil
+			return &candidate, nil
 		}
 		lastErr = upErr
 		var stErr *gcsHTTPStatusError
 		isS3Conflict := c.IsS3() && errors.As(upErr, &stErr) && stErr.StatusCode == http.StatusConflict
 		if !errors.Is(upErr, ErrPreconditionFailed) && !isS3Conflict {
-			return upErr
+			return nil, upErr
 		}
 	}
-	return fmt.Errorf("SaveWorkloadState CAS failed after 3 attempts for %s: %w", st.LogicalKey, lastErr)
+	return nil, fmt.Errorf("SaveWorkloadState CAS failed after 3 attempts for %s: %w", st.LogicalKey, lastErr)
+}
+
+func (c *Client) verifyPreviousSnapshotCommitted(ctx context.Context, st WorkloadState, snapID, bucket, container string) (string, string, bool, error) {
+	bkt := cmp.Or(strings.TrimSpace(bucket), strings.TrimSpace(c.Bucket))
+	cont := strings.TrimSpace(container)
+	if bkt == "" || cont == "" || snapID == "" {
+		return "", "", false, fmt.Errorf("workload state %q does not record previous snapshot bucket, container, and ID", st.LogicalKey)
+	}
+	client := c.WithBucket(bkt)
+	ns := strings.TrimSpace(st.Namespace)
+	if c.NamespaceIsolation {
+		if ns == "" {
+			return "", "", false, fmt.Errorf("workload state %q does not record its namespace", st.LogicalKey)
+		}
+		client = client.WithNamespace(ns)
+	}
+	idx, err := client.VerifySnapshotCommitted(ctx, snapID, cont)
+	if err != nil {
+		if IsTransientVerificationError(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return "", "", false, err
+		}
+		return "", "", false, nil
+	}
+	if ns != "" && idx != nil {
+		if idxNS := strings.TrimSpace(idx.Namespace); idxNS != "" && idxNS != ns {
+			return "", "", false, nil
+		}
+	}
+	return cont, bkt, true, nil
+}
+
+func (c *Client) mergeWorkloadStatePreservingSelection(
+	ctx context.Context,
+	existing *WorkloadState,
+	st WorkloadState,
+	opts WorkloadStateSaveOptions,
+	excludedSet map[string]bool,
+) (WorkloadState, bool, error) {
+	pID := strings.TrimSpace(st.PreviousSnapshotID)
+	pBkt := strings.TrimSpace(st.PreviousSnapshotBucket)
+	if pID == "" || st.Ext == nil || (len(excludedSet) > 0 && excludedSet[pID]) {
+		return WorkloadState{}, false, nil
+	}
+	var pSlots []WorkloadStateSlot
+	for _, raw := range st.Ext.Slots {
+		s := normalizeWorkloadStateSlot(raw)
+		if s.SnapshotID == pID && s.Bucket == pBkt {
+			pSlots = append(pSlots, s)
+		}
+	}
+	if len(pSlots) == 0 {
+		return WorkloadState{}, false, nil
+	}
+	pOnly := st
+	pOnly.Ext = st.Ext.Clone()
+	pOnly.Ext.Slots = pSlots
+	preserveOpts := opts
+	preserveOpts.NewSnapshotCommit = false
+	preserveOpts.BumpResetEpoch = false
+	preserveOpts.PreserveExistingSelection = false
+
+	contHint := strings.TrimSpace(st.ContainerName)
+	if contHint == "" && existing != nil {
+		contHint = strings.TrimSpace(existing.ContainerName)
+	}
+	verifyPrev := func(candBkt string) (string, string, bool, error) {
+		var (
+			resCont string
+			resBkt  string
+			ok      bool
+			vErr    error
+		)
+		if opts.VerifyPreviousSnapshotCommitted != nil {
+			resCont, resBkt, ok, vErr = opts.VerifyPreviousSnapshotCommitted(ctx, pID, candBkt, contHint)
+		} else {
+			resCont, resBkt, ok, vErr = c.verifyPreviousSnapshotCommitted(ctx, st, pID, candBkt, contHint)
+		}
+		if vErr != nil {
+			return "", "", false, fmt.Errorf("verify previous snapshot %s before saving WorkloadState %q: %w", pID, st.LogicalKey, vErr)
+		}
+		return strings.TrimSpace(resCont), strings.TrimSpace(resBkt), ok, nil
+	}
+	rewriteEmptySlotBucket := func(slots []WorkloadStateSlot, targetBkt string) {
+		for i := range slots {
+			if slots[i].SnapshotID == pID && slots[i].Bucket == "" {
+				slots[i].Bucket = targetBkt
+			}
+		}
+	}
+	withCarriedEmptyBucketSlot := func(ex *WorkloadState, targetBkt string) *WorkloadState {
+		if ex == nil || ex.Ext == nil || targetBkt == "" {
+			return ex
+		}
+		exSlot, found := ex.Ext.FindSlot(pID, "")
+		if !found {
+			return ex
+		}
+		exCopy := *ex
+		exCopy.Ext = ex.Ext.Clone()
+		exSlot.Bucket = targetBkt
+		exCopy.Ext.Slots = append(exCopy.Ext.Slots, exSlot)
+		return &exCopy
+	}
+
+	exPrevBkt := ""
+	if existing != nil {
+		exLast := strings.TrimSpace(existing.LastSnapshotID)
+		exLastBkt := strings.TrimSpace(existing.SnapshotBucket)
+		exPrev := strings.TrimSpace(existing.PreviousSnapshotID)
+		exPrevBkt = strings.TrimSpace(existing.PreviousSnapshotBucket)
+		if exLast != "" {
+			matchesLast := exLast == pID && exLastBkt == pBkt
+			matchesPrev := exPrev == pID && exPrevBkt == pBkt
+			merged := *existing
+			exForMerge := existing
+			verifiedCont := ""
+			if !matchesLast && !matchesPrev {
+				// Resolve symmetric missing-bucket matches only when ID matches
+				// and exactly one side omits the bucket; never conflate two
+				// distinct non-empty buckets.
+				if exLast == pID && (pBkt == "") != (exLastBkt == "") {
+					candBkt := cmp.Or(pBkt, exLastBkt)
+					resCont, resBkt, ok, vErr := verifyPrev(candBkt)
+					if vErr != nil {
+						return WorkloadState{}, false, vErr
+					}
+					if !ok || resBkt != candBkt {
+						return WorkloadState{}, false, nil
+					}
+					verifiedCont = resCont
+					if pBkt == "" {
+						rewriteEmptySlotBucket(pOnly.Ext.Slots, candBkt)
+					} else {
+						merged.SnapshotBucket = pBkt
+						exForMerge = withCarriedEmptyBucketSlot(existing, pBkt)
+					}
+					matchesLast = true
+				} else if exPrev == pID && (pBkt == "") != (exPrevBkt == "") {
+					candBkt := cmp.Or(pBkt, exPrevBkt)
+					resCont, resBkt, ok, vErr := verifyPrev(candBkt)
+					if vErr != nil {
+						return WorkloadState{}, false, vErr
+					}
+					if !ok || resBkt != candBkt {
+						return WorkloadState{}, false, nil
+					}
+					verifiedCont = resCont
+					if pBkt == "" {
+						rewriteEmptySlotBucket(pOnly.Ext.Slots, candBkt)
+					} else {
+						merged.PreviousSnapshotBucket = pBkt
+						exForMerge = withCarriedEmptyBucketSlot(existing, pBkt)
+					}
+					matchesPrev = true
+				}
+			}
+			attachPrev := !matchesLast && !matchesPrev && exLast != pID && exPrev == ""
+			if !matchesLast && !matchesPrev && !attachPrev {
+				// Unrelated stored selection: skip writing and let callers treat as synced.
+				return WorkloadState{}, false, nil
+			}
+			if attachPrev {
+				merged.PreviousSnapshotID = pID
+				merged.PreviousSnapshotBucket = pBkt
+				merged.PreviousSnapshotCreatedAt = strings.TrimSpace(st.PreviousSnapshotCreatedAt)
+			}
+			merged.PreemptionCount = max(merged.PreemptionCount, st.PreemptionCount)
+			merged.ColdRestartCount = max(merged.ColdRestartCount, st.ColdRestartCount)
+			if strings.TrimSpace(merged.ContainerName) == "" {
+				merged.ContainerName = cmp.Or(strings.TrimSpace(st.ContainerName), verifiedCont)
+			}
+			if merged.UpdatedAt.IsZero() ||
+				(strings.TrimSpace(existing.HibernautUID) == strings.TrimSpace(st.HibernautUID) && st.UpdatedAt.After(merged.UpdatedAt)) {
+				merged.UpdatedAt = st.UpdatedAt
+			}
+			fillKnownSnapshotCreatedAts(&merged, &st)
+			merged.Ext = mergeWorkloadStateExt(exForMerge, pOnly, &merged, true, preserveOpts, excludedSet)
+			return merged, true, nil
+		}
+		if strings.EqualFold(strings.TrimSpace(existing.Phase), "Failed") || exPrev == "" || exPrev != pID ||
+			(pBkt != "" && exPrevBkt != "" && exPrevBkt != pBkt) {
+			// Preserve deliberate clears, terminal Failed halts, and unrelated previous records.
+			return WorkloadState{}, false, nil
+		}
+	}
+
+	wantBkt := cmp.Or(pBkt, exPrevBkt)
+	resCont, resBkt, ok, vErr := verifyPrev(wantBkt)
+	if vErr != nil {
+		return WorkloadState{}, false, vErr
+	}
+	if !ok {
+		return WorkloadState{}, false, nil
+	}
+	if wantBkt != "" && resBkt != wantBkt {
+		return WorkloadState{}, false, nil
+	}
+	resolvedBkt := cmp.Or(resBkt, wantBkt)
+	promoted := pOnly
+	promoted.LastSnapshotID = pID
+	promoted.SnapshotBucket = resolvedBkt
+	promoted.LastSnapshotCreatedAt = strings.TrimSpace(st.PreviousSnapshotCreatedAt)
+	if promoted.LastSnapshotCreatedAt == "" && existing != nil {
+		promoted.LastSnapshotCreatedAt = strings.TrimSpace(existing.PreviousSnapshotCreatedAt)
+	}
+	promoted.PreviousSnapshotID = ""
+	promoted.PreviousSnapshotBucket = ""
+	promoted.PreviousSnapshotCreatedAt = ""
+	if resCont != "" {
+		promoted.ContainerName = resCont
+	}
+	exForMerge := existing
+	if exPrevBkt == "" && resolvedBkt != "" {
+		exForMerge = withCarriedEmptyBucketSlot(existing, resolvedBkt)
+	}
+	if pBkt == "" && resolvedBkt != "" {
+		rewriteEmptySlotBucket(promoted.Ext.Slots, resolvedBkt)
+	}
+	if strings.TrimSpace(promoted.Ext.TemplateHashV2) == "" && existing != nil && existing.Ext != nil {
+		promoted.Ext.TemplateHashV2 = strings.TrimSpace(existing.Ext.TemplateHashV2)
+	}
+	return mergeWorkloadStateWithOptions(exForMerge, promoted, nil, preserveOpts, excludedSet), true, nil
 }
 
 // LoadWorkloadState loads a previously persisted logical workload state from GCS.
@@ -390,14 +1334,19 @@ func (c *Client) LoadWorkloadState(ctx context.Context, logicalKey string) (*Wor
 	if notFound {
 		return nil, nil
 	}
-	var st WorkloadState
-	if err := json.Unmarshal(body, &st); err != nil {
-		return nil, fmt.Errorf("parse WorkloadState %s: %w", objName, err)
+	st, err := decodeWorkloadState(body)
+	if err != nil {
+		return nil, &workloadStateIntegrityError{
+			msg: fmt.Sprintf("parse WorkloadState %s: %v", objName, err),
+			err: err,
+		}
 	}
 	if SanitizeLogicalKey(st.LogicalKey) != "" && SanitizeLogicalKey(st.LogicalKey) != SanitizeLogicalKey(logicalKey) {
-		return nil, fmt.Errorf("workload state %s logicalKey mismatch: got %q, want %q", objName, st.LogicalKey, logicalKey)
+		return nil, &workloadStateIntegrityError{
+			msg: fmt.Sprintf("workload state %s logicalKey mismatch: got %q, want %q", objName, st.LogicalKey, logicalKey),
+		}
 	}
-	if err := c.verifyWorkloadStateSignature(st, false); err != nil {
+	if err := c.verifyWorkloadStateSignatureWithResult(&st, false); err != nil {
 		return nil, err
 	}
 	return &st, nil
@@ -618,11 +1567,11 @@ func (c *Client) ReferencedWorkloadSnapshotsWithBucketsAt(ctx context.Context, n
 			if notFound {
 				return nil
 			}
-			var st WorkloadState
-			if err := json.Unmarshal(data, &st); err != nil {
+			st, err := decodeWorkloadState(data)
+			if err != nil {
 				return fmt.Errorf("parse workload state %s: %w", itemName, err)
 			}
-			if err := c.verifyWorkloadStateSignature(st, !c.RequireSignedManifests); err != nil {
+			if err := c.verifyWorkloadStateSignatureWithResult(&st, !c.RequireSignedManifests); err != nil {
 				return fmt.Errorf("verify workload state %s: %w", itemName, err)
 			}
 			effectiveMaxAge := maxAge
@@ -844,6 +1793,7 @@ func IsTransientVerificationError(err error) bool {
 
 type gcsListItem struct {
 	Name        string `json:"name"`
+	Generation  string `json:"generation"`
 	Size        string `json:"size"`
 	CRC32C      string `json:"crc32c"`
 	TimeCreated string `json:"timeCreated"`
@@ -939,7 +1889,7 @@ func (c *Client) listObjectsWithPrefix(ctx context.Context, prefix string) ([]gc
 				return nil
 			})
 		} else {
-			u := fmt.Sprintf("%s/storage/v1/b/%s/o?prefix=%s&maxResults=1000&fields=nextPageToken,items(name,size,crc32c,timeCreated,updated)",
+			u := fmt.Sprintf("%s/storage/v1/b/%s/o?prefix=%s&maxResults=1000&fields=nextPageToken,items(name,generation,size,crc32c,timeCreated,updated)",
 				c.baseURL(), url.PathEscape(c.Bucket), url.QueryEscape(prefix))
 			if pageToken != "" {
 				u += "&pageToken=" + url.QueryEscape(pageToken)

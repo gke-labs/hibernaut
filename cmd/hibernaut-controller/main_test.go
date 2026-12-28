@@ -1288,9 +1288,21 @@ func newFakeControllerGCS(t *testing.T, bucket, prefix string) (*gcsstore.Client
 			}
 			crcB64 := encCRC(crc32.Checksum(body, castagnoli))
 			now := time.Now().UTC()
+			wantGen := strings.TrimSpace(r.URL.Query().Get("ifGenerationMatch"))
 			st.mu.Lock()
 			if st.buckets[bkt] == nil {
 				st.buckets[bkt] = make(map[string]fakeCtrlGCSObj)
+			}
+			if wantGen != "" {
+				curGen := "0"
+				if cur, ok := st.buckets[bkt][name]; ok {
+					curGen = strconv.FormatInt(max(cur.generation, 1), 10)
+				}
+				if curGen != wantGen {
+					st.mu.Unlock()
+					http.Error(w, "Precondition Failed: generation mismatch", http.StatusPreconditionFailed)
+					return
+				}
 			}
 			st.nextGen++
 			gen := st.nextGen

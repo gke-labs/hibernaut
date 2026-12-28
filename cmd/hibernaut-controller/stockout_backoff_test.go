@@ -137,25 +137,47 @@ func TestMultiKueueStockoutHoldExponentialBackoffAndReset(t *testing.T) {
 		setNow(getNow().Add(1 * time.Minute))
 	}
 
-	// Successful MultiKueue PodRunning resets the streak so the next hold starts back at 45s!
+	// Plain PodRunning (and cold start) must NOT reset the streak; only durable Resumed does!
 	runningPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "mk-worker-ok",
 			Namespace: "ml",
+			UID:       "pod-uid-ok",
 			Labels:    map[string]string{workload.LabelKueueQueueName: "lq-mk"},
+			Annotations: map[string]string{
+				workload.AnnotationMigrationName: "mk-job",
+			},
 		},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning},
 	}
-	ctrl.maybeResetLocalQueueStockoutStreakOnPodRunning(ctx, dmMK, runningPod)
+	resumedSM := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "hibernaut.gke.io/v1alpha1",
+		"kind":       "Hibernaut",
+		"metadata":   map[string]interface{}{"name": "mk-job", "namespace": "ml", "uid": "sm-uid-ok"},
+		"status": map[string]interface{}{
+			"phase":          "Resumed",
+			"activePod":      "mk-worker-ok",
+			"activePodUID":   "pod-uid-ok",
+			"lastSnapshotID": "snap-ok",
+		},
+	}}
+	ctrl.maybeResetLocalQueueStockoutStreakOnDurableResumed(ctx, resumedSM, dmMK, runningPod)
+	gotStillHeld, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("ml").Get(ctx, "lq-mk", metav1.GetOptions{})
+	if gotStillHeld.GetAnnotations()[annStockoutHoldStreak] == "" {
+		t.Fatalf("expected streak preserved on bare PodRunning without restored=true")
+	}
+	runningPod.Annotations["hibernaut.gke.io/restored"] = "true"
+	runningPod.Annotations[annRestoreFrom] = "snap-ok"
+	ctrl.maybeResetLocalQueueStockoutStreakOnDurableResumed(ctx, resumedSM, dmMK, runningPod)
 	gotReset, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("ml").Get(ctx, "lq-mk", metav1.GetOptions{})
 	if gotReset.GetAnnotations()[annStockoutHoldStreak] != "" {
-		t.Fatalf("expected streak cleared on PodRunning, got anns=%v", gotReset.GetAnnotations())
+		t.Fatalf("expected streak cleared on durable Resumed, got anns=%v", gotReset.GetAnnotations())
 	}
 	ctrl.applyLocalQueueStockoutHold(ctx, dmMK, nil)
 	gotAfterReset, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("ml").Get(ctx, "lq-mk", metav1.GetOptions{})
 	untilReset, _ := time.Parse(time.RFC3339, gotAfterReset.GetAnnotations()[annStockoutHoldUntil])
 	if gotDur := untilReset.Sub(getNow()); gotDur != 45*time.Second {
-		t.Fatalf("expected holdDuration reset to 45s after PodRunning, got %v", gotDur)
+		t.Fatalf("expected holdDuration reset to 45s after durable Resumed, got %v", gotDur)
 	}
 }
 
@@ -209,48 +231,84 @@ func TestStockoutStreakPruneFailClosedAndCustomCRDRetentionGuards(t *testing.T) 
 			t.Fatalf("expected streak to stay 1 during active hold, got %v", gotHeld.GetAnnotations())
 		}
 
-		// Pre-existing Running Pod (started at T-10m) reconciled WHILE hold is active must NOT wipe streak!
+		makeResumedSM := func(podName, podUID, snapID string) *unstructured.Unstructured {
+			return &unstructured.Unstructured{Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": "mk-guard", "namespace": "ml", "uid": "sm-guard-uid"},
+				"status": map[string]interface{}{
+					"phase":          "Resumed",
+					"activePod":      podName,
+					"activePodUID":   podUID,
+					"lastSnapshotID": snapID,
+				},
+			}}
+		}
+		// Pre-existing Resumed Pod (started at T-10m) reconciled WHILE hold is active must NOT wipe streak!
 		oldStart := metav1.NewTime(now.Add(-10 * time.Minute))
 		oldRunningPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:              "old-running-pod",
 				Namespace:         "ml",
+				UID:               "old-uid",
 				CreationTimestamp: oldStart,
 				Labels:            map[string]string{workload.LabelKueueQueueName: "lq-mk-guard"},
+				Annotations: map[string]string{
+					workload.AnnotationMigrationName: "mk-guard",
+					"hibernaut.gke.io/restored":      "true",
+					annRestoreFrom:                   "snap-old",
+				},
 			},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning, StartTime: &oldStart},
 		}
-		ctrl.maybeResetLocalQueueStockoutStreakOnPodRunning(ctx, dm, oldRunningPod)
+		oldSM := makeResumedSM("old-running-pod", "old-uid", "snap-old")
+		ctrl.maybeResetLocalQueueStockoutStreakOnDurableResumed(ctx, oldSM, dm, oldRunningPod)
 		gotDuringHold, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("ml").Get(ctx, "lq-mk-guard", metav1.GetOptions{})
 		if gotDuringHold.GetAnnotations()[annStockoutHoldStreak] != "1" {
-			t.Fatalf("expected streak preserved while hold is active despite concurrent Running Pod, got %v", gotDuringHold.GetAnnotations())
+			t.Fatalf("expected streak preserved while hold is active despite concurrent Resumed Pod, got %v", gotDuringHold.GetAnnotations())
 		}
 
 		// Release hold at T+50s, then reconcile the SAME pre-existing oldRunningPod -> streak MUST stay "1"!
 		curNow = now.Add(50 * time.Second)
 		ctrl.releaseExpiredLocalQueueStockoutHolds(ctx)
-		ctrl.maybeResetLocalQueueStockoutStreakOnPodRunning(ctx, dm, oldRunningPod)
+		ctrl.maybeResetLocalQueueStockoutStreakOnDurableResumed(ctx, oldSM, dm, oldRunningPod)
 		gotAfterOldPod, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("ml").Get(ctx, "lq-mk-guard", metav1.GetOptions{})
 		if gotAfterOldPod.GetAnnotations()[annStockoutHoldStreak] != "1" {
-			t.Fatalf("expected pre-hold Running Pod to NOT wipe streak after hold release, got %v", gotAfterOldPod.GetAnnotations())
+			t.Fatalf("expected pre-hold Resumed Pod to NOT wipe streak after hold release, got %v", gotAfterOldPod.GetAnnotations())
 		}
 
-		// Brand-new Pod started strictly AFTER hold release (T+60s) reaches Running -> streak MUST reset!
+		// Brand-new Pod started strictly AFTER hold release (T+60s): cold-start at T+180s does NOT reset;
+		// durable Resumed with matching CR UID, Pod UID, and snapshot DOES reset!
 		newStart := metav1.NewTime(now.Add(60 * time.Second))
 		newRunningPod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:              "new-running-pod",
 				Namespace:         "ml",
+				UID:               "new-uid",
 				CreationTimestamp: newStart,
 				Labels:            map[string]string{workload.LabelKueueQueueName: "lq-mk-guard"},
+				Annotations: map[string]string{
+					workload.AnnotationMigrationName: "mk-guard",
+					"hibernaut.gke.io/restored":      "true",
+					annRestoreFrom:                   "snap-new",
+				},
 			},
 			Status: corev1.PodStatus{Phase: corev1.PodRunning, StartTime: &newStart},
 		}
-		curNow = now.Add(65 * time.Second)
-		ctrl.maybeResetLocalQueueStockoutStreakOnPodRunning(ctx, dm, newRunningPod)
+		curNow = now.Add(180 * time.Second)
+		coldSM := makeResumedSM("new-running-pod", "new-uid", "snap-new")
+		_ = unstructured.SetNestedField(coldSM.Object, "Running (ColdRestart)", "status", "phase")
+		ctrl.maybeResetLocalQueueStockoutStreakOnDurableResumed(ctx, coldSM, dm, newRunningPod)
+		ctrl.maybeResetLocalQueueStockoutStreakOnDurableResumed(ctx, makeResumedSM("new-running-pod", "wrong-uid", "snap-new"), dm, newRunningPod)
+		ctrl.maybeResetLocalQueueStockoutStreakOnDurableResumed(ctx, makeResumedSM("new-running-pod", "new-uid", "wrong-snap"), dm, newRunningPod)
+		gotAfterBad, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("ml").Get(ctx, "lq-mk-guard", metav1.GetOptions{})
+		if gotAfterBad.GetAnnotations()[annStockoutHoldStreak] != "1" {
+			t.Fatalf("expected cold-start/mismatch NOT to reset streak, got %v", gotAfterBad.GetAnnotations())
+		}
+		ctrl.maybeResetLocalQueueStockoutStreakOnDurableResumed(ctx, makeResumedSM("new-running-pod", "new-uid", "snap-new"), dm, newRunningPod)
 		gotAfterNewPod, _ := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("ml").Get(ctx, "lq-mk-guard", metav1.GetOptions{})
 		if gotAfterNewPod.GetAnnotations()[annStockoutHoldStreak] != "" {
-			t.Fatalf("expected post-release Running Pod to reset streak, got %v", gotAfterNewPod.GetAnnotations())
+			t.Fatalf("expected post-release durable Resumed Pod to reset streak, got %v", gotAfterNewPod.GetAnnotations())
 		}
 	})
 

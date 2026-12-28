@@ -55,9 +55,20 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 	hydrationBudget := c.effectiveReconcileHydrationPassBudget()
 	var passHydrationSpent time.Duration
 	desiredKeys := make([]string, 0, len(desired))
+	c.passDesiredKeys = make(map[string]bool, len(desired))
 	for k := range desired {
 		desiredKeys = append(desiredKeys, k)
+		c.passDesiredKeys[k] = true
 	}
+	c.passGangStockoutChecks = make(map[string]string)
+	c.passDrainedEmptySiblings = make(map[string]struct{})
+	c.passGangStockoutInlineSyncs = 0
+	defer func() {
+		c.passDesiredKeys = nil
+		c.passGangStockoutChecks = nil
+		c.passDrainedEmptySiblings = nil
+		c.passGangStockoutInlineSyncs = 0
+	}()
 	slices.Sort(desiredKeys)
 	for _, key := range desiredKeys {
 		dm := desired[key]
@@ -119,6 +130,7 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 		if sm.GetDeletionTimestamp() != nil {
 			continue
 		}
+		passUID := sm.GetUID()
 		if !dm.Completed && dm.WorkloadKind == workload.KindPod {
 			smPhaseNow, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
 			smCleanedNow, _, _ := unstructured.NestedBool(sm.Object, "status", "gcCleanedUp")
@@ -240,6 +252,7 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 						continue
 					}
 					sm = recreatedSM
+					passUID = sm.GetUID()
 				} else {
 					// Clean Run 1 metadata/labels/annotations/spec via conflict-retried Update
 					// BEFORE transitioning status out of Completed, failing closed if metadata
@@ -505,6 +518,22 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 			} else if curAnns != nil && curAnns[workload.AnnotationKueuePreempted] != "" && !dm.Suspended {
 				needAnns = true
 			}
+			clearHydratedBase, seedHydratedSnap, seedHydratedAttempts := desiredHydratedRestoreBaselineChange(sm, dm.CrossCluster || hasCrossClusterMetadata(dm.Labels, dm.Annotations))
+			if clearHydratedBase || seedHydratedSnap != "" {
+				needAnns = true
+			}
+			wantDeployTH2 := ""
+			if dm.WorkloadKind == workload.KindDeployment && !hibernautHasLiveSnapshot(sm) {
+				storedTH2 := strings.TrimSpace(curAnns[workload.AnnotationTemplateHashV2])
+				storedHash, _, _ := unstructured.NestedString(sm.Object, "status", "templateHash")
+				if storedTH2 != "" && strings.TrimSpace(storedHash) != "" &&
+					strings.TrimSpace(dm.TemplateHash) == strings.TrimSpace(storedHash) &&
+					workload.IsValidTemplateHashV2(strings.TrimSpace(dm.TemplateHashV2)) &&
+					storedTH2 != strings.TrimSpace(dm.TemplateHashV2) {
+					wantDeployTH2 = strings.TrimSpace(dm.TemplateHashV2)
+					needAnns = true
+				}
+			}
 			metaChanged := needFinalizer || needFB || needPrebuilt || needExplicit || needFP || needLabels || needAnns
 			if metaChanged {
 				smCopy := sm.DeepCopy()
@@ -553,6 +582,16 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 					} else if anns[workload.AnnotationKueuePreempted] != "" && !dm.Suspended {
 						delete(anns, workload.AnnotationKueuePreempted)
 					}
+					if seedHydratedSnap != "" {
+						anns[workload.AnnotationHydratedRestoreSnapshot] = seedHydratedSnap
+						anns[workload.AnnotationHydratedRestoreAttempts] = seedHydratedAttempts
+					} else if clearHydratedBase {
+						delete(anns, workload.AnnotationHydratedRestoreSnapshot)
+						delete(anns, workload.AnnotationHydratedRestoreAttempts)
+					}
+					if wantDeployTH2 != "" {
+						anns[workload.AnnotationTemplateHashV2] = wantDeployTH2
+					}
 					if len(anns) == 0 {
 						smCopy.SetAnnotations(nil)
 					} else {
@@ -581,6 +620,8 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 		}
 
 		// Section 4.3: Reflect Kueue Priority Preemption / Suspension state onto Hibernaut status.
+		passReplaced := false
+		stepPre, hadStepPre := c.getPendingNewSnapshotCommit(key)
 		curKueueEvicted, _, _ := unstructured.NestedBool(sm.Object, "status", "kueueEvicted")
 		curPhase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
 		curInProg, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotID")
@@ -608,11 +649,21 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 			} else {
 				status["message"] = evMsg
 			}
+			preTS := parseHibernautStatusTime(sm, "lastTransitionTime")
 			status["lastTransitionTime"] = c.now().UTC().Format(time.RFC3339)
 			_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
-			if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil {
+			if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil && updated != nil {
+				preSyncOpts := c.recordPhaseOnlyTransition(sm.GetUID(), preTS, updated)
 				sm = updated
-				c.syncWorkloadStateToGCS(ctx, sm, dm.LogicalKey)
+				if syncRes, syncErr := c.syncWorkloadStateToGCSWithOptions(ctx, sm, dm.LogicalKey, preSyncOpts); syncErr != nil {
+					c.markWorkloadStateSyncRetry(key, c.now())
+				} else if !syncRes.skipped {
+					c.clearWorkloadStateSyncRetry(key)
+				} else if !syncRes.notFound && (syncRes.liveSM == nil || syncRes.liveSM.GetUID() == sm.GetUID()) {
+					c.clearWorkloadStateSyncRetryIfNoPendingCommit(key, sm.GetUID())
+				} else {
+					passReplaced = true
+				}
 			}
 			c.emitEvent(ctx, corev1.EventTypeNormal, events.ReasonKueueSuspended, evMsg,
 				events.RefFromUnstructured(sm, "hibernaut.gke.io/v1alpha1", "Hibernaut"),
@@ -634,11 +685,21 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 			status["currentNode"] = ""
 			status["targetNode"] = ""
 			status["message"] = evMsg
+			preTS := parseHibernautStatusTime(sm, "lastTransitionTime")
 			status["lastTransitionTime"] = c.now().UTC().Format(time.RFC3339)
 			_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
-			if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil {
+			if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil && updated != nil {
+				preSyncOpts := c.recordPhaseOnlyTransition(sm.GetUID(), preTS, updated)
 				sm = updated
-				c.syncWorkloadStateToGCS(ctx, sm, dm.LogicalKey)
+				if syncRes, syncErr := c.syncWorkloadStateToGCSWithOptions(ctx, sm, dm.LogicalKey, preSyncOpts); syncErr != nil {
+					c.markWorkloadStateSyncRetry(key, c.now())
+				} else if !syncRes.skipped {
+					c.clearWorkloadStateSyncRetry(key)
+				} else if !syncRes.notFound && (syncRes.liveSM == nil || syncRes.liveSM.GetUID() == sm.GetUID()) {
+					c.clearWorkloadStateSyncRetryIfNoPendingCommit(key, sm.GetUID())
+				} else {
+					passReplaced = true
+				}
 			}
 		} else if !dm.Suspended && !dm.KueueEvicted && curKueueEvicted {
 			if _, hasStatus, _ := unstructured.NestedMap(sm.Object, "status"); hasStatus {
@@ -659,13 +720,20 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 							status["phase"] = "Pending"
 						}
 					}
+					preTS := parseHibernautStatusTime(sm, "lastTransitionTime")
 					status["lastTransitionTime"] = c.now().UTC().Format(time.RFC3339)
 					_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
-					if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil {
+					if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil && updated != nil {
+						c.recordPhaseOnlyTransition(sm.GetUID(), preTS, updated)
 						sm = updated
 					}
 				}
 			}
+		}
+
+		if passReplaced {
+			c.clearContradictedPendingNewSnapshotCommit(key, passUID, stepPre, hadStepPre, "")
+			continue
 		}
 
 		// If Kueue re-admitted the workload (!dm.Suspended && !dm.KueueEvicted)
@@ -681,11 +749,19 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 
 		// Stamp status.targetNode when an active or replacement Pod is scheduled onto a node
 		// so node-scoped admission policies and agent actions authorize the destination node.
-		sm = c.syncScheduledTargetNode(ctx, sm, dm)
+		stepPre, hadStepPre = c.getPendingNewSnapshotCommit(key)
+		sm, passReplaced = c.syncScheduledTargetNodeChecked(ctx, sm, dm)
+		if passReplaced || sm == nil || hibernautUIDChanged(passUID, sm.GetUID()) {
+			if passReplaced || sm != nil {
+				c.clearContradictedPendingNewSnapshotCommit(key, passUID, stepPre, hadStepPre, "")
+			}
+			continue
+		}
 
 		// Layer 2 WorkloadKeyCollision detection: surface multi-Pod collisions on status.collision
 		// and emit a Warning Event when >1 active non-terminal Pods bind to the same migration
 		// without distinct replica-index discriminators.
+		stepPre, hadStepPre = c.getPendingNewSnapshotCommit(key)
 		if !dm.Completed {
 			sm = c.reconcileWorkloadKeyCollision(ctx, sm, dm)
 		}
@@ -708,10 +784,27 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 		// Section 5.2 preview / Kueue stockout failover: if hibernaut.gke.io/stockout-evict-after
 		// is configured and a replacement pod has been Unschedulable past the threshold, mark the
 		// Kueue Workload for eviction / suspend so MultiKueue can fail over to another region.
-		c.checkStockoutFailover(ctx, sm, dm)
+		if sm == nil || hibernautUIDChanged(passUID, sm.GetUID()) {
+			if sm != nil {
+				c.clearContradictedPendingNewSnapshotCommit(key, passUID, stepPre, hadStepPre, "")
+			}
+			continue
+		}
+		stepPre, hadStepPre = c.getPendingNewSnapshotCommit(key)
+		if c.checkStockoutFailoverChecked(ctx, sm, dm) {
+			c.clearContradictedPendingNewSnapshotCommit(key, passUID, stepPre, hadStepPre, "")
+			continue
+		}
 
 		if !dm.Completed {
-			sm = c.reconcileInterruptedOrSupersededSnapshots(ctx, sm, dm)
+			stepPre, hadStepPre = c.getPendingNewSnapshotCommit(key)
+			sm, passReplaced = c.reconcileInterruptedOrSupersededSnapshotsChecked(ctx, sm, dm)
+			if passReplaced || sm == nil || hibernautUIDChanged(passUID, sm.GetUID()) {
+				if passReplaced || sm != nil {
+					c.clearContradictedPendingNewSnapshotCommit(key, passUID, stepPre, hadStepPre, "")
+				}
+				continue
+			}
 		}
 
 		// Enforce terminal halt on parent JobSet/PyTorchJob/Job when Hibernaut enters Failed
@@ -731,14 +824,76 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 		// Periodically refresh WorkloadState.UpdatedAt in GCS while a workload holds a
 		// committed checkpoint (for example while Suspended >24h awaiting MultiKueue quota)
 		// so ReferencedWorkloadSnapshots never treats active suspended checkpoints as stale.
-		if !dm.Completed && c.currentGCSClient() != nil {
-			if lastSnap, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID"); strings.TrimSpace(lastSnap) != "" {
+		if gcs := c.currentGCSClient(); !dm.Completed && gcs != nil {
+			lastSnap, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
+			lastSnap = strings.TrimSpace(lastSnap)
+			if lastSnap != "" {
 				if c.lastStateHeartbeat == nil {
 					c.lastStateHeartbeat = make(map[string]time.Time)
 				}
-				if time.Since(c.lastStateHeartbeat[key]) >= workloadStateHeartbeat {
-					c.lastStateHeartbeat[key] = time.Now()
-					c.syncWorkloadStateToGCS(ctx, sm, dm.LogicalKey)
+				nowSync := c.now()
+				retryPending, retryDue := c.workloadStateSyncRetryState(key, nowSync)
+				heartbeatDue := time.Since(c.lastStateHeartbeat[key]) >= workloadStateHeartbeat
+				syncAlreadyDue := retryDue || (!retryPending && heartbeatDue)
+				slotSig := ""
+				slotChanged := false
+				hasSigningKey := len(gcs.ManifestHMACKey) > 0
+				isCrossClusterSync := dm.CrossCluster || smIsCrossCluster(sm) || hasCrossClusterMetadata(dm.Labels, dm.Annotations) ||
+					(hasKueueWorkloadMetadata(dm) && c.hasMultiKueueOriginWorkload(ctx, dm))
+				if isCrossClusterSync && hasSigningKey {
+					slotSig = workloadStateSlotSignature(sm, nowSync)
+					if slotSig == "" {
+						if !syncAlreadyDue {
+							preEntry, hadPreEntry := c.getPendingNewSnapshotCommit(key)
+							live, replaced, notFound := c.clearSuppressionOnZeroReset(ctx, c.dynClient, key, sm, false, true)
+							if replaced || notFound {
+								c.clearContradictedPendingNewSnapshotCommit(key, sm.GetUID(), preEntry, hadPreEntry, "")
+								continue
+							}
+							if live != nil {
+								liveLast, _, _ := unstructured.NestedString(live.Object, "status", "lastSnapshotID")
+								if strings.TrimSpace(liveLast) == "" {
+									liveInProg, _, _ := unstructured.NestedString(live.Object, "status", "inProgressSnapshotID")
+									c.clearContradictedPendingNewSnapshotCommit(key, sm.GetUID(), preEntry, hadPreEntry, liveInProg)
+								}
+							}
+							delete(c.lastStateSlotSig, key)
+						}
+					} else if c.lastStateSlotSig[key] != slotSig {
+						slotChanged = true
+					}
+				} else if !hasSigningKey && !syncAlreadyDue {
+					delete(c.lastStateSlotSig, key)
+				}
+				shouldSync := syncAlreadyDue || (!retryPending && slotChanged)
+				if shouldSync {
+					if syncRes, syncErr := c.syncWorkloadStateToGCSWithOptions(ctx, sm, dm.LogicalKey, workloadStateSyncOptions{
+						verifyLiveSelection: true,
+					}); syncErr != nil {
+						c.markWorkloadStateSyncRetry(key, nowSync)
+					} else {
+						if syncRes.notFound || (syncRes.liveSM != nil && hibernautUIDChanged(passUID, syncRes.liveSM.GetUID())) {
+							continue
+						}
+						if !syncRes.skipped {
+							c.lastStateHeartbeat[key] = time.Now()
+							c.clearWorkloadStateSyncRetry(key)
+						} else if syncRes.liveSM == nil || syncRes.liveSM.GetUID() == sm.GetUID() {
+							liveInProg := ""
+							if syncRes.liveSM != nil {
+								liveInProg, _, _ = unstructured.NestedString(syncRes.liveSM.Object, "status", "inProgressSnapshotID")
+							}
+							c.settleWorkloadStateSyncRetryOnSkip(key, sm.GetUID(), liveInProg, nowSync)
+						}
+						if syncRes.signed && !syncRes.epochSuperseded && !syncRes.skipped && syncRes.syncedSlotSig != "" {
+							if c.lastStateSlotSig == nil {
+								c.lastStateSlotSig = make(map[string]string)
+							}
+							c.lastStateSlotSig[key] = syncRes.syncedSlotSig
+						} else {
+							delete(c.lastStateSlotSig, key)
+						}
+					}
 				}
 			}
 		}
@@ -747,7 +902,7 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 			phase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
 			gcCleanedUp, _, _ := unstructured.NestedBool(sm.Object, "status", "gcCleanedUp")
 			now := c.now()
-			if phase == "Completed" && !gcCleanedUp && c.shouldBackoffGCRetry(gcRetryKey(sm), now) {
+			if phase == "Completed" && !gcCleanedUp && (c.shouldBackoffGCRetry(gcRetryKey(sm), now) || c.shouldBackoffGCPinDefer(gcRetryKey(sm), now)) {
 				// Respect per-UID GC backoff while a completed live workload awaits retry.
 			} else if (phase != "Completed" || !gcCleanedUp) && c.confirmWorkloadLiveCompleted(ctx, dm) {
 				liveSM, liveErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).Get(ctx, dm.Name, metav1.GetOptions{})
@@ -759,18 +914,33 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 					gcSummary := ""
 					shouldWriteStatus := livePhase != "Completed" || !liveCleanedUp
 					if gcs := c.currentGCSClient(); gcs != nil && !liveCleanedUp {
-						if c.shouldBackoffGCRetry(liveUIDKey, now) {
+						if c.shouldBackoffGCRetry(liveUIDKey, now) || c.shouldBackoffGCPinDefer(liveUIDKey, now) {
 							updates["gcCleanedUp"] = false
 							shouldWriteStatus = livePhase != "Completed"
 						} else {
-							// Share garbageCollectHibernautStorage so
+							// Share garbageCollectHibernautStorage's WorkloadState-first ordering so
 							// completed-workload GC always deletes WorkloadState in owned bucket(s) FIRST
-							// before deleting any snapshot, treats peer allowedBuckets as non-blocking, and
-							// records gcCleanedUp (clearing snapshot IDs) only once storage cleanup succeeds.
+							// before deleting any snapshot, treats peer allowedBuckets as non-blocking,
+							// defers without deleting WorkloadState or clearing status while a snapshot is
+							// actively gang-pinned, and records gcCleanedUp (clearing snapshot IDs) only
+							// once storage cleanup succeeds.
 							validKey := isValidNamespaceLogicalKey(dm.Namespace, dm.LogicalKey)
-							deletedCount, reclaimedBytes, gcErr := c.garbageCollectHibernautStorage(ctx, gcs, liveSM.DeepCopy(), dm.LogicalKey, validKey)
+							deletedCount, reclaimedBytes, gcErr := c.garbageCollectCompletedHibernautStorage(ctx, gcs, liveSM.DeepCopy(), dm.LogicalKey, validKey)
 							stateCleared := gcErr == nil
-							if gcErr != nil {
+							var pinActive *gangPinActiveDeleteError
+							if errors.As(gcErr, &pinActive) {
+								deferDelay := c.recordGCPinDefer(liveUIDKey, now)
+								if deferDelay > 0 {
+									if c.allowRateLimitedWarning("gang-pin-active-deferred:"+dm.Namespace+"/"+dm.Name, time.Minute) {
+										c.log.Info("Deferring completed-workload GCS GC while snapshot remains pinned by active gang state; backing off",
+											"hibernaut", dm.Name, "namespace", dm.Namespace, "logicalKey", dm.LogicalKey,
+											"snapshotID", pinActive.snapshotID, "nextDelay", deferDelay.String())
+									}
+								} else {
+									c.log.V(1).Info("Deferring completed-workload GCS GC while snapshot remains pinned by active gang state; retrying on next reconcile",
+										"hibernaut", dm.Name, "namespace", dm.Namespace, "logicalKey", dm.LogicalKey, "snapshotID", pinActive.snapshotID)
+								}
+							} else if gcErr != nil {
 								persistedFirst := parsePersistedGCFirstFailedAt(liveSM)
 								_, retryAge, nextDelay := c.recordGCFailureWithSeed(liveUIDKey, now, false, persistedFirst)
 								seedAt := persistedFirst
@@ -840,13 +1010,24 @@ func (c *Controller) reconcileWorkloads(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	c.pruneHydrationBackoff(activeMigrations)
 	c.prunePendingRecreateBackoff(activeMigrations)
+	for k := range c.lastStateSlotSig {
+		if activeMigrations[k] {
+			continue
+		}
+		if ns, name, ok := strings.Cut(k, "/"); ok {
+			if cached, cachedOK := c.getCachedHibernautReadOnly(ns, name); cachedOK && cached != nil && cached.GetDeletionTimestamp() == nil {
+				continue
+			}
+		}
+		delete(c.lastStateSlotSig, k)
+	}
 	c.reconcileDeadNodePods(ctx, desired)
 	c.reconcileRestoreSlots(ctx)
 	c.releaseExpiredLocalQueueStockoutHolds(ctx)
 	c.reconcileExpiredControllerRequeueAt(ctx)
 	c.reconcileHibernautsAndGC(ctx, activeMigrations)
+	c.pruneHydrationBackoffWithContext(ctx, activeMigrations)
 }
 
 func (c *Controller) reconcileWorkloadKeyCollision(ctx context.Context, sm *unstructured.Unstructured, dm desiredMigration) *unstructured.Unstructured {
@@ -945,10 +1126,15 @@ func (c *Controller) reconcileWorkloadKeyCollision(ctx context.Context, sm *unst
 			} else {
 				status["message"] = colMsg
 			}
+			preTS := parseHibernautStatusTime(sm, "lastTransitionTime")
+			preChargeSig := workloadStateRawChargeSignature(sm)
 			status["lastTransitionTime"] = c.now().UTC().Format(time.RFC3339)
 			_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
 			if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil && updated != nil {
 				c.detectAndWarnStaleCRDSchema(ctx, dm.Namespace, dm.Name, status, updated)
+				if preChargeSig != "" && workloadStateRawChargeSignature(updated) == preChargeSig {
+					c.recordPhaseOnlyTransition(sm.GetUID(), preTS, updated)
+				}
 				sm = updated
 			}
 		}

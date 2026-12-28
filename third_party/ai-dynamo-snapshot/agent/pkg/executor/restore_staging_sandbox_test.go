@@ -1245,6 +1245,8 @@ func TestCRIUPatchIntegrityAndRestoreMntNsHandoff(t *testing.T) {
 		`"--extract-criu-tmpfs-fd=3"`,
 		`"/.criu.mntns.XXXXXX"`,
 		`chmod(mnt_roots, hibernaut_in_container_mntns ? 0700 : 0777)`,
+		`getenv("HIBERNAUT_SKIP_ORPHAN_EPOLL")`,
+		`skipping orphaned target pid %d efd %d tfd %d toff %u (not open in owner)`,
 	} {
 		if !strings.Contains(patchText, requiredSnippet) {
 			t.Fatalf("missing required confinement snippet %q in criu-gke-hibernaut.patch", requiredSnippet)

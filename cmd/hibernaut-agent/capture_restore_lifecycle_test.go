@@ -17,6 +17,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -58,6 +59,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/pkg/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gang"
 	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/internalauth"
 	"github.com/gke-labs/hibernaut/pkg/metrics"
@@ -485,8 +487,31 @@ func TestPreemptedRestoreInterruptionsAndCap(t *testing.T) {
 		afterSM, _ := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "n8-clean", metav1.GetOptions{})
 		phase, _, _ := unstructured.NestedString(afterSM.Object, "status", "phase")
 		interruptions, _, _ := unstructured.NestedInt64(afterSM.Object, "status", "restoreInterruptions")
+		if phase != "Resumed" || interruptions != 4 {
+			t.Fatalf("expected Resumed with restoreInterruptions=4 preserved before 60s healthy window, got phase=%q interruptions=%d", phase, interruptions)
+		}
+
+		// After the 60s healthy post-restore window, ensureRunningStatus zeroes restoreInterruptions.
+		livePod, err := agent.clientset.CoreV1().Pods("default").Get(ctx, pod.Name, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get restored pod: %v", err)
+		}
+		healthyAt := time.Now().UTC().Add(-65 * time.Second)
+		livePod.Annotations[annRestoreDone] = "true"
+		livePod.Annotations[workload.AnnotationRestoredAt] = healthyAt.Format(time.RFC3339Nano)
+		agent.mu.Lock()
+		if agent.resumedAt == nil {
+			agent.resumedAt = make(map[string]time.Time)
+		}
+		agent.resumedAt[string(livePod.UID)] = healthyAt
+		agent.mu.Unlock()
+		agent.ensureRunningStatus(ctx, livePod)
+
+		healthySM, _ := dynClient.Resource(hibernautGVR).Namespace("default").Get(ctx, "n8-clean", metav1.GetOptions{})
+		phase, _, _ = unstructured.NestedString(healthySM.Object, "status", "phase")
+		interruptions, _, _ = unstructured.NestedInt64(healthySM.Object, "status", "restoreInterruptions")
 		if phase != "Resumed" || interruptions != 0 {
-			t.Fatalf("expected Resumed with restoreInterruptions=0, got phase=%q interruptions=%d", phase, interruptions)
+			t.Fatalf("expected Resumed with restoreInterruptions=0 after 60s healthy window, got phase=%q interruptions=%d", phase, interruptions)
 		}
 	})
 }
@@ -1695,6 +1720,1391 @@ func TestAgentConfigEventsAndTransports(t *testing.T) {
 		}
 		if !foundTimeoutEvent {
 			t.Fatalf("expected WorkloadStateSyncFailed Warning Event delivered via detached 5s context after persistCtx timeout, got events=%+v", evsSnapshot)
+		}
+	})
+}
+
+type promoteEventDeadlineRT struct {
+	base http.RoundTripper
+	onFn func(r *http.Request)
+}
+
+func (rt promoteEventDeadlineRT) RoundTrip(r *http.Request) (*http.Response, error) {
+	if rt.onFn != nil {
+		rt.onFn(r)
+	}
+	return rt.base.RoundTrip(r)
+}
+
+func TestPromoteCommittedCaptureWorkloadStateOrderingAndEvents(t *testing.T) {
+	ctx := context.Background()
+	listKinds := map[schema.GroupVersionResource]string{hibernautGVR: "HibernautList"}
+	t.Setenv("GCE_ACCESS_TOKEN", "fake-unit-test-token")
+
+	makePod := func(jobName, podName string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      podName,
+				Namespace: "default",
+				UID:       k8stypesUID("uid-" + podName),
+				Labels: map[string]string{
+					workload.LabelEnabled:      "true",
+					workload.LabelBatchJobName: jobName,
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: "batch/v1",
+					Kind:       "Job",
+					Name:       jobName,
+					UID:        k8stypesUID("uid-" + jobName),
+					Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
+				}},
+			},
+			Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "trainer"}}},
+		}
+	}
+	makeSM := func(jobName, podName, snapID string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				"apiVersion": "hibernaut.gke.io/v1alpha1",
+				"kind":       "Hibernaut",
+				"metadata":   map[string]interface{}{"name": jobName, "namespace": "default", "uid": "uid-sm-" + jobName},
+				"status": map[string]interface{}{
+					"phase":                "Snapshotting",
+					"activePod":            podName,
+					"currentNode":          "node-1",
+					"inProgressSnapshotID": snapID,
+					"captureDeadline":      time.Now().Add(90 * time.Second).UTC().Format(time.RFC3339),
+				},
+			},
+		}
+	}
+	newEventServer := func(t *testing.T, record func(ev corev1.Event), onReq func(r *http.Request), failEventReason string) kubernetes.Interface {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events") {
+				var ev corev1.Event
+				_ = json.NewDecoder(r.Body).Decode(&ev)
+				if failEventReason != "" && ev.Reason == failEventReason {
+					http.Error(w, "apiserver unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				record(ev)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(&ev)
+				return
+			}
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods") {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(&corev1.PodList{})
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		cfg := &rest.Config{
+			Host:          srv.URL,
+			ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+		}
+		if onReq != nil {
+			cfg.WrapTransport = func(rt http.RoundTripper) http.RoundTripper {
+				return promoteEventDeadlineRT{base: rt, onFn: onReq}
+			}
+		}
+		cs, err := kubernetes.NewForConfig(cfg)
+		if err != nil {
+			t.Fatalf("NewForConfig: %v", err)
+		}
+		return cs
+	}
+
+	t.Run("persist_before_SnapshotSaved_and_slow_persist_uses_fresh_5s_ctx", func(t *testing.T) {
+		gcsClient, _ := newFakeAgentGCS(t, "state-bkt", "hibernaut")
+		targetURL, err := url.Parse(gcsClient.BaseURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy := httputil.NewSingleHostReverseProxy(targetURL)
+
+		var mu sync.Mutex
+		var order []string
+		var gotEvents []corev1.Event
+		var eventRemaining []time.Duration
+		var eventCtxErrs []error
+
+		commitCtx, cancelCommit := context.WithCancel(ctx)
+		defer cancelCommit()
+
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			isStateUpload := (r.Method == http.MethodPost || r.Method == http.MethodPut) &&
+				(strings.Contains(r.URL.RawQuery, "state.json") || strings.Contains(r.URL.Path, "state.json"))
+			if isStateUpload {
+				// Simulate a slow GCS persist outlasting commitCtx before completing.
+				cancelCommit()
+				time.Sleep(40 * time.Millisecond)
+			}
+			proxy.ServeHTTP(w, r)
+			if isStateUpload {
+				mu.Lock()
+				order = append(order, "gcs_state_write")
+				mu.Unlock()
+			}
+		}))
+		t.Cleanup(proxySrv.Close)
+		gcsClient.BaseURL = proxySrv.URL
+
+		cs := newEventServer(t, func(ev corev1.Event) {
+			mu.Lock()
+			order = append(order, "event:"+ev.Reason)
+			gotEvents = append(gotEvents, ev)
+			mu.Unlock()
+		}, func(r *http.Request) {
+			if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events") {
+				dl, ok := r.Context().Deadline()
+				mu.Lock()
+				eventCtxErrs = append(eventCtxErrs, r.Context().Err())
+				if ok {
+					eventRemaining = append(eventRemaining, time.Until(dl))
+				} else {
+					eventRemaining = append(eventRemaining, -1)
+				}
+				mu.Unlock()
+			}
+		}, "")
+
+		pod := makePod("ord-job", "ord-pod-0")
+		sm := makeSM("ord-job", "ord-pod-0", "01aa-ord")
+		agent := &HibernautAgent{
+			cfg:                   &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+			nodeName:              "node-1",
+			clientset:             cs,
+			dynClient:             dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, sm),
+			gcsClient:             gcsClient,
+			metrics:               metrics.NewRegistry(false),
+			lastWorkloadStateEvAt: make(map[string]time.Time),
+			log:                   logr.Discard(),
+		}
+
+		agent.promoteCommittedCapture(commitCtx, pod, "01aa-ord", "state-bkt", "", "", "", "", "trainer",
+			time.Now().Add(-2*time.Second), time.Second, 1024, 100, "",
+			captureIntent{shouldCapture: true, isKueueSuspend: true, postPhase: "Suspended", reasonLabel: "KueuePreemption"})
+
+		if commitCtx.Err() == nil {
+			t.Fatal("expected commitCtx to be canceled during slow GCS persist")
+		}
+		mu.Lock()
+		gotOrder := slices.Clone(order)
+		evs := slices.Clone(gotEvents)
+		rems := slices.Clone(eventRemaining)
+		cErrs := slices.Clone(eventCtxErrs)
+		mu.Unlock()
+
+		writeIdx := slices.Index(gotOrder, "gcs_state_write")
+		savedIdx := slices.Index(gotOrder, "event:"+events.ReasonSnapshotSaved)
+		suspIdx := slices.Index(gotOrder, "event:"+events.ReasonKueueSuspended)
+		if writeIdx < 0 || savedIdx < 0 || suspIdx < 0 || writeIdx >= savedIdx || writeIdx >= suspIdx {
+			t.Fatalf("expected gcs_state_write strictly before SnapshotSaved and KueueSuspended, got %v", gotOrder)
+		}
+		for _, ev := range evs {
+			if strings.Contains(ev.Message, "not ready for cross-cluster transfer") {
+				t.Fatalf("unexpected non-transferable suffix on synced event %s: %q", ev.Reason, ev.Message)
+			}
+		}
+		if len(rems) == 0 {
+			t.Fatal("expected captured event request deadlines")
+		}
+		for i, rem := range rems {
+			if cErrs[i] != nil || rem <= 0 || rem > 5*time.Second {
+				t.Fatalf("event %d ctx err=%v remaining=%v, want nil and (0, 5s]", i, cErrs[i], rem)
+			}
+		}
+		ws, lErr := gcsClient.WithNamespace("").LoadWorkloadState(ctx, "default/ord-job")
+		if lErr != nil || ws == nil || ws.LastSnapshotID != "01aa-ord" || ws.SnapshotBucket != "state-bkt" {
+			t.Fatalf("expected persisted WorkloadState 01aa-ord/state-bkt, got ws=%+v err=%v", ws, lErr)
+		}
+	})
+
+	t.Run("failed_persist_bypasses_rate_limit_on_newSnapshotCommit_and_precedes_SnapshotSaved", func(t *testing.T) {
+		origInterval := workloadStateSyncEventMinInterval
+		t.Cleanup(func() { workloadStateSyncEventMinInterval = origInterval })
+		workloadStateSyncEventMinInterval = 10 * time.Minute
+
+		failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "gcs forbidden", http.StatusForbidden)
+		}))
+		t.Cleanup(failSrv.Close)
+		failGCS := gcsstore.NewClient("state-bkt", "hibernaut")
+		failGCS.BaseURL = failSrv.URL
+		failGCS.RetryMaxAttempts = 1
+
+		var mu sync.Mutex
+		var gotEvents []corev1.Event
+		cs := newEventServer(t, func(ev corev1.Event) {
+			mu.Lock()
+			gotEvents = append(gotEvents, ev)
+			mu.Unlock()
+		}, nil, "")
+
+		pod := makePod("fail-job", "fail-pod-0")
+		sm := makeSM("fail-job", "fail-pod-0", "02bb-new1")
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, sm)
+		agent := &HibernautAgent{
+			cfg:                   &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+			nodeName:              "node-1",
+			clientset:             cs,
+			dynClient:             dyn,
+			gcsClient:             failGCS,
+			metrics:               metrics.NewRegistry(false),
+			lastWorkloadStateEvAt: make(map[string]time.Time),
+			log:                   logr.Discard(),
+		}
+
+		countSyncFailFor := func(snap string) int {
+			mu.Lock()
+			defer mu.Unlock()
+			n := 0
+			for _, ev := range gotEvents {
+				if ev.Reason == events.ReasonWorkloadStateSyncFailed && strings.Contains(ev.Message, snap) {
+					n++
+				}
+			}
+			return n
+		}
+		// Two ordinary maintenance failures: only the first emits WorkloadStateSyncFailed
+		// (one Event per involved ObjectRef, e.g. Hibernaut CR and owning Job).
+		agent.persistWorkloadState(ctx, pod, nil, "trainer", "01aa-maint", "state-bkt", "", "", "Migrating")
+		refsPerEmit := countSyncFailFor("01aa-maint")
+		if refsPerEmit == 0 {
+			t.Fatal("expected first maintenance failure to emit WorkloadStateSyncFailed")
+		}
+		agent.persistWorkloadState(ctx, pod, nil, "trainer", "01aa-maint", "state-bkt", "", "", "Migrating")
+		if got := countSyncFailFor("01aa-maint"); got != refsPerEmit {
+			t.Fatalf("expected second maintenance failure to be rate-limited (%d events), got %d", refsPerEmit, got)
+		}
+
+		// New snapshot commit immediately after: must bypass 10m rate limit and emit
+		// WorkloadStateSyncFailed strictly before a qualified SnapshotSaved.
+		agent.promoteCommittedCapture(ctx, pod, "02bb-new1", "state-bkt", "", "", "", "", "trainer",
+			time.Now().Add(-time.Second), 500*time.Millisecond, 512, 50, "",
+			captureIntent{shouldCapture: true, postPhase: "Migrating", reasonLabel: "GCESpotPreemption"})
+
+		mu.Lock()
+		evs := slices.Clone(gotEvents)
+		mu.Unlock()
+		failIdx, savedIdx := -1, -1
+		for i, ev := range evs {
+			if failIdx < 0 && ev.Reason == events.ReasonWorkloadStateSyncFailed && strings.Contains(ev.Message, "02bb-new1") {
+				failIdx = i
+			}
+			if savedIdx < 0 && ev.Reason == events.ReasonSnapshotSaved && strings.Contains(ev.Message, "02bb-new1") {
+				savedIdx = i
+				if !strings.Contains(ev.Message, "not ready for cross-cluster transfer") {
+					t.Fatalf("expected SnapshotSaved to mark failed shared sync non-transferable, got %q", ev.Message)
+				}
+			}
+		}
+		if failIdx < 0 || savedIdx < 0 || failIdx >= savedIdx {
+			t.Fatalf("expected unsuppressed WorkloadStateSyncFailed before SnapshotSaved, failIdx=%d savedIdx=%d", failIdx, savedIdx)
+		}
+
+		// A second newSnapshotCommit failure also bypasses the rate limit, while a following
+		// ordinary maintenance failure remains suppressed.
+		agent.persistWorkloadStateWithOptions(ctx, pod, nil, "trainer", "03cc-new2", "state-bkt", "", "", "Migrating", workloadStatePersistOpts{
+			newSnapshotCommit: true,
+		})
+		if got := countSyncFailFor("03cc-new2"); got != refsPerEmit {
+			t.Fatalf("expected unsuppressed WorkloadStateSyncFailed (%d events) for second newSnapshotCommit, got %d", refsPerEmit, got)
+		}
+		agent.persistWorkloadState(ctx, pod, nil, "trainer", "04dd-maint", "state-bkt", "", "", "Migrating")
+		if got := countSyncFailFor("04dd-maint"); got != 0 {
+			t.Fatalf("expected ordinary maintenance failure after newSnapshotCommit to stay rate-limited, got %d", got)
+		}
+
+		// Even if WorkloadStateSyncFailed is dropped by the apiserver, SnapshotSaved still
+		// marks the failed shared-state sync as not ready for cross-cluster transfer.
+		dropPod := makePod("drop-job", "drop-pod-0")
+		dropSM := makeSM("drop-job", "drop-pod-0", "04ee-drop")
+		var dropEvents []corev1.Event
+		dropCS := newEventServer(t, func(ev corev1.Event) {
+			mu.Lock()
+			dropEvents = append(dropEvents, ev)
+			mu.Unlock()
+		}, nil, events.ReasonWorkloadStateSyncFailed)
+		dropAgent := &HibernautAgent{
+			cfg:                   &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+			nodeName:              "node-1",
+			clientset:             dropCS,
+			dynClient:             dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, dropSM),
+			gcsClient:             failGCS,
+			lastWorkloadStateEvAt: make(map[string]time.Time),
+			log:                   logr.Discard(),
+		}
+		dropAgent.promoteCommittedCapture(ctx, dropPod, "04ee-drop", "state-bkt", "", "", "", "", "trainer",
+			time.Now().Add(-time.Second), 500*time.Millisecond, 512, 50, "",
+			captureIntent{shouldCapture: true, postPhase: "Migrating", reasonLabel: "GCESpotPreemption"})
+		mu.Lock()
+		dEvs := slices.Clone(dropEvents)
+		mu.Unlock()
+		sawDropSaved := false
+		for _, ev := range dEvs {
+			if ev.Reason == events.ReasonSnapshotSaved {
+				sawDropSaved = true
+				if !strings.Contains(ev.Message, "not ready for cross-cluster transfer") {
+					t.Fatalf("expected qualified SnapshotSaved when sync-failure event was dropped, got %q", ev.Message)
+				}
+			}
+		}
+		if !sawDropSaved {
+			t.Fatal("expected local SnapshotSaved even when WorkloadStateSyncFailed event was dropped")
+		}
+
+		// Local-only (no gcsClient / no shared state) preserves unqualified SnapshotSaved.
+		localPod := makePod("local-job", "local-pod-0")
+		localSM := makeSM("local-job", "local-pod-0", "05ee-local")
+		var localEvents []corev1.Event
+		localCS := newEventServer(t, func(ev corev1.Event) {
+			mu.Lock()
+			localEvents = append(localEvents, ev)
+			mu.Unlock()
+		}, nil, "")
+		localAgent := &HibernautAgent{
+			cfg:       &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+			nodeName:  "node-1",
+			clientset: localCS,
+			dynClient: dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, localSM),
+			log:       logr.Discard(),
+		}
+		localAgent.promoteCommittedCapture(ctx, localPod, "05ee-local", "local-bkt", "", "", "", "", "trainer",
+			time.Now().Add(-time.Second), 500*time.Millisecond, 512, 50, "",
+			captureIntent{shouldCapture: true, postPhase: "Migrating", reasonLabel: "GCESpotPreemption"})
+		mu.Lock()
+		lEvs := slices.Clone(localEvents)
+		mu.Unlock()
+		sawLocalSaved := false
+		for _, ev := range lEvs {
+			if ev.Reason == events.ReasonWorkloadStateSyncFailed {
+				t.Fatalf("unexpected WorkloadStateSyncFailed without shared state: %+v", ev)
+			}
+			if ev.Reason == events.ReasonSnapshotSaved {
+				sawLocalSaved = true
+				if strings.Contains(ev.Message, "not ready for cross-cluster transfer") {
+					t.Fatalf("expected unqualified local SnapshotSaved, got %q", ev.Message)
+				}
+			}
+		}
+		if !sawLocalSaved {
+			t.Fatal("expected SnapshotSaved when no shared state applies")
+		}
+	})
+
+	t.Run("deleted_CR_persists_before_SnapshotSaved_and_suppresses_on_sync_failure", func(t *testing.T) {
+		// (a) Deleted mirror CR + successful GCS persist emits SnapshotSaved after state.json write.
+		gcsClient, _ := newFakeAgentGCS(t, "state-bkt", "hibernaut")
+		targetURL, err := url.Parse(gcsClient.BaseURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy := httputil.NewSingleHostReverseProxy(targetURL)
+		var mu sync.Mutex
+		var order []string
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			isStateUpload := (r.Method == http.MethodPost || r.Method == http.MethodPut) &&
+				(strings.Contains(r.URL.RawQuery, "state.json") || strings.Contains(r.URL.Path, "state.json"))
+			proxy.ServeHTTP(w, r)
+			if isStateUpload {
+				mu.Lock()
+				order = append(order, "gcs_state_write")
+				mu.Unlock()
+			}
+		}))
+		t.Cleanup(proxySrv.Close)
+		gcsClient.BaseURL = proxySrv.URL
+
+		csOK := newEventServer(t, func(ev corev1.Event) {
+			mu.Lock()
+			order = append(order, "event:"+ev.Reason)
+			mu.Unlock()
+		}, nil, "")
+		podOK := makePod("del-ok-job", "del-ok-pod-0")
+		agentOK := &HibernautAgent{
+			cfg:                   &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+			nodeName:              "node-1",
+			clientset:             csOK,
+			dynClient:             dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds),
+			gcsClient:             gcsClient,
+			lastWorkloadStateEvAt: make(map[string]time.Time),
+			log:                   logr.Discard(),
+		}
+		agentOK.promoteCommittedCapture(ctx, podOK, "06ff-del-ok", "state-bkt", "", "", "", "", "trainer",
+			time.Now().Add(-time.Second), 500*time.Millisecond, 512, 50, "",
+			captureIntent{shouldCapture: true, isKueueSuspend: true, postPhase: "Suspended", reasonLabel: "KueuePreemption"})
+		mu.Lock()
+		gotOrder := slices.Clone(order)
+		mu.Unlock()
+		if wIdx, sIdx := slices.Index(gotOrder, "gcs_state_write"), slices.Index(gotOrder, "event:"+events.ReasonSnapshotSaved); wIdx < 0 || sIdx < 0 || wIdx >= sIdx {
+			t.Fatalf("deleted CR success: expected gcs_state_write before SnapshotSaved, got %v", gotOrder)
+		}
+
+		// (b) Deleted mirror CR + failed GCS persist emits WorkloadStateSyncFailed and omits SnapshotSaved/KueueSuspended.
+		failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "gcs forbidden", http.StatusForbidden)
+		}))
+		t.Cleanup(failSrv.Close)
+		failGCS := gcsstore.NewClient("state-bkt", "hibernaut")
+		failGCS.BaseURL = failSrv.URL
+		failGCS.RetryMaxAttempts = 1
+		var failReasons []string
+		csFail := newEventServer(t, func(ev corev1.Event) {
+			mu.Lock()
+			failReasons = append(failReasons, ev.Reason)
+			mu.Unlock()
+		}, nil, "")
+		podFail := makePod("del-fail-job", "del-fail-pod-0")
+		agentFail := &HibernautAgent{
+			cfg:                   &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+			nodeName:              "node-1",
+			clientset:             csFail,
+			dynClient:             dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds),
+			gcsClient:             failGCS,
+			lastWorkloadStateEvAt: make(map[string]time.Time),
+			log:                   logr.Discard(),
+		}
+		agentFail.promoteCommittedCapture(ctx, podFail, "07aa-del-fail", "state-bkt", "", "", "", "", "trainer",
+			time.Now().Add(-time.Second), 500*time.Millisecond, 512, 50, "",
+			captureIntent{shouldCapture: true, isKueueSuspend: true, postPhase: "Suspended", reasonLabel: "KueuePreemption"})
+		mu.Lock()
+		gotFail := slices.Clone(failReasons)
+		mu.Unlock()
+		if !slices.Contains(gotFail, events.ReasonWorkloadStateSyncFailed) ||
+			slices.Contains(gotFail, events.ReasonSnapshotSaved) ||
+			slices.Contains(gotFail, events.ReasonKueueSuspended) {
+			t.Fatalf("deleted CR failure: expected only WorkloadStateSyncFailed (no SnapshotSaved/KueueSuspended), got %v", gotFail)
+		}
+	})
+
+	t.Run("slow_persist_disown_and_beforeDelete_use_bounded_fresh_ctx", func(t *testing.T) {
+		type ctxObs struct {
+			err         error
+			hasDeadline bool
+			remaining   time.Duration
+		}
+		newEventAndPodServer := func(t *testing.T, initialPod *corev1.Pod, onReq func(r *http.Request)) (kubernetes.Interface, *atomic.Int32) {
+			t.Helper()
+			var podMu sync.Mutex
+			curPod := initialPod.DeepCopy()
+			var deleteHits atomic.Int32
+			podPath := "/api/v1/namespaces/" + initialPod.Namespace + "/pods/" + initialPod.Name
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events") {
+					var ev corev1.Event
+					_ = json.NewDecoder(r.Body).Decode(&ev)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(&ev)
+					return
+				}
+				if r.URL.Path == podPath {
+					w.Header().Set("Content-Type", "application/json")
+					switch r.Method {
+					case http.MethodGet:
+						podMu.Lock()
+						cp := curPod.DeepCopy()
+						podMu.Unlock()
+						_ = json.NewEncoder(w).Encode(cp)
+						return
+					case http.MethodPut, http.MethodPatch:
+						var next corev1.Pod
+						_ = json.NewDecoder(r.Body).Decode(&next)
+						podMu.Lock()
+						curPod = next.DeepCopy()
+						podMu.Unlock()
+						_ = json.NewEncoder(w).Encode(&next)
+						return
+					case http.MethodDelete:
+						deleteHits.Add(1)
+						_ = json.NewEncoder(w).Encode(&metav1.Status{Status: metav1.StatusSuccess})
+						return
+					}
+				}
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods") {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(&corev1.PodList{})
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			cfg := &rest.Config{
+				Host:          srv.URL,
+				ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+				WrapTransport: func(rt http.RoundTripper) http.RoundTripper {
+					return promoteEventDeadlineRT{base: rt, onFn: onReq}
+				},
+			}
+			cs, err := kubernetes.NewForConfig(cfg)
+			if err != nil {
+				t.Fatalf("NewForConfig: %v", err)
+			}
+			return cs, &deleteHits
+		}
+		newSlowCancelingGCS := func(t *testing.T, cancelCommit context.CancelFunc) *gcsstore.Client {
+			t.Helper()
+			gcsClient, _ := newFakeAgentGCS(t, "state-bkt", "hibernaut")
+			targetURL, err := url.Parse(gcsClient.BaseURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy := httputil.NewSingleHostReverseProxy(targetURL)
+			proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				isStateUpload := (r.Method == http.MethodPost || r.Method == http.MethodPut) &&
+					(strings.Contains(r.URL.RawQuery, "state.json") || strings.Contains(r.URL.Path, "state.json"))
+				if isStateUpload {
+					cancelCommit()
+					time.Sleep(30 * time.Millisecond)
+				}
+				proxy.ServeHTTP(w, r)
+			}))
+			t.Cleanup(proxySrv.Close)
+			gcsClient.BaseURL = proxySrv.URL
+			return gcsClient
+		}
+
+		for _, tc := range []struct {
+			name        string
+			withHook    bool
+			outerBudget time.Duration
+		}{
+			{name: "without_beforeDelete", withHook: false},
+			{name: "with_beforeDelete", withHook: true},
+			{name: "capped_by_tighter_live_outer", withHook: true, outerBudget: 2 * time.Second},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				outerCtx := ctx
+				var cancelOuter context.CancelFunc
+				if tc.outerBudget > 0 {
+					outerCtx, cancelOuter = context.WithTimeout(ctx, tc.outerBudget)
+					defer cancelOuter()
+				}
+				commitCtx, cancelCommit := context.WithCancel(context.WithoutCancel(outerCtx))
+				defer cancelCommit()
+				promoteCtx := withPostPersistOuterContext(commitCtx, outerCtx)
+
+				gcsClient := newSlowCancelingGCS(t, cancelCommit)
+				pod := makePod("disown-"+tc.name, "disown-pod-0")
+				sm := makeSM("disown-"+tc.name, "disown-pod-0", "08aa-disown")
+				podPath := "/api/v1/namespaces/" + pod.Namespace + "/pods/" + pod.Name
+
+				var mu sync.Mutex
+				var evObs, delObs []ctxObs
+				cs, deleteHits := newEventAndPodServer(t, pod, func(r *http.Request) {
+					dl, ok := r.Context().Deadline()
+					obs := ctxObs{err: r.Context().Err(), hasDeadline: ok}
+					if ok {
+						obs.remaining = time.Until(dl)
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events") {
+						evObs = append(evObs, obs)
+					} else if r.Method == http.MethodDelete && r.URL.Path == podPath {
+						delObs = append(delObs, obs)
+					}
+				})
+
+				agent := &HibernautAgent{
+					cfg:                   &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+					nodeName:              "node-1",
+					clientset:             cs,
+					dynClient:             dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, sm),
+					gcsClient:             gcsClient,
+					lastWorkloadStateEvAt: make(map[string]time.Time),
+					log:                   logr.Discard(),
+				}
+
+				var hookCalled bool
+				var hookObs ctxObs
+				var hook func(context.Context) bool
+				if tc.withHook {
+					hook = func(hookCtx context.Context) bool {
+						hookCalled = true
+						dl, ok := hookCtx.Deadline()
+						hookObs = ctxObs{err: hookCtx.Err(), hasDeadline: ok}
+						if ok {
+							hookObs.remaining = time.Until(dl)
+						}
+						return true
+					}
+				}
+
+				var podDeleted bool
+				skipped, _ := agent.promoteCommittedCaptureDetailed(promoteCtx, pod, "08aa-disown", "state-bkt", "", "", "", "", "trainer",
+					time.Now().Add(-time.Second), 500*time.Millisecond, 512, 50, "",
+					captureIntent{shouldCapture: true, disownPod: true, postPhase: "Migrating", reasonLabel: "SimulatedPreemption"},
+					nil, nil, hook, &podDeleted)
+				if commitCtx.Err() == nil {
+					t.Fatal("expected commitCtx to be canceled during slow GCS persist")
+				}
+				if skipped || !podDeleted || deleteHits.Load() != 1 {
+					t.Fatalf("expected pod deleted once, got skipped=%v podDeleted=%v deleteHits=%d", skipped, podDeleted, deleteHits.Load())
+				}
+
+				maxEv := 5 * time.Second
+				maxHook := gangFinishCommittedBeforeDeleteTimeout
+				maxDel := 10 * time.Second
+				if tc.outerBudget > 0 {
+					maxEv = tc.outerBudget
+					maxHook = tc.outerBudget
+					maxDel = tc.outerBudget
+				}
+				mu.Lock()
+				gotEv := slices.Clone(evObs)
+				gotDel := slices.Clone(delObs)
+				mu.Unlock()
+				if len(gotEv) == 0 {
+					t.Fatal("expected at least one event request")
+				}
+				for i, o := range gotEv {
+					if o.err != nil || !o.hasDeadline || o.remaining <= 0 || o.remaining > maxEv {
+						t.Fatalf("event %d obs=%+v, want live deadline in (0, %v]", i, o, maxEv)
+					}
+				}
+				if tc.withHook {
+					if !hookCalled {
+						t.Fatal("expected beforeDelete hook to be called")
+					}
+					if hookObs.err != nil || !hookObs.hasDeadline || hookObs.remaining <= 0 || hookObs.remaining > maxHook {
+						t.Fatalf("hook obs=%+v, want live deadline in (0, %v]", hookObs, maxHook)
+					}
+				}
+				if len(gotDel) != 1 || gotDel[0].err != nil || !gotDel[0].hasDeadline || gotDel[0].remaining <= 0 || gotDel[0].remaining > maxDel {
+					t.Fatalf("delete obs=%+v, want single live deadline in (0, %v]", gotDel, maxDel)
+				}
+			})
+		}
+
+		t.Run("exhausted_hard_shutdown_and_gang_cut_deadlines", func(t *testing.T) {
+			pod := makePod("exhaust-job", "exhaust-pod-0")
+			sm := makeSM("exhaust-job", "exhaust-pod-0", "08bb-exhaust")
+			cs, deleteHits := newEventAndPodServer(t, pod, nil)
+			agent := &HibernautAgent{
+				cfg:               &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+				nodeName:          "node-1",
+				clientset:         cs,
+				dynClient:         dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, sm),
+				processShutdownAt: time.Now().Add(-agentProcessShutdownPersistBudget - time.Second),
+				log:               logr.Discard(),
+			}
+
+			delCtx, cancelDel := agent.boundedPostPersistContext(ctx, ctx, pod, 10*time.Second)
+			defer cancelDel()
+			if !errors.Is(delCtx.Err(), context.DeadlineExceeded) {
+				t.Fatalf("expected exhausted hard shutdown deadline on boundedPostPersistContext, got %v", delCtx.Err())
+			}
+
+			var hookErr error
+			var hookCalled bool
+			var podDeleted bool
+			_, _ = agent.promoteCommittedCaptureDetailed(ctx, pod, "08bb-exhaust", "local-bkt", "", "", "", "", "trainer",
+				time.Now().Add(-time.Second), 500*time.Millisecond, 512, 50, "",
+				captureIntent{shouldCapture: true, disownPod: true, postPhase: "Migrating", reasonLabel: "GCESpotPreemption"},
+				nil, nil, func(hookCtx context.Context) bool {
+					hookCalled = true
+					hookErr = hookCtx.Err()
+					return true
+				}, &podDeleted)
+			if !hookCalled || !errors.Is(hookErr, context.DeadlineExceeded) {
+				t.Fatalf("expected beforeDelete to observe DeadlineExceeded, called=%v err=%v", hookCalled, hookErr)
+			}
+			if podDeleted || deleteHits.Load() != 0 {
+				t.Fatalf("expected expired shutdown deadline to prevent pod delete, podDeleted=%v deleteHits=%d", podDeleted, deleteHits.Load())
+			}
+
+			// Past gang cut directive deadline must also clamp gangBeforeDeleteHook and withDeadlineContext.
+			var reportCtxErr error
+			var reportCalls atomic.Int32
+			sess := &gangCutSession{
+				mgr: &gangManager{
+					agent: agent,
+					reportFn: func(rCtx context.Context, _ gang.ReportRequest) (gang.RPCResponse, int, error) {
+						reportCalls.Add(1)
+						reportCtxErr = rCtx.Err()
+						return gang.RPCResponse{}, 0, rCtx.Err()
+					},
+				},
+				st: &gangPodState{
+					directive: &gang.Directive{
+						Gen:          3,
+						Phase:        gang.PhaseCutting,
+						DeadlineUnix: time.Now().Add(-5 * time.Second).Unix(),
+					},
+				},
+				pod:    pod,
+				cutGen: 3,
+			}
+			cutCtx, cancelCut := sess.withDeadlineContext(ctx)
+			defer cancelCut()
+			if !errors.Is(cutCtx.Err(), context.DeadlineExceeded) {
+				t.Fatalf("expected expired cutCtx, got %v", cutCtx.Err())
+			}
+			if gangBeforeDeleteHook(sess, "08bb-exhaust")(ctx) {
+				t.Fatal("expected gangBeforeDeleteHook to return false on expired cut deadline")
+			}
+			if reportCalls.Load() != 1 || !errors.Is(reportCtxErr, context.DeadlineExceeded) {
+				t.Fatalf("expected single report call with DeadlineExceeded, calls=%d err=%v", reportCalls.Load(), reportCtxErr)
+			}
+		})
+
+		newDelayedPodServer := func(t *testing.T, initialPod *corev1.Pod, deleteDelay func() time.Duration, onReq func(r *http.Request)) (kubernetes.Interface, *atomic.Int32) {
+			t.Helper()
+			var podMu sync.Mutex
+			curPod := initialPod.DeepCopy()
+			var deleteCompleted atomic.Int32
+			podPath := "/api/v1/namespaces/" + initialPod.Namespace + "/pods/" + initialPod.Name
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events") {
+					var ev corev1.Event
+					_ = json.NewDecoder(r.Body).Decode(&ev)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusCreated)
+					_ = json.NewEncoder(w).Encode(&ev)
+					return
+				}
+				if r.URL.Path == podPath {
+					w.Header().Set("Content-Type", "application/json")
+					switch r.Method {
+					case http.MethodGet:
+						podMu.Lock()
+						cp := curPod.DeepCopy()
+						podMu.Unlock()
+						_ = json.NewEncoder(w).Encode(cp)
+						return
+					case http.MethodPut, http.MethodPatch:
+						var next corev1.Pod
+						_ = json.NewDecoder(r.Body).Decode(&next)
+						podMu.Lock()
+						curPod = next.DeepCopy()
+						podMu.Unlock()
+						_ = json.NewEncoder(w).Encode(&next)
+						return
+					case http.MethodDelete:
+						if deleteDelay != nil {
+							if d := deleteDelay(); d > 0 {
+								select {
+								case <-time.After(d):
+								case <-r.Context().Done():
+									return
+								}
+							}
+						}
+						deleteCompleted.Add(1)
+						_ = json.NewEncoder(w).Encode(&metav1.Status{Status: metav1.StatusSuccess})
+						return
+					}
+				}
+				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pods") {
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(&corev1.PodList{})
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			cfg := &rest.Config{
+				Host:          srv.URL,
+				ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+				WrapTransport: func(rt http.RoundTripper) http.RoundTripper {
+					return promoteEventDeadlineRT{base: rt, onFn: onReq}
+				},
+			}
+			cs, err := kubernetes.NewForConfig(cfg)
+			if err != nil {
+				t.Fatalf("NewForConfig: %v", err)
+			}
+			return cs, &deleteCompleted
+		}
+
+		t.Run("gang_cut_expired_5s_ago_reports_then_deletes", func(t *testing.T) {
+			for _, salvaged := range []bool{false, true} {
+				label := "normal"
+				if salvaged {
+					label = "salvaged"
+				}
+				t.Run(label, func(t *testing.T) {
+					pod := makePod("exp5-"+label, "exp5-pod-0")
+					sm := makeSM("exp5-"+label, "exp5-pod-0", "08cc-"+label)
+					podPath := "/api/v1/namespaces/" + pod.Namespace + "/pods/" + pod.Name
+					var (
+						mu          sync.Mutex
+						order       []string
+						trailingObs ctxObs
+						delObs      []ctxObs
+					)
+					cs, deleteHits := newEventAndPodServer(t, pod, func(r *http.Request) {
+						if r.Method == http.MethodDelete && r.URL.Path == podPath {
+							dl, ok := r.Context().Deadline()
+							obs := ctxObs{err: r.Context().Err(), hasDeadline: ok}
+							if ok {
+								obs.remaining = time.Until(dl)
+							}
+							mu.Lock()
+							order = append(order, "http_delete")
+							delObs = append(delObs, obs)
+							mu.Unlock()
+						}
+					})
+					var gcsClient *gcsstore.Client
+					if salvaged {
+						gcsClient, _ = newFakeAgentGCS(t, "state-bkt", "hibernaut")
+						seedAgentCommittedSnapshot(t, gcsClient, "default", "08cc-"+label, "trainer", 16)
+					}
+					agent := &HibernautAgent{
+						cfg:                   &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+						nodeName:              "node-1",
+						clientset:             cs,
+						dynClient:             dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, sm),
+						gcsClient:             gcsClient,
+						lastWorkloadStateEvAt: make(map[string]time.Time),
+						log:                   logr.Discard(),
+					}
+					sess := &gangCutSession{
+						mgr: &gangManager{
+							agent: agent,
+							reportFn: func(rCtx context.Context, req gang.ReportRequest) (gang.RPCResponse, int, error) {
+								if req.State != gang.MemberCommitted {
+									t.Errorf("unexpected report state %v", req.State)
+								}
+								if err := rCtx.Err(); err != nil {
+									mu.Lock()
+									order = append(order, "hook_expired")
+									mu.Unlock()
+									return gang.RPCResponse{}, 0, err
+								}
+								dl, ok := rCtx.Deadline()
+								mu.Lock()
+								order = append(order, "trailing_report")
+								trailingObs = ctxObs{hasDeadline: ok, remaining: time.Until(dl)}
+								mu.Unlock()
+								return gang.RPCResponse{OK: true}, http.StatusOK, nil
+							},
+						},
+						st: &gangPodState{
+							directive: &gang.Directive{
+								Gen:          3,
+								Phase:        gang.PhaseCutting,
+								DeadlineUnix: time.Now().Add(-5 * time.Second).Unix(),
+							},
+						},
+						pod:    pod,
+						cutGen: 3,
+					}
+					intent := captureIntent{shouldCapture: true, disownPod: true, postPhase: "Migrating", reasonLabel: "SimulatedPreemption"}
+					if salvaged {
+						failCtx, cancelFail := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+						defer cancelFail()
+						if !agent.handleFailedCheckpointOrUploadWithGang(withPostPersistOuterContext(failCtx, ctx), pod, "08cc-"+label, "state-bkt", "", "", "", "", "", "trainer", "cid-1", nil, true, time.Now().Add(-time.Second), intent, errors.New("late upload err"), nil, nil, sess) {
+							t.Fatal("expected salvaged commit to return true")
+						}
+					} else {
+						var podDeleted bool
+						skipped, _ := agent.promoteCommittedCaptureDetailed(ctx, pod, "08cc-"+label, "state-bkt", "", "", "", "", "trainer",
+							time.Now().Add(-time.Second), 500*time.Millisecond, 512, 50, "", intent, nil, nil, gangBeforeDeleteHook(sess, "08cc-"+label), &podDeleted)
+						if !skipped || podDeleted {
+							t.Fatalf("expected expired pre-delete hook to skip delete, skipped=%v podDeleted=%v", skipped, podDeleted)
+						}
+						committed, _, retryDeleted := agent.finishGangPostPersistCommit(ctx, pod, sess, "08cc-"+label, skipped)
+						if !committed || !retryDeleted {
+							t.Fatalf("expected trailing commit and delete, committed=%v retryDeleted=%v", committed, retryDeleted)
+						}
+					}
+					mu.Lock()
+					gotOrder := slices.Clone(order)
+					gotTrail := trailingObs
+					gotDel := slices.Clone(delObs)
+					mu.Unlock()
+					wantOrder := []string{"hook_expired", "trailing_report", "http_delete"}
+					if !slices.Equal(gotOrder, wantOrder) || deleteHits.Load() != 1 {
+						t.Fatalf("order=%v deleteHits=%d, want %v and 1", gotOrder, deleteHits.Load(), wantOrder)
+					}
+					if !gotTrail.hasDeadline || gotTrail.remaining <= 10*time.Second || gotTrail.remaining > 15*time.Second {
+						t.Fatalf("trailing report obs=%+v, want unclamped deadline in (10s, 15s]", gotTrail)
+					}
+					if len(gotDel) != 1 || gotDel[0].err != nil || !gotDel[0].hasDeadline || gotDel[0].remaining <= 5*time.Second || gotDel[0].remaining > 10*time.Second {
+						t.Fatalf("delete obs=%+v, want unclamped deadline in (5s, 10s]", gotDel)
+					}
+				})
+			}
+		})
+
+		t.Run("gang_cut_report_accepted_before_deadline_delete_completes", func(t *testing.T) {
+			dlUnix := time.Now().Unix() + 1
+			if time.Until(time.Unix(dlUnix, 0)) < 500*time.Millisecond {
+				dlUnix++
+			}
+			pod := makePod("near-dl-job", "near-dl-pod-0")
+			sm := makeSM("near-dl-job", "near-dl-pod-0", "08dd-near")
+			podPath := "/api/v1/namespaces/" + pod.Namespace + "/pods/" + pod.Name
+			var (
+				mu     sync.Mutex
+				delObs []ctxObs
+			)
+			cs, deleteCompleted := newDelayedPodServer(t, pod, func() time.Duration {
+				return max(time.Until(time.Unix(dlUnix, 0))+150*time.Millisecond, 50*time.Millisecond)
+			}, func(r *http.Request) {
+				if r.Method == http.MethodDelete && r.URL.Path == podPath {
+					dl, ok := r.Context().Deadline()
+					mu.Lock()
+					delObs = append(delObs, ctxObs{err: r.Context().Err(), hasDeadline: ok, remaining: time.Until(dl)})
+					mu.Unlock()
+				}
+			})
+			agent := &HibernautAgent{
+				cfg:                   &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+				nodeName:              "node-1",
+				clientset:             cs,
+				dynClient:             dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, sm),
+				lastWorkloadStateEvAt: make(map[string]time.Time),
+				log:                   logr.Discard(),
+			}
+			var acceptedBefore atomic.Bool
+			sess := &gangCutSession{
+				mgr: &gangManager{
+					agent: agent,
+					reportFn: func(rCtx context.Context, _ gang.ReportRequest) (gang.RPCResponse, int, error) {
+						if err := rCtx.Err(); err != nil {
+							return gang.RPCResponse{}, 0, err
+						}
+						acceptedBefore.Store(time.Now().Before(time.Unix(dlUnix, 0)))
+						return gang.RPCResponse{OK: true}, http.StatusOK, nil
+					},
+				},
+				st: &gangPodState{
+					directive: &gang.Directive{Gen: 4, Phase: gang.PhaseCutting, DeadlineUnix: dlUnix},
+				},
+				pod:    pod,
+				cutGen: 4,
+			}
+			var podDeleted bool
+			skipped, _ := agent.promoteCommittedCaptureDetailed(ctx, pod, "08dd-near", "state-bkt", "", "", "", "", "trainer",
+				time.Now().Add(-time.Second), 500*time.Millisecond, 512, 50, "",
+				captureIntent{shouldCapture: true, disownPod: true, postPhase: "Migrating", reasonLabel: "SimulatedPreemption"},
+				nil, nil, gangBeforeDeleteHook(sess, "08dd-near"), &podDeleted)
+			if !acceptedBefore.Load() || skipped || !podDeleted || deleteCompleted.Load() != 1 {
+				t.Fatalf("acceptedBefore=%v skipped=%v podDeleted=%v deleteCompleted=%d",
+					acceptedBefore.Load(), skipped, podDeleted, deleteCompleted.Load())
+			}
+			if !time.Now().After(time.Unix(dlUnix, 0)) {
+				t.Fatal("expected delete to finish after gang cut DeadlineUnix")
+			}
+			mu.Lock()
+			gotDel := slices.Clone(delObs)
+			mu.Unlock()
+			if len(gotDel) != 1 || gotDel[0].err != nil || !gotDel[0].hasDeadline || gotDel[0].remaining <= 5*time.Second || gotDel[0].remaining > 10*time.Second {
+				t.Fatalf("delete obs=%+v, want unclamped deadline in (5s, 10s]", gotDel)
+			}
+		})
+
+		t.Run("salvaged_commit_400ms_fail_ctx_vs_700ms_delete", func(t *testing.T) {
+			for _, withGang := range []bool{false, true} {
+				label := "single"
+				if withGang {
+					label = "gang_retry_delete"
+				}
+				t.Run(label, func(t *testing.T) {
+					pod := makePod("salv-"+label, "salv-pod-0")
+					sm := makeSM("salv-"+label, "salv-pod-0", "08ee-"+label)
+					podPath := "/api/v1/namespaces/" + pod.Namespace + "/pods/" + pod.Name
+					gcsClient, _ := newFakeAgentGCS(t, "state-bkt", "hibernaut")
+					seedAgentCommittedSnapshot(t, gcsClient, "default", "08ee-"+label, "trainer", 16)
+					var (
+						mu       sync.Mutex
+						delObs   []ctxObs
+						trailObs []ctxObs
+					)
+					cs, deleteCompleted := newDelayedPodServer(t, pod, func() time.Duration {
+						return 700 * time.Millisecond
+					}, func(r *http.Request) {
+						if r.Method == http.MethodDelete && r.URL.Path == podPath {
+							dl, ok := r.Context().Deadline()
+							mu.Lock()
+							delObs = append(delObs, ctxObs{err: r.Context().Err(), hasDeadline: ok, remaining: time.Until(dl)})
+							mu.Unlock()
+						}
+					})
+					agent := &HibernautAgent{
+						cfg:                   &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+						nodeName:              "node-1",
+						clientset:             cs,
+						dynClient:             dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, sm),
+						gcsClient:             gcsClient,
+						lastWorkloadStateEvAt: make(map[string]time.Time),
+						log:                   logr.Discard(),
+					}
+					var sess *gangCutSession
+					if withGang {
+						sess = &gangCutSession{
+							mgr: &gangManager{
+								agent: agent,
+								reportFn: func(rCtx context.Context, _ gang.ReportRequest) (gang.RPCResponse, int, error) {
+									if err := rCtx.Err(); err != nil {
+										return gang.RPCResponse{}, 0, err
+									}
+									dl, ok := rCtx.Deadline()
+									mu.Lock()
+									trailObs = append(trailObs, ctxObs{hasDeadline: ok, remaining: time.Until(dl)})
+									mu.Unlock()
+									return gang.RPCResponse{OK: true}, http.StatusOK, nil
+								},
+							},
+							st: &gangPodState{
+								directive: &gang.Directive{
+									Gen:          5,
+									Phase:        gang.PhaseCutting,
+									DeadlineUnix: time.Now().Add(-5 * time.Second).Unix(),
+								},
+							},
+							pod:    pod,
+							cutGen: 5,
+						}
+					}
+					failStatusCtx, cancelFail := context.WithTimeout(context.WithoutCancel(ctx), 400*time.Millisecond)
+					defer cancelFail()
+					intent := captureIntent{shouldCapture: true, disownPod: true, postPhase: "Migrating", reasonLabel: "SimulatedPreemption"}
+					recovered := agent.handleFailedCheckpointOrUploadWithGang(
+						withPostPersistOuterContext(failStatusCtx, ctx),
+						pod, "08ee-"+label, "state-bkt", "", "", "", "", "", "trainer", "cid-1",
+						nil, true, time.Now().Add(-time.Second), intent, errors.New("upload timeout"), nil, nil, sess,
+					)
+					if !recovered || deleteCompleted.Load() != 1 {
+						t.Fatalf("expected salvaged 700ms delete to complete, recovered=%v deleteCompleted=%d", recovered, deleteCompleted.Load())
+					}
+					if !errors.Is(failStatusCtx.Err(), context.DeadlineExceeded) {
+						t.Fatalf("expected 400ms failStatusCtx to expire during 700ms delete, got %v", failStatusCtx.Err())
+					}
+					mu.Lock()
+					gotDel := slices.Clone(delObs)
+					gotTrail := slices.Clone(trailObs)
+					mu.Unlock()
+					if len(gotDel) != 1 || gotDel[0].err != nil || !gotDel[0].hasDeadline || gotDel[0].remaining <= 5*time.Second || gotDel[0].remaining > 10*time.Second {
+						t.Fatalf("delete obs=%+v, want outer-bounded deadline in (5s, 10s]", gotDel)
+					}
+					if withGang && (len(gotTrail) != 1 || !gotTrail[0].hasDeadline || gotTrail[0].remaining <= 5*time.Second || gotTrail[0].remaining > 15*time.Second) {
+						t.Fatalf("trailing FinishCommitted obs=%+v, want outer-bounded deadline in (5s, 15s]", gotTrail)
+					}
+				})
+			}
+
+			// Direct finishGangCommittedCaptureDetailed also unwraps postPersistOuterContext(ctx).
+			pod := makePod("salv-direct", "salv-direct-0")
+			podPath := "/api/v1/namespaces/" + pod.Namespace + "/pods/" + pod.Name
+			var (
+				mu     sync.Mutex
+				delObs []ctxObs
+			)
+			cs, deleteHits := newEventAndPodServer(t, pod, func(r *http.Request) {
+				if r.Method == http.MethodDelete && r.URL.Path == podPath {
+					dl, ok := r.Context().Deadline()
+					mu.Lock()
+					delObs = append(delObs, ctxObs{err: r.Context().Err(), hasDeadline: ok, remaining: time.Until(dl)})
+					mu.Unlock()
+				}
+			})
+			agent := &HibernautAgent{
+				cfg:       &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+				nodeName:  "node-1",
+				clientset: cs,
+				log:       logr.Discard(),
+			}
+			shortCtx, cancelShort := context.WithTimeout(ctx, 400*time.Millisecond)
+			defer cancelShort()
+			_, _, deleted := agent.finishGangCommittedCaptureDetailed(withPostPersistOuterContext(shortCtx, ctx), ctx, nil, pod, "08ee-d", true)
+			if !deleted || deleteHits.Load() != 1 {
+				t.Fatalf("expected direct delete, deleted=%v hits=%d", deleted, deleteHits.Load())
+			}
+			mu.Lock()
+			gotDel := slices.Clone(delObs)
+			mu.Unlock()
+			if len(gotDel) != 1 || gotDel[0].remaining <= 5*time.Second {
+				t.Fatalf("expected unwrapped outer deadline > 5s, got %+v", gotDel)
+			}
+		})
+
+		t.Run("pending_stop_unfloored_and_bounded_sync_warning", func(t *testing.T) {
+			pod := makePod("pstop-job", "pstop-pod-0")
+			sm := makeSM("pstop-job", "pstop-pod-0", "08ff-pstop")
+			fixedNow := time.Date(2026, 12, 27, 1, 0, 0, 0, time.UTC)
+
+			var (
+				mu    sync.Mutex
+				evObs []ctxObs
+			)
+			cs, _ := newEventAndPodServer(t, pod, func(r *http.Request) {
+				if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/events") {
+					dl, ok := r.Context().Deadline()
+					mu.Lock()
+					evObs = append(evObs, ctxObs{err: r.Context().Err(), hasDeadline: ok, remaining: time.Until(dl)})
+					mu.Unlock()
+				}
+			})
+			resetObs := func() []ctxObs {
+				mu.Lock()
+				defer mu.Unlock()
+				out := slices.Clone(evObs)
+				evObs = nil
+				return out
+			}
+
+			agent := &HibernautAgent{
+				cfg:                    &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+				nodeName:               "node-1",
+				clientset:              cs,
+				flexNowFn:              func() time.Time { return fixedNow },
+				shutdownDetailsPending: true,
+				shutdownMaxDuration:    60 * time.Second,
+				shutdownRequestTime:    fixedNow.Add(-65 * time.Second),
+				lastWorkloadStateEvAt:  make(map[string]time.Time),
+				log:                    logr.Discard(),
+			}
+
+			// Exhausted PENDING_STOP: no 5s floor, while activePendingStopCaptureBudget stays 5s.
+			if dl, ok := agent.activePendingStopDeadline(fixedNow); !ok || !dl.Equal(fixedNow.Add(-5*time.Second)) {
+				t.Fatalf("exhausted activePendingStopDeadline = (%v, %v), want (%v, true)", dl, ok, fixedNow.Add(-5*time.Second))
+			}
+			if b, ok := agent.activePendingStopCaptureBudget(); !ok || b != minPendingStopCaptureBudget {
+				t.Fatalf("activePendingStopCaptureBudget = (%v, %v), want (%v, true)", b, ok, minPendingStopCaptureBudget)
+			}
+			exCtx, cancelEx := agent.boundedPostPersistContext(ctx, ctx, pod, 10*time.Second)
+			cancelEx()
+			if !errors.Is(exCtx.Err(), context.DeadlineExceeded) {
+				t.Fatalf("expected DeadlineExceeded on exhausted PENDING_STOP, got %v", exCtx.Err())
+			}
+			agent.recordWorkloadStateSyncFailure(ctx, pod, sm, "default/pstop-job", "08ff-pstop", errors.New("boom"), true)
+			for _, o := range resetObs() {
+				if !errors.Is(o.err, context.DeadlineExceeded) {
+					t.Fatalf("expected expired sync warning ctx on exhausted PENDING_STOP, got %+v", o)
+				}
+			}
+
+			// Sub-5s PENDING_STOP (2s remaining): no 5s floor and no 10s safety margin.
+			agent.shutdownRequestTime = fixedNow.Add(-58 * time.Second)
+			subCtx, cancelSub := agent.boundedPostPersistContext(ctx, ctx, pod, 10*time.Second)
+			subDL, hasSubDL := subCtx.Deadline()
+			subRem := time.Until(subDL)
+			cancelSub()
+			if !hasSubDL || subRem <= time.Second || subRem > 2*time.Second {
+				t.Fatalf("sub-5s PENDING_STOP remaining=%v (ok=%v), want in (1s, 2s]", subRem, hasSubDL)
+			}
+			agent.recordWorkloadStateSyncFailure(ctx, pod, sm, "default/pstop-job", "08ff-pstop", errors.New("boom"), true)
+			gotSub := resetObs()
+			if len(gotSub) == 0 {
+				t.Fatal("expected sync warning event on sub-5s PENDING_STOP")
+			}
+			for _, o := range gotSub {
+				if o.err != nil || !o.hasDeadline || o.remaining <= 0 || o.remaining > 2*time.Second {
+					t.Fatalf("sub-5s sync warning obs=%+v, want live deadline in (0, 2s]", o)
+				}
+			}
+
+			// 8s remaining: no 10s safety margin trimming it to 5s.
+			agent.shutdownRequestTime = fixedNow.Add(-52 * time.Second)
+			eightCtx, cancelEight := agent.boundedPostPersistContext(ctx, ctx, pod, 10*time.Second)
+			eightDL, hasEightDL := eightCtx.Deadline()
+			eightRem := time.Until(eightDL)
+			cancelEight()
+			if !hasEightDL || eightRem <= 7*time.Second || eightRem > 8*time.Second {
+				t.Fatalf("8s PENDING_STOP remaining=%v (ok=%v), want in (7s, 8s]", eightRem, hasEightDL)
+			}
+
+			// Clock-skew fallback uses detectedAt; spotPreempted suppresses PENDING_STOP deadline.
+			agent.shutdownRequestTime = fixedNow.Add(10 * time.Second)
+			agent.shutdownDetectedAt = fixedNow.Add(-57 * time.Second)
+			if dl, ok := agent.activePendingStopDeadline(fixedNow); !ok || !dl.Equal(fixedNow.Add(3*time.Second)) {
+				t.Fatalf("clock-skew activePendingStopDeadline = (%v, %v), want (%v, true)", dl, ok, fixedNow.Add(3*time.Second))
+			}
+			agent.spotPreempted = true
+			if _, ok := agent.activePendingStopDeadline(fixedNow); ok {
+				t.Fatal("expected spotPreempted to disable activePendingStopDeadline")
+			}
+
+			// A nearly-expired persistCtx wrapped with outer ctx does not clip sync warning to 100ms.
+			agent.shutdownDetailsPending = false
+			agent.spotPreempted = false
+			persistCtx, cancelPersist := context.WithTimeout(ctx, 100*time.Millisecond)
+			defer cancelPersist()
+			agent.recordWorkloadStateSyncFailure(withPostPersistOuterContext(persistCtx, ctx), pod, sm, "default/pstop-job", "08ff-pstop", errors.New("boom"), true)
+			gotOuter := resetObs()
+			if len(gotOuter) == 0 {
+				t.Fatal("expected sync warning event with wrapped outer ctx")
+			}
+			for _, o := range gotOuter {
+				if o.err != nil || !o.hasDeadline || o.remaining <= 3*time.Second || o.remaining > 5*time.Second {
+					t.Fatalf("wrapped sync warning obs=%+v, want live deadline in (3s, 5s]", o)
+				}
+			}
+
+			// Drive persistWorkloadStateWithResult directly with an unwrapped outer ctx,
+			// a failing store, and a short (2s, still-live) persistCtx derived from an
+			// old preemptionDetectedAt (no hardShutdownDeadline cap): the sync warning
+			// must still receive its bounded 5s deadline rather than being clipped to persistCtx.
+			var delayed atomic.Bool
+			failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if delayed.CompareAndSwap(false, true) {
+					select {
+					case <-time.After(time.Second):
+					case <-r.Context().Done():
+						return
+					}
+				}
+				http.Error(w, "gcs forbidden", http.StatusForbidden)
+			}))
+			t.Cleanup(failSrv.Close)
+			failGCS := gcsstore.NewClient("state-bkt", "hibernaut")
+			failGCS.BaseURL = failSrv.URL
+			failGCS.RetryMaxAttempts = 1
+			agent.gcsClient = failGCS
+			agent.flexStartResolved = true
+			agent.isFlexStartNode = false
+			agent.preemptionDetectedAt = time.Now().Add(-24 * time.Hour)
+			if gotTimeout := agent.persistWorkloadStateTimeout(pod); gotTimeout != minWorkloadStatePersistTimeout {
+				t.Fatalf("persistWorkloadStateTimeout = %v, want %v", gotTimeout, minWorkloadStatePersistTimeout)
+			}
+			saved, ok := agent.persistWorkloadStateWithResult(
+				context.Background(), pod, sm, "trainer", "08ff-pstop", "state-bkt", "", "", "Migrating",
+				workloadStatePersistOpts{newSnapshotCommit: true},
+			)
+			if ok || saved != nil {
+				t.Fatalf("expected failing persistWorkloadStateWithResult, got saved=%v ok=%v", saved, ok)
+			}
+			gotPersist := resetObs()
+			if len(gotPersist) == 0 {
+				t.Fatal("expected sync warning event from failing persistWorkloadStateWithResult")
+			}
+			for _, o := range gotPersist {
+				if o.err != nil || !o.hasDeadline || o.remaining <= 3*time.Second || o.remaining > 5*time.Second {
+					t.Fatalf("persistWorkloadStateWithResult sync warning obs=%+v, want live deadline in (3s, 5s]", o)
+				}
+			}
+		})
+	})
+
+	t.Run("selection_mismatch_emits_WorkloadStateSyncFailed_on_both_branches", func(t *testing.T) {
+		origInterval := workloadStateSyncEventMinInterval
+		t.Cleanup(func() { workloadStateSyncEventMinInterval = origInterval })
+		workloadStateSyncEventMinInterval = 10 * time.Minute
+
+		seedNewer := func(t *testing.T, jobName string) *gcsstore.Client {
+			t.Helper()
+			gcsClient, _ := newFakeAgentGCS(t, "state-bkt", "hibernaut")
+			seedAgentCommittedSnapshot(t, gcsClient, "default", "99zz-newer", "trainer", 16)
+			if missing, err := gcsClient.WithNamespace("default").SnapshotCommitIndexMissing(ctx, "99zz-newer", "trainer"); err != nil || missing {
+				t.Fatalf("expected seeded 99zz-newer index to exist, missing=%v err=%v", missing, err)
+			}
+			if err := gcsClient.WithNamespace("").SaveWorkloadState(ctx, gcsstore.WorkloadState{
+				LogicalKey:      "default/" + jobName,
+				Namespace:       "default",
+				ContainerName:   "trainer",
+				LastSnapshotID:  "99zz-newer",
+				SnapshotBucket:  "state-bkt",
+				PreemptionCount: 10,
+				UpdatedAt:       time.Now().Add(time.Hour).UTC(),
+			}); err != nil {
+				t.Fatalf("SaveWorkloadState seed: %v", err)
+			}
+			return gcsClient
+		}
+
+		// (a) promoteSucceeded (CR exists): bypasses rate limit and emits WorkloadStateSyncFailed
+		// strictly before a qualified SnapshotSaved.
+		gcsOK := seedNewer(t, "mm-ok-job")
+		var mu sync.Mutex
+		var okEvents []corev1.Event
+		csOK := newEventServer(t, func(ev corev1.Event) {
+			mu.Lock()
+			okEvents = append(okEvents, ev)
+			mu.Unlock()
+		}, nil, "")
+		podOK := makePod("mm-ok-job", "mm-ok-pod-0")
+		smOK := makeSM("mm-ok-job", "mm-ok-pod-0", "09aa-older")
+		agentOK := &HibernautAgent{
+			cfg:                   &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+			nodeName:              "node-1",
+			clientset:             csOK,
+			dynClient:             dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds, smOK),
+			gcsClient:             gcsOK,
+			lastWorkloadStateEvAt: map[string]time.Time{"default/mm-ok-job": time.Now()},
+			log:                   logr.Discard(),
+		}
+		agentOK.promoteCommittedCapture(ctx, podOK, "09aa-older", "state-bkt", "", "", "", "", "trainer",
+			time.Now().Add(-time.Second), 500*time.Millisecond, 512, 50, "",
+			captureIntent{shouldCapture: true, postPhase: "Migrating", reasonLabel: "GCESpotPreemption"})
+		mu.Lock()
+		gotOK := slices.Clone(okEvents)
+		mu.Unlock()
+		failIdx, savedIdx := -1, -1
+		for i, ev := range gotOK {
+			if failIdx < 0 && ev.Reason == events.ReasonWorkloadStateSyncFailed && strings.Contains(ev.Message, "09aa-older") {
+				failIdx = i
+			}
+			if savedIdx < 0 && ev.Reason == events.ReasonSnapshotSaved && strings.Contains(ev.Message, "09aa-older") {
+				savedIdx = i
+				if !strings.Contains(ev.Message, "not ready for cross-cluster transfer of this snapshot") {
+					t.Fatalf("expected qualified SnapshotSaved on selection mismatch, got %q", ev.Message)
+				}
+			}
+		}
+		if failIdx < 0 || savedIdx < 0 || failIdx >= savedIdx {
+			t.Fatalf("promoteSucceeded mismatch: expected WorkloadStateSyncFailed before SnapshotSaved, failIdx=%d savedIdx=%d events=%+v", failIdx, savedIdx, gotOK)
+		}
+
+		// (b) outcome != promoteSucceeded (deleted CR): bypasses rate limit, emits
+		// WorkloadStateSyncFailed, and suppresses SnapshotSaved and KueueSuspended.
+		gcsDel := seedNewer(t, "mm-del-job")
+		var delReasons []string
+		csDel := newEventServer(t, func(ev corev1.Event) {
+			mu.Lock()
+			delReasons = append(delReasons, ev.Reason)
+			mu.Unlock()
+		}, nil, "")
+		podDel := makePod("mm-del-job", "mm-del-pod-0")
+		agentDel := &HibernautAgent{
+			cfg:                   &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+			nodeName:              "node-1",
+			clientset:             csDel,
+			dynClient:             dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds),
+			gcsClient:             gcsDel,
+			lastWorkloadStateEvAt: map[string]time.Time{"default/mm-del-job": time.Now()},
+			log:                   logr.Discard(),
+		}
+		agentDel.promoteCommittedCapture(ctx, podDel, "09bb-older", "state-bkt", "", "", "", "", "trainer",
+			time.Now().Add(-time.Second), 500*time.Millisecond, 512, 50, "",
+			captureIntent{shouldCapture: true, isKueueSuspend: true, postPhase: "Suspended", reasonLabel: "KueuePreemption"})
+		mu.Lock()
+		gotDel := slices.Clone(delReasons)
+		mu.Unlock()
+		if !slices.Contains(gotDel, events.ReasonWorkloadStateSyncFailed) ||
+			slices.Contains(gotDel, events.ReasonSnapshotSaved) ||
+			slices.Contains(gotDel, events.ReasonKueueSuspended) {
+			t.Fatalf("deleted CR mismatch: expected WorkloadStateSyncFailed without SnapshotSaved/KueueSuspended, got %v", gotDel)
+		}
+	})
+
+	t.Run("persistWorkloadState_trims_whitespace_lastSnapBucket_fallback", func(t *testing.T) {
+		gcsClient, _ := newFakeAgentGCS(t, "state-bkt", "hibernaut")
+		pod := makePod("trim-job", "trim-pod-0")
+		sm := makeSM("trim-job", "trim-pod-0", "10aa-trim")
+		if err := unstructured.SetNestedField(sm.Object, " state-bkt ", "status", "snapshotBucket"); err != nil {
+			t.Fatal(err)
+		}
+		agent := &HibernautAgent{
+			cfg:       &types.AgentConfig{NodeName: "node-1", Storage: types.StorageSpec{BasePath: t.TempDir()}},
+			nodeName:  "node-1",
+			gcsClient: gcsClient,
+			log:       logr.Discard(),
+		}
+		ws, ok := agent.persistWorkloadStateWithResult(ctx, pod, sm, "trainer", "10aa-trim", "   ", "", "", "Migrating", workloadStatePersistOpts{
+			newSnapshotCommit: true,
+		})
+		if !ok || ws == nil || ws.SnapshotBucket != "state-bkt" {
+			t.Fatalf("expected trimmed fallback snapshotBucket=state-bkt, got ok=%v ws=%+v", ok, ws)
 		}
 	})
 }

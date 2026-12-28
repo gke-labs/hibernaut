@@ -119,6 +119,20 @@ spec:
         {{- with .Values.agent.extraEnv }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+        {{- if include "gke-hibernaut.multiNode" . }}
+        - name: HIBERNAUT_MULTI_NODE_ENABLED
+          value: "true"
+        {{- if include "gke-hibernaut.multiNodeRay" . }}
+        - name: HIBERNAUT_MULTI_NODE_RAY_ENABLED
+          value: "true"
+        {{- end }}
+        - name: HIBERNAUT_MULTI_NODE_CONNTRACK_PRIMER
+          value: {{ include "gke-hibernaut.multiNodeConntrackPrimer" . | quote }}
+        - name: HIBERNAUT_MULTI_NODE_RESTORE_MSS_FIX
+          value: {{ include "gke-hibernaut.multiNodeRestoreMSSFix" . | quote }}
+        - name: HIBERNAUT_MULTI_NODE_RESTORE_BARRIER_TIMEOUT
+          value: {{ include "gke-hibernaut.multiNodeRestoreBarrierTimeout" . | quote }}
+        {{- end }}
         - name: NODE_NAME
           valueFrom:
             fieldRef:

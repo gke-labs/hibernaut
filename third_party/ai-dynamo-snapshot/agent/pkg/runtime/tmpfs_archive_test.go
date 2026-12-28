@@ -9,6 +9,7 @@ import (
 	"compress/gzip"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -844,5 +845,101 @@ func TestExtract32GiBSparseGNUTarUnder500ms(t *testing.T) {
 				t.Fatalf("32 GiB tail island mismatch (err=%v)", err)
 			}
 		})
+	}
+}
+
+func TestExtractCRIUTmpfsArchiveAtFDEOFAndMultistreamIntegrity(t *testing.T) {
+	gzipMember := func(t *testing.T, raw []byte) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		if _, err := gw.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := gw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	// Build a tar stream whose first entry (512-byte header + payload) ends at
+	// the exact 1 MiB member boundary, followed by the 1024-byte EOF marker.
+	const oneMiB = 1 << 20
+	var rawTar bytes.Buffer
+	tw := tar.NewWriter(&rawTar)
+	payload := bytes.Repeat([]byte("A"), oneMiB-tarBlockSize)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "exact.bin",
+		Mode:     0o644,
+		Size:     int64(len(payload)),
+		Typeflag: tar.TypeReg,
+		Format:   tar.FormatGNU,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if rawTar.Len() != oneMiB {
+		t.Fatalf("expected first tar entry to end at exact 1 MiB, got %d", rawTar.Len())
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	full := rawTar.Bytes()
+	if len(full) != oneMiB+2*tarBlockSize {
+		t.Fatalf("expected 1 MiB + 1024-byte EOF marker, got %d", len(full))
+	}
+
+	m1 := gzipMember(t, full[:oneMiB])
+	m2 := gzipMember(t, full[oneMiB:])
+
+	extract := func(t *testing.T, archive []byte) error {
+		t.Helper()
+		fd := openDirFDForTest(t, t.TempDir())
+		return ExtractCRIUTmpfsArchiveAtFD(fd, bytes.NewReader(archive))
+	}
+
+	// Valid concatenated 2-member archive (plus extra trailing zero padding) succeeds.
+	if err := extract(t, append(bytes.Clone(m1), m2...)); err != nil {
+		t.Fatalf("valid 2-member archive failed: %v", err)
+	}
+	paddedEOF := gzipMember(t, make([]byte, 4*tarBlockSize))
+	if err := extract(t, append(bytes.Clone(m1), paddedEOF...)); err != nil {
+		t.Fatalf("valid 2-member archive with trailing zero padding failed: %v", err)
+	}
+
+	// Truncated at exact 1 MiB member boundary (0 zero EOF blocks) returns ErrUnexpectedEOF.
+	if err := extract(t, m1); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated at 1 MiB boundary: got %v, want io.ErrUnexpectedEOF", err)
+	}
+
+	// Truncated between the two zero EOF blocks (only 1 zero block) returns ErrUnexpectedEOF.
+	oneZero := gzipMember(t, make([]byte, tarBlockSize))
+	if err := extract(t, append(bytes.Clone(m1), oneZero...)); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("single zero EOF block: got %v, want io.ErrUnexpectedEOF", err)
+	}
+
+	// Truncated gzip trailer (missing final 4 bytes of ISIZE/CRC32) fails.
+	truncTrailer := append(bytes.Clone(m1), m2[:len(m2)-4]...)
+	if err := extract(t, truncTrailer); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("truncated gzip trailer: got %v, want io.ErrUnexpectedEOF", err)
+	}
+
+	// Corrupted 2nd member CRC32 (even when 2nd member carries only EOF zero blocks) fails.
+	badCRC := bytes.Clone(m2)
+	badCRC[len(badCRC)-8] ^= 0xff
+	if err := extract(t, append(bytes.Clone(m1), badCRC...)); !errors.Is(err, gzip.ErrChecksum) {
+		t.Fatalf("corrupted 2nd member CRC: got %v, want gzip.ErrChecksum", err)
+	}
+
+	// Unexpected non-zero trailing block after zero EOF blocks is rejected.
+	trailing := make([]byte, 3*tarBlockSize)
+	trailing[2*tarBlockSize] = 0x42
+	if err := extract(t, append(bytes.Clone(m1), gzipMember(t, trailing)...)); err == nil || !strings.Contains(err.Error(), "non-zero trailing data") {
+		t.Fatalf("non-zero trailing block: got %v, want non-zero trailing data error", err)
 	}
 }

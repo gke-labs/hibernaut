@@ -33,6 +33,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gang"
 	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/metrics"
 	"github.com/gke-labs/hibernaut/pkg/workload"
@@ -187,7 +188,7 @@ func (c *Controller) disownPodMetadataOnlyIf(
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				if parentJobName != "" && !wokeParentJob {
-					wakeParentBatchJobAfterDisown(ctx, c.clientset, ns, parentJobName, name)
+					wakeParentBatchJobAfterDisown(ctx, c.log, c.clientset, ns, parentJobName, name)
 				}
 				return true, targetUID, false
 			}
@@ -214,7 +215,7 @@ func (c *Controller) disownPodMetadataOnlyIf(
 			return false, livePod.UID, false
 		}
 		targetUID = livePod.UID
-		if t, ok := workload.ResolvePodTarget(livePod); ok && t.FixedPodIdentity {
+		if t, ok, _, _, _ := c.resolvePodTargetDetailed(ctx, livePod); ok && t.FixedPodIdentity {
 			// Never strip OwnerReferences from FixedPodIdentity pods (StatefulSet);
 			// delete directly with UID precondition when deleting so parent controller recreates <name>-<ord>.
 			return true, targetUID, true
@@ -257,7 +258,7 @@ func (c *Controller) disownPodMetadataOnlyIf(
 			if uErr != nil {
 				if apierrors.IsNotFound(uErr) {
 					if parentJobName != "" && !wokeParentJob {
-						wakeParentBatchJobAfterDisown(ctx, c.clientset, ns, parentJobName, name)
+						wakeParentBatchJobAfterDisown(ctx, c.log, c.clientset, ns, parentJobName, name)
 					}
 					return true, targetUID, false
 				}
@@ -270,7 +271,7 @@ func (c *Controller) disownPodMetadataOnlyIf(
 		}
 
 		if parentJobName != "" && !wokeParentJob {
-			wakeParentBatchJobAfterDisown(ctx, c.clientset, ns, parentJobName, name)
+			wakeParentBatchJobAfterDisown(ctx, c.log, c.clientset, ns, parentJobName, name)
 			wokeParentJob = true
 		}
 		if phase1Updated && hadJobTracking && livePod.DeletionTimestamp != nil {
@@ -356,26 +357,8 @@ func (c *Controller) deleteSnapshotsForMigrationChecked(ctx context.Context, sm 
 	return c.deleteSnapshotsForMigrationCheckedExcept(ctx, sm, nil)
 }
 
-func (c *Controller) deleteSnapshotsForMigrationCheckedExcept(ctx context.Context, sm *unstructured.Unstructured, skipSnapIDs map[string]bool) (int, int64, error) {
-	if c == nil || sm == nil {
-		return 0, 0, nil
-	}
+func (c *Controller) collectMigrationGCSnapshotTargets(sm *unstructured.Unstructured, skipSnapIDs map[string]bool) ([]string, []string) {
 	abandoned := parseAbandonedSnapshotsFromSM(sm)
-	for _, field := range []string{"lastSnapshotID", "previousSnapshotID", "inProgressSnapshotID"} {
-		if snapID, _, _ := unstructured.NestedString(sm.Object, "status", field); strings.TrimSpace(snapID) != "" {
-			if !skipSnapIDs[strings.TrimSpace(snapID)] {
-				c.invalidateCommittedSnapshotCache(snapID)
-			}
-		}
-	}
-	for _, rec := range abandoned {
-		if !skipSnapIDs[rec.snapID] {
-			c.invalidateCommittedSnapshotCache(rec.snapID)
-		}
-	}
-	if c.currentGCSClient() == nil {
-		return 0, 0, nil
-	}
 	owned := c.ownedBuckets()
 	var recordedOwned []string
 	seenRecorded := make(map[string]bool)
@@ -436,24 +419,94 @@ func (c *Controller) deleteSnapshotsForMigrationCheckedExcept(ctx context.Contex
 			}
 		}
 	}
+	return candidateSnaps, targetBuckets
+}
+
+func (c *Controller) deleteSnapshotsForMigrationCheckedExcept(ctx context.Context, sm *unstructured.Unstructured, skipSnapIDs map[string]bool) (int, int64, error) {
+	return c.deleteSnapshotsForMigrationCheckedExceptWithPolicy(ctx, sm, skipSnapIDs, false)
+}
+
+func (c *Controller) deleteSnapshotsForMigrationCheckedExceptWithPolicy(ctx context.Context, sm *unstructured.Unstructured, skipSnapIDs map[string]bool, deferOnActivePin bool) (int, int64, error) {
+	if c == nil || sm == nil {
+		return 0, 0, nil
+	}
+	abandoned := parseAbandonedSnapshotsFromSM(sm)
+	for _, field := range []string{"lastSnapshotID", "previousSnapshotID", "inProgressSnapshotID"} {
+		if snapID, _, _ := unstructured.NestedString(sm.Object, "status", field); strings.TrimSpace(snapID) != "" {
+			if !skipSnapIDs[strings.TrimSpace(snapID)] {
+				c.invalidateCommittedSnapshotCache(snapID)
+			}
+		}
+	}
+	for _, rec := range abandoned {
+		if !skipSnapIDs[rec.snapID] {
+			c.invalidateCommittedSnapshotCache(rec.snapID)
+		}
+	}
+	if c.currentGCSClient() == nil {
+		return 0, 0, nil
+	}
+	candidateSnaps, targetBuckets := c.collectMigrationGCSnapshotTargets(sm, skipSnapIDs)
 	var deletedCount int
 	var reclaimedBytes int64
 	var firstErr error
+	var firstActivePinSnap string
 	for _, snapID := range candidateSnaps {
-		stats, err := c.deleteSnapshotInOwnedBuckets(ctx, sm.GetNamespace(), snapID, targetBuckets)
+		stats, pinnedSkipped, err := c.deleteSnapshotInOwnedBucketsWithPinStatus(ctx, sm.GetNamespace(), snapID, targetBuckets)
 		if err != nil {
+			var pinDeferred *gangPinDeferredDeleteError
+			if errors.As(err, &pinDeferred) {
+				if deferOnActivePin && pinnedSkipped && firstActivePinSnap == "" {
+					firstActivePinSnap = snapID
+				}
+				enqueued := c.enqueueDeferredPinnedSnapshotDelete(sm.GetNamespace(), snapID, targetBuckets)
+				if c.allowRateLimitedWarning("gang-pin-delete-deferred:"+sm.GetNamespace()+"/"+sm.GetName(), time.Minute) {
+					msg := fmt.Sprintf("Deferred snapshot %s deletion for Hibernaut %s/%s because gang pin verification failed (%v); snapshot retained for async retry or orphan sweep (enqueued=%t)",
+						snapID, sm.GetNamespace(), sm.GetName(), pinDeferred.err, enqueued)
+					c.log.Info("WARNING: "+msg, "hibernaut", sm.GetName(), "namespace", sm.GetNamespace(), "snapshotID", snapID, "enqueued", enqueued)
+					if c.canEmitEvents() {
+						c.emitEvent(ctx, corev1.EventTypeWarning, events.ReasonGCSCleanupIncomplete, msg,
+							events.RefFromUnstructured(sm, "hibernaut.gke.io/v1alpha1", "Hibernaut"),
+						)
+					}
+				}
+				if stats.DeletedObjects > 0 {
+					deletedCount++
+					reclaimedBytes += stats.ReclaimedBytes
+				}
+				continue
+			}
 			c.log.Error(err, "Failed to delete snapshot in owned bucket during Hibernaut GC", "snapshotID", snapID)
 			if firstErr == nil {
 				firstErr = fmt.Errorf("delete snapshot %s: %w", snapID, err)
 			}
 			continue
 		}
+		if pinnedSkipped {
+			if deferOnActivePin {
+				if firstActivePinSnap == "" {
+					firstActivePinSnap = snapID
+				}
+			} else {
+				enqueued := c.enqueueDeferredPinnedSnapshotDelete(sm.GetNamespace(), snapID, targetBuckets)
+				if c.allowRateLimitedWarning("gang-pin-active-deferred:"+sm.GetNamespace()+"/"+sm.GetName(), time.Minute) {
+					c.log.Info("Deferred snapshot deletion during Hibernaut GC because snapshot is pinned by active gang state; retained for async retry or orphan sweep",
+						"hibernaut", sm.GetName(), "namespace", sm.GetNamespace(), "snapshotID", snapID, "enqueued", enqueued)
+				}
+			}
+		}
 		if stats.DeletedObjects > 0 {
 			deletedCount++
 			reclaimedBytes += stats.ReclaimedBytes
 		}
 	}
-	return deletedCount, reclaimedBytes, firstErr
+	if firstErr != nil {
+		return deletedCount, reclaimedBytes, firstErr
+	}
+	if firstActivePinSnap != "" {
+		return deletedCount, reclaimedBytes, &gangPinActiveDeleteError{snapshotID: firstActivePinSnap}
+	}
+	return deletedCount, reclaimedBytes, nil
 }
 
 func collectHibernautRecordedSnapshots(sm *unstructured.Unstructured) map[string]bool {
@@ -630,16 +683,53 @@ func (c *Controller) deleteOwnedWorkloadStateCollectingForeign(ctx context.Conte
 // a state.json behind that references snapshots deleted after it, and then deletes every
 // snapshot recorded on sm strictly in owned buckets O (peer buckets in A \ O are strictly
 // read-only and never receive delete calls). An invalid or cross-namespace logicalKey is
-// never deleted.
+// never deleted. Snapshots skipped due to an active gang pin or pin-check error are
+// enqueued for non-blocking async retry so finalizer removal and KindPod resets never stall.
 func (c *Controller) garbageCollectHibernautStorage(ctx context.Context, gcs *gcsstore.Client, sm *unstructured.Unstructured, logicalKey string, validKey bool) (int, int64, error) {
+	return c.garbageCollectHibernautStorageWithPinPolicy(ctx, gcs, sm, logicalKey, validKey, false)
+}
+
+// garbageCollectCompletedHibernautStorage runs the same WorkloadState-first GC as
+// garbageCollectHibernautStorage for a live completed Hibernaut CR, except that when any
+// recorded snapshot is actively pinned by gang state (pinned && err == nil) in an owned
+// bucket, it returns *gangPinActiveDeleteError before deleting WorkloadState (and without
+// enqueueing an async delete) so the CR retains its snapshot references and retries on
+// the next reconcile pass once the pin clears. Pin-check errors (err != nil) keep the
+// non-blocking async deferral path.
+func (c *Controller) garbageCollectCompletedHibernautStorage(ctx context.Context, gcs *gcsstore.Client, sm *unstructured.Unstructured, logicalKey string, validKey bool) (int, int64, error) {
+	return c.garbageCollectHibernautStorageWithPinPolicy(ctx, gcs, sm, logicalKey, validKey, true)
+}
+
+func (c *Controller) garbageCollectHibernautStorageWithPinPolicy(ctx context.Context, gcs *gcsstore.Client, sm *unstructured.Unstructured, logicalKey string, validKey, deferOnActivePin bool) (int, int64, error) {
 	if c == nil || gcs == nil || sm == nil {
 		return 0, 0, nil
+	}
+	if deferOnActivePin && (c.multiNodeConfigured() || c.gangPinCheckFn != nil) {
+		candidateSnaps, targetBuckets := c.collectMigrationGCSnapshotTargets(sm, nil)
+		checkBuckets := targetBuckets
+		if c.gangPinCheckFn == nil && len(checkBuckets) > 1 {
+			// The default gang pin check scans all owned and peer buckets globally per snapshot ID.
+			checkBuckets = checkBuckets[:1]
+		}
+		ns := sm.GetNamespace()
+		seenSnaps := make(map[string]bool, len(candidateSnaps))
+		for _, snapID := range candidateSnaps {
+			if snapID == "" || seenSnaps[snapID] {
+				continue
+			}
+			seenSnaps[snapID] = true
+			for _, bkt := range checkBuckets {
+				if pinned, pinErr := c.isSnapshotPinnedByGangWithClient(ctx, gcs, bkt, ns, snapID); pinned && pinErr == nil {
+					return 0, 0, &gangPinActiveDeleteError{snapshotID: snapID}
+				}
+			}
+		}
 	}
 	foreignProtected, err := c.deleteOwnedWorkloadStateCollectingForeign(ctx, gcs, sm, logicalKey, validKey)
 	if err != nil {
 		return 0, 0, fmt.Errorf("delete WorkloadState %s: %w", logicalKey, err)
 	}
-	return c.deleteSnapshotsForMigrationCheckedExcept(ctx, sm, foreignProtected)
+	return c.deleteSnapshotsForMigrationCheckedExceptWithPolicy(ctx, sm, foreignProtected, deferOnActivePin)
 }
 
 func (c *Controller) describeHibernautGCSPaths(gcs *gcsstore.Client, sm *unstructured.Unstructured, logicalKey string, validKey bool) string {
@@ -714,7 +804,12 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 		if job.Labels[labelEnabled] != "true" && job.Spec.Template.Labels[labelEnabled] != "true" {
 			return false, nil
 		}
-		if multi, _ := isMultiPodJob(job); multi || podSpecUsesHostNamespaces(&job.Spec.Template.Spec) {
+		if c.multiNodeConfigured() && hasJobMultiNodeIndependentTasksConflict(job) {
+			return false, nil
+		}
+		multiJob, _ := isMultiPodJob(job)
+		multiOptedJob := multiJob && c.isMultiNodeOptedInJob(job)
+		if (multiJob && !multiOptedJob) || podSpecUsesHostNamespaces(&job.Spec.Template.Spec) {
 			return false, nil
 		}
 		jobPodSynth := corev1.Pod{
@@ -725,7 +820,7 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 			},
 			Spec: job.Spec.Template.Spec,
 		}
-		if evReason, _ := c.detectSlurmOrPrivilegedBypass(&jobPodSynth); evReason != "" {
+		if evReason, _ := c.detectSlurmOrPrivilegedBypassWithGang(&jobPodSynth, multiOptedJob); evReason != "" {
 			return false, nil
 		}
 		completions := max(1, int(ptr.Deref(job.Spec.Completions, 1)))
@@ -742,6 +837,40 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 		return false, nil
 
 	case workload.KindStatefulSet:
+		if lwsRef, hasLWSRef := controllerLWSOwnerRef(sm); hasLWSRef {
+			if c.listersReady() {
+				if st := c.optionalCRDStateForGVR(lwsGVR); st == optionalCRDStateUnsynced || st == optionalCRDStateForbidden {
+					return true, nil
+				}
+			}
+			if !c.multiNodeConfigured() || c.dynClient == nil || lwsRef.Name == "" || wlName == "" {
+				return false, nil
+			}
+			lws, err := c.dynClient.Resource(lwsGVR).Namespace(ns).Get(ctx, lwsRef.Name, metav1.GetOptions{})
+			if err != nil {
+				if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
+					return false, nil
+				}
+				return true, err
+			}
+			if lws == nil || lws.GetDeletionTimestamp() != nil {
+				return false, nil
+			}
+			if lwsRef.UID != "" && lws.GetUID() != "" && lws.GetUID() != lwsRef.UID {
+				return false, nil
+			}
+			groupIdx, inReplicas, valid := gang.LWSWorkerMigrationGroup(lws, wlName, smName, labelEnabled)
+			if !valid {
+				return false, nil
+			}
+			if inReplicas {
+				return true, nil
+			}
+			if gang.LWSReplicas(lws) == 0 && (gang.IsLWSSuspended(lws) || c.hasActiveGangRecordForLWS(ctx, ns, lws.GetUID(), groupIdx)) {
+				return true, nil
+			}
+			return false, nil
+		}
 		if c.clientset == nil || wlName == "" {
 			return false, nil
 		}
@@ -760,8 +889,31 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 		}
 		mergedLabels := mergeStringMaps(sts.Labels, sts.Spec.Template.Labels)
 		mergedAnns := mergeStringMaps(sts.Annotations, sts.Spec.Template.Annotations)
-		_, isNativeSingleLWS := workload.LWSMigrationNameForStatefulSetOrdinal(sts, 0)
-		if (!isNativeSingleLWS && !workload.IsStatefulSetAllowed(mergedLabels, mergedAnns)) || podSpecUsesHostNamespaces(&sts.Spec.Template.Spec) {
+		if c.multiNodeConfigured() && c.listersReady() &&
+			(hasOwnerRefKind(sts.OwnerReferences, workload.KindLeaderWorkerSet) ||
+				(hasOwnerRefKind(sts.OwnerReferences, workload.KindPod) && strings.TrimSpace(mergedLabels[workload.LabelLWSName]) != "")) {
+			if st := c.optionalCRDStateForGVR(lwsGVR); st == optionalCRDStateUnsynced || st == optionalCRDStateForbidden {
+				return true, nil
+			}
+		}
+		ownerLWS, isWorkerLWS, lwsErr := c.resolveMultiNodeOptedInLWSStatefulSet(ctx, sts)
+		if lwsErr != nil {
+			return true, lwsErr
+		}
+		isMultiLWS := ownerLWS != nil
+		if isMultiLWS {
+			mergedLabels = mergeStringMaps(ownerLWS.GetLabels(), mergedLabels)
+			mergedAnns = mergeStringMaps(ownerLWS.GetAnnotations(), mergedAnns)
+			if !gang.IsMultiNodeOptedIn(mergedAnns) {
+				mergedAnns = mergeStringMaps(mergedAnns, map[string]string{gang.AnnMultiNode: "true"})
+			}
+		}
+		startOrd := workload.StatefulSetStartOrdinal(sts)
+		_, isNativeSingleLWS := workload.LWSMigrationNameForStatefulSetOrdinal(sts, startOrd)
+		if isMultiLWS {
+			isNativeSingleLWS = false
+		}
+		if (!isMultiLWS && !isNativeSingleLWS && !workload.IsStatefulSetAllowed(mergedLabels, mergedAnns)) || podSpecUsesHostNamespaces(&sts.Spec.Template.Spec) {
 			return false, nil
 		}
 		stsPodSynth := corev1.Pod{
@@ -772,11 +924,12 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 			},
 			Spec: sts.Spec.Template.Spec,
 		}
-		if evReason, _ := c.detectSlurmOrPrivilegedBypass(&stsPodSynth); evReason != "" {
+		if evReason, _ := c.detectSlurmOrPrivilegedBypassWithGang(&stsPodSynth, isMultiLWS); evReason != "" {
 			return false, nil
 		}
 		replicas := int(ptr.Deref(sts.Spec.Replicas, 1))
-		for ord := 0; ord < replicas; ord++ {
+		for i := 0; i < replicas; i++ {
+			ord := startOrd + i
 			candName := workload.FixedPodMigrationName(workload.KindStatefulSet, fmt.Sprintf("%s-%d", sts.Name, ord))
 			if isNativeSingleLWS {
 				if lwsMig, ok := workload.LWSMigrationNameForStatefulSetOrdinal(sts, ord); ok {
@@ -786,6 +939,9 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 			if candName == smName {
 				return true, nil
 			}
+		}
+		if isMultiLWS && !isWorkerLWS && replicas == 0 && (gang.IsLWSSuspended(ownerLWS) || c.hasActiveGangRecordForLWSLeaderSM(ctx, ns, ownerLWS.GetName(), ownerLWS.GetUID(), smName)) {
+			return true, nil
 		}
 		return false, nil
 
@@ -834,6 +990,22 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 		}
 		return false, nil
 
+	case workload.KindTrainJob, workload.KindLeaderWorkerSet:
+		if c.listersReady() {
+			if st := c.optionalCRDStateForWorkloadKind(wlKind); st == optionalCRDStateUnsynced || st == optionalCRDStateForbidden {
+				return true, nil
+			}
+		}
+		return false, nil
+
+	case workload.KindRayCluster, workload.KindRayJob:
+		if c.listersReady() {
+			if st := c.optionalCRDStateForWorkloadKind(wlKind); st == optionalCRDStateUnsynced || st == optionalCRDStateForbidden {
+				return true, nil
+			}
+		}
+		return c.isRayMigrationOwnerAlive(ctx, wlKind, ns, wlName, smName, sm)
+
 	case workload.KindJobSet:
 		if c.listersReady() {
 			if st := c.optionalCRDStateForGVR(jobSetGVR); st == optionalCRDStateUnsynced || st == optionalCRDStateForbidden {
@@ -853,10 +1025,38 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 		if js == nil || js.GetDeletionTimestamp() != nil {
 			return false, nil
 		}
-		if multi, _ := isMultiPodJobSet(js); multi {
+		if c.multiNodeConfigured() && c.listersReady() && hasOwnerRefKind(js.GetOwnerReferences(), workload.KindTrainJob) {
+			if st := c.optionalCRDStateForGVR(trainJobGVR); st == optionalCRDStateUnsynced || st == optionalCRDStateForbidden {
+				return true, nil
+			}
+		}
+		ownerTJ, tjErr := c.owningTrainJobForJobSet(ctx, js)
+		if tjErr != nil {
+			return true, tjErr
+		}
+		var tjLabels, tjAnns map[string]string
+		if ownerTJ != nil {
+			tjLabels = ownerTJ.GetLabels()
+			tjAnns = ownerTJ.GetAnnotations()
+		}
+		var optedMultiRJs map[string]bool
+		if c.multiNodeConfigured() {
+			optedMultiRJs = gang.JobSetOptedInReplicatedJobs(js, tjAnns)
+		}
+		if multi, _ := isMultiPodJobSet(js); multi && len(optedMultiRJs) == 0 {
 			return false, nil
 		}
+		if c.multiNodeConfigured() {
+			if conflict, _ := gang.JobSetHasIndependentTasksConflict(js, tjAnns); conflict {
+				return false, nil
+			}
+		}
+		baseLabels := mergeStringMaps(tjLabels, js.GetLabels())
+		baseAnns := mergeStringMaps(tjAnns, js.GetAnnotations())
 		topEnabled := js.GetLabels()[labelEnabled] == "true"
+		if len(optedMultiRJs) > 0 {
+			topEnabled = baseLabels[labelEnabled] == "true"
+		}
 		repJobs, _, _ := unstructured.NestedSlice(js.Object, "spec", "replicatedJobs")
 		for _, rawRJ := range repJobs {
 			rj, ok := rawRJ.(map[string]interface{})
@@ -869,16 +1069,23 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 			if !topEnabled && podLabels[labelEnabled] != "true" {
 				continue
 			}
+			if len(optedMultiRJs) > 0 && !optedMultiRJs[repName] {
+				continue
+			}
 			if unstructuredPodSpecUsesHostNamespaces(rj, "template", "spec", "template", "spec") {
 				continue
 			}
-			jsPodSynth := syntheticPodFromUnstructuredSpec(mergeStringMaps(js.GetLabels(), podLabels), map[string]string{
+			jsAnns := mergeStringMaps(baseAnns, podAnns)
+			if len(optedMultiRJs) > 0 && !gang.IsMultiNodeOptedIn(jsAnns) {
+				jsAnns = mergeStringMaps(jsAnns, map[string]string{gang.AnnMultiNode: "true"})
+			}
+			jsPodSynth := syntheticPodFromUnstructuredSpec(mergeStringMaps(baseLabels, podLabels), map[string]string{
 				workload.LabelJobSetName:        wlName,
 				workload.LabelReplicatedJobName: repName,
 			}, rj, "template", "spec", "template", "spec")
-			jsPodSynth.Annotations = mergeStringMaps(js.GetAnnotations(), podAnns)
+			jsPodSynth.Annotations = jsAnns
 			jsPodSynth.OwnerReferences = js.GetOwnerReferences()
-			if evReason, _ := c.detectSlurmOrPrivilegedBypass(&jsPodSynth); evReason != "" {
+			if evReason, _ := c.detectSlurmOrPrivilegedBypassWithGang(&jsPodSynth, len(optedMultiRJs) > 0); evReason != "" {
 				continue
 			}
 			replicas64, hasRep, _ := unstructured.NestedInt64(rj, "replicas")
@@ -918,7 +1125,8 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 		if ptj == nil || ptj.GetDeletionTimestamp() != nil {
 			return false, nil
 		}
-		if multi, _ := isMultiPodPyTorchJob(ptj); multi {
+		multiOptedPTJ := c.isMultiNodeOptedInPyTorchJob(ptj)
+		if multi, _ := isMultiPodPyTorchJob(ptj); multi && !multiOptedPTJ {
 			return false, nil
 		}
 		topEnabled := ptj.GetLabels()[labelEnabled] == "true"
@@ -936,14 +1144,23 @@ func (c *Controller) isMigrationDesiredLiveInAPIServer(ctx context.Context, sm *
 			if unstructuredPodSpecUsesHostNamespaces(specMap, "template", "spec") {
 				continue
 			}
+			ptjAnns := mergeStringMaps(ptj.GetAnnotations(), podAnns)
+			if multiOptedPTJ && !gang.IsMultiNodeOptedIn(ptjAnns) {
+				ptjAnns = mergeStringMaps(ptjAnns, map[string]string{gang.AnnMultiNode: "true"})
+			}
 			ptjPodSynth := syntheticPodFromUnstructuredSpec(mergeStringMaps(ptj.GetLabels(), podLabels), nil, specMap, "template", "spec")
-			ptjPodSynth.Annotations = mergeStringMaps(ptj.GetAnnotations(), podAnns)
+			ptjPodSynth.Annotations = ptjAnns
 			ptjPodSynth.OwnerReferences = ptj.GetOwnerReferences()
-			if evReason, _ := c.detectSlurmOrPrivilegedBypass(&ptjPodSynth); evReason != "" {
+			if evReason, _ := c.detectSlurmOrPrivilegedBypassWithGang(&ptjPodSynth, multiOptedPTJ); evReason != "" {
 				continue
 			}
 			replicas64, hasRep, _ := unstructured.NestedInt64(specMap, "replicas")
-			if !hasRep || replicas64 <= 0 {
+			if !hasRep {
+				replicas64 = 1
+			} else if replicas64 <= 0 {
+				if multiOptedPTJ {
+					continue
+				}
 				replicas64 = 1
 			}
 			rtLower := strings.ToLower(rType)
@@ -1021,19 +1238,20 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 		"activeRestoreSnapshotID",
 	}
 	recordReferenced := func(sm *unstructured.Unstructured, into map[string]bool, intoBuckets map[string]bool) {
+		if sm == nil {
+			return
+		}
 		for _, field := range statusSnapFields {
 			if id, _, _ := unstructured.NestedString(sm.Object, "status", field); strings.TrimSpace(id) != "" {
 				into[strings.TrimSpace(id)] = true
 			}
 		}
-		if sm != nil {
-			for _, rec := range parseAbandonedSnapshotsFromSM(sm) {
-				if now.Before(rec.expiry) && rec.snapID != "" {
-					into[rec.snapID] = true
-				}
+		for _, rec := range parseAbandonedSnapshotsFromSM(sm) {
+			if now.Before(rec.expiry) && rec.snapID != "" {
+				into[rec.snapID] = true
 			}
-			collectHibernautReferencedBuckets(sm, now, intoBuckets)
 		}
+		collectHibernautReferencedBuckets(sm, now, intoBuckets)
 	}
 	if c.missingDesiredPasses == nil {
 		c.missingDesiredPasses = make(map[string]int)
@@ -1129,12 +1347,35 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 				if (strings.TrimSpace(smLastSnap) != "" || strings.TrimSpace(smPrevSnap) != "") &&
 					(smPhase == "Suspended" || smPhase == "Migrating" || smPhase == "Pending" || smKueueEvicted) {
 					if done, _ := c.hibernautWorkloadCompleted(ctx, sm); !done {
-						if updatedSM, _, _, _ := c.expireStaleSnapshotsIfNeeded(ctx, sm, ns, nil, nil, false); updatedSM != nil {
+						updatedSM, _, _, _, expErr := c.expireStaleSnapshotsIfNeededChecked(ctx, sm, ns, nil, nil, false)
+						if errors.Is(expErr, errHibernautUIDReplaced) || apierrors.IsNotFound(expErr) || (updatedSM != nil && hibernautUIDChanged(sm.GetUID(), updatedSM.GetUID())) {
+							delete(c.missingDesiredPasses, migKey)
+							delete(c.missingDesiredSince, migKey)
+							recordReferenced(sm, referencedSnapshots, referencedBuckets)
+							if updatedSM != nil {
+								recordReferenced(updatedSM, referencedSnapshots, referencedBuckets)
+							}
+							if repSM := observedReplacementOr(expErr); repSM != nil {
+								recordReferenced(repSM, referencedSnapshots, referencedBuckets)
+							}
+							continue
+						}
+						if updatedSM != nil {
 							sm = updatedSM
 						}
 					}
 				}
-				if updatedSM := c.reconcileClusterWideABISkewGC(ctx, sm, nil); updatedSM != nil {
+				updatedSM, abiReplaced := c.reconcileClusterWideABISkewGCChecked(ctx, sm, nil)
+				if abiReplaced || (updatedSM != nil && hibernautUIDChanged(sm.GetUID(), updatedSM.GetUID())) {
+					delete(c.missingDesiredPasses, migKey)
+					delete(c.missingDesiredSince, migKey)
+					recordReferenced(sm, referencedSnapshots, referencedBuckets)
+					if updatedSM != nil {
+						recordReferenced(updatedSM, referencedSnapshots, referencedBuckets)
+					}
+					continue
+				}
+				if updatedSM != nil {
 					sm = updatedSM
 				}
 			}
@@ -1285,22 +1526,73 @@ func (c *Controller) reconcileHibernautsAndGC(ctx context.Context, activeMigrati
 			}
 			if gcs := c.currentGCSClient(); gcs != nil {
 				if preserve {
-					c.clearGCRetryBackoff(liveUIDKey)
 					lastSnap, _, _ := unstructured.NestedString(liveSM.Object, "status", "lastSnapshotID")
 					inProgBkt, _, _ := unstructured.NestedString(liveSM.Object, "status", "inProgressSnapshotBucket")
 					prevBkt, _, _ := unstructured.NestedString(liveSM.Object, "status", "previousSnapshotBucket")
 					restoreTargetSnap, _, _ := unstructured.NestedString(liveSM.Object, "status", "restoreTargetSnapshotID")
 					referencedSnapshots[strings.TrimSpace(lastSnap)] = true
 					if validKey {
-						smToPreserve := liveSM.DeepCopy()
-						curPhase, _, _ := unstructured.NestedString(smToPreserve.Object, "status", "phase")
+						curPhase, _, _ := unstructured.NestedString(liveSM.Object, "status", "phase")
 						// Normalize preserved WorkloadState.Phase (for example when deleted while in
-						// "Resumed") to "Migrating" so GCS orphan GC applies the 7-day preserved-state retention.
+						// "Resumed") to "Migrating" via phaseOverride so GCS orphan GC applies the
+						// 7-day preserved-state retention while slot reconstruction still evaluates
+						// liveSM's original status.phase.
+						phaseOverride := ""
 						if !strings.EqualFold(strings.TrimSpace(curPhase), "Suspended") && !strings.EqualFold(strings.TrimSpace(curPhase), "Migrating") {
-							_ = unstructured.SetNestedField(smToPreserve.Object, "Migrating", "status", "phase")
+							phaseOverride = "Migrating"
 						}
-						c.syncWorkloadStateToGCS(ctx, smToPreserve, logicalKey)
+						syncRes, syncErr := c.syncWorkloadStateToGCSWithOptions(ctx, liveSM, logicalKey, workloadStateSyncOptions{
+							phaseOverride: phaseOverride,
+						})
+						if syncRes.notFound || syncRes.logicalKeyMismatch || (syncRes.liveSM != nil && hibernautUIDChanged(liveSM.GetUID(), syncRes.liveSM.GetUID())) {
+							delete(c.missingDesiredPasses, migKey)
+							delete(c.missingDesiredSince, migKey)
+							c.clearGCRetryBackoff(liveUIDKey)
+							recordReferenced(sm, referencedSnapshots, referencedBuckets)
+							recordReferenced(liveSM, referencedSnapshots, referencedBuckets)
+							if syncRes.liveSM != nil {
+								recordReferenced(syncRes.liveSM, referencedSnapshots, referencedBuckets)
+							}
+							continue
+						}
+						if syncErr != nil {
+							persistedFirst := parsePersistedGCFirstFailedAt(liveSM)
+							expired, retryAge, nextDelay := c.recordGCFailureWithSeed(liveUIDKey, now, true, persistedFirst)
+							if !expired {
+								seedAt := persistedFirst
+								if seedAt.IsZero() {
+									seedAt = now
+								}
+								liveSM = c.persistGCFirstFailedAtStatus(ctx, liveSM, seedAt)
+								if c.allowRateLimitedWarning("hibernaut-gc-preserve-retry:"+migKey, time.Minute) {
+									c.log.Error(syncErr, "Keeping the Hibernaut GC finalizer because preserving WorkloadState failed; retrying with exponential backoff",
+										"hibernaut", name,
+										"namespace", ns,
+										"logicalKey", logicalKey,
+										"retryAge", retryAge.Round(time.Second).String(),
+										"nextDelay", nextDelay.Round(time.Second).String(),
+									)
+								}
+								recordReferenced(liveSM, referencedSnapshots, referencedBuckets)
+								continue
+							}
+							incMsg := fmt.Sprintf("Releasing %s finalizer on Hibernaut %s/%s after %s (>= %s max retry age) of WorkloadState preservation sync errors (%v)",
+								gcFinalizer, ns, name, retryAge.Round(time.Second), c.effectiveGCMaxRetryAge().Round(time.Second), syncErr)
+							c.log.Error(syncErr, incMsg, "hibernaut", name, "namespace", ns, "logicalKey", logicalKey)
+							if c.canEmitEvents() {
+								c.emitEvent(ctx, corev1.EventTypeWarning, events.ReasonWorkloadStateSyncFailed, incMsg,
+									events.RefFromUnstructured(liveSM, "hibernaut.gke.io/v1alpha1", "Hibernaut"),
+									c.controllerEventObjectRef(),
+								)
+							}
+						} else {
+							c.clearGCRetryBackoff(liveUIDKey)
+							if !syncRes.skipped && !syncRes.epochSuperseded {
+								c.clearWorkloadStateSyncRetry(migKey)
+							}
+						}
 					} else {
+						c.clearGCRetryBackoff(liveUIDKey)
 						rawKey, _, _ := unstructured.NestedString(liveSM.Object, "spec", "logicalKey")
 						c.log.Info("Refusing to sync WorkloadState for cross-namespace or invalid logicalKey during GC preservation",
 							"hibernaut", name,

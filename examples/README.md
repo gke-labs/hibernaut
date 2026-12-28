@@ -4,7 +4,7 @@ This directory contains Kubernetes manifests and Helm values files that show Hib
 
 ## Prerequisites
 
-- Hibernaut v0.2.2 installed in the `hibernaut-system` namespace. See [`docs/quickstart.md`](../docs/quickstart.md).
+- Hibernaut v0.3.0 installed in the `hibernaut-system` namespace. See [`docs/quickstart.md`](../docs/quickstart.md).
 - A workload namespace with Pod Security Admission `baseline` pinned to `v1.33`, which Kubernetes 1.34 and later need for the Hibernaut `preStop` hook:
 
   ```bash
@@ -66,6 +66,21 @@ The following examples cover each supported workload type:
 | [`workloads/jobset-sweep.yaml`](./workloads/jobset-sweep.yaml) | Indexed JobSet sweep with `independent-tasks` | Supported | [Indexed sweeps](../docs/workloads.md#indexed-job-and-jobset-sweeps) |
 
 The `batch/v1` Job examples and the Indexed JobSet sweep example (`workloads/jobset-sweep.yaml`) use `restartPolicy: Never` with `podReplacementPolicy: Failed`, so the controller creates a replacement Pod only after the preempted Pod has terminated. The single-node JobSet (`workloads/jobset-spot.yaml`) and PyTorchJob examples use `restartPolicy: OnFailure`, and the StatefulSet example uses the StatefulSet default, `Always`.
+
+## Multi-node gang and KubeRay examples (Experimental, opt-in)
+
+The [`multi-node/`](./multi-node) directory contains namespace-agnostic manifests with `@sha256:`-pinned public container images and `terminationGracePeriodSeconds: 300`. They require `multiNode.enabled: true` (and `multiNode.ray.enabled: true` for the KubeRay examples). See [Multi-node gang checkpoint and restore](../docs/multi-node.md).
+
+| File | Workload type | GPUs | Extra Helm flag |
+| :--- | :--- | :--- | :--- |
+| [`multi-node/indexed-job.yaml`](./multi-node/indexed-job.yaml) | 2-node `batch/v1` Indexed Job (PyTorch NCCL DDP, with CPU notes) | 2 L4 (1/node) | `multiNode.enabled: true` |
+| [`multi-node/jobset-ddp.yaml`](./multi-node/jobset-ddp.yaml) | 2-node `JobSet` (PyTorch NCCL DDP) | 2 L4 (1/node) | `multiNode.enabled: true` |
+| [`multi-node/pytorchjob.yaml`](./multi-node/pytorchjob.yaml) | 2-node Kubeflow `PyTorchJob` (1 `Master` + 1 `Worker`) | 2 L4 (1/node) | `multiNode.enabled: true` |
+| [`multi-node/trainjob.yaml`](./multi-node/trainjob.yaml) | 2-node Kubeflow Trainer v2 `TrainJob` (`numNodes: 2`) | 2 L4 (1/node) | `multiNode.enabled: true` |
+| [`multi-node/lws.yaml`](./multi-node/lws.yaml) | 2-node `LeaderWorkerSet` (`size: 2`) | 2 L4 (1/node) | `multiNode.enabled: true` |
+| [`multi-node/kuberay-cluster.yaml`](./multi-node/kuberay-cluster.yaml) | 2-node KubeRay `RayCluster` (1 head + 1 worker, whole-cluster `M2`) | 2 L4 (1/node) | `multiNode.enabled: true`, `multiNode.ray.enabled: true` |
+| [`multi-node/kuberay-zero-worker.yaml`](./multi-node/kuberay-zero-worker.yaml) | 0-worker KubeRay `RayCluster` (non-gang `127.0.0.2` loopback) | 0 GPUs (CPU-only) | `multiNode.enabled: true`, `multiNode.ray.enabled: true` |
+| [`multi-node/jax-multinode-gpu.yaml`](./multi-node/jax-multinode-gpu.yaml) | 2-node JAX/XLA on CUDA (1 GPU/process, `1800 s` heartbeat) | 2 L4 (1/node) | `multiNode.enabled: true` |
 
 ## Benchmark and soak manifests
 

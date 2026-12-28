@@ -89,6 +89,14 @@ type scaleGateFixture struct {
 }
 
 func readProcessRSSBytes() (int64, bool) {
+	return readProcStatusKiBField("VmRSS:")
+}
+
+func readProcessPeakRSSBytes() (int64, bool) {
+	return readProcStatusKiBField("VmHWM:")
+}
+
+func readProcStatusKiBField(prefix string) (int64, bool) {
 	f, err := os.Open("/proc/self/status")
 	if err != nil {
 		return 0, false
@@ -97,7 +105,7 @@ func readProcessRSSBytes() (int64, bool) {
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := sc.Text()
-		if !strings.HasPrefix(line, "VmRSS:") {
+		if !strings.HasPrefix(line, prefix) {
 			continue
 		}
 		fields := strings.Fields(line)

@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -42,6 +44,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gang"
 	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/internalauth"
 	"github.com/gke-labs/hibernaut/pkg/metrics"
@@ -90,8 +93,15 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		wasInjectedPass1 = pod.Annotations != nil && pod.Annotations["hibernaut.gke.io/injected"] == "true"
 		wasEntrypointOnlyPass1 = pod.Annotations != nil && pod.Annotations["hibernaut.gke.io/entrypoint-container"] == "true"
 	}
+	rawGangShape := captureGangRawPodShape(&pod)
+	rayPass1 := rayPass1State{slot: -1}
 	if wasInjectedPass1 {
+		if c.multiNodeRayConfigured() {
+			rayPass1 = captureRayPass1State(&pod)
+		}
+		c.stripPass1GangSpecMutations(&pod)
 		stripPass1HibernautSpecMutations(&pod, wasEntrypointOnlyPass1)
+		restoreRayPass1Command(&pod, rayPass1)
 	}
 	var userSuppliedSnapshotBucket string
 	var pass1UploadBucket string
@@ -122,7 +132,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 				}
 			}
 		}
-		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, hostNsReason)
+		return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, hostNsReason)
 	}
 
 	if isSlurm, detail := workload.IsSlurmPod(&pod); isSlurm {
@@ -147,14 +157,41 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		if isDryRun && !wasInjectedPass1 {
 			return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{slurmWarn}}
 		}
-		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, slurmWarn)
+		return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, slurmWarn)
 	}
 
-	isSecBypass, secWarn := workload.PodRequiresSecurityBypass(&pod)
-	if !isSecBypass && !wasInjectedPass1 {
-		isSecBypass, secWarn = workload.PodHasReservedHibernautMountOrVolume(&pod)
+	allowRayTmp, rayTmpErr := c.isOptedInMultiNodeRayPodCandidate(ctx, &pod)
+	var isSecBypass bool
+	var secWarn string
+	if allowRayTmp {
+		isSecBypass, secWarn = workload.PodRequiresSecurityBypassAllowingRayTmp(&pod)
+		if !isSecBypass && !wasInjectedPass1 {
+			isSecBypass, secWarn = workload.PodHasReservedHibernautMountOrVolumeAllowingRayTmp(&pod)
+		}
+	} else {
+		isSecBypass, secWarn = workload.PodRequiresSecurityBypass(&pod)
+		if !isSecBypass && !wasInjectedPass1 {
+			isSecBypass, secWarn = workload.PodHasReservedHibernautMountOrVolume(&pod)
+		}
 	}
 	if isSecBypass {
+		if !allowRayTmp && rayTmpErr != nil && !apierrors.IsNotFound(rayTmpErr) && !meta.IsNoMatchError(rayTmpErr) {
+			stillBypass, _ := workload.PodRequiresSecurityBypassAllowingRayTmp(&pod)
+			if !stillBypass && !wasInjectedPass1 {
+				stillBypass, _ = workload.PodHasReservedHibernautMountOrVolumeAllowingRayTmp(&pod)
+			}
+			if !stillBypass {
+				return &admissionv1.AdmissionResponse{
+					Allowed: false,
+					Result: &metav1.Status{
+						Status:  metav1.StatusFailure,
+						Message: fmt.Sprintf("failed to resolve Ray gang opt-in before evaluating /tmp/ray mount: %v", rayTmpErr),
+						Reason:  metav1.StatusReasonInternalError,
+						Code:    http.StatusInternalServerError,
+					},
+				}
+			}
+		}
 		if !isDryRun {
 			recordWebhookBypassed("privileged_unsupported")
 			if c.canEmitEvents() {
@@ -175,7 +212,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		if isDryRun && !wasInjectedPass1 {
 			return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{secWarn}}
 		}
-		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, secWarn)
+		return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, secWarn)
 	}
 
 	if unsupRC, rcWarn := workload.PodHasUnsupportedRuntimeClass(&pod, c.allowedRuntimeClasses); unsupRC {
@@ -199,7 +236,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		if isDryRun && !wasInjectedPass1 {
 			return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{rcWarn}}
 		}
-		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, rcWarn)
+		return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, rcWarn)
 	}
 
 	if workload.PodRequestsTPUs(&pod) {
@@ -224,7 +261,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		if isDryRun && !wasInjectedPass1 {
 			return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{tpuWarn}}
 		}
-		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, tpuWarn)
+		return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, tpuWarn)
 	}
 
 	if usesRDMA, rdmaDetail := workload.PodUsesRDMA(&pod); usesRDMA {
@@ -249,49 +286,201 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		if isDryRun && !wasInjectedPass1 {
 			return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{rdmaWarn}}
 		}
-		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, rdmaWarn)
+		return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, rdmaWarn)
 	}
 
-	if isRay, rayWarn, rayOwnerRef := c.detectRayPod(ctx, &pod, ns); isRay {
-		if !isDryRun {
-			recordWebhookBypassed(workload.EventReasonRayUnsupported)
-			if c.canEmitEvents() {
-				warnKey := fmt.Sprintf("ray-unsup:%s/%s/%s", ns, cmp.Or(rayOwnerRef.Kind, "Pod"), cmp.Or(rayOwnerRef.Name, pod.Name, pod.GenerateName, "pod"))
-				if c.allowRateLimitedWarning(warnKey, 10*time.Minute) {
-					var refs []events.ObjectRef
-					if pod.Name != "" {
-						refs = append(refs, events.RefFromPod(&pod))
+	isRayMemberCandidate := c.multiNodeRayConfigured() && workload.IsRayClusterMemberPod(&pod)
+	if !isRayMemberCandidate {
+		if isRay, rayWarn, rayOwnerRef := c.detectRayPod(ctx, &pod, ns); isRay {
+			if c.isOptedInKueueRayJobSubmitterPod(ctx, &pod, ns) {
+				if isDryRun && !wasInjectedPass1 {
+					return &admissionv1.AdmissionResponse{Allowed: true}
+				}
+				return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, "")
+			}
+			if !isDryRun {
+				recordWebhookBypassed(workload.EventReasonRayUnsupported)
+				if c.canEmitEvents() {
+					warnKey := fmt.Sprintf("ray-unsup:%s/%s/%s", ns, cmp.Or(rayOwnerRef.Kind, "Pod"), cmp.Or(rayOwnerRef.Name, pod.Name, pod.GenerateName, "pod"))
+					if c.allowRateLimitedWarning(warnKey, 10*time.Minute) {
+						var refs []events.ObjectRef
+						if pod.Name != "" {
+							refs = append(refs, events.RefFromPod(&pod))
+						}
+						if rayOwnerRef.Name != "" {
+							refs = append(refs, rayOwnerRef)
+						}
+						c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonRayUnsupported, rayWarn, refs...)
 					}
-					if rayOwnerRef.Name != "" {
-						refs = append(refs, rayOwnerRef)
-					}
-					c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonRayUnsupported, rayWarn, refs...)
 				}
 			}
+			if isDryRun && !wasInjectedPass1 {
+				return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{rayWarn}}
+			}
+			return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, rayWarn)
 		}
-		if isDryRun && !wasInjectedPass1 {
-			return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{rayWarn}}
-		}
-		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, rayWarn)
 	}
 
 	target, hasTarget, deployObj, deployRejectName, deployRejectReason := c.resolvePodTargetForAdmission(ctx, &pod)
-	if isMulti, reason, ownerRef := c.detectMultiPodDistributedWorkload(ctx, &pod, target, hasTarget); isMulti {
-		if !isDryRun {
-			recordWebhookBypassed(events.ReasonMultiNodeUnsupported)
-			warnKey := fmt.Sprintf("%s/%s/%s", ns, cmp.Or(target.WorkloadKind, "Pod"), cmp.Or(target.WorkloadName, pod.GenerateName, pod.Name))
-			var refs []events.ObjectRef
-			if ownerRef.Name != "" {
-				refs = append(refs, ownerRef)
-			}
-			if pod.Name != "" {
-				refs = append(refs, events.RefFromPod(&pod))
-			}
-			c.emitMultiNodeWarningOnce(ctx, warnKey, reason, refs...)
-		}
-		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, reason)
+	if isRayMemberCandidate {
+		target, hasTarget = workload.Target{}, false
 	}
-	if !hasTarget {
+	var gangCtx *gangAdmissionContext
+	var zeroRaySpec *gang.Spec
+	var gangDecline *gang.Decline
+	var gangDeclineEmitted bool
+	if hasTarget || (c.multiNodeConfigured() && strings.TrimSpace(pod.Labels[workload.LabelLWSName]) != "") || isRayMemberCandidate {
+		var gangErr error
+		gangCtx, gangDecline, gangDeclineEmitted, gangErr = c.gangValidateOptInDetailed(ctx, &pod, rawGangShape, isDryRun)
+		if gangErr != nil {
+			return &admissionv1.AdmissionResponse{
+				Allowed: false,
+				Result: &metav1.Status{
+					Status:  metav1.StatusFailure,
+					Message: gangErr.Error(),
+					Reason:  metav1.StatusReasonInternalError,
+					Code:    http.StatusInternalServerError,
+				},
+			}
+		}
+		if !hasTarget && gangCtx != nil && gangCtx.spec != nil && gangCtx.spec.RootKind == workload.KindLWS {
+			target, hasTarget = workload.ResolveMultiNodeLWSPodTarget(&pod)
+		}
+		if isRayMemberCandidate && gangCtx == nil {
+			if gangDecline == nil {
+				var zeroRayErr error
+				zeroRaySpec, gangDecline, zeroRayErr = c.validateZeroWorkerRayHeadAdmission(ctx, &pod, isDryRun)
+				if zeroRayErr != nil {
+					return &admissionv1.AdmissionResponse{
+						Allowed: false,
+						Result: &metav1.Status{
+							Status:  metav1.StatusFailure,
+							Message: zeroRayErr.Error(),
+							Reason:  metav1.StatusReasonInternalError,
+							Code:    http.StatusInternalServerError,
+						},
+					}
+				}
+				if zeroRaySpec != nil {
+					if pod.Annotations == nil {
+						pod.Annotations = make(map[string]string, 2)
+					}
+					pod.Annotations[gang.AnnGangSlot] = workload.FormatRayGangSlotAnnotation(zeroRaySpec.RootKind, zeroRaySpec.RootName, workload.RayHeadGroupName, 0)
+					explicitKey := workload.ExplicitWorkloadKey(
+						mergeStringMaps(zeroRaySpec.RootLabels, mergeStringMaps(zeroRaySpec.TemplateLabels, pod.Labels)),
+						mergeStringMaps(zeroRaySpec.RootAnnotations, mergeStringMaps(zeroRaySpec.TemplateAnnotations, pod.Annotations)),
+					)
+					target = workload.BuildMultiNodeRayPodTarget(zeroRaySpec.Namespace, zeroRaySpec.RootKind, zeroRaySpec.RootName, workload.RayHeadGroupName, 0, explicitKey)
+					hasTarget = true
+				}
+			}
+			if zeroRaySpec == nil && gangDecline != nil {
+				if !isDryRun && !gangDecline.NonMember {
+					evReason := cmp.Or(gangDecline.Reason, workload.EventReasonRayUnsupported)
+					recordWebhookBypassed(evReason)
+					if !gangDeclineEmitted && c.canEmitEvents() {
+						var refs []events.ObjectRef
+						if ownerRef := resolvePodPrimaryOwnerObjectRef(&pod, ns); ownerRef.Name != "" {
+							refs = append(refs, ownerRef)
+						}
+						if pod.Name != "" {
+							refs = append(refs, events.RefFromPod(&pod))
+						}
+						c.emitEvent(ctx, corev1.EventTypeWarning, evReason, gangDecline.Message, refs...)
+					}
+				}
+				if isDryRun && !wasInjectedPass1 {
+					return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{gangDecline.Message}}
+				}
+				return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, gangDecline.Message)
+			}
+			if zeroRaySpec == nil {
+				if _, rayWarn, rayOwnerRef := c.detectRayPod(ctx, &pod, ns); rayWarn != "" {
+					if !isDryRun {
+						recordWebhookBypassed(workload.EventReasonRayUnsupported)
+						if c.canEmitEvents() {
+							warnKey := fmt.Sprintf("ray-unsup:%s/%s/%s", ns, cmp.Or(rayOwnerRef.Kind, "Pod"), cmp.Or(rayOwnerRef.Name, pod.Name, pod.GenerateName, "pod"))
+							if c.allowRateLimitedWarning(warnKey, 10*time.Minute) {
+								var refs []events.ObjectRef
+								if pod.Name != "" {
+									refs = append(refs, events.RefFromPod(&pod))
+								}
+								if rayOwnerRef.Name != "" {
+									refs = append(refs, rayOwnerRef)
+								}
+								c.emitEvent(ctx, corev1.EventTypeWarning, workload.EventReasonRayUnsupported, rayWarn, refs...)
+							}
+						}
+					}
+					if isDryRun && !wasInjectedPass1 {
+						return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{rayWarn}}
+					}
+					return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, rayWarn)
+				}
+			}
+		}
+	}
+	if gangCtx == nil {
+		if isMulti, reason, ownerRef := c.detectMultiPodDistributedWorkload(ctx, &pod, target, hasTarget); isMulti {
+			if gangDecline != nil && !gangDecline.NonMember {
+				if !isDryRun {
+					evReason := cmp.Or(gangDecline.Reason, events.ReasonMultiNodeUnsupported)
+					recordWebhookBypassed(evReason)
+					if !gangDeclineEmitted && c.canEmitEvents() {
+						var refs []events.ObjectRef
+						if ownerRef.Name != "" {
+							refs = append(refs, ownerRef)
+						} else if pRef := resolvePodPrimaryOwnerObjectRef(&pod, ns); pRef.Name != "" {
+							refs = append(refs, pRef)
+						}
+						if pod.Name != "" {
+							refs = append(refs, events.RefFromPod(&pod))
+						}
+						c.emitEvent(ctx, corev1.EventTypeWarning, evReason, gangDecline.Message, refs...)
+					}
+				}
+				if isDryRun && !wasInjectedPass1 {
+					return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{gangDecline.Message}}
+				}
+				return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, gangDecline.Message)
+			}
+			if !isDryRun {
+				recordWebhookBypassed(events.ReasonMultiNodeUnsupported)
+				warnKey := fmt.Sprintf("%s/%s/%s", ns, cmp.Or(target.WorkloadKind, "Pod"), cmp.Or(target.WorkloadName, pod.GenerateName, pod.Name))
+				var refs []events.ObjectRef
+				if ownerRef.Name != "" {
+					refs = append(refs, ownerRef)
+				} else if pRef := resolvePodPrimaryOwnerObjectRef(&pod, ns); pRef.Name != "" {
+					refs = append(refs, pRef)
+				}
+				if pod.Name != "" {
+					refs = append(refs, events.RefFromPod(&pod))
+				}
+				c.emitMultiNodeWarningOnce(ctx, warnKey, reason, refs...)
+			}
+			return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, reason)
+		}
+		if c.multiNodeConfigured() && gangDecline != nil && !gangDecline.NonMember && gangDecline.Reason == gang.ReasonConfigConflict {
+			if !isDryRun {
+				recordWebhookBypassed(gang.ReasonConfigConflict)
+				if !gangDeclineEmitted && c.canEmitEvents() {
+					var refs []events.ObjectRef
+					if pRef := resolvePodPrimaryOwnerObjectRef(&pod, ns); pRef.Name != "" {
+						refs = append(refs, pRef)
+					}
+					if pod.Name != "" {
+						refs = append(refs, events.RefFromPod(&pod))
+					}
+					c.emitEvent(ctx, corev1.EventTypeWarning, gang.ReasonConfigConflict, gangDecline.Message, refs...)
+				}
+			}
+			if isDryRun && !wasInjectedPass1 {
+				return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{gangDecline.Message}}
+			}
+			return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, gangDecline.Message)
+		}
+	}
+	if !hasTarget && !(gangCtx != nil && gangCtx.spec != nil && gangCtx.spec.IsRay()) {
 		// Unsupported owners (Deployment/ReplicaSet, DaemonSet,
 		// un-opted-in StatefulSet, bare Pod without workload-key) are admitted cleanly with
 		// hibernaut.gke.io/bypassed="true" and stripped restore annotations so multiple replicas
@@ -326,7 +515,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 			}
 			c.emitUnsupportedWorkloadWarningOnce(ctx, warnKey, reason, refs...)
 		}
-		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, reason)
+		return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, reason)
 	}
 	containerName := ""
 	if len(pod.Spec.Containers) > 0 && strings.TrimSpace(pod.Spec.Containers[0].Name) != "" {
@@ -341,16 +530,91 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 	var effectiveCPUSelector map[string]string
 	var cpuNeedsContinuationCheck bool
 	var cpuBypassReason string
+	isRayGang := gangCtx != nil && gangCtx.spec != nil && gangCtx.spec.IsRay()
+	if isRayGang {
+		if cpuBypass, cpuReason, cpuErr := c.gangValidateRayWholeGangCPUHead(ctx, gangCtx); cpuErr != nil {
+			return &admissionv1.AdmissionResponse{
+				Allowed: false,
+				Result: &metav1.Status{
+					Status:  metav1.StatusFailure,
+					Message: cpuErr.Error(),
+					Reason:  metav1.StatusReasonInternalError,
+					Code:    http.StatusInternalServerError,
+				},
+			}
+		} else if cpuBypass {
+			return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, rawGangShape, isDryRun, cpuReason)
+		}
+	}
 	if !cuInterpose {
 		var cpuAllowed bool
 		var cpuStaticBypass bool
 		cpuAllowed, verifiedCPUCC, cpuStaticBypass, effectiveCPUSelector, cpuBypassReason = c.evaluateCPUOnlyPodAdmissionDetailed(ctx, &pod)
 		if !cpuAllowed && cpuStaticBypass {
-			return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, isDryRun, cpuBypassReason)
+			return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, rawGangShape, isDryRun, cpuBypassReason)
 		}
-		if !cpuAllowed {
+		if !cpuAllowed && !isRayGang {
 			cpuNeedsContinuationCheck = true
 		}
+	}
+	checkAgentNodeSelectorConflict := func() *admissionv1.AdmissionResponse {
+		if !cuInterpose || len(c.agentNodeSelector) == 0 || pod.Spec.NodeSelector == nil {
+			return nil
+		}
+		for k, reqVal := range c.agentNodeSelector {
+			if existingVal, exists := pod.Spec.NodeSelector[k]; exists && existingVal != reqVal {
+				msg := fmt.Sprintf("Pod nodeSelector %s=%q conflicts with Hibernaut agent.nodeSelector %s=%q", k, existingVal, k, reqVal)
+				return &admissionv1.AdmissionResponse{
+					Allowed: false,
+					Result: &metav1.Status{
+						Status:  metav1.StatusFailure,
+						Message: msg,
+						Reason:  metav1.StatusReasonForbidden,
+						Code:    http.StatusForbidden,
+					},
+				}
+			}
+		}
+		return nil
+	}
+	// For gang Pods, reject conflicting agent.nodeSelector before allocating Ray slots
+	// or committing gang admission so a denied Pod never leaves reserved gang state
+	// behind. Non-gang Pods keep the check below so earlier bypasses stay unchanged.
+	if gangCtx != nil {
+		if resp := checkAgentNodeSelectorConflict(); resp != nil {
+			return resp
+		}
+	}
+	if isRayGang {
+		rayTarget, slotErr := c.gangAllocateRaySlot(ctx, gangCtx, &pod, rayPass1, wasInjectedPass1, isDryRun)
+		if slotErr != nil {
+			var decErr *raySlotDeclineError
+			if errors.As(slotErr, &decErr) {
+				c.emitGangEvent(ctx, &pod, gangCtx.spec, decErr.reason, decErr.message, isDryRun)
+				if isDryRun && !wasInjectedPass1 {
+					return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{decErr.message}}
+				}
+				return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, decErr.message)
+			}
+			reason, code := gangAdmissionErrorStatus(slotErr)
+			var errWarnings []string
+			var conflictErr *gangConflictAdmissionError
+			if errors.As(slotErr, &conflictErr) {
+				errWarnings = []string{conflictErr.Error()}
+			}
+			return &admissionv1.AdmissionResponse{
+				Allowed:  false,
+				Warnings: errWarnings,
+				Result: &metav1.Status{
+					Status:  metav1.StatusFailure,
+					Message: slotErr.Error(),
+					Reason:  reason,
+					Code:    code,
+				},
+			}
+		}
+		target = rayTarget
+		hasTarget = true
 	}
 
 	whDyn := c.webhookDynamicClient()
@@ -425,7 +689,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		if isDryRun && !wasInjectedPass1 {
 			return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{colReason}}
 		}
-		return c.buildSanitizedBypassAdmissionResponseWithReinvoke(p, hadIncomingAnnotations, wasInjectedPass1, colReason)
+		return c.buildSanitizedBypassAdmissionResponseWithGang(p, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, colReason)
 	}
 
 	// Layer 1 WorkloadKeyCollision guard: query podByMigrationIndex for any active non-terminal
@@ -441,6 +705,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 	}
 
 	var restoreTarget, restoreBucket, uploadBucketOverride, preemptedNode, currentNode, fallbackPolicy string
+	var pendingRollback *implicitRollbackSwitch
 	var restoreInterruptions int64
 	var failedRestoreNodes, incompatibleRestoreNodes, incompatibleAccelerators []string
 	var rawHostFaultNodes []interface{}
@@ -471,17 +736,17 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 				}
 				c.emitUnsupportedWorkloadWarningOnce(ctx, warnKey, spoofReason, refs...)
 			}
-			return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, spoofReason)
+			return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, spoofReason)
 		} else if preExistingSM != nil && !recreatedPre && preExistingSM.GetDeletionTimestamp() == nil {
 			if cpuNeedsContinuationCheck && !hibernautHasActiveSnapshotOrRestore(preExistingSM) {
-				return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, isDryRun, cpuBypassReason)
+				return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, rawGangShape, isDryRun, cpuBypassReason)
 			}
 		} else if preExistingSM == nil && !recreatedPre && (whDyn != nil || isDryRun) {
-			createdSM, ensureErr := c.ensureHibernautFromPodWithDeploy(ctx, target, &pod, isDryRun, deployObj)
+			createdSM, ensureErr := c.ensureHibernautFromPodWithOptions(ctx, target, &pod, isDryRun, false, deployObj, isRayGang)
 			if ensureErr != nil {
 				var cpuBypassErr *cpuOnlyAdmissionBypassError
 				if errors.As(ensureErr, &cpuBypassErr) {
-					return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, isDryRun, cpuBypassErr.reason)
+					return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, rawGangShape, isDryRun, cpuBypassErr.reason)
 				}
 				return &admissionv1.AdmissionResponse{
 					Allowed: false,
@@ -497,7 +762,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 				dryRunSM = createdSM
 			}
 		} else if cpuNeedsContinuationCheck && preExistingSM == nil {
-			return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, isDryRun, cpuBypassReason)
+			return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, rawGangShape, isDryRun, cpuBypassReason)
 		}
 		getRetries := 0
 		phaseInitRetries := 0
@@ -557,14 +822,14 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 					}
 					c.emitUnsupportedWorkloadWarningOnce(ctx, warnKey, spoofReason, refs...)
 				}
-				return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, spoofReason)
+				return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, spoofReason)
 			}
 			if sm.GetDeletionTimestamp() != nil || (!matchesOwner && recreatedOwner) {
-				refreshed, rErr := c.resetStaleHibernautForRecreatedWorkloadWithDeploy(ctx, sm, target, &pod, isDryRun, deployObj)
+				refreshed, rErr := c.resetStaleHibernautForRecreatedWorkloadWithOptions(ctx, sm, target, &pod, isDryRun, deployObj, isRayGang)
 				if rErr != nil {
 					var cpuBypassErr *cpuOnlyAdmissionBypassError
 					if errors.As(rErr, &cpuBypassErr) {
-						return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, isDryRun, cpuBypassErr.reason)
+						return c.respondCPUOnlyAdmissionBypass(ctx, &pod, ns, target, hadIncomingAnnotations, wasInjectedPass1, rawGangShape, isDryRun, cpuBypassErr.reason)
 					}
 					return &admissionv1.AdmissionResponse{
 						Allowed: false,
@@ -608,7 +873,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 						}
 						c.emitUnsupportedWorkloadWarningOnce(ctx, warnKey, spoofRefreshed, refs...)
 					}
-					return c.buildSanitizedBypassAdmissionResponseWithReinvoke(&pod, hadIncomingAnnotations, wasInjectedPass1, spoofRefreshed)
+					return c.buildSanitizedBypassAdmissionResponseWithGang(&pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, spoofRefreshed)
 				}
 				if refreshed.GetDeletionTimestamp() != nil || !matchesRefreshed || recreatedRefreshed {
 					return &admissionv1.AdmissionResponse{
@@ -750,6 +1015,22 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 					restoreBucket = ""
 					break
 				}
+				if !isDryRun && strings.TrimSpace(sm.GetAnnotations()[workload.AnnotationTemplateHashV2]) != "" && !hibernautHasLiveSnapshot(sm) {
+					if updatedSM, recErr := c.reconcileStaleDeploymentTemplateHashV2(ctx, ns, sm, &pod, incomingHash); recErr != nil {
+						return &admissionv1.AdmissionResponse{
+							Allowed: false,
+							Result: &metav1.Status{
+								Status:  metav1.StatusFailure,
+								Message: fmt.Sprintf("failed to reconcile Deployment template-hash-v2 annotation for Hibernaut %s/%s: %v", ns, target.HibernautName, recErr),
+								Reason:  metav1.StatusReasonInternalError,
+								Code:    http.StatusInternalServerError,
+							},
+						}
+					} else if updatedSM != nil {
+						sm = updatedSM
+						smObj = updatedSM
+					}
+				}
 			}
 			if phase == "Failed" {
 				if isFailClosed {
@@ -803,7 +1084,21 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 				}
 			}
 			if lastSnapshotID != "" || previousSnapshotID != "" {
-				updatedSM, expired, failClosed, denyMsg := c.expireStaleSnapshotsIfNeeded(ctx, sm, ns, &pod, nil, isDryRun)
+				updatedSM, expired, failClosed, denyMsg, expireErr := c.expireStaleSnapshotsIfNeededChecked(ctx, sm, ns, &pod, nil, isDryRun)
+				if expireErr != nil {
+					c.recordAdmissionSnapshotVerifyFailure(ctx, sm, target, &pod, isDryRun, cmp.Or(previousSnapshotID, lastSnapshotID), expireErr)
+					msg := fmt.Sprintf("error verifying WorkloadState while expiring snapshot for %s/%s: %v",
+						ns, target.HibernautName, expireErr)
+					return &admissionv1.AdmissionResponse{
+						Allowed: false,
+						Result: &metav1.Status{
+							Status:  metav1.StatusFailure,
+							Message: msg,
+							Reason:  metav1.StatusReasonInternalError,
+							Code:    http.StatusInternalServerError,
+						},
+					}
+				}
 				if updatedSM != nil {
 					sm = updatedSM
 					smObj = sm
@@ -812,6 +1107,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 					previousSnapshotID, _, _ = unstructured.NestedString(sm.Object, "status", "previousSnapshotID")
 					previousSnapshotBucket, _, _ = unstructured.NestedString(sm.Object, "status", "previousSnapshotBucket")
 					restoreTargetSnapshotID, _, _ = unstructured.NestedString(sm.Object, "status", "restoreTargetSnapshotID")
+					restoreInterruptions, _, _ = unstructured.NestedInt64(sm.Object, "status", "restoreInterruptions")
 					lastSnapshotID = strings.TrimSpace(lastSnapshotID)
 					snapshotBucket = strings.TrimSpace(snapshotBucket)
 					previousSnapshotID = strings.TrimSpace(previousSnapshotID)
@@ -905,6 +1201,17 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 				} else {
 					restoreTarget = previousSnapshotID
 					restoreBucket = previousSnapshotBucket
+				}
+				if restoreTarget == previousSnapshotID && !isDryRun {
+					isCC := smIsCrossCluster(sm) || hasCrossClusterMetadata(pod.Labels, pod.Annotations)
+					updatedSM, baseErr := c.ensureFallbackRestoreAttemptBaseline(ctx, ns, sm, previousSnapshotID, isCC)
+					if baseErr != nil {
+						return implicitRollbackErrorResponse(baseErr)
+					}
+					if updatedSM != nil {
+						sm = updatedSM
+						smObj = updatedSM
+					}
 				}
 				break
 			}
@@ -1019,6 +1326,8 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 							}
 						} else {
 							origLastSnapshotID := lastSnapshotID
+							prevSlotExhausted := false
+							prevSlotExhReason := ""
 							c.log.Info("Webhook detected uncommitted or corrupt lastSnapshotID; checking previousSnapshotID for rollback",
 								"hibernaut", target.HibernautName, "uncommittedSnapshot", origLastSnapshotID, "previousSnapshot", previousSnapshotID)
 							if canCheckPrev {
@@ -1037,10 +1346,83 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 									}
 								}
 								if prevOK {
-									c.log.Info("Webhook rolling back replacement Pod to verified previousSnapshotID",
-										"hibernaut", target.HibernautName, "rollbackSnapshot", previousSnapshotID, "bucket", prevBkt)
-									lastSnapshotID = previousSnapshotID
-									restoreBucket = prevBkt
+									var prevSlot gcsstore.WorkloadStateSlot
+									if c.shouldCheckWorkloadStateSlotOnSwitch() {
+										slotCtx, cancelSlot, slotBudgetErr := c.admissionVerifyContext(ctx, admissionDeadline)
+										if slotBudgetErr != nil {
+											c.recordAdmissionSnapshotVerifyFailure(ctx, sm, target, &pod, isDryRun, previousSnapshotID, slotBudgetErr)
+											msg := fmt.Sprintf("admission webhook deadline budget exhausted verifying WorkloadState for N-1 snapshot %s of %s/%s: %v",
+												previousSnapshotID, ns, target.HibernautName, slotBudgetErr)
+											return &admissionv1.AdmissionResponse{
+												Allowed: false,
+												Result: &metav1.Status{
+													Status:  metav1.StatusFailure,
+													Message: msg,
+													Reason:  metav1.StatusReasonInternalError,
+													Code:    http.StatusInternalServerError,
+												},
+											}
+										}
+										effFB := workload.FallbackColdRestart
+										if isFailClosed {
+											effFB = workload.FallbackFail
+										}
+										var slotErr error
+										prevSlot, prevSlotExhausted, prevSlotExhReason, slotErr = c.evaluatePreviousSnapshotSlotForSwitch(
+											slotCtx, sm, nil, target.LogicalKey, effFB, previousSnapshotID, prevBkt, previousSnapshotBucket,
+										)
+										cancelSlot()
+										if slotErr != nil {
+											c.recordAdmissionSnapshotVerifyFailure(ctx, sm, target, &pod, isDryRun, previousSnapshotID, slotErr)
+											msg := fmt.Sprintf("error verifying WorkloadState for N-1 fallback snapshot %s of %s/%s: %v",
+												previousSnapshotID, ns, target.HibernautName, slotErr)
+											return &admissionv1.AdmissionResponse{
+												Allowed: false,
+												Result: &metav1.Status{
+													Status:  metav1.StatusFailure,
+													Message: msg,
+													Reason:  metav1.StatusReasonInternalError,
+													Code:    http.StatusInternalServerError,
+												},
+											}
+										}
+									}
+									if prevSlotExhausted {
+										c.log.Info("Webhook rejecting implicit rollback to globally exhausted previousSnapshotID",
+											"hibernaut", target.HibernautName, "previousSnapshot", previousSnapshotID,
+											"bucket", prevBkt, "attempts", prevSlot.Attempts, "reason", prevSlotExhReason)
+										lastSnapshotID = ""
+									} else {
+										c.log.Info("Webhook rolling back replacement Pod to verified previousSnapshotID",
+											"hibernaut", target.HibernautName, "rollbackSnapshot", previousSnapshotID, "bucket", prevBkt)
+										lastSnapshotID = previousSnapshotID
+										restoreBucket = prevBkt
+										if !isDryRun {
+											rb := &implicitRollbackSwitch{
+												origLastSnapID: origLastSnapshotID,
+												origLastBucket: snapshotBucket,
+												prevSnapID:     previousSnapshotID,
+												origPrevBucket: previousSnapshotBucket,
+												prevBucket:     prevBkt,
+												slot:           prevSlot,
+												crossCluster:   smIsCrossCluster(sm) || hasCrossClusterMetadata(pod.Labels, pod.Annotations),
+												decision:       captureRollbackDecisionState(sm),
+											}
+											if gangCtx == nil {
+												updatedSM, rbErr := c.persistImplicitRollbackSwitch(ctx, ns, sm, rb)
+												if rbErr != nil {
+													return implicitRollbackErrorResponse(rbErr)
+												}
+												if updatedSM != nil {
+													sm = updatedSM
+													smObj = updatedSM
+													restoreInterruptions, _, _ = unstructured.NestedInt64(updatedSM.Object, "status", "restoreInterruptions")
+												}
+											} else {
+												pendingRollback = rb
+											}
+										}
+									}
 								} else {
 									lastSnapshotID = ""
 								}
@@ -1051,6 +1433,10 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 								if isFailClosed {
 									denyMsg := fmt.Sprintf("snapshot for %s/%s is missing, uncommitted, or corrupted in %s under fallback-policy=Fail; refusing step-0 cold restart",
 										ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
+									if prevSlotExhausted {
+										denyMsg = fmt.Sprintf("snapshot %s for %s/%s is unavailable and N-1 fallback %s is globally exhausted (%s) under fallback-policy=Fail; refusing step-0 cold restart",
+											origLastSnapshotID, ns, target.HibernautName, previousSnapshotID, cmp.Or(prevSlotExhReason, "exhausted"))
+									}
 									c.markHibernautFailedFromAdmission(ctx, sm, target, denyMsg, isDryRun)
 									return &admissionv1.AdmissionResponse{
 										Allowed: false,
@@ -1066,8 +1452,13 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 									origLastSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
 								excludedIDs := []string{origLastSnapshotID}
 								if previousSnapshotID != "" && previousSnapshotID != origLastSnapshotID {
-									coldMsg = fmt.Sprintf("Snapshot %s and N-1 fallback %s for %s/%s are missing, uncommitted, or corrupted in %s; fallbackPolicy=ColdRestart restarting from step 0",
-										origLastSnapshotID, previousSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
+									if prevSlotExhausted {
+										coldMsg = fmt.Sprintf("Snapshot %s for %s/%s is unavailable and N-1 fallback %s is globally exhausted (%s); fallbackPolicy=ColdRestart restarting from step 0",
+											origLastSnapshotID, ns, target.HibernautName, previousSnapshotID, cmp.Or(prevSlotExhReason, "exhausted"))
+									} else {
+										coldMsg = fmt.Sprintf("Snapshot %s and N-1 fallback %s for %s/%s are missing, uncommitted, or corrupted in %s; fallbackPolicy=ColdRestart restarting from step 0",
+											origLastSnapshotID, previousSnapshotID, ns, target.HibernautName, storageLabelForClient(c.currentGCSClient()))
+									}
 									excludedIDs = append(excludedIDs, previousSnapshotID)
 								}
 								sm = c.markHibernautColdRestartFromAdmission(ctx, sm, target, &pod, coldMsg, excludedIDs, isDryRun)
@@ -1105,7 +1496,135 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 
 	entrypointOnly := len(pod.Spec.Containers) > 0 && len(pod.Spec.Containers[0].Command) == 0
 
+	recheckCollision := func() *admissionv1.AdmissionResponse {
+		if len(exemptedCollisionPods) == 0 {
+			return nil
+		}
+		reColliding, rePodName, reReason, reErr := c.recheckDeferredKillCollisionExemptions(ctx, ns, target.HibernautName, bypassPod, exemptedCollisionPods)
+		if reErr != nil {
+			return &admissionv1.AdmissionResponse{
+				Allowed: false,
+				Result: &metav1.Status{
+					Status:  metav1.StatusFailure,
+					Message: fmt.Sprintf("failed to inspect companion Pod or Hibernaut %s/%s: %v", ns, target.HibernautName, reErr),
+					Reason:  metav1.StatusReasonInternalError,
+					Code:    http.StatusInternalServerError,
+				},
+			}
+		}
+		if reColliding {
+			return respondCollision(bypassPod, rePodName, reReason)
+		}
+		return nil
+	}
+
+	if gangCtx != nil {
+		// Re-check deferred-kill collision exemptions before committing gang admission
+		// or constraining restore targets so a collision never mutates gang state.
+		if resp := recheckCollision(); resp != nil {
+			return resp
+		}
+		lateAnns := make(map[string]string, 8)
+		for _, k := range perfFeatureAnnotationKeys() {
+			if _, onPod := pod.Annotations[k]; onPod {
+				continue
+			}
+			if v := strings.TrimSpace(smAnns[k]); v != "" {
+				lateAnns[k] = v
+			}
+		}
+		lateAnns[workload.AnnotationFallbackPolicy] = fallbackPolicy
+		if hasTarget {
+			lateAnns["hibernaut.gke.io/migration-name"] = target.HibernautName
+			lateAnns[workload.AnnotationWorkloadKey] = target.LogicalKey
+		}
+		if restoreTarget != "" {
+			lateAnns[annRestoreFrom] = restoreTarget
+			if restoreBucket != "" {
+				lateAnns[annSnapshotBucket] = restoreBucket
+			}
+		}
+		var projUploadBucket string
+		if uploadBucketOverride != "" && c.isWritableBucket(uploadBucketOverride) {
+			projUploadBucket = uploadBucketOverride
+		} else if wasInjectedPass1 && pass1UploadBucket != "" && c.isWritableBucket(pass1UploadBucket) {
+			projUploadBucket = pass1UploadBucket
+		}
+		if userSuppliedSnapshotBucket != "" && restoreTarget == "" && c.isWritableBucket(userSuppliedSnapshotBucket) {
+			projUploadBucket = userSuppliedSnapshotBucket
+		}
+		if projUploadBucket != "" {
+			lateAnns[workload.AnnotationUploadBucket] = projUploadBucket
+		}
+		gangCtx.projectedLateAnns = lateAnns
+		if commitErr := c.gangCommitAdmit(ctx, gangCtx, &pod, wasInjectedPass1, isDryRun); commitErr != nil {
+			reason, code := gangAdmissionErrorStatus(commitErr)
+			var errWarnings []string
+			var conflictErr *gangConflictAdmissionError
+			if errors.As(commitErr, &conflictErr) {
+				errWarnings = []string{conflictErr.Error()}
+			}
+			return &admissionv1.AdmissionResponse{
+				Allowed:  false,
+				Warnings: errWarnings,
+				Result: &metav1.Status{
+					Status:  metav1.StatusFailure,
+					Message: commitErr.Error(),
+					Reason:  reason,
+					Code:    code,
+				},
+			}
+		}
+	}
 	var admissionWarnings []string
+	if zeroRaySpec != nil {
+		if pod.Annotations == nil {
+			pod.Annotations = make(map[string]string, 4)
+		}
+		if rwErr := applyRayStartLoopbackHeadRewrite(&pod.Spec.Containers[0], pod.Annotations); rwErr != nil {
+			return &admissionv1.AdmissionResponse{
+				Allowed: false,
+				Result: &metav1.Status{
+					Status:  metav1.StatusFailure,
+					Message: fmt.Sprintf("rewrite 0-worker Ray head start command: %v", rwErr),
+					Reason:  metav1.StatusReasonInternalError,
+					Code:    http.StatusInternalServerError,
+				},
+			}
+		}
+		if ghostWarn := applyRayGhostLimitAnnotation(pod.Annotations, zeroRaySpec.GhostLimitBytes); ghostWarn != "" {
+			admissionWarnings = append(admissionWarnings, ghostWarn)
+			c.emitGangEvent(ctx, &pod, zeroRaySpec, gang.ReasonRayGhostLimitCapped, ghostWarn, isDryRun)
+		}
+		admissionWarnings = append(admissionWarnings, zeroRaySpec.Warnings...)
+	}
+	if gangCtx == nil && gangDecline != nil && !gangDecline.NonMember && strings.TrimSpace(gangDecline.Message) != "" {
+		admissionWarnings = append(admissionWarnings, gangDecline.Message)
+	}
+	var constrainErr error
+	smObj, constrainErr = c.gangConstrainRestoreTarget(ctx, gangCtx, &pod, smObj, target, target.HibernautName, isDryRun, &restoreTarget, &restoreBucket, &admissionWarnings)
+	if constrainErr != nil {
+		reason, code := gangAdmissionErrorStatus(constrainErr)
+		return &admissionv1.AdmissionResponse{
+			Allowed: false,
+			Result: &metav1.Status{
+				Status:  metav1.StatusFailure,
+				Message: constrainErr.Error(),
+				Reason:  reason,
+				Code:    code,
+			},
+		}
+	}
+	if !isDryRun && pendingRollback != nil && restoreTarget == pendingRollback.prevSnapID {
+		updatedSM, rbErr := c.persistImplicitRollbackSwitch(ctx, ns, smObj, pendingRollback)
+		if rbErr != nil {
+			return implicitRollbackErrorResponse(rbErr)
+		}
+		if updatedSM != nil {
+			smObj = updatedSM
+			restoreInterruptions, _, _ = unstructured.NestedInt64(updatedSM.Object, "status", "restoreInterruptions")
+		}
+	}
 	var effectiveUploadBucket string
 	if uploadBucketOverride != "" && c.isWritableBucket(uploadBucketOverride) {
 		effectiveUploadBucket = uploadBucketOverride
@@ -1204,20 +1723,9 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		}
 	}
 
-	if cuInterpose && len(c.agentNodeSelector) > 0 && pod.Spec.NodeSelector != nil {
-		for k, reqVal := range c.agentNodeSelector {
-			if existingVal, exists := pod.Spec.NodeSelector[k]; exists && existingVal != reqVal {
-				msg := fmt.Sprintf("Pod nodeSelector %s=%q conflicts with Hibernaut agent.nodeSelector %s=%q", k, existingVal, k, reqVal)
-				return &admissionv1.AdmissionResponse{
-					Allowed: false,
-					Result: &metav1.Status{
-						Status:  metav1.StatusFailure,
-						Message: msg,
-						Reason:  metav1.StatusReasonForbidden,
-						Code:    http.StatusForbidden,
-					},
-				}
-			}
+	if gangCtx == nil {
+		if resp := checkAgentNodeSelectorConflict(); resp != nil {
+			return resp
 		}
 	}
 
@@ -1645,7 +2153,7 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		if restoreTarget != "" {
 			containers[0].Command = []string{"/snapshot-control/snapshot-restore-proxy"}
 			containers[0].Args = nil
-			if execProbeWarn := extendContainerProbesForWarmRestore(&containers[0], minRestoreStartupWindowSec); execProbeWarn != "" {
+			if execProbeWarn := extendContainerProbesForWarmRestore(&containers[0], rayWarmRestoreProbeWindowSec(gangCtx)); execProbeWarn != "" {
 				admissionWarnings = append(admissionWarnings, execProbeWarn)
 				if !isDryRun && c.canEmitEvents() {
 					warnKey := fmt.Sprintf("restore-exec-probe:%s/%s", ns, cmp.Or(target.HibernautName, pod.GenerateName, pod.Name, "pod"))
@@ -1933,24 +2441,29 @@ func (c *Controller) mutatePod(ctx context.Context, req *admissionv1.AdmissionRe
 		ops = append(ops, patchOp{Op: affOp, Path: "/spec/affinity", Value: affinity})
 	}
 
-	if len(exemptedCollisionPods) > 0 {
-		reColliding, rePodName, reReason, reErr := c.recheckDeferredKillCollisionExemptions(ctx, ns, target.HibernautName, bypassPod, exemptedCollisionPods)
-		if reErr != nil {
-			return &admissionv1.AdmissionResponse{
-				Allowed: false,
-				Result: &metav1.Status{
-					Status:  metav1.StatusFailure,
-					Message: fmt.Sprintf("failed to inspect companion Pod or Hibernaut %s/%s: %v", ns, target.HibernautName, reErr),
-					Reason:  metav1.StatusReasonInternalError,
-					Code:    http.StatusInternalServerError,
-				},
-			}
+	if gangCtx == nil {
+		if resp := recheckCollision(); resp != nil {
+			return resp
 		}
-		if reColliding {
-			return respondCollision(bypassPod, rePodName, reReason)
+		if wasInjectedPass1 && rawGangShape.hadGangStamp {
+			if rawGangShape.hadAliases {
+				aliases := pod.Spec.HostAliases
+				if aliases == nil {
+					aliases = []corev1.HostAlias{}
+				}
+				ops = append(ops, patchOp{Op: "replace", Path: "/spec/hostAliases", Value: aliases})
+			}
+			if rawGangShape.hadGates {
+				gates := pod.Spec.SchedulingGates
+				if gates == nil {
+					gates = []corev1.PodSchedulingGate{}
+				}
+				ops = append(ops, patchOp{Op: "replace", Path: "/spec/schedulingGates", Value: gates})
+			}
 		}
 	}
 
+	ops = c.gangAmendPatch(gangCtx, &pod, restoreTarget, cuInterpose, initImg, initSecCtx, ops)
 	patchBytes, err := json.Marshal(ops)
 	if err != nil {
 		c.log.Error(err, "Failed to marshal webhook patch")
@@ -1997,7 +2510,9 @@ func (c *Controller) respondCPUOnlyAdmissionBypass(
 	pod *corev1.Pod,
 	ns string,
 	target workload.Target,
-	hadIncomingAnnotations, wasInjectedPass1, isDryRun bool,
+	hadIncomingAnnotations, wasInjectedPass1 bool,
+	rawGangShape gangRawPodShape,
+	isDryRun bool,
 	cpuBypassReason string,
 ) *admissionv1.AdmissionResponse {
 	if !isDryRun {
@@ -2020,7 +2535,7 @@ func (c *Controller) respondCPUOnlyAdmissionBypass(
 	if isDryRun && !wasInjectedPass1 {
 		return &admissionv1.AdmissionResponse{Allowed: true, Warnings: []string{cpuBypassReason}}
 	}
-	return c.buildSanitizedBypassAdmissionResponseWithReinvoke(pod, hadIncomingAnnotations, wasInjectedPass1, cpuBypassReason)
+	return c.buildSanitizedBypassAdmissionResponseWithGang(pod, hadIncomingAnnotations, wasInjectedPass1, rawGangShape.hadAliases && rawGangShape.hadGangStamp, rawGangShape.hadGates && rawGangShape.hadGangStamp, cpuBypassReason)
 }
 
 func hibernautHasActiveSnapshotOrRestore(sm *unstructured.Unstructured) bool {
@@ -2358,13 +2873,16 @@ func stripPass1HibernautSpecMutations(pod *corev1.Pod, wasEntrypointOnly bool) {
 				"HIBERNAUT_ABSORB_SIGTERM",
 				podcontract.ColdRestartCommandEnv,
 				workload.OriginalArgsEnv,
-				"CUINTERPOSE_CARRIERS_FOR_ALL":
+				"CUINTERPOSE_CARRIERS_FOR_ALL",
+				"HIBERNAUT_GANG_VIP",
+				"HIBERNAUT_GANG_INDEX",
+				"HIBERNAUT_GANG_SIZE":
 				continue
 			case "LD_PRELOAD":
 				parts := strings.Split(e.Value, ":")
 				var rem []string
 				for _, p := range parts {
-					if pt := strings.TrimSpace(p); pt != "" && pt != podcontract.CuInterposeLibraryPath {
+					if pt := strings.TrimSpace(p); pt != "" && pt != podcontract.CuInterposeLibraryPath && pt != gang.GateLibPath {
 						rem = append(rem, pt)
 					}
 				}
@@ -2442,6 +2960,10 @@ func (c *Controller) buildSanitizedBypassAdmissionResponse(pod *corev1.Pod, hadI
 // any Pass-1 Hibernaut spec mutations when reinvoked on Pass 2 after a late mutating webhook)
 // and stamping hibernaut.gke.io/bypassed="true".
 func (c *Controller) buildSanitizedBypassAdmissionResponseWithReinvoke(pod *corev1.Pod, hadIncomingAnnotations bool, unwindPass1Spec bool, reason string) *admissionv1.AdmissionResponse {
+	return c.buildSanitizedBypassAdmissionResponseWithGang(pod, hadIncomingAnnotations, unwindPass1Spec, false, false, reason)
+}
+
+func (c *Controller) buildSanitizedBypassAdmissionResponseWithGang(pod *corev1.Pod, hadIncomingAnnotations, unwindPass1Spec, rawHadAliases, rawHadGates bool, reason string) *admissionv1.AdmissionResponse {
 	var warnings []string
 	if strings.TrimSpace(reason) != "" {
 		warnings = []string{reason}
@@ -2466,6 +2988,16 @@ func (c *Controller) buildSanitizedBypassAdmissionResponseWithReinvoke(pod *core
 	delete(anns, podcontract.CuInterposeAnnotation)
 	delete(anns, internalauth.AnnPrestopNonce)
 	delete(anns, internalauth.AnnPrestopAuth)
+	delete(anns, gang.AnnGangID)
+	delete(anns, gang.AnnGangIndex)
+	delete(anns, gang.AnnGangSize)
+	delete(anns, gang.AnnGangVIP)
+	delete(anns, gang.AnnGangGen)
+	delete(anns, gang.AnnGangDirective)
+	delete(anns, gang.AnnGangSlot)
+	delete(anns, gang.AnnGangGhostLimit)
+	delete(anns, gang.AnnGangRayOrig)
+	delete(anns, annGangOrigEnv)
 	anns[workload.AnnotationBypassed] = "true"
 
 	annOp := "replace"
@@ -2495,6 +3027,20 @@ func (c *Controller) buildSanitizedBypassAdmissionResponseWithReinvoke(pod *core
 		)
 		if pod.Spec.SecurityContext != nil {
 			ops = append(ops, patchOp{Op: "replace", Path: "/spec/securityContext", Value: pod.Spec.SecurityContext})
+		}
+		if rawHadAliases {
+			aliases := pod.Spec.HostAliases
+			if aliases == nil {
+				aliases = []corev1.HostAlias{}
+			}
+			ops = append(ops, patchOp{Op: "replace", Path: "/spec/hostAliases", Value: aliases})
+		}
+		if rawHadGates {
+			gates := pod.Spec.SchedulingGates
+			if gates == nil {
+				gates = []corev1.PodSchedulingGate{}
+			}
+			ops = append(ops, patchOp{Op: "replace", Path: "/spec/schedulingGates", Value: gates})
 		}
 	}
 
@@ -2536,8 +3082,849 @@ func (c *Controller) markHibernautFailedFromAdmission(ctx context.Context, sm *u
 	_ = unstructured.SetNestedMap(copySM.Object, status, "status")
 	if updated, err := c.dynClient.Resource(hibernautGVR).Namespace(target.Namespace).UpdateStatus(ctx, copySM, metav1.UpdateOptions{}); err == nil {
 		c.recordFailedSnapshotProtection(updated, c.now())
-		c.syncWorkloadStateToGCS(ctx, updated, target.LogicalKey)
+		syncKey, _ := validatedCRLogicalKey(updated, target.LogicalKey)
+		c.syncWorkloadStateToGCS(ctx, updated, cmp.Or(syncKey, target.LogicalKey))
 	}
+}
+
+func hibernautHasLiveSnapshot(sm *unstructured.Unstructured) bool {
+	if sm == nil || sm.Object == nil {
+		return false
+	}
+	for _, field := range []string{
+		"lastSnapshotID",
+		"previousSnapshotID",
+		"inProgressSnapshotID",
+		"restoreTargetSnapshotID",
+		"activeRestoreSnapshotID",
+	} {
+		if v, _, _ := unstructured.NestedString(sm.Object, "status", field); strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// desiredHydratedRestoreBaselineChange determines whether the controller should clear
+// stale hydrated restore-attempt baseline annotations (after the active snapshot changes
+// or the 60s healthy reset zeroes CR counters) or seed the baseline once when a
+// cross-cluster CR switches to an N-1 fallback snapshot.
+func desiredHydratedRestoreBaselineChange(sm *unstructured.Unstructured, isCrossCluster bool) (clear bool, seedSnap string, seedAttempts string) {
+	if sm == nil || sm.Object == nil {
+		return false, "", ""
+	}
+	anns := sm.GetAnnotations()
+	baseSnap := strings.TrimSpace(anns[workload.AnnotationHydratedRestoreSnapshot])
+	baseAtt := strings.TrimSpace(anns[workload.AnnotationHydratedRestoreAttempts])
+	hasBase := baseSnap != "" || baseAtt != ""
+
+	phase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
+	phase = strings.TrimSpace(phase)
+	lastSnap, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
+	lastSnap = strings.TrimSpace(lastSnap)
+	prevSnap, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotID")
+	prevSnap = strings.TrimSpace(prevSnap)
+	restoreTarget, _, _ := unstructured.NestedString(sm.Object, "status", "restoreTargetSnapshotID")
+	restoreTarget = strings.TrimSpace(restoreTarget)
+	activeRestore, _, _ := unstructured.NestedString(sm.Object, "status", "activeRestoreSnapshotID")
+	activeRestore = strings.TrimSpace(activeRestore)
+	attempts, _, _ := unstructured.NestedInt64(sm.Object, "status", "restoreAttempts")
+	interruptions, _, _ := unstructured.NestedInt64(sm.Object, "status", "restoreInterruptions")
+	crashes, _, _ := unstructured.NestedInt64(sm.Object, "status", "postRestoreCrashCount")
+
+	crossCluster := isCrossCluster || smIsCrossCluster(sm) || hasCrossClusterMetadata(sm.GetLabels(), anns)
+	if crossCluster && phase == "Migrating" && activeRestore == "" &&
+		restoreTarget != "" && restoreTarget == prevSnap && restoreTarget != lastSnap &&
+		baseSnap != restoreTarget {
+		return false, restoreTarget, strconv.FormatInt(max(0, attempts), 10)
+	}
+	if !hasBase {
+		return false, "", ""
+	}
+	activeSnap := cmp.Or(restoreTarget, lastSnap)
+	if baseSnap == "" || activeSnap == "" || baseSnap != activeSnap {
+		return true, "", ""
+	}
+	if baseAtt == "" {
+		return true, "", ""
+	}
+	if parsedBase, pErr := strconv.ParseInt(baseAtt, 10, 64); pErr != nil || parsedBase < 0 || (parsedBase > 0 && attempts < parsedBase) {
+		return true, "", ""
+	}
+	if attempts == 0 && interruptions == 0 && crashes == 0 &&
+		(phase == "Resumed" || phase == "Running" || phase == "Running (ColdRestart)" || phase == "Migrating (ColdRestart)" || phase == "Pending") {
+		return true, "", ""
+	}
+	return false, "", ""
+}
+
+func isValidNonNegativeAttemptAnnotation(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false
+	}
+	parsed, err := strconv.ParseInt(raw, 10, 64)
+	return err == nil && parsed >= 0
+}
+
+func hasValidHydratedRestoreBaseline(sm *unstructured.Unstructured, snapID string, clear bool) bool {
+	if clear || sm == nil || snapID == "" {
+		return false
+	}
+	anns := sm.GetAnnotations()
+	baseSnap := strings.TrimSpace(anns[workload.AnnotationHydratedRestoreSnapshot])
+	baseAtt := strings.TrimSpace(anns[workload.AnnotationHydratedRestoreAttempts])
+	return baseSnap == snapID && isValidNonNegativeAttemptAnnotation(baseAtt)
+}
+
+func (c *Controller) ensureFallbackRestoreAttemptBaseline(ctx context.Context, ns string, sm *unstructured.Unstructured, prevSnapID string, isCrossCluster bool) (*unstructured.Unstructured, error) {
+	prevSnapID = strings.TrimSpace(prevSnapID)
+	if c == nil || sm == nil || prevSnapID == "" {
+		return sm, nil
+	}
+	initClear, seedSnap, _ := desiredHydratedRestoreBaselineChange(sm, isCrossCluster)
+	if seedSnap != prevSnapID {
+		anns := sm.GetAnnotations()
+		baseSnap := strings.TrimSpace(anns[workload.AnnotationHydratedRestoreSnapshot])
+		baseAtt := strings.TrimSpace(anns[workload.AnnotationHydratedRestoreAttempts])
+		partialOrInvalid := (baseSnap != "" && baseAtt == "") ||
+			(baseSnap == "" && baseAtt != "") ||
+			(baseAtt != "" && !isValidNonNegativeAttemptAnnotation(baseAtt))
+		if partialOrInvalid || (baseSnap == prevSnapID && !hasValidHydratedRestoreBaseline(sm, prevSnapID, initClear)) {
+			return sm, fmt.Errorf("Hibernaut %s/%s has incomplete or stale N-1 fallback baseline for %s", ns, sm.GetName(), prevSnapID)
+		}
+		return sm, nil
+	}
+	dyn := c.webhookDynamicClient()
+	if isNilDynamicClient(dyn) {
+		dyn = c.dynClient
+	}
+	if isNilDynamicClient(dyn) {
+		return sm, nil
+	}
+	decision := captureRollbackDecisionState(sm)
+	origLast, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
+	origLastBkt, _, _ := unstructured.NestedString(sm.Object, "status", "snapshotBucket")
+	origPrev, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotID")
+	origPrevBkt, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotBucket")
+	origLast = strings.TrimSpace(origLast)
+	origLastBkt = strings.TrimSpace(origLastBkt)
+	origPrev = strings.TrimSpace(origPrev)
+	origPrevBkt = strings.TrimSpace(origPrevBkt)
+	origAttempts, _, _ := unstructured.NestedInt64(sm.Object, "status", "restoreAttempts")
+	validateFallback := func(cand *unstructured.Unstructured) error {
+		st := captureRollbackDecisionState(cand)
+		if (decision.uid != "" || st.uid != "") && st.uid != decision.uid {
+			return fmt.Errorf("Hibernaut %s/%s was replaced while seeding N-1 fallback baseline %s", ns, sm.GetName(), prevSnapID)
+		}
+		if st.phase == "Failed" || st.phase == "Completed" || st.phase == "Snapshotting" || st.phase == "Restoring" {
+			return fmt.Errorf("Hibernaut %s/%s moved to phase %s while seeding N-1 fallback baseline %s", ns, sm.GetName(), st.phase, prevSnapID)
+		}
+		if st.phase != decision.phase ||
+			st.restoreTargetSnapID != decision.restoreTargetSnapID ||
+			st.restoreTargetSnapID != prevSnapID ||
+			st.activeRestoreSnapID != decision.activeRestoreSnapID ||
+			st.activeRestoreStartedAt != decision.activeRestoreStartedAt ||
+			st.inProgressSnapID != decision.inProgressSnapID {
+			return fmt.Errorf("Hibernaut %s/%s state drifted while seeding N-1 fallback baseline %s", ns, sm.GetName(), prevSnapID)
+		}
+		curLast, _, _ := unstructured.NestedString(cand.Object, "status", "lastSnapshotID")
+		curLastBkt, _, _ := unstructured.NestedString(cand.Object, "status", "snapshotBucket")
+		curPrev, _, _ := unstructured.NestedString(cand.Object, "status", "previousSnapshotID")
+		curPrevBkt, _, _ := unstructured.NestedString(cand.Object, "status", "previousSnapshotBucket")
+		if strings.TrimSpace(curLast) != origLast || strings.TrimSpace(curLastBkt) != origLastBkt ||
+			strings.TrimSpace(curPrev) != origPrev || strings.TrimSpace(curPrevBkt) != origPrevBkt ||
+			strings.TrimSpace(curPrev) != prevSnapID {
+			return fmt.Errorf("Hibernaut %s/%s snapshot selection changed while seeding N-1 fallback baseline %s", ns, sm.GetName(), prevSnapID)
+		}
+		curExhausted, _, _ := unstructured.NestedString(cand.Object, "status", "exhaustedSnapshotID")
+		if strings.TrimSpace(curExhausted) == prevSnapID {
+			return fmt.Errorf("Hibernaut %s/%s marked N-1 fallback snapshot %s exhausted while seeding baseline", ns, sm.GetName(), prevSnapID)
+		}
+		curIncompat, _, _ := unstructured.NestedStringSlice(cand.Object, "status", "incompatibleSnapshotIDs")
+		for _, id := range curIncompat {
+			if strings.TrimSpace(id) == prevSnapID {
+				return fmt.Errorf("Hibernaut %s/%s marked N-1 fallback snapshot %s incompatible while seeding baseline", ns, sm.GetName(), prevSnapID)
+			}
+		}
+		return nil
+	}
+	cur := sm
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			fetched, err := dyn.Resource(hibernautGVR).Namespace(ns).Get(ctx, sm.GetName(), metav1.GetOptions{})
+			if err != nil {
+				return cur, fmt.Errorf("re-read Hibernaut %s/%s for N-1 fallback baseline %s: %w", ns, sm.GetName(), prevSnapID, err)
+			}
+			if fetched == nil {
+				return cur, fmt.Errorf("re-read Hibernaut %s/%s for N-1 fallback baseline %s returned nil", ns, sm.GetName(), prevSnapID)
+			}
+			if vErr := validateFallback(fetched); vErr != nil {
+				return cur, vErr
+			}
+			cur = fetched
+		} else if vErr := validateFallback(cur); vErr != nil {
+			return cur, vErr
+		}
+		clear, wantSnap, wantAtt := desiredHydratedRestoreBaselineChange(cur, isCrossCluster)
+		if wantSnap != prevSnapID {
+			if hasValidHydratedRestoreBaseline(cur, prevSnapID, clear) {
+				return cur, nil
+			}
+			return cur, fmt.Errorf("Hibernaut %s/%s state changed while seeding N-1 fallback baseline %s", ns, sm.GetName(), prevSnapID)
+		}
+		curAttempts, _, _ := unstructured.NestedInt64(cur.Object, "status", "restoreAttempts")
+		if curAttempts != origAttempts {
+			return cur, fmt.Errorf("Hibernaut %s/%s restoreAttempts changed while seeding N-1 fallback baseline %s", ns, sm.GetName(), prevSnapID)
+		}
+		cp := cur.DeepCopy()
+		anns := cp.GetAnnotations()
+		if anns == nil {
+			anns = make(map[string]string, 2)
+		}
+		anns[workload.AnnotationHydratedRestoreSnapshot] = wantSnap
+		anns[workload.AnnotationHydratedRestoreAttempts] = wantAtt
+		cp.SetAnnotations(anns)
+		res, err := dyn.Resource(hibernautGVR).Namespace(ns).Update(ctx, cp, metav1.UpdateOptions{})
+		if err == nil {
+			if res == nil {
+				return cur, fmt.Errorf("seed N-1 fallback restore-attempt baseline %s on Hibernaut %s/%s returned nil", prevSnapID, ns, sm.GetName())
+			}
+			if vErr := validateFallback(res); vErr != nil {
+				return cur, vErr
+			}
+			resAttempts, _, _ := unstructured.NestedInt64(res.Object, "status", "restoreAttempts")
+			if resAttempts != origAttempts {
+				return cur, fmt.Errorf("Hibernaut %s/%s restoreAttempts changed while seeding N-1 fallback baseline %s", ns, sm.GetName(), prevSnapID)
+			}
+			resAnns := res.GetAnnotations()
+			if strings.TrimSpace(resAnns[workload.AnnotationHydratedRestoreSnapshot]) != wantSnap ||
+				strings.TrimSpace(resAnns[workload.AnnotationHydratedRestoreAttempts]) != wantAtt {
+				return cur, fmt.Errorf("Hibernaut %s/%s baseline update response did not persist expected N-1 fallback baseline %s=%s", ns, sm.GetName(), wantSnap, wantAtt)
+			}
+			return res, nil
+		}
+		if !apierrors.IsConflict(err) {
+			c.log.Info("Failed to seed N-1 fallback restore-attempt baseline annotation",
+				"namespace", ns, "hibernaut", sm.GetName(), "snapshotID", prevSnapID, "error", err.Error())
+			return cur, fmt.Errorf("seed N-1 fallback restore-attempt baseline %s on Hibernaut %s/%s: %w", prevSnapID, ns, sm.GetName(), err)
+		}
+	}
+	return cur, fmt.Errorf("seed N-1 fallback restore-attempt baseline %s on Hibernaut %s/%s: conflict retries exhausted", prevSnapID, ns, sm.GetName())
+}
+
+func implicitRollbackErrorResponse(err error) *admissionv1.AdmissionResponse {
+	return &admissionv1.AdmissionResponse{
+		Allowed: false,
+		Result: &metav1.Status{
+			Status:  metav1.StatusFailure,
+			Message: err.Error(),
+			Reason:  metav1.StatusReasonInternalError,
+			Code:    http.StatusInternalServerError,
+		},
+	}
+}
+
+type rollbackDecisionState struct {
+	uid                    types.UID
+	phase                  string
+	activeRestoreSnapID    string
+	activeRestoreStartedAt string
+	inProgressSnapID       string
+	restoreTargetSnapID    string
+}
+
+func captureRollbackDecisionState(sm *unstructured.Unstructured) rollbackDecisionState {
+	if sm == nil || sm.Object == nil {
+		return rollbackDecisionState{}
+	}
+	phase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
+	activeSnap, _, _ := unstructured.NestedString(sm.Object, "status", "activeRestoreSnapshotID")
+	activeStart, _, _ := unstructured.NestedString(sm.Object, "status", "activeRestoreStartedAt")
+	inProg, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotID")
+	rt, _, _ := unstructured.NestedString(sm.Object, "status", "restoreTargetSnapshotID")
+	return rollbackDecisionState{
+		uid:                    sm.GetUID(),
+		phase:                  strings.TrimSpace(phase),
+		activeRestoreSnapID:    strings.TrimSpace(activeSnap),
+		activeRestoreStartedAt: strings.TrimSpace(activeStart),
+		inProgressSnapID:       strings.TrimSpace(inProg),
+		restoreTargetSnapID:    strings.TrimSpace(rt),
+	}
+}
+
+type implicitRollbackSwitch struct {
+	origLastSnapID string
+	origLastBucket string
+	prevSnapID     string
+	origPrevBucket string
+	prevBucket     string
+	slot           gcsstore.WorkloadStateSlot
+	crossCluster   bool
+	decision       rollbackDecisionState
+}
+
+func (c *Controller) shouldCheckWorkloadStateSlotOnSwitch() bool {
+	if c == nil {
+		return false
+	}
+	gcs := c.currentGCSClient()
+	return gcs != nil && (gcs.RequireSignedManifests || len(gcs.ManifestHMACKey) > 0 || len(gcs.PreviousManifestHMACKey) > 0)
+}
+
+// evaluatePreviousSnapshotSlotForSwitch loads WorkloadState and checks prevSnapID
+// via evaluateHydratedSnapshotSlot only when actually switching to N-1.
+// Unsigned clients without HMAC verification keys skip the read because
+// evaluateHydratedSnapshotSlot only trusts verified signatures.
+func (c *Controller) evaluatePreviousSnapshotSlotForSwitch(
+	ctx context.Context,
+	sm *unstructured.Unstructured,
+	dm *desiredMigration,
+	fallbackLogicalKey string,
+	effectiveFallbackPolicy string,
+	prevSnapID, matchedBucket, recordedBucket string,
+) (gcsstore.WorkloadStateSlot, bool, string, error) {
+	prevSnapID = strings.TrimSpace(prevSnapID)
+	if c == nil || sm == nil || prevSnapID == "" || !c.shouldCheckWorkloadStateSlotOnSwitch() {
+		return gcsstore.WorkloadStateSlot{}, false, "", nil
+	}
+	gcs := c.currentGCSClient()
+	if gcs == nil {
+		return gcsstore.WorkloadStateSlot{}, false, "", nil
+	}
+	logicalKey := strings.TrimSpace(fallbackLogicalKey)
+	if logicalKey == "" && dm != nil {
+		logicalKey = strings.TrimSpace(dm.LogicalKey)
+	}
+	var keyOK bool
+	if logicalKey != "" {
+		keyOK = isValidNamespaceLogicalKey(sm.GetNamespace(), logicalKey)
+	} else {
+		logicalKey, keyOK = validatedCRLogicalKey(sm, "")
+	}
+	if !keyOK {
+		if gcs.RequireSignedManifests {
+			return gcsstore.WorkloadStateSlot{}, false, "", fmt.Errorf("invalid or cross-namespace logicalKey %q for %s/%s", logicalKey, sm.GetNamespace(), sm.GetName())
+		}
+		return gcsstore.WorkloadStateSlot{}, false, "", nil
+	}
+	ws, loadErr := gcs.LoadWorkloadState(ctx, logicalKey)
+	if loadErr != nil {
+		return gcsstore.WorkloadStateSlot{}, false, "", loadErr
+	}
+	if ws == nil {
+		return gcsstore.WorkloadStateSlot{}, false, "", nil
+	}
+	if wsNS := strings.TrimSpace(ws.Namespace); wsNS != "" && wsNS != strings.TrimSpace(sm.GetNamespace()) {
+		return gcsstore.WorkloadStateSlot{}, false, "", nil
+	}
+	var evalDM desiredMigration
+	if dm != nil {
+		evalDM = *dm
+	} else {
+		_, _, ownerUID := hibernautParentWorkload(sm)
+		prebuilt, _, _ := unstructured.NestedString(sm.Object, "spec", "prebuiltWorkloadName")
+		if strings.TrimSpace(prebuilt) == "" {
+			prebuilt = extractPrebuiltWorkloadName(sm.GetLabels(), sm.GetAnnotations())
+		}
+		evalDM = desiredMigration{
+			Namespace:            sm.GetNamespace(),
+			Name:                 sm.GetName(),
+			OwnerUID:             ownerUID,
+			PrebuiltWorkloadName: strings.TrimSpace(prebuilt),
+		}
+	}
+	if strings.TrimSpace(effectiveFallbackPolicy) != "" {
+		evalDM.FallbackPolicy = effectiveFallbackPolicy
+	} else if strings.TrimSpace(evalDM.FallbackPolicy) == "" {
+		evalDM.FallbackPolicy, _, _ = unstructured.NestedString(sm.Object, "spec", "fallbackPolicy")
+	}
+	matchedBucket = strings.TrimSpace(matchedBucket)
+	recordedBucket = strings.TrimSpace(recordedBucket)
+	wsRecBkt := strings.TrimSpace(ws.PreviousSnapshotBucket)
+	if strings.TrimSpace(ws.LastSnapshotID) == prevSnapID {
+		wsRecBkt = strings.TrimSpace(ws.SnapshotBucket)
+	}
+	effMatched := cmp.Or(matchedBucket, recordedBucket, wsRecBkt)
+	effRecorded := wsRecBkt
+	if recordedBucket == "" || wsRecBkt == "" {
+		effRecorded = ""
+	}
+	slot, exh, reason := evaluateHydratedSnapshotSlot(ws, evalDM, prevSnapID, effMatched, effRecorded)
+	if slot.SnapshotID == "" && !exh && recordedBucket != "" && recordedBucket != effMatched {
+		slot, exh, reason = evaluateHydratedSnapshotSlot(ws, evalDM, prevSnapID, recordedBucket, effRecorded)
+	}
+	return slot, exh, reason, nil
+}
+
+func validatePromotedSnapshotForBaseline(ns, name, snapID, snapBucket string, expected rollbackDecisionState) func(*unstructured.Unstructured) error {
+	wantSnap := strings.TrimSpace(snapID)
+	wantBucket := strings.TrimSpace(snapBucket)
+	return func(cur *unstructured.Unstructured) error {
+		st := captureRollbackDecisionState(cur)
+		if hibernautUIDChanged(expected.uid, st.uid) {
+			return newHibernautUIDReplacedError(cur, "Hibernaut %s/%s was replaced while updating baseline for %s", ns, name, wantSnap)
+		}
+		if st.phase == "Failed" || st.phase == "Completed" || st.phase == "Snapshotting" || st.phase == "Restoring" {
+			return fmt.Errorf("Hibernaut %s/%s moved to phase %s while updating baseline for %s", ns, name, st.phase, wantSnap)
+		}
+		if st.inProgressSnapID != "" {
+			return fmt.Errorf("Hibernaut %s/%s started snapshot %s while updating baseline for %s", ns, name, st.inProgressSnapID, wantSnap)
+		}
+		if st.phase != expected.phase ||
+			st.activeRestoreSnapID != expected.activeRestoreSnapID ||
+			st.activeRestoreStartedAt != expected.activeRestoreStartedAt ||
+			st.inProgressSnapID != expected.inProgressSnapID ||
+			st.restoreTargetSnapID != expected.restoreTargetSnapID {
+			return fmt.Errorf("Hibernaut %s/%s state drifted while updating baseline for %s", ns, name, wantSnap)
+		}
+		curLast, _, _ := unstructured.NestedString(cur.Object, "status", "lastSnapshotID")
+		curBkt, _, _ := unstructured.NestedString(cur.Object, "status", "snapshotBucket")
+		if strings.TrimSpace(curLast) != wantSnap || strings.TrimSpace(curBkt) != wantBucket {
+			return fmt.Errorf("Hibernaut %s/%s snapshot selection changed while updating baseline for %s", ns, name, wantSnap)
+		}
+		return nil
+	}
+}
+
+func validatePrePromotionSnapshot(
+	ns, name, origLastID, origLastBkt, prevID, prevBkt string,
+	expected rollbackDecisionState,
+	allowSnapshotting bool,
+) func(*unstructured.Unstructured) error {
+	wantLast := strings.TrimSpace(origLastID)
+	wantLastBkt := strings.TrimSpace(origLastBkt)
+	wantPrev := strings.TrimSpace(prevID)
+	wantPrevBkt := strings.TrimSpace(prevBkt)
+	return func(cur *unstructured.Unstructured) error {
+		st := captureRollbackDecisionState(cur)
+		if hibernautUIDChanged(expected.uid, st.uid) {
+			return newHibernautUIDReplacedError(cur, "Hibernaut %s/%s was replaced while promoting %s", ns, name, wantPrev)
+		}
+		if st.phase == "Failed" || st.phase == "Completed" || st.phase == "Restoring" ||
+			(!allowSnapshotting && st.phase == "Snapshotting") {
+			return fmt.Errorf("Hibernaut %s/%s moved to phase %s while promoting %s", ns, name, st.phase, wantPrev)
+		}
+		if !allowSnapshotting && st.inProgressSnapID != "" {
+			return fmt.Errorf("Hibernaut %s/%s started snapshot %s while promoting %s", ns, name, st.inProgressSnapID, wantPrev)
+		}
+		if st.phase != expected.phase ||
+			st.activeRestoreSnapID != expected.activeRestoreSnapID ||
+			st.activeRestoreStartedAt != expected.activeRestoreStartedAt ||
+			st.inProgressSnapID != expected.inProgressSnapID ||
+			st.restoreTargetSnapID != expected.restoreTargetSnapID {
+			return fmt.Errorf("Hibernaut %s/%s state drifted while promoting %s", ns, name, wantPrev)
+		}
+		curLast, _, _ := unstructured.NestedString(cur.Object, "status", "lastSnapshotID")
+		curLastBkt, _, _ := unstructured.NestedString(cur.Object, "status", "snapshotBucket")
+		curPrev, _, _ := unstructured.NestedString(cur.Object, "status", "previousSnapshotID")
+		curPrevBkt, _, _ := unstructured.NestedString(cur.Object, "status", "previousSnapshotBucket")
+		if strings.TrimSpace(curLast) != wantLast || strings.TrimSpace(curLastBkt) != wantLastBkt ||
+			strings.TrimSpace(curPrev) != wantPrev || strings.TrimSpace(curPrevBkt) != wantPrevBkt {
+			return fmt.Errorf("Hibernaut %s/%s snapshot selection changed while promoting %s", ns, name, wantPrev)
+		}
+		return nil
+	}
+}
+
+func (c *Controller) updateStatusWithBaselineFirst(
+	ctx context.Context,
+	dyn dynamic.Interface,
+	ns string,
+	sm *unstructured.Unstructured,
+	snapID string,
+	attempts int64,
+	op string,
+	validatePre func(*unstructured.Unstructured) error,
+	buildStatus func(*unstructured.Unstructured) *unstructured.Unstructured,
+) (*unstructured.Unstructured, error) {
+	name := sm.GetName()
+	cur := sm
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			fetched, gErr := dyn.Resource(hibernautGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
+			if gErr != nil {
+				return cur, fmt.Errorf("re-read Hibernaut %s/%s for %s of %s: %w", ns, name, op, snapID, gErr)
+			}
+			if fetched == nil {
+				return cur, fmt.Errorf("re-read Hibernaut %s/%s for %s of %s returned nil", ns, name, op, snapID)
+			}
+			if hibernautUIDChanged(sm.GetUID(), fetched.GetUID()) {
+				return cur, newHibernautUIDReplacedError(fetched, "Hibernaut %s/%s was replaced during %s of %s", ns, name, op, snapID)
+			}
+			cur = fetched
+		}
+		if vErr := validatePre(cur); vErr != nil {
+			return cur, vErr
+		}
+		seeded, bErr := c.persistHydratedRestoreAttemptBaseline(
+			ctx, dyn, ns, cur, snapID, attempts, false, false, validatePre,
+		)
+		if bErr != nil {
+			if seeded != nil {
+				cur = seeded
+			}
+			return cur, bErr
+		}
+		if seeded == nil {
+			return cur, fmt.Errorf("update hydrated restore-attempt baseline %s on Hibernaut %s/%s returned nil", snapID, ns, name)
+		}
+		if vErr := validatePre(seeded); vErr != nil {
+			return cur, vErr
+		}
+		cur = seeded
+		res, uErr := dyn.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, buildStatus(cur), metav1.UpdateOptions{})
+		if uErr == nil {
+			if res == nil {
+				return cur, fmt.Errorf("persist %s of %s on Hibernaut %s/%s returned nil", op, snapID, ns, name)
+			}
+			if hibernautUIDChanged(sm.GetUID(), res.GetUID()) {
+				return cur, newHibernautUIDReplacedError(res, "Hibernaut %s/%s was replaced during %s of %s", ns, name, op, snapID)
+			}
+			return res, nil
+		}
+		if !apierrors.IsConflict(uErr) {
+			return cur, fmt.Errorf("persist %s of %s on Hibernaut %s/%s: %w", op, snapID, ns, name, uErr)
+		}
+	}
+	return cur, fmt.Errorf("persist %s of %s on Hibernaut %s/%s: conflict retries exhausted", op, snapID, ns, name)
+}
+
+func (c *Controller) persistHydratedRestoreAttemptBaseline(
+	ctx context.Context,
+	dyn dynamic.Interface,
+	ns string,
+	sm *unstructured.Unstructured,
+	snapID string,
+	attempts int64,
+	seedZero bool,
+	preserveExistingSameSnap bool,
+	validate func(*unstructured.Unstructured) error,
+) (*unstructured.Unstructured, error) {
+	snapID = strings.TrimSpace(snapID)
+	if c == nil || dyn == nil || sm == nil || snapID == "" {
+		return sm, nil
+	}
+	attempts = max(0, attempts)
+	wantSeed := attempts > 0 || seedZero
+	wantAtt := strconv.FormatInt(attempts, 10)
+	cur := sm
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			fetched, err := dyn.Resource(hibernautGVR).Namespace(ns).Get(ctx, sm.GetName(), metav1.GetOptions{})
+			if err != nil {
+				return cur, fmt.Errorf("re-read Hibernaut %s/%s for restore-attempt baseline %s: %w", ns, sm.GetName(), snapID, err)
+			}
+			if fetched == nil {
+				return cur, fmt.Errorf("re-read Hibernaut %s/%s for restore-attempt baseline %s returned nil", ns, sm.GetName(), snapID)
+			}
+			if hibernautUIDChanged(sm.GetUID(), fetched.GetUID()) {
+				return cur, newHibernautUIDReplacedError(fetched, "Hibernaut %s/%s was replaced while updating restore-attempt baseline %s", ns, sm.GetName(), snapID)
+			}
+			cur = fetched
+		}
+		if validate != nil {
+			if vErr := validate(cur); vErr != nil {
+				return cur, vErr
+			}
+		}
+		anns := cur.GetAnnotations()
+		curSnap := strings.TrimSpace(anns[workload.AnnotationHydratedRestoreSnapshot])
+		curAtt := strings.TrimSpace(anns[workload.AnnotationHydratedRestoreAttempts])
+		if preserveExistingSameSnap && curSnap == snapID && isValidNonNegativeAttemptAnnotation(curAtt) {
+			return cur, nil
+		}
+		if wantSeed {
+			if curSnap == snapID && curAtt == wantAtt {
+				return cur, nil
+			}
+		} else if curSnap == "" && curAtt == "" {
+			return cur, nil
+		}
+		cp := cur.DeepCopy()
+		nextAnns := cp.GetAnnotations()
+		if wantSeed {
+			if nextAnns == nil {
+				nextAnns = make(map[string]string, 2)
+			}
+			nextAnns[workload.AnnotationHydratedRestoreSnapshot] = snapID
+			nextAnns[workload.AnnotationHydratedRestoreAttempts] = wantAtt
+		} else {
+			delete(nextAnns, workload.AnnotationHydratedRestoreSnapshot)
+			delete(nextAnns, workload.AnnotationHydratedRestoreAttempts)
+		}
+		cp.SetAnnotations(nextAnns)
+		res, err := dyn.Resource(hibernautGVR).Namespace(ns).Update(ctx, cp, metav1.UpdateOptions{})
+		if err == nil {
+			if res == nil {
+				return cur, fmt.Errorf("update hydrated restore-attempt baseline %s on Hibernaut %s/%s returned nil", snapID, ns, sm.GetName())
+			}
+			if hibernautUIDChanged(sm.GetUID(), res.GetUID()) {
+				return cur, newHibernautUIDReplacedError(res, "Hibernaut %s/%s was replaced while updating restore-attempt baseline %s", ns, sm.GetName(), snapID)
+			}
+			return res, nil
+		}
+		if !apierrors.IsConflict(err) {
+			c.log.Info("Failed to update hydrated restore-attempt baseline annotation",
+				"namespace", ns, "hibernaut", sm.GetName(), "snapshotID", snapID, "error", err.Error())
+			return cur, fmt.Errorf("update hydrated restore-attempt baseline %s on Hibernaut %s/%s: %w", snapID, ns, sm.GetName(), err)
+		}
+	}
+	return cur, fmt.Errorf("update hydrated restore-attempt baseline %s on Hibernaut %s/%s: conflict retries exhausted", snapID, ns, sm.GetName())
+}
+
+var errRollbackAlreadyTargeted = errors.New("rollback target already set concurrently")
+
+func (c *Controller) persistImplicitRollbackSwitch(
+	ctx context.Context,
+	ns string,
+	sm *unstructured.Unstructured,
+	rb *implicitRollbackSwitch,
+) (*unstructured.Unstructured, error) {
+	if c == nil || sm == nil || rb == nil || strings.TrimSpace(rb.prevSnapID) == "" {
+		return sm, nil
+	}
+	dyn := c.webhookDynamicClient()
+	if dyn == nil {
+		dyn = c.dynClient
+	}
+	if dyn == nil {
+		return sm, nil
+	}
+	origLastBkt := strings.TrimSpace(rb.origLastBucket)
+	origPrevBkt := strings.TrimSpace(rb.origPrevBucket)
+	wantPrevBkt := strings.TrimSpace(rb.prevBucket)
+	validateRollback := func(cand *unstructured.Unstructured, requireTarget bool) error {
+		st := captureRollbackDecisionState(cand)
+		if rb.decision.uid != "" && st.uid != rb.decision.uid {
+			return fmt.Errorf("Hibernaut %s/%s was replaced during rollback to %s", ns, sm.GetName(), rb.prevSnapID)
+		}
+		if st.phase == "Failed" || st.phase == "Completed" || st.phase == "Snapshotting" {
+			return fmt.Errorf("Hibernaut %s/%s moved to phase %s during rollback to %s", ns, sm.GetName(), st.phase, rb.prevSnapID)
+		}
+		if st.phase != rb.decision.phase ||
+			st.activeRestoreSnapID != rb.decision.activeRestoreSnapID ||
+			st.activeRestoreStartedAt != rb.decision.activeRestoreStartedAt ||
+			st.inProgressSnapID != rb.decision.inProgressSnapID {
+			return fmt.Errorf("Hibernaut %s/%s state drifted during rollback to %s", ns, sm.GetName(), rb.prevSnapID)
+		}
+		if st.restoreTargetSnapID != rb.decision.restoreTargetSnapID && st.restoreTargetSnapID != rb.prevSnapID {
+			return fmt.Errorf("Hibernaut %s/%s restore target changed during rollback to %s", ns, sm.GetName(), rb.prevSnapID)
+		}
+		curLast, _, _ := unstructured.NestedString(cand.Object, "status", "lastSnapshotID")
+		curPrev, _, _ := unstructured.NestedString(cand.Object, "status", "previousSnapshotID")
+		if strings.TrimSpace(curLast) != rb.origLastSnapID || strings.TrimSpace(curPrev) != rb.prevSnapID {
+			return fmt.Errorf("Hibernaut %s/%s snapshot selection changed during rollback to %s", ns, sm.GetName(), rb.prevSnapID)
+		}
+		curLastBkt, _, _ := unstructured.NestedString(cand.Object, "status", "snapshotBucket")
+		curPrevBkt, _, _ := unstructured.NestedString(cand.Object, "status", "previousSnapshotBucket")
+		curLastBkt = strings.TrimSpace(curLastBkt)
+		curPrevBkt = strings.TrimSpace(curPrevBkt)
+		if curLastBkt != origLastBkt || (curPrevBkt != origPrevBkt && (wantPrevBkt == "" || curPrevBkt != wantPrevBkt)) {
+			return fmt.Errorf("Hibernaut %s/%s snapshot bucket changed during rollback to %s", ns, sm.GetName(), rb.prevSnapID)
+		}
+		if requireTarget && st.restoreTargetSnapID != rb.prevSnapID {
+			return fmt.Errorf("Hibernaut %s/%s restore target changed during rollback to %s", ns, sm.GetName(), rb.prevSnapID)
+		}
+		return nil
+	}
+	cur := sm
+	alreadyTargeted := false
+	statusUpdated := false
+	baselineDone := false
+	seededAttempts := max(0, rb.slot.Attempts)
+	for attempt := 0; attempt < 3; attempt++ {
+		baselineDone = false
+		if attempt > 0 {
+			fetched, err := dyn.Resource(hibernautGVR).Namespace(ns).Get(ctx, sm.GetName(), metav1.GetOptions{})
+			if err != nil {
+				return cur, fmt.Errorf("re-read Hibernaut %s/%s for rollback to %s: %w", ns, sm.GetName(), rb.prevSnapID, err)
+			}
+			if fetched == nil {
+				return cur, fmt.Errorf("re-read Hibernaut %s/%s for rollback to %s returned nil", ns, sm.GetName(), rb.prevSnapID)
+			}
+			if sm.GetUID() != "" && fetched.GetUID() != sm.GetUID() {
+				return cur, fmt.Errorf("Hibernaut %s/%s was replaced during rollback to %s", ns, sm.GetName(), rb.prevSnapID)
+			}
+			cur = fetched
+		}
+		if vErr := validateRollback(cur, false); vErr != nil {
+			return cur, vErr
+		}
+		curRT, _, _ := unstructured.NestedString(cur.Object, "status", "restoreTargetSnapshotID")
+		if strings.TrimSpace(curRT) == rb.prevSnapID {
+			alreadyTargeted = true
+			statusUpdated = true
+			break
+		}
+		crossCluster := rb.crossCluster || smIsCrossCluster(cur) || hasCrossClusterMetadata(cur.GetLabels(), cur.GetAnnotations())
+		if seededAttempts > 0 || crossCluster {
+			// Write P's baseline before switching status so P is never exposed
+			// without its baseline; on status 409 the loop redoes both steps.
+			seeded, bErr := c.persistHydratedRestoreAttemptBaseline(
+				ctx, dyn, ns, cur, rb.prevSnapID, seededAttempts, crossCluster, false,
+				func(cand *unstructured.Unstructured) error {
+					if vErr := validateRollback(cand, false); vErr != nil {
+						return vErr
+					}
+					candRT, _, _ := unstructured.NestedString(cand.Object, "status", "restoreTargetSnapshotID")
+					if strings.TrimSpace(candRT) == rb.prevSnapID {
+						return errRollbackAlreadyTargeted
+					}
+					return nil
+				},
+			)
+			if bErr != nil {
+				if errors.Is(bErr, errRollbackAlreadyTargeted) && seeded != nil {
+					cur = seeded
+					alreadyTargeted = true
+					statusUpdated = true
+					baselineDone = false
+					break
+				}
+				if seeded != nil {
+					cur = seeded
+				}
+				return cur, bErr
+			}
+			if seeded == nil {
+				return cur, fmt.Errorf("update hydrated restore-attempt baseline %s on Hibernaut %s/%s returned nil", rb.prevSnapID, ns, sm.GetName())
+			}
+			if vErr := validateRollback(seeded, false); vErr != nil {
+				return cur, vErr
+			}
+			cur = seeded
+			baselineDone = true
+			curRT, _, _ = unstructured.NestedString(cur.Object, "status", "restoreTargetSnapshotID")
+			if strings.TrimSpace(curRT) == rb.prevSnapID {
+				alreadyTargeted = true
+				statusUpdated = true
+				break
+			}
+		}
+		cp := cur.DeepCopy()
+		status, _, _ := unstructured.NestedMap(cp.Object, "status")
+		if status == nil {
+			status = map[string]interface{}{}
+		}
+		status["restoreTargetSnapshotID"] = rb.prevSnapID
+		if wantPrevBkt != "" {
+			status["previousSnapshotBucket"] = wantPrevBkt
+		}
+		status["restoreAttempts"] = seededAttempts
+		status["restoreInterruptions"] = max(0, rb.slot.Interruptions)
+		status["postRestoreCrashCount"] = max(0, rb.slot.PostRestoreCrashCount)
+		status["failureReason"] = ""
+		status["lastTransitionTime"] = c.now().UTC().Format(time.RFC3339)
+		_ = unstructured.SetNestedMap(cp.Object, status, "status")
+		res, err := dyn.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, cp, metav1.UpdateOptions{})
+		if err == nil {
+			if res == nil {
+				return cur, fmt.Errorf("persist rollback target %s on Hibernaut %s/%s returned nil", rb.prevSnapID, ns, sm.GetName())
+			}
+			cur = res
+			statusUpdated = true
+			break
+		}
+		if !apierrors.IsConflict(err) {
+			c.log.Info("Failed to persist implicit N-1 rollback target on Hibernaut status",
+				"namespace", ns, "hibernaut", sm.GetName(), "previousSnapshotID", rb.prevSnapID, "error", err.Error())
+			return cur, fmt.Errorf("persist rollback target %s on Hibernaut %s/%s: %w", rb.prevSnapID, ns, sm.GetName(), err)
+		}
+	}
+	if !statusUpdated {
+		return cur, fmt.Errorf("persist rollback target %s on Hibernaut %s/%s: conflict retries exhausted", rb.prevSnapID, ns, sm.GetName())
+	}
+	if baselineDone {
+		return cur, nil
+	}
+	crossCluster := rb.crossCluster || smIsCrossCluster(cur) || hasCrossClusterMetadata(cur.GetLabels(), cur.GetAnnotations())
+	return c.persistHydratedRestoreAttemptBaseline(ctx, dyn, ns, cur, rb.prevSnapID, seededAttempts, crossCluster, alreadyTargeted, func(cand *unstructured.Unstructured) error {
+		return validateRollback(cand, true)
+	})
+}
+
+func (c *Controller) reconcileStaleDeploymentTemplateHashV2(
+	ctx context.Context,
+	ns string,
+	sm *unstructured.Unstructured,
+	pod *corev1.Pod,
+	incomingHash string,
+) (*unstructured.Unstructured, error) {
+	if c == nil || sm == nil || pod == nil || incomingHash == "" || hibernautHasLiveSnapshot(sm) {
+		return sm, nil
+	}
+	storedTH2 := strings.TrimSpace(sm.GetAnnotations()[workload.AnnotationTemplateHashV2])
+	if storedTH2 == "" {
+		return sm, nil
+	}
+	rsRef, hasRS := workload.FindControllerOwnerRef(pod, workload.KindReplicaSet)
+	if !hasRS || rsRef.Name == "" {
+		return sm, nil
+	}
+	kubeClient := c.webhookKubeClient()
+	if kubeClient == nil {
+		kubeClient = c.clientset
+	}
+	if kubeClient == nil {
+		return sm, nil
+	}
+	liveRS, err := kubeClient.AppsV1().ReplicaSets(ns).Get(ctx, rsRef.Name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return sm, nil
+		}
+		return nil, err
+	}
+	if liveRS == nil || liveRS.DeletionTimestamp != nil || (rsRef.UID != "" && liveRS.UID != "" && liveRS.UID != rsRef.UID) {
+		return sm, nil
+	}
+	if strings.TrimSpace(liveRS.Labels[workload.LabelPodTemplateHash]) != incomingHash {
+		return sm, nil
+	}
+	liveTH2, err := workload.ComputeTemplateHashV2(&liveRS.Spec.Template)
+	if err != nil || liveTH2 == storedTH2 {
+		return sm, err
+	}
+	dyn := c.webhookDynamicClient()
+	if dyn == nil {
+		dyn = c.dynClient
+	}
+	if dyn == nil {
+		return sm, nil
+	}
+	cur := sm
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			fetched, gErr := dyn.Resource(hibernautGVR).Namespace(ns).Get(ctx, sm.GetName(), metav1.GetOptions{})
+			if gErr != nil {
+				return nil, gErr
+			}
+			cur = fetched
+		}
+		curHash, _, _ := unstructured.NestedString(cur.Object, "status", "templateHash")
+		if strings.TrimSpace(curHash) != incomingHash || hibernautHasLiveSnapshot(cur) {
+			return cur, nil
+		}
+		if strings.TrimSpace(cur.GetAnnotations()[workload.AnnotationTemplateHashV2]) == liveTH2 ||
+			strings.TrimSpace(cur.GetAnnotations()[workload.AnnotationTemplateHashV2]) == "" {
+			return cur, nil
+		}
+		cp := cur.DeepCopy()
+		anns := cp.GetAnnotations()
+		anns[workload.AnnotationTemplateHashV2] = liveTH2
+		cp.SetAnnotations(anns)
+		res, uErr := dyn.Resource(hibernautGVR).Namespace(ns).Update(ctx, cp, metav1.UpdateOptions{})
+		if uErr == nil && res != nil {
+			return res, nil
+		}
+		lastErr = uErr
+		if !apierrors.IsConflict(uErr) {
+			return nil, uErr
+		}
+	}
+	return nil, cmp.Or(lastErr, fmt.Errorf("conflict reconciling template-hash-v2 for %s/%s", ns, sm.GetName()))
 }
 
 func (c *Controller) persistUploadBucketOverrideOnHibernaut(ctx context.Context, sm *unstructured.Unstructured, ns, bucket string) *unstructured.Unstructured {
@@ -2658,10 +4045,8 @@ func (c *Controller) isOwnedSnapshotActivelyRestoring(cur *unstructured.Unstruct
 	if isSnapshotActivelyRestoring(cur, id, now) {
 		return true
 	}
-	if ref, _ := c.hasInformerPodRestoringFrom(ns, id); ref {
-		return true
-	}
-	return false
+	ref, synced := c.hasInformerPodRestoringFrom(ns, id)
+	return ref || !synced
 }
 
 func (c *Controller) podOwnedByDeploymentUID(ctx context.Context, ns string, pod *corev1.Pod, depUID types.UID) bool {
@@ -2713,13 +4098,27 @@ func (c *Controller) runDetachedDeploymentGCTail(
 		bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), admissionGCTailTimeout)
 		defer cancel()
 		curSM := updatedCopy
+		origUID := curSM.GetUID()
 		if len(idsCopy) > 0 {
-			if refreshed := c.persistAuthorizedGCOnHibernautWithClient(bgCtx, dyn, ns, smName, "", idsCopy...); refreshed != nil {
+			refreshed, replaced, _ := c.persistAuthorizedGCOnHibernautForUIDWithClient(bgCtx, dyn, ns, smName, origUID, "", idsCopy...)
+			if replaced {
+				c.log.Info("Skipping detached Deployment GC tail sync and deletion after Hibernaut UID changed or was deleted",
+					"namespace", ns, "hibernaut", smName, "count", len(deletesCopy))
+				return
+			}
+			if refreshed != nil {
 				curSM = refreshed
 			}
 		}
 		logicalKey, _, _ := unstructured.NestedString(curSM.Object, "spec", "logicalKey")
-		c.syncWorkloadStateToGCSAllowEmpty(bgCtx, curSM, strings.TrimSpace(logicalKey), true, idsCopy...)
+		if live, stop := c.syncWorkloadStateToGCSAllowEmptyChecked(bgCtx, curSM, origUID, strings.TrimSpace(logicalKey), true, idsCopy...); stop {
+			msg := "Skipping detached Deployment GC tail deletion after Hibernaut logicalKey mismatch during sync"
+			if live == nil || hibernautUIDChanged(origUID, live.GetUID()) {
+				msg = "Skipping detached Deployment GC tail deletion after Hibernaut UID changed or was deleted during sync"
+			}
+			c.log.Info(msg, "namespace", ns, "hibernaut", smName, "count", len(deletesCopy))
+			return
+		}
 		for _, d := range deletesCopy {
 			if d.bucket != "" && ownedCopy[d.bucket] {
 				c.enqueueAsyncExplicitBucketSnapshotDelete(bgCtx, d.bucket, ns, d.id)
@@ -2767,6 +4166,29 @@ func (c *Controller) abandonDeploymentSnapshotsOnRollout(ctx context.Context, ns
 		}
 		if activeSnap, inFlight := isDeploymentCaptureInFlight(cur, c.now()); inFlight {
 			return nil, fmt.Errorf("in-flight snapshot %s still within captureDeadline grace", activeSnap)
+		}
+		// Clear the prior template-hash-v2 annotation before advancing status.templateHash
+		// so a failed metadata update or crash never strands the old digest under the new hash.
+		if strings.TrimSpace(cur.GetAnnotations()[workload.AnnotationTemplateHashV2]) != "" {
+			metaCopy := cur.DeepCopy()
+			copyAnns := metaCopy.GetAnnotations()
+			delete(copyAnns, workload.AnnotationTemplateHashV2)
+			if len(copyAnns) == 0 {
+				metaCopy.SetAnnotations(nil)
+			} else {
+				metaCopy.SetAnnotations(copyAnns)
+			}
+			metaRes, mErr := dyn.Resource(hibernautGVR).Namespace(ns).Update(ctx, metaCopy, metav1.UpdateOptions{})
+			if mErr != nil {
+				lastErr = mErr
+				if apierrors.IsConflict(mErr) {
+					continue
+				}
+				return nil, mErr
+			}
+			if metaRes != nil {
+				cur = metaRes
+			}
 		}
 		liveLast, _, _ := unstructured.NestedString(cur.Object, "status", "lastSnapshotID")
 		liveLastBkt, _, _ := unstructured.NestedString(cur.Object, "status", "snapshotBucket")
@@ -3135,6 +4557,19 @@ func (c *Controller) markHibernautColdRestartFromAdmission(
 	excludedSnapshotIDs []string,
 	isDryRun bool,
 ) *unstructured.Unstructured {
+	return c.markHibernautColdRestartFromAdmissionWithDelete(ctx, sm, target, pod, msg, excludedSnapshotIDs, isDryRun, false)
+}
+
+func (c *Controller) markHibernautColdRestartFromAdmissionWithDelete(
+	ctx context.Context,
+	sm *unstructured.Unstructured,
+	target workload.Target,
+	pod *corev1.Pod,
+	msg string,
+	excludedSnapshotIDs []string,
+	isDryRun bool,
+	deleteClearedSnapshots bool,
+) *unstructured.Unstructured {
 	if isDryRun || c == nil || sm == nil {
 		return sm
 	}
@@ -3142,22 +4577,27 @@ func (c *Controller) markHibernautColdRestartFromAdmission(
 	if dyn == nil {
 		return sm
 	}
+	origUID := sm.GetUID()
 	curSM := sm
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
 			liveSM, gErr := dyn.Resource(hibernautGVR).Namespace(target.Namespace).Get(ctx, target.HibernautName, metav1.GetOptions{})
-			if gErr != nil || liveSM == nil {
+			if gErr != nil || liveSM == nil || hibernautUIDChanged(origUID, liveSM.GetUID()) {
 				return curSM
 			}
 			curSM = liveSM
 		}
 		curPhase, _, _ := unstructured.NestedString(curSM.Object, "status", "phase")
 		curLast, _, _ := unstructured.NestedString(curSM.Object, "status", "lastSnapshotID")
+		curSnapBkt, _, _ := unstructured.NestedString(curSM.Object, "status", "snapshotBucket")
 		curPrev, _, _ := unstructured.NestedString(curSM.Object, "status", "previousSnapshotID")
+		curPrevBkt, _, _ := unstructured.NestedString(curSM.Object, "status", "previousSnapshotBucket")
 		curRT, _, _ := unstructured.NestedString(curSM.Object, "status", "restoreTargetSnapshotID")
 		curInProg, _, _ := unstructured.NestedString(curSM.Object, "status", "inProgressSnapshotID")
 		curLast = strings.TrimSpace(curLast)
+		curSnapBkt = strings.TrimSpace(curSnapBkt)
 		curPrev = strings.TrimSpace(curPrev)
+		curPrevBkt = strings.TrimSpace(curPrevBkt)
 		curRT = strings.TrimSpace(curRT)
 		curInProg = strings.TrimSpace(curInProg)
 		if attempt > 0 {
@@ -3214,6 +4654,9 @@ func (c *Controller) markHibernautColdRestartFromAdmission(
 		_ = unstructured.SetNestedMap(copySM.Object, status, "status")
 		updated, uErr := dyn.Resource(hibernautGVR).Namespace(target.Namespace).UpdateStatus(ctx, copySM, metav1.UpdateOptions{})
 		if uErr == nil && updated != nil {
+			if hibernautUIDChanged(origUID, updated.GetUID()) {
+				return curSM
+			}
 			metrics.Default().RecordColdRestart("restore")
 			if c.canEmitEvents() {
 				var refs []events.ObjectRef
@@ -3226,7 +4669,52 @@ func (c *Controller) markHibernautColdRestartFromAdmission(
 				}
 				c.emitEvent(ctx, corev1.EventTypeWarning, events.ReasonColdRestartFallback, msg, refs...)
 			}
-			c.syncWorkloadStateToGCSAllowEmpty(ctx, updated, target.LogicalKey, true, excludedSnapshotIDs...)
+			syncKey, _ := validatedCRLogicalKey(updated, target.LogicalKey)
+			if live, stop := c.syncWorkloadStateToGCSAllowEmptyChecked(ctx, updated, origUID, cmp.Or(syncKey, target.LogicalKey), true, excludedSnapshotIDs...); stop {
+				msg := "Skipping admission ColdRestart snapshot deletion after Hibernaut logicalKey mismatch during sync"
+				if live == nil || hibernautUIDChanged(origUID, live.GetUID()) {
+					msg = "Skipping admission ColdRestart snapshot deletion after Hibernaut UID changed or was deleted during sync"
+				}
+				c.log.Info(msg, "hibernaut", target.HibernautName, "namespace", target.Namespace)
+				return updated
+			}
+			if deleteClearedSnapshots {
+				delNS := cmp.Or(strings.TrimSpace(target.Namespace), strings.TrimSpace(updated.GetNamespace()))
+				type clearedSnapEntry struct {
+					id      string
+					buckets []string
+				}
+				var toDelete []clearedSnapEntry
+				addCleared := func(sid string, buckets ...string) {
+					sid = strings.TrimSpace(sid)
+					if sid == "" || sid == curInProg {
+						return
+					}
+					idx := -1
+					for i := range toDelete {
+						if toDelete[i].id == sid {
+							idx = i
+							break
+						}
+					}
+					if idx < 0 {
+						idx = len(toDelete)
+						toDelete = append(toDelete, clearedSnapEntry{id: sid})
+					}
+					for _, b := range buckets {
+						b = strings.TrimSpace(b)
+						if b != "" && !slices.Contains(toDelete[idx].buckets, b) {
+							toDelete[idx].buckets = append(toDelete[idx].buckets, b)
+						}
+					}
+				}
+				addCleared(curLast, curSnapBkt)
+				addCleared(curPrev, curPrevBkt)
+				addCleared(curRT, curSnapBkt, curPrevBkt)
+				for _, entry := range toDelete {
+					c.enqueueAsyncSnapshotDelete(ctx, delNS, entry.id, entry.buckets...)
+				}
+			}
 			return updated
 		}
 		if !apierrors.IsConflict(uErr) {

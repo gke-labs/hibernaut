@@ -51,6 +51,7 @@ func main() {
 	targetPodIPs := flag.String("target-pod-ips", "", "Comma-separated restore pod IPs (IPv4 and/or IPv6) for CRIU TCP socket remapping")
 	bundleDir := flag.String("bundle-dir", nsmount.SnapshotBinSrc, "Path where the agent binary bundle resides in this namespace")
 	autoDedup := flag.Bool("auto-dedup", false, "Enable CRIU --auto-dedup to punch holes in pages-*.img during restore")
+	deferredResume := flag.Bool("deferred-resume", false, "Leave restored processes in TASK_STOPPED after restore completes")
 	cudaPhaseNotifyFD := flag.Int("cuda-phase-notify-fd", -1, "Inherited pipe FD to coordinate host CUDA restore phase")
 	cudaPhaseAckFD := flag.Int("cuda-phase-ack-fd", -1, "Inherited pipe FD to receive host CUDA restore phase ack")
 	hostCgroupFD := flag.Int("host-cgroup-fd", -1, "Inherited host /sys/fs/cgroup directory FD for container cgroup freeze/kill")
@@ -159,6 +160,7 @@ func main() {
 		TargetPodIPs:          parseCSVPodIPs(*targetPodIPs),
 		BundleDir:             *bundleDir,
 		AutoDedup:             *autoDedup,
+		DeferredResume:        *deferredResume,
 	}
 
 	var err error

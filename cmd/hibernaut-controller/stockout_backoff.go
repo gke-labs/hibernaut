@@ -24,8 +24,11 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 
+	"github.com/gke-labs/hibernaut/pkg/gang"
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
@@ -150,14 +153,131 @@ func computeStockoutHoldBackoffWithEvictAfter(base, maxHold time.Duration, facto
 	return effective, exponent + 1
 }
 
-func (c *Controller) maybeResetLocalQueueStockoutStreakOnPodRunning(ctx context.Context, dm desiredMigration, pod *corev1.Pod) {
-	if c == nil || !c.multiKueueStockoutHoldEnabled || c.dynClient == nil || pod == nil {
+// isGangAllOpenForResumedPod verifies that a restored gang member's gang record has
+// completed all N Open acknowledgments for the current generation (either still in
+// PhaseResuming with every member Open at ResumeOpenRev, or already transitioned to
+// PhaseRunning with LastReason == "resumed" and every member Ready).
+func (c *Controller) isGangAllOpenForResumedPod(ctx context.Context, pod *corev1.Pod, podUID, podSnap string) bool {
+	gangID := strings.TrimSpace(pod.Annotations[gang.AnnGangID])
+	if gangID == "" {
+		return true
+	}
+	if !c.multiNodeConfigured() {
+		return false
+	}
+	podIdx, err := strconv.Atoi(strings.TrimSpace(pod.Annotations[gang.AnnGangIndex]))
+	if err != nil || podIdx < 0 {
+		return false
+	}
+	rec := c.getCachedGangRecord(types.UID(gangID))
+	if rec == nil {
+		var gErr error
+		rec, gErr = c.getGangRecord(ctx, types.UID(gangID))
+		if gErr != nil || rec == nil {
+			return false
+		}
+	}
+	if rec.Size <= 0 || podIdx >= rec.Size || rec.Namespace != pod.Namespace || rec.Members == nil {
+		return false
+	}
+	self := rec.Members[podIdx]
+	if self == nil || strings.TrimSpace(self.PodUID) != podUID ||
+		strings.TrimSpace(self.SnapshotID) != podSnap || self.SnapshotGen != rec.Gen {
+		return false
+	}
+	switch rec.Phase {
+	case gang.PhaseRunning:
+		if rec.LastReason != "resumed" {
+			return false
+		}
+		for i := 0; i < rec.Size; i++ {
+			m := rec.Members[i]
+			if m == nil || m.State != gang.MemberReady || strings.TrimSpace(m.PodUID) == "" {
+				return false
+			}
+		}
+		return true
+	case gang.PhaseResuming:
+		if rec.ResumeOpenRev == 0 {
+			return false
+		}
+		for i := 0; i < rec.Size; i++ {
+			m := rec.Members[i]
+			if m == nil || m.State != gang.MemberOpen || m.OpenRev < rec.ResumeOpenRev || strings.TrimSpace(m.PodUID) == "" {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// maybeResetLocalQueueStockoutStreakOnDurableResumed resets a LocalQueue's MultiKueue
+// stockout hold backoff streak strictly after a durable warm restore reaches Resumed:
+// hibernaut.gke.io/restored == "true", matching CR UID, Pod UID, and snapshot ID, and
+// all N members Open for gangs. Plain PodRunning and cold starts never reset the streak.
+func (c *Controller) maybeResetLocalQueueStockoutStreakOnDurableResumed(ctx context.Context, sm *unstructured.Unstructured, dm desiredMigration, pod *corev1.Pod) {
+	if c == nil || !c.multiKueueStockoutHoldEnabled || c.dynClient == nil || sm == nil || sm.Object == nil || pod == nil {
 		return
 	}
-	if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil || pod.Annotations[workload.AnnotationDisownedOnPreemption] == "true" {
+	if pod.Status.Phase != corev1.PodRunning || pod.DeletionTimestamp != nil ||
+		isPodDisowned(pod) || pod.Annotations[workload.AnnotationDisownedOnPreemption] == "true" {
 		return
 	}
 	if !isCrossClusterOrMultiKueueMigration(dm) {
+		return
+	}
+	if sm.GetDeletionTimestamp() != nil {
+		return
+	}
+	smUID := strings.TrimSpace(string(sm.GetUID()))
+	if smUID == "" || (sm.GetNamespace() != "" && sm.GetNamespace() != pod.Namespace) {
+		return
+	}
+	if dm.Name != "" && sm.GetName() != dm.Name {
+		return
+	}
+	if sm.GetName() != "" && !podMatchesMigration(pod, sm.GetName()) {
+		return
+	}
+	if cachedSM, auth := c.getCachedHibernautReadOnly(sm.GetNamespace(), sm.GetName()); auth {
+		if cachedSM == nil || strings.TrimSpace(string(cachedSM.GetUID())) != smUID {
+			return
+		}
+	}
+	if dm.OwnerUID != "" {
+		if _, _, smOwnerUID := hibernautParentWorkload(sm); smOwnerUID != "" && smOwnerUID != dm.OwnerUID {
+			return
+		}
+	}
+	phase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
+	if strings.TrimSpace(phase) != "Resumed" {
+		return
+	}
+	if pod.Annotations == nil ||
+		strings.TrimSpace(pod.Annotations["hibernaut.gke.io/restored"]) != "true" ||
+		strings.TrimSpace(pod.Annotations["hibernaut.gke.io/cold-restarted"]) == "true" {
+		return
+	}
+	podUID := strings.TrimSpace(string(pod.UID))
+	activePod, _, _ := unstructured.NestedString(sm.Object, "status", "activePod")
+	activePodUID, _, _ := unstructured.NestedString(sm.Object, "status", "activePodUID")
+	if podUID == "" || strings.TrimSpace(activePodUID) != podUID {
+		return
+	}
+	if strings.TrimSpace(activePod) != "" && strings.TrimSpace(activePod) != pod.Name {
+		return
+	}
+	podSnap := strings.TrimSpace(pod.Annotations[annRestoreFrom])
+	lastSnap, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
+	activeRestoreSnap, _, _ := unstructured.NestedString(sm.Object, "status", "activeRestoreSnapshotID")
+	if podSnap == "" || strings.HasPrefix(podSnap, pendingRestorePrefix) ||
+		strings.TrimSpace(lastSnap) == "" || podSnap != strings.TrimSpace(lastSnap) ||
+		strings.TrimSpace(activeRestoreSnap) != "" {
+		return
+	}
+	if !c.isGangAllOpenForResumedPod(ctx, pod, podUID, podSnap) {
 		return
 	}
 	queueName := cmp.Or(
@@ -250,7 +370,7 @@ func (c *Controller) resetLocalQueueStockoutStreak(ctx context.Context, ns, queu
 				delete(c.activeStockoutStreaks, key)
 			}
 			c.stockoutStreakMu.Unlock()
-			c.log.Info("Reset LocalQueue stockout hold backoff streak after MultiKueue Pod reached Running",
+			c.log.Info("Reset LocalQueue stockout hold backoff streak after MultiKueue Pod reached durable Resumed",
 				"localQueue", queueName,
 				"namespace", ns,
 			)

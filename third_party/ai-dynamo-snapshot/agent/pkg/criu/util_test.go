@@ -680,6 +680,40 @@ func TestExecuteDumpWithOptionsExtraFilesAndSeizeThawAndCancel(t *testing.T) {
 	})
 }
 
+func TestExecuteDumpWithOptionsSkipOrphanEpollEnv(t *testing.T) {
+	// Pollute parent env to confirm default/false strictly strips it rather than inheriting.
+	t.Setenv(SkipOrphanEpollEnvVar, "1")
+
+	cases := []struct {
+		name    string
+		runOpts *DumpRunOptions
+		want    string
+	}{
+		{name: "nil_runopts_unset", runOpts: nil, want: "UNSET"},
+		{name: "false_unset", runOpts: &DumpRunOptions{SkipOrphanEpoll: false}, want: "UNSET"},
+		{name: "true_set_1", runOpts: &DumpRunOptions{SkipOrphanEpoll: true}, want: "1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			outFile := filepath.Join(t.TempDir(), "env.txt")
+			fakeCriu := filepath.Join(t.TempDir(), "fake-criu")
+			script := fmt.Sprintf("#!/bin/sh\nif [ \"${%s+x}\" = x ]; then printf '%%s' \"$%s\" > %q; else printf 'UNSET' > %q; fi\nexit 1\n",
+				SkipOrphanEpollEnvVar, SkipOrphanEpollEnvVar, outFile, outFile)
+			if err := os.WriteFile(fakeCriu, []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			_, _ = ExecuteDumpWithOptions(t.Context(), &criurpc.CriuOpts{}, t.TempDir(), &types.CRIUSettings{BinaryPath: fakeCriu}, tc.runOpts, logr.Discard())
+			got, err := os.ReadFile(outFile)
+			if err != nil {
+				t.Fatalf("read env capture: %v", err)
+			}
+			if string(got) != tc.want {
+				t.Fatalf("%s = %q, want %q", SkipOrphanEpollEnvVar, string(got), tc.want)
+			}
+		})
+	}
+}
+
 func TestPinnedCRIUExecWrapperEndToEndAndFallback(t *testing.T) {
 	gccPath, err := exec.LookPath("gcc")
 	if err != nil {

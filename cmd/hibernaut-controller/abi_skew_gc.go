@@ -402,12 +402,17 @@ func (c *Controller) clearFailedSnapshotProtectionByIDs(ids ...string) {
 // It performs a resourceVersion-checked UpdateStatus clearing references and recording
 // abandonedSnapshots FIRST, and enqueues async snapshot deletion ONLY after UpdateStatus succeeds.
 func (c *Controller) reconcileClusterWideABISkewGC(ctx context.Context, sm *unstructured.Unstructured, dm *desiredMigration) *unstructured.Unstructured {
+	out, _ := c.reconcileClusterWideABISkewGCChecked(ctx, sm, dm)
+	return out
+}
+
+func (c *Controller) reconcileClusterWideABISkewGCChecked(ctx context.Context, sm *unstructured.Unstructured, dm *desiredMigration) (*unstructured.Unstructured, bool) {
 	if c == nil || sm == nil || c.currentGCSClient() == nil || c.dynClient == nil || sm.GetDeletionTimestamp() != nil {
-		return sm
+		return sm, false
 	}
 	coldCause, _, _ := unstructured.NestedString(sm.Object, "status", "coldRestartCause")
 	if strings.TrimSpace(coldCause) != workload.ColdRestartCauseClusterWideABISkew {
-		return sm
+		return sm, false
 	}
 	fb := ""
 	if dm != nil {
@@ -417,24 +422,25 @@ func (c *Controller) reconcileClusterWideABISkewGC(ctx context.Context, sm *unst
 		fb, _, _ = unstructured.NestedString(sm.Object, "spec", "fallbackPolicy")
 	}
 	if workload.NormalizeFallbackPolicy(fb) == workload.FallbackFail {
-		return sm
+		return sm, false
 	}
 	rawIncompat, _, _ := unstructured.NestedStringSlice(sm.Object, "status", "incompatibleSnapshotIDs")
 	if len(rawIncompat) == 0 {
-		return sm
+		return sm, false
 	}
 
 	now := c.now()
 	causeTS, hasCauseTS := clusterWideABISkewCauseTimestamp(sm)
 	if !hasCauseTS || now.Sub(causeTS) < c.effectiveABISkewGCDelay() {
-		return sm
+		return sm, false
 	}
 
 	ns := sm.GetNamespace()
 	name := sm.GetName()
+	origUID := sm.GetUID()
 	crKey := ns + "/" + name
 	if c.shouldBackoffABISkewGC(crKey, sm.GetResourceVersion(), now) {
-		return sm
+		return sm, false
 	}
 
 	inProgressID, _, _ := unstructured.NestedString(sm.Object, "status", "inProgressSnapshotID")
@@ -493,7 +499,7 @@ func (c *Controller) reconcileClusterWideABISkewGC(ctx context.Context, sm *unst
 		if nErr != nil {
 			c.log.V(1).Info("Skipping ClusterWideABISkew prompt GC due to node list error",
 				"namespace", ns, "hibernaut", name, "error", nErr.Error())
-			return sm
+			return sm, false
 		}
 		workloadPod := c.resolveRepresentativePodForABISkewGC(ctx, sm, dm)
 		ccName := ""
@@ -624,21 +630,27 @@ func (c *Controller) reconcileClusterWideABISkewGC(ctx context.Context, sm *unst
 		}
 	}
 	if len(candidates) == 0 && !hasUnreferencedIncompat {
-		return sm
+		return sm, false
 	}
 
 	// Re-fetch live CR to guarantee resourceVersion-checked UpdateStatus before any GCS deletion.
 	liveSM, gErr := c.dynClient.Resource(hibernautGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
-	if gErr != nil || liveSM == nil || liveSM.GetDeletionTimestamp() != nil {
-		return sm
+	if gErr != nil || liveSM == nil {
+		return sm, false
+	}
+	if hibernautUIDChanged(origUID, liveSM.GetUID()) {
+		return liveSM, true
+	}
+	if liveSM.GetDeletionTimestamp() != nil {
+		return sm, false
 	}
 	liveCause, _, _ := unstructured.NestedString(liveSM.Object, "status", "coldRestartCause")
 	if strings.TrimSpace(liveCause) != workload.ColdRestartCauseClusterWideABISkew {
-		return liveSM
+		return liveSM, false
 	}
 	liveFB, _, _ := unstructured.NestedString(liveSM.Object, "spec", "fallbackPolicy")
 	if workload.NormalizeFallbackPolicy(cmp.Or(liveFB, fb)) == workload.FallbackFail {
-		return liveSM
+		return liveSM, false
 	}
 	liveIncompat, _, _ := unstructured.NestedStringSlice(liveSM.Object, "status", "incompatibleSnapshotIDs")
 	liveInProg, _, _ := unstructured.NestedString(liveSM.Object, "status", "inProgressSnapshotID")
@@ -709,7 +721,7 @@ func (c *Controller) reconcileClusterWideABISkewGC(ctx context.Context, sm *unst
 		remainingIncompat = append(remainingIncompat, id)
 	}
 	if len(deleteSet) == 0 && prunedCount == 0 {
-		return liveSM
+		return liveSM, false
 	}
 
 	smCopy := liveSM.DeepCopy()
@@ -769,10 +781,14 @@ func (c *Controller) reconcileClusterWideABISkewGC(ctx context.Context, sm *unst
 
 	// Status-first barrier: UpdateStatus MUST succeed before enqueuing any GCS delete.
 	updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(ns).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{})
-	if uErr != nil {
+	if uErr != nil || updated == nil {
+		errMsg := "nil response"
+		if uErr != nil {
+			errMsg = uErr.Error()
+		}
 		c.log.Info("Skipping ClusterWideABISkew async snapshot deletion after UpdateStatus conflict or error",
-			"namespace", ns, "hibernaut", name, "snapshots", ownedDeletedIDs, "error", uErr.Error())
-		return liveSM
+			"namespace", ns, "hibernaut", name, "snapshots", ownedDeletedIDs, "error", errMsg)
+		return liveSM, false
 	}
 	if len(remainingIncompat) == 0 {
 		c.clearABISkewGCBackoff(crKey)
@@ -787,15 +803,18 @@ func (c *Controller) reconcileClusterWideABISkewGC(ctx context.Context, sm *unst
 			c.log.Info("Cleared local references for peer or cross-cluster ClusterWideABISkew snapshots without GCS delete or shared WorkloadState rewrite",
 				"namespace", ns, "hibernaut", name, "crossCluster", liveIsCrossCluster, "clearedCount", len(localClearOnly))
 		}
-		return sm
+		return sm, false
 	}
 
-	c.clearFailedSnapshotProtectionByIDs(ownedDeletedIDs...)
+	if refreshed, replaced, _ := c.persistAuthorizedGCOnHibernautForUIDWithClient(ctx, c.dynClient, ns, name, origUID, "", ownedDeletedIDs...); replaced {
+		c.log.Info("Skipping ClusterWideABISkew post-refresh sync and deletion after Hibernaut UID changed or was deleted",
+			"namespace", ns, "hibernaut", name, "snapshots", ownedDeletedIDs)
+		return cmp.Or(refreshed, sm), true
+	} else if refreshed != nil {
+		sm = refreshed
+	}
 	for _, id := range ownedDeletedIDs {
 		c.invalidateCommittedSnapshotCache(id)
-	}
-	if refreshed := c.persistAuthorizedGCOnHibernautWithClient(ctx, c.dynClient, ns, name, "", ownedDeletedIDs...); refreshed != nil {
-		sm = refreshed
 	}
 	logicalKey := ""
 	if dm != nil {
@@ -804,7 +823,16 @@ func (c *Controller) reconcileClusterWideABISkewGC(ctx context.Context, sm *unst
 	if logicalKey == "" {
 		logicalKey, _, _ = unstructured.NestedString(sm.Object, "spec", "logicalKey")
 	}
-	c.syncWorkloadStateToGCSAllowEmpty(ctx, sm, logicalKey, true, ownedDeletedIDs...)
+	if live, stop := c.syncWorkloadStateToGCSAllowEmptyChecked(ctx, sm, origUID, logicalKey, true, ownedDeletedIDs...); stop {
+		replaced := live == nil || hibernautUIDChanged(origUID, live.GetUID())
+		msg := "Skipping ClusterWideABISkew post-sync deletion after Hibernaut logicalKey mismatch"
+		if replaced {
+			msg = "Skipping ClusterWideABISkew post-sync deletion after Hibernaut UID changed or was deleted"
+		}
+		c.log.Info(msg, "namespace", ns, "hibernaut", name, "snapshots", ownedDeletedIDs)
+		return cmp.Or(live, sm), replaced
+	}
+	c.clearFailedSnapshotProtectionByIDs(ownedDeletedIDs...)
 	ownedBucketList := c.ownedBucketList()
 	expectedLeaderTerm := c.leaderTerm.Load()
 	for _, d := range ownedDeletes {
@@ -818,5 +846,5 @@ func (c *Controller) reconcileClusterWideABISkewGC(ctx context.Context, sm *unst
 	}
 	c.log.Info("Scheduled prompt async GC for ClusterWideABISkew incompatible snapshots",
 		"namespace", ns, "hibernaut", name, "snapshots", ownedDeletedIDs)
-	return sm
+	return sm, false
 }

@@ -65,6 +65,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/pkg/logging"
 	"github.com/gke-labs/hibernaut/pkg/buildinfo"
 	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gang"
 	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/internalauth"
 	"github.com/gke-labs/hibernaut/pkg/metrics"
@@ -153,6 +154,8 @@ const (
 	defaultControllerKubeBurst                        = 200
 	defaultWebhookKubeQPS                             = float32(150.0)
 	defaultWebhookKubeBurst                           = 300
+	defaultGangKubeQPS                                = float32(1000.0)
+	defaultGangKubeBurst                              = 2000
 )
 
 var (
@@ -170,6 +173,26 @@ var (
 		Group:    "kubeflow.org",
 		Version:  "v1",
 		Resource: "pytorchjobs",
+	}
+	trainJobGVR = schema.GroupVersionResource{
+		Group:    "trainer.kubeflow.org",
+		Version:  "v1alpha1",
+		Resource: "trainjobs",
+	}
+	lwsGVR = schema.GroupVersionResource{
+		Group:    "leaderworkerset.x-k8s.io",
+		Version:  "v1",
+		Resource: "leaderworkersets",
+	}
+	rayClusterGVR = schema.GroupVersionResource{
+		Group:    "ray.io",
+		Version:  "v1",
+		Resource: "rayclusters",
+	}
+	rayJobGVR = schema.GroupVersionResource{
+		Group:    "ray.io",
+		Version:  "v1",
+		Resource: "rayjobs",
 	}
 	kueueWorkloadV1Beta1GVR = schema.GroupVersionResource{
 		Group:    "kueue.x-k8s.io",
@@ -226,6 +249,7 @@ type asyncDeleteTask struct {
 	liveConfirm         *sweepLiveConfirmCache
 	expectedLeaderTerm  uint64
 	enforceLeaderTerm   bool
+	pinRetryCount       int
 }
 
 type snapshotIndexCacheKey struct {
@@ -583,8 +607,15 @@ type snapshotSingleflightGroup struct {
 }
 
 func (g *snapshotSingleflightGroup) Do(ctx context.Context, key string, fn func(context.Context) (interface{}, error)) (interface{}, error) {
+	return g.DoWithTimeout(ctx, key, defaultSnapshotSingleflightTimeout, fn)
+}
+
+func (g *snapshotSingleflightGroup) DoWithTimeout(ctx context.Context, key string, timeout time.Duration, fn func(context.Context) (interface{}, error)) (interface{}, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if timeout <= 0 {
+		timeout = defaultSnapshotSingleflightTimeout
 	}
 	g.mu.Lock()
 	if g.m == nil {
@@ -595,7 +626,7 @@ func (g *snapshotSingleflightGroup) Do(ctx context.Context, key string, fn func(
 		call.waiters++
 		g.mu.Unlock()
 	} else {
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultSnapshotSingleflightTimeout)
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		call = &snapshotSingleflightCall{
 			done:    make(chan struct{}),
 			cancel:  cancel,
@@ -640,6 +671,8 @@ type Controller struct {
 	dynClient                               dynamic.Interface
 	webhookClientset                        kubernetes.Interface
 	webhookDynClient                        dynamic.Interface
+	gangClientset                           kubernetes.Interface
+	gangDynClient                           dynamic.Interface
 	gcsClient                               *gcsstore.Client
 	localBucket                             string
 	bucketsByZone                           map[string]string
@@ -698,6 +731,11 @@ type Controller struct {
 	log                                     logr.Logger
 	lastTLSCheck                            time.Time
 	lastStateHeartbeat                      map[string]time.Time
+	lastStateSlotSig                        map[string]string
+	passDesiredKeys                         map[string]bool
+	passGangStockoutChecks                  map[string]string
+	passDrainedEmptySiblings                map[string]struct{}
+	passGangStockoutInlineSyncs             int
 	missingDesiredPasses                    map[string]int
 	missingDesiredSince                     map[string]time.Time
 	lastManagedPods                         []corev1.Pod
@@ -753,6 +791,14 @@ type Controller struct {
 	jobSetInformerSynced                    cache.InformerSynced
 	pyTorchJobLister                        cache.GenericLister
 	pyTorchJobInformerSynced                cache.InformerSynced
+	trainJobLister                          cache.GenericLister
+	trainJobInformerSynced                  cache.InformerSynced
+	lwsLister                               cache.GenericLister
+	lwsInformerSynced                       cache.InformerSynced
+	rayClusterLister                        cache.GenericLister
+	rayClusterInformerSynced                cache.InformerSynced
+	rayJobLister                            cache.GenericLister
+	rayJobInformerSynced                    cache.InformerSynced
 	computeClassLister                      cache.GenericLister
 	computeClassInformerSynced              cache.InformerSynced
 	kueueWorkloadLister                     cache.GenericLister
@@ -783,6 +829,13 @@ type Controller struct {
 	leaderFwdExpiresAt                      time.Time
 	leaderFwdCAHash                         [32]byte
 	leaderFwdServerName                     string
+	gangMu                                  sync.RWMutex
+	gang                                    *gangController
+	gangDegradedReason                      string
+	gangDegradedPermanent                   bool
+	gangLoopsOnce                           sync.Once
+	gangRetryOnce                           sync.Once
+	gangPinCheckFn                          func(ctx context.Context, bucket, ns, snapID string) (bool, error)
 	leaderFwdTransport                      *http.Transport
 	caMu                                    sync.RWMutex
 	caBundlePEM                             []byte
@@ -815,15 +868,21 @@ type Controller struct {
 	asyncDeleteCh                           chan asyncDeleteTask
 	asyncDeleteClosed                       bool
 	asyncDeletePending                      map[string]bool
+	asyncDeleteRetryTimers                  map[*time.Timer]func() bool
 	asyncDeleteWG                           sync.WaitGroup
 	asyncDeleteWorkerWG                     sync.WaitGroup
 	hydrationBackoffMu                      sync.Mutex
 	hydrationBackoff                        map[string]hydrationBackoffEntry
+	deployRSWaitSince                       map[string]deployRSWaitEntry
+	stateSyncRetryAt                        map[string]time.Time
+	pendingNewSnapshotCommit                map[string]pendingSnapshotCommit
+	suppressedStateSlot                     map[string]suppressedStateSlotEntry
+	pendingPreTransition                    map[string]pendingPreTransitionEntry
 	reconcileHydrationPassBudget            time.Duration
-	fixedIdentityGracefulDeleteWait         time.Duration
 	gcMaxRetryAge                           time.Duration
 	gcRetryMu                               sync.Mutex
 	gcRetryBackoff                          map[string]gcRetryEntry
+	gcPinDeferBackoff                       map[string]gcPinDeferEntry
 	incompatibleAccelRetryMaxRunningAge     time.Duration
 	pendingRecreateBackoffMu                sync.Mutex
 	pendingRecreateBackoff                  map[string]pendingRecreateBackoffEntry
@@ -875,6 +934,11 @@ type hydrationBackoffEntry struct {
 	ownerUID  types.UID
 }
 
+type deployRSWaitEntry struct {
+	firstSeen time.Time
+	ownerUID  types.UID
+}
+
 type gcRetryEntry struct {
 	failures      int
 	firstFailedAt time.Time
@@ -895,30 +959,43 @@ type patchOp struct {
 }
 
 type desiredMigration struct {
-	Namespace            string
-	Name                 string
-	LogicalKey           string
-	WorkloadKind         string
-	WorkloadName         string
-	OwnerAPIVer          string
-	OwnerUID             types.UID
-	ActivePodName        string
-	ActivePodUID         types.UID
-	FallbackPolicy       string
-	PrebuiltWorkloadName string
-	ExplicitWorkloadKey  bool
-	SpecFingerprint      string
-	TemplateHash         string
-	CrossCluster         bool
-	Labels               map[string]string
-	Annotations          map[string]string
-	PodCreatedAt         time.Time
-	Completed            bool
-	CompletionMsg        string
-	Suspended            bool
-	KueueEvicted         bool
-	EvictionReason       string
-	TemplatePod          *corev1.Pod
+	Namespace              string
+	Name                   string
+	LogicalKey             string
+	WorkloadKind           string
+	WorkloadName           string
+	OwnerAPIVer            string
+	OwnerKind              string
+	OwnerName              string
+	OwnerUID               types.UID
+	KueueOwnerKind         string
+	KueueOwnerName         string
+	KueueOwnerUID          types.UID
+	KueueParentOwnerKind   string
+	KueueParentOwnerName   string
+	KueueParentOwnerUID    types.UID
+	ActivePodName          string
+	ActivePodUID           types.UID
+	FallbackPolicy         string
+	PrebuiltWorkloadName   string
+	ExplicitWorkloadKey    bool
+	SpecFingerprint        string
+	TemplateHash           string
+	TemplateHashV2         string
+	DeploymentReplicas     *int32
+	MultiGroupLWS          bool
+	MultiNodeLWS           bool
+	CrossCluster           bool
+	Labels                 map[string]string
+	Annotations            map[string]string
+	PodCreatedAt           time.Time
+	Completed              bool
+	CompletionMsg          string
+	Suspended              bool
+	KueueEvicted           bool
+	EvictionReason         string
+	TemplatePod            *corev1.Pod
+	SkipZeroGPUDynamicGate bool
 }
 
 func main() {
@@ -929,6 +1006,10 @@ func main() {
 	log := logging.ConfigureLogger("stdout").WithName("hibernaut-controller")
 	gcsstore.SetXMLTransitionLogger(func(bucket, endpoint string) {
 		log.Info("Bucket transitioned to GCS XML API mode", "bucket", bucket, "endpoint", endpoint)
+	})
+	gcsstore.SetWorkloadStateWarnLogger(func(bucket, logicalKey, reason string, err error) {
+		log.Info("WARNING: Malformed or unverified prior WorkloadState encountered during save",
+			"bucket", bucket, "logicalKey", logicalKey, "reason", reason, "error", err.Error())
 	})
 	log.Info("Starting GKE Hibernaut controller",
 		"version", buildinfo.EffectiveVersion(),
@@ -963,6 +1044,24 @@ func main() {
 	if err != nil {
 		log.Error(err, "Failed to create dedicated webhook dynamic client")
 		os.Exit(1)
+	}
+	var (
+		gangClientset kubernetes.Interface
+		gangDynClient dynamic.Interface
+	)
+	if parseControllerBoolEnv(gang.EnvMultiNodeEnabled, false) {
+		gangRestCfg := rest.CopyConfig(baseRestCfg)
+		configureGangRestConfig(gangRestCfg)
+		gangClientset, err = kubernetes.NewForConfig(gangRestCfg)
+		if err != nil {
+			log.Error(err, "Failed to create dedicated gang clientset")
+			os.Exit(1)
+		}
+		gangDynClient, err = dynamic.NewForConfig(gangRestCfg)
+		if err != nil {
+			log.Error(err, "Failed to create dedicated gang dynamic client")
+			os.Exit(1)
+		}
 	}
 
 	rawPrimaryBucket := strings.TrimSpace(os.Getenv("GCS_BUCKET"))
@@ -1126,6 +1225,8 @@ func main() {
 		dynClient:                               dynClient,
 		webhookClientset:                        webhookClientset,
 		webhookDynClient:                        webhookDynClient,
+		gangClientset:                           gangClientset,
+		gangDynClient:                           gangDynClient,
 		gcsClient:                               gcsClient,
 		localBucket:                             localBucket,
 		bucketsByZone:                           bucketsByZone,
@@ -1181,6 +1282,13 @@ func main() {
 	ctrl.setTLSCertificate(tlsCert, caPEM)
 	ctrl.reloadAuthKeysFromSecret(ctx)
 	ctrl.startAsyncDeleteWorkers(ctx, defaultAsyncDeleteWorkers)
+	if err := ctrl.initMultiNodeWithRetry(ctx); err != nil {
+		ctrl.recordMultiNodeInitDegraded(ctx, err)
+		ctrl.startGangShardInformer(ctx)
+		ctrl.startMultiNodeInitRetryLoop(ctx)
+	} else {
+		ctrl.startGangLoops(ctx)
+	}
 
 	initTokCtx, initTokCancel := context.WithTimeout(ctx, 10*time.Second)
 	if rErr := gcsClient.RefreshAccessToken(initTokCtx); rErr != nil {
@@ -1479,13 +1587,26 @@ func (c *Controller) startStandbyParentTombstoneInformers(ctx context.Context) {
 
 		var syncFuncs []cache.InformerSynced
 		syncFuncs = append(syncFuncs, jobInf.Informer().HasSynced, deployInf.Informer().HasSynced, rsInf.Informer().HasSynced, podInf.Informer().HasSynced, disownedPodInf.Informer().HasSynced, nodeInf.Informer().HasSynced, hibInf.Informer().HasSynced)
-		for _, entry := range []struct {
+		tombstoneEntries := []struct {
 			gvr  schema.GroupVersionResource
 			kind string
 		}{
 			{gvr: jobSetGVR, kind: workload.KindJobSet},
 			{gvr: pyTorchJobGVR, kind: workload.KindPyTorchJob},
-		} {
+		}
+		if c.multiNodeConfigured() {
+			tombstoneEntries = append(tombstoneEntries, struct {
+				gvr  schema.GroupVersionResource
+				kind string
+			}{gvr: trainJobGVR, kind: workload.KindTrainJob})
+		}
+		if c.multiNodeRayConfigured() {
+			tombstoneEntries = append(tombstoneEntries, struct {
+				gvr  schema.GroupVersionResource
+				kind string
+			}{gvr: rayJobGVR, kind: workload.KindRayJob})
+		}
+		for _, entry := range tombstoneEntries {
 			if c.hasOptionalCRDResource(ctx, entry.gvr) {
 				k := entry.kind
 				inf := dynFactory.ForResource(entry.gvr)
@@ -1717,15 +1838,23 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 		jsSynced  cache.InformerSynced
 		ptjLister cache.GenericLister
 		ptjSynced cache.InformerSynced
+		tjLister  cache.GenericLister
+		tjSynced  cache.InformerSynced
+		lwsLister cache.GenericLister
+		lwsSynced cache.InformerSynced
+		rcLister  cache.GenericLister
+		rcSynced  cache.InformerSynced
+		rjLister  cache.GenericLister
+		rjSynced  cache.InformerSynced
 		ccLister  cache.GenericLister
 		ccSynced  cache.InformerSynced
 		kwLister  cache.GenericLister
 		kwSynced  cache.InformerSynced
 	)
 	var pendingOptional []schema.GroupVersionResource
-	initialStates := make(map[schema.GroupVersionResource]optionalCRDState, 5)
-	initialNextProbe := make(map[schema.GroupVersionResource]time.Time, 5)
-	initialUnsyncedStep := make(map[schema.GroupVersionResource]int, 5)
+	initialStates := make(map[schema.GroupVersionResource]optionalCRDState, 9)
+	initialNextProbe := make(map[schema.GroupVersionResource]time.Time, 9)
+	initialUnsyncedStep := make(map[schema.GroupVersionResource]int, 9)
 	schedulePending := func(gvr schema.GroupVersionResource, st optionalCRDState, doneAt time.Time) {
 		pendingOptional = append(pendingOptional, gvr)
 		if st == optionalCRDStateUnsynced {
@@ -1737,6 +1866,18 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 		}
 	}
 	optionalGVRs := []schema.GroupVersionResource{jobSetGVR, pyTorchJobGVR}
+	if c.multiNodeConfigured() {
+		optionalGVRs = append(optionalGVRs, trainJobGVR, lwsGVR)
+	} else {
+		initialStates[trainJobGVR] = optionalCRDStateAbsent
+		initialStates[lwsGVR] = optionalCRDStateAbsent
+	}
+	if c.multiNodeRayConfigured() {
+		optionalGVRs = append(optionalGVRs, rayClusterGVR, rayJobGVR)
+	} else {
+		initialStates[rayClusterGVR] = optionalCRDStateAbsent
+		initialStates[rayJobGVR] = optionalCRDStateAbsent
+	}
 	if curGCS := c.currentGCSClient(); curGCS == nil || !curGCS.IsS3() {
 		optionalGVRs = append(optionalGVRs, computeClassGVR)
 	} else {
@@ -1759,6 +1900,20 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 				_, _ = inf.Informer().AddEventHandler(c.parentTombstoneHandler(workload.KindPyTorchJob))
 				ptjLister = inf.Lister()
 				ptjSynced = inf.Informer().HasSynced
+			case trainJobGVR:
+				_, _ = inf.Informer().AddEventHandler(c.parentTombstoneHandler(workload.KindTrainJob))
+				tjLister = inf.Lister()
+				tjSynced = inf.Informer().HasSynced
+			case lwsGVR:
+				lwsLister = inf.Lister()
+				lwsSynced = inf.Informer().HasSynced
+			case rayClusterGVR:
+				rcLister = inf.Lister()
+				rcSynced = inf.Informer().HasSynced
+			case rayJobGVR:
+				_, _ = inf.Informer().AddEventHandler(c.parentTombstoneHandler(workload.KindRayJob))
+				rjLister = inf.Lister()
+				rjSynced = inf.Informer().HasSynced
 			case computeClassGVR:
 				ccLister = inf.Lister()
 				ccSynced = inf.Informer().HasSynced
@@ -1834,6 +1989,14 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 	c.jobSetInformerSynced = jsSynced
 	c.pyTorchJobLister = ptjLister
 	c.pyTorchJobInformerSynced = ptjSynced
+	c.trainJobLister = tjLister
+	c.trainJobInformerSynced = tjSynced
+	c.lwsLister = lwsLister
+	c.lwsInformerSynced = lwsSynced
+	c.rayClusterLister = rcLister
+	c.rayClusterInformerSynced = rcSynced
+	c.rayJobLister = rjLister
+	c.rayJobInformerSynced = rjSynced
 	c.computeClassLister = ccLister
 	c.computeClassInformerSynced = ccSynced
 	c.kueueWorkloadLister = kwLister
@@ -1907,6 +2070,14 @@ func (c *Controller) startLeaderInformers(ctx context.Context) {
 			c.jobSetInformerSynced = nil
 			c.pyTorchJobLister = nil
 			c.pyTorchJobInformerSynced = nil
+			c.trainJobLister = nil
+			c.trainJobInformerSynced = nil
+			c.lwsLister = nil
+			c.lwsInformerSynced = nil
+			c.rayClusterLister = nil
+			c.rayClusterInformerSynced = nil
+			c.rayJobLister = nil
+			c.rayJobInformerSynced = nil
 			c.computeClassLister = nil
 			c.computeClassInformerSynced = nil
 			c.kueueWorkloadLister = nil
@@ -2021,6 +2192,9 @@ var hibernautScopedWarningPrefixes = []string{
 	"peer-bucket-cleanup-skipped",
 	"workload-state-hydrate",
 	"workload-state-sync",
+	"gang-pin-delete-deferred",
+	"gang-pin-active-deferred",
+	"gang-pin-prune-deferred",
 }
 
 // pruneRateLimitedWarningsForHibernaut drops every Hibernaut-scoped rate-limited warning
@@ -2565,6 +2739,24 @@ func (c *Controller) probePendingOptionalCRDs(ctx context.Context) {
 				_, _ = inf.Informer().AddEventHandler(c.parentTombstoneHandler(workload.KindPyTorchJob))
 				c.pyTorchJobLister = inf.Lister()
 				c.pyTorchJobInformerSynced = inf.Informer().HasSynced
+			case trainJobGVR:
+				_, _ = inf.Informer().AddEventHandler(wakeHandler)
+				_, _ = inf.Informer().AddEventHandler(c.parentTombstoneHandler(workload.KindTrainJob))
+				c.trainJobLister = inf.Lister()
+				c.trainJobInformerSynced = inf.Informer().HasSynced
+			case lwsGVR:
+				_, _ = inf.Informer().AddEventHandler(wakeHandler)
+				c.lwsLister = inf.Lister()
+				c.lwsInformerSynced = inf.Informer().HasSynced
+			case rayClusterGVR:
+				_, _ = inf.Informer().AddEventHandler(wakeHandler)
+				c.rayClusterLister = inf.Lister()
+				c.rayClusterInformerSynced = inf.Informer().HasSynced
+			case rayJobGVR:
+				_, _ = inf.Informer().AddEventHandler(wakeHandler)
+				_, _ = inf.Informer().AddEventHandler(c.parentTombstoneHandler(workload.KindRayJob))
+				c.rayJobLister = inf.Lister()
+				c.rayJobInformerSynced = inf.Informer().HasSynced
 			case computeClassGVR:
 				_, _ = inf.Informer().AddEventHandler(wakeHandler)
 				c.computeClassLister = inf.Lister()

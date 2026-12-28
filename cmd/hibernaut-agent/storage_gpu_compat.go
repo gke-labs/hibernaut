@@ -928,6 +928,11 @@ func (a *HibernautAgent) preflightRemoteManifestCompatibilityForPodWithSM(ctx co
 		if secErr := a.verifyManifestSecurityFingerprintWithSM(pod, parsedManifest, sm); secErr != nil {
 			return secErr
 		}
+		if parsedManifest.Gang != nil && isGangPod(pod) {
+			if gateErr := validateGangGateSHA256(parsedManifest.Gang, workload.PodRequestsGPUs(pod), a.multiNodeRayActive(), localGateLibrarySHA256Fn()); gateErr != nil {
+				return gateErr
+			}
+		}
 	}
 	if skipCompat {
 		return nil
@@ -1262,6 +1267,11 @@ func (a *HibernautAgent) enqueueExpiredSnapshotsDeleteAsync(pod *corev1.Pod, ref
 	if a == nil || a.gcsClient == nil || len(refs) == 0 {
 		return
 	}
+	if shouldDeferCommittedGangSnapshotDelete(pod, nil) {
+		a.log.Info("Deferring expired committed gang snapshot deletion to controller GC",
+			"pod", pod.Name, "count", len(refs))
+		return
+	}
 	seen := make(map[string]bool, len(refs))
 	deduped := make([]agentExpiredSnapshotRef, 0, len(refs))
 	for _, r := range refs {
@@ -1307,6 +1317,11 @@ func (a *HibernautAgent) enqueueExpiredSnapshotsDeleteAsync(pod *corev1.Pod, ref
 					continue
 				}
 				if fetched != nil {
+					if shouldDeferCommittedGangSnapshotDelete(podCopy, fetched) {
+						a.log.Info("Deferring expired committed gang snapshot deletion to controller GC",
+							"expiredSnapshotID", ref.id, "hibernaut", target.HibernautName)
+						continue
+					}
 					now := time.Now()
 					lastID, _, _ := unstructured.NestedString(fetched.Object, "status", "lastSnapshotID")
 					prevID, _, _ := unstructured.NestedString(fetched.Object, "status", "previousSnapshotID")

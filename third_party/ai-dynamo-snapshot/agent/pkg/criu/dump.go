@@ -5,9 +5,12 @@
 package criu
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -32,8 +35,22 @@ const (
 	dumpLogFilename               = "dump.log"
 	criuConfFilename              = "criu.conf"
 	dumpLogTailMaxSize            = 16 * 1024
+	orphanEpollReadBufSize        = 64 * 1024
+	orphanEpollSampleMaxBytes     = 1024
+	orphanEpollSkipNeedle         = "skipping orphaned target"
 	defaultSeizeFreezeSafetyBound = 10 * time.Second
 	defaultSeizePollInterval      = 2 * time.Millisecond
+
+	// SkipOrphanEpollEnvVar opts a single per-dump criu swrk subprocess into
+	// skipping orphaned epoll targets no longer open in the owning process.
+	SkipOrphanEpollEnvVar = "HIBERNAUT_SKIP_ORPHAN_EPOLL"
+
+	// FastTmpfsGzipEnvVar disables prepending the agent-bundled parallel gzip
+	// directory to the criu swrk dump PATH when set to false, 0, off, or no.
+	FastTmpfsGzipEnvVar = "HIBERNAUT_FAST_TMPFS_GZIP"
+
+	defaultFastGzipBinDir = "/usr/local/libexec/hibernaut-criu-bin"
+	fallbackDumpPath      = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
 // SeizeBarrierThawOptions coordinates agent-managed cgroup.freeze=1 across the
@@ -60,6 +77,10 @@ type DumpRunOptions struct {
 	// SeizeThaw, when non-nil, unfreezes FrozenCgroupDirs once CRIU has seized
 	// every thread in DumpTreeTIDs.
 	SeizeThaw *SeizeBarrierThawOptions
+	// SkipOrphanEpoll sets HIBERNAUT_SKIP_ORPHAN_EPOLL=1 exclusively on the
+	// spawned criu swrk subprocess for this dump (default false, stripped if
+	// present in the parent environment).
+	SkipOrphanEpoll bool
 }
 
 // BuildDumpOptions creates CRIU options from the container snapshot and settings.
@@ -231,6 +252,14 @@ func ExecuteDumpWithOptions(
 	}
 
 	criuDumpDuration := time.Since(criuDumpStart)
+	if runOpts != nil && runOpts.SkipOrphanEpoll {
+		if skipped := readOrphanEpollSkipLines(filepath.Join(checkpointDir, dumpLogFilename), 16); skipped.total > 0 {
+			log.Info("CRIU skipped orphaned epoll targets during dump",
+				"count", skipped.total,
+				"sample", skipped.sample,
+			)
+		}
+	}
 	log.Info("CRIU dump completed", "duration", criuDumpDuration)
 	return criuDumpDuration, nil
 }
@@ -267,6 +296,7 @@ func runCRIUSwrkDump(
 
 	// #nosec G204 -- criuPath comes from trusted operator settings / container bundle.
 	cmd := exec.Command(criuPath, "swrk", "3")
+	cmd.Env = buildDumpEnv(os.Environ(), runOpts != nil && runOpts.SkipOrphanEpoll)
 	cmd.ExtraFiles = extraFiles
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
@@ -494,15 +524,213 @@ func thawCgroupDirs(dirs []string, reason string, waited time.Duration, log logr
 	)
 }
 
+type orphanEpollSkipSummary struct {
+	total  int
+	sample []string
+}
+
+func readOrphanEpollSkipLines(path string, maxSample int) orphanEpollSkipSummary {
+	f, err := os.Open(path)
+	if err != nil {
+		return orphanEpollSkipSummary{}
+	}
+	defer f.Close()
+
+	needle := []byte(orphanEpollSkipNeedle)
+	keepTail := len(needle) - 1
+	reader := bufio.NewReaderSize(f, orphanEpollReadBufSize)
+	var (
+		out             orphanEpollSkipSummary
+		carry           []byte
+		sampleBuf       []byte
+		sampleTruncated bool
+		lineMatched     bool
+		lineHasData     bool
+	)
+	flushLine := func() {
+		if lineHasData && lineMatched {
+			out.total++
+			if len(out.sample) < maxSample {
+				s := strings.TrimSpace(string(sampleBuf))
+				if sampleTruncated {
+					s += "...<truncated>"
+				}
+				out.sample = append(out.sample, s)
+			}
+		}
+		carry = carry[:0]
+		sampleBuf = sampleBuf[:0]
+		sampleTruncated = false
+		lineMatched = false
+		lineHasData = false
+	}
+
+	for {
+		frag, rErr := reader.ReadSlice('\n')
+		if len(frag) > 0 {
+			lineHasData = true
+			if !lineMatched {
+				if len(carry) > 0 {
+					prefixLen := min(len(frag), keepTail)
+					window := make([]byte, len(carry)+prefixLen)
+					copy(window, carry)
+					copy(window[len(carry):], frag[:prefixLen])
+					if bytes.Contains(window, needle) {
+						lineMatched = true
+					}
+				}
+				if !lineMatched && bytes.Contains(frag, needle) {
+					lineMatched = true
+				}
+				if !lineMatched && keepTail > 0 {
+					if len(frag) >= keepTail {
+						carry = append(carry[:0], frag[len(frag)-keepTail:]...)
+					} else {
+						combined := append(carry, frag...)
+						if len(combined) > keepTail {
+							combined = combined[len(combined)-keepTail:]
+						}
+						carry = append([]byte(nil), combined...)
+					}
+				}
+			}
+			if len(out.sample) < maxSample && !sampleTruncated {
+				trimmed := bytes.TrimRight(frag, "\r\n")
+				rem := orphanEpollSampleMaxBytes - len(sampleBuf)
+				if len(trimmed) <= rem {
+					sampleBuf = append(sampleBuf, trimmed...)
+				} else {
+					if rem > 0 {
+						sampleBuf = append(sampleBuf, trimmed[:rem]...)
+					}
+					sampleTruncated = true
+				}
+			}
+		}
+		if errors.Is(rErr, bufio.ErrBufferFull) {
+			continue
+		}
+		if rErr == nil {
+			flushLine()
+			continue
+		}
+		if errors.Is(rErr, io.EOF) {
+			flushLine()
+		}
+		break
+	}
+	return out
+}
+
 func readLogTail(path string) string {
-	content, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return fmt.Sprintf("failed to read dump log: %v", err)
 	}
-	if len(content) <= dumpLogTailMaxSize {
-		return string(content)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Sprintf("failed to read dump log: %v", err)
 	}
-	return "...<truncated>...\n" + string(content[len(content)-dumpLogTailMaxSize:])
+	size := info.Size()
+	if size <= 0 {
+		return ""
+	}
+	truncated := size > dumpLogTailMaxSize
+	offset := int64(0)
+	readLen := int(size)
+	if truncated {
+		offset = size - dumpLogTailMaxSize
+		readLen = dumpLogTailMaxSize
+	}
+	buf := make([]byte, readLen)
+	n, err := f.ReadAt(buf, offset)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Sprintf("failed to read dump log: %v", err)
+	}
+	if !truncated {
+		return string(buf[:n])
+	}
+	return "...<truncated>...\n" + string(buf[:n])
+}
+
+func buildDumpEnv(base []string, skipOrphanEpoll bool) []string {
+	return buildDumpEnvWithFastGzipDir(base, skipOrphanEpoll, defaultFastGzipBinDir)
+}
+
+func isFastTmpfsGzipEnabled(env []string) bool {
+	prefix := FastTmpfsGzipEnvVar + "="
+	enabled := true
+	for _, kv := range env {
+		if !strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(strings.TrimPrefix(kv, prefix))) {
+		case "false", "0", "off", "no":
+			enabled = false
+		default:
+			enabled = true
+		}
+	}
+	return enabled
+}
+
+func isTrustedFastGzipDir(dir string) bool {
+	if dir == "" || !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || strings.Contains(dir, string(os.PathListSeparator)) {
+		return false
+	}
+	dirInfo, err := os.Lstat(dir)
+	if err != nil || !dirInfo.Mode().IsDir() || dirInfo.Mode().Perm()&0o022 != 0 || dirInfo.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+		return false
+	}
+	euid := uint32(os.Geteuid())
+	if st, ok := dirInfo.Sys().(*syscall.Stat_t); !ok || (st.Uid != 0 && st.Uid != euid) {
+		return false
+	}
+	binInfo, err := os.Lstat(filepath.Join(dir, "gzip"))
+	if err != nil || !binInfo.Mode().IsRegular() || binInfo.Mode().Perm()&0o022 != 0 || binInfo.Mode().Perm()&0o111 == 0 || binInfo.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+		return false
+	}
+	if st, ok := binInfo.Sys().(*syscall.Stat_t); !ok || (st.Uid != 0 && st.Uid != euid) {
+		return false
+	}
+	return true
+}
+
+func prependPathEntry(dir, cur string) string {
+	if cur == "" {
+		return dir + string(os.PathListSeparator) + fallbackDumpPath
+	}
+	first, _, _ := strings.Cut(cur, string(os.PathListSeparator))
+	if first == dir {
+		return cur
+	}
+	return dir + string(os.PathListSeparator) + cur
+}
+
+func buildDumpEnvWithFastGzipDir(base []string, skipOrphanEpoll bool, fastGzipDir string) []string {
+	prefix := SkipOrphanEpollEnvVar + "="
+	prependGzip := isFastTmpfsGzipEnabled(base) && isTrustedFastGzipDir(fastGzipDir)
+	env := make([]string, 0, len(base)+2)
+	sawPath := false
+	for _, kv := range base {
+		if strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		if prependGzip && strings.HasPrefix(kv, "PATH=") {
+			sawPath = true
+			env = append(env, "PATH="+prependPathEntry(fastGzipDir, strings.TrimPrefix(kv, "PATH=")))
+			continue
+		}
+		env = append(env, kv)
+	}
+	if prependGzip && !sawPath {
+		env = append(env, "PATH="+prependPathEntry(fastGzipDir, ""))
+	}
+	if skipOrphanEpoll {
+		env = append(env, prefix+"1")
+	}
+	return env
 }
 
 func buildCRIUConf(c *types.CRIUSettings) string {

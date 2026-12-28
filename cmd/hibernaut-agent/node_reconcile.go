@@ -40,6 +40,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gang"
 	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/internalauth"
 	"github.com/gke-labs/hibernaut/pkg/metrics"
@@ -75,9 +76,23 @@ func (a *HibernautAgent) startInformers(ctx context.Context) {
 	a.podLister = podInf.Lister()
 	a.podInformerSynced = podInf.Informer().HasSynced
 	_, _ = podInf.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc:    func(_ interface{}) { a.triggerReconcile() },
-		UpdateFunc: func(_, _ interface{}) { a.triggerReconcile() },
-		DeleteFunc: func(_ interface{}) { a.triggerReconcile() },
+		AddFunc: func(obj interface{}) {
+			a.gangMgr.onPodEvent(ctx, obj)
+			a.triggerReconcile()
+		},
+		UpdateFunc: func(oldObj, newObj interface{}) {
+			a.gangMgr.onPodEvent(ctx, newObj)
+			if onlyGangDirectiveChanged(oldObj, newObj) {
+				return
+			}
+			a.triggerReconcile()
+		},
+		DeleteFunc: func(obj interface{}) {
+			a.evictPodRuntimeNameCache(obj)
+			a.evictPodWorkloadStateMemo(obj)
+			a.gangMgr.onPodDelete(obj)
+			a.triggerReconcile()
+		},
 	})
 	kubeFactory.Start(ctx.Done())
 
@@ -259,6 +274,37 @@ func (a *HibernautAgent) shouldWakeOnHibernautDelete(obj interface{}) bool {
 	return a.isHibernautRelevantToNode(sm)
 }
 
+func (a *HibernautAgent) evictPodWorkloadStateMemo(obj interface{}) {
+	if a == nil || obj == nil {
+		return
+	}
+	pod, ok := obj.(*corev1.Pod)
+	if !ok {
+		tombstone, isTombstone := obj.(cache.DeletedFinalStateUnknown)
+		if !isTombstone {
+			return
+		}
+		pod, ok = tombstone.Obj.(*corev1.Pod)
+		if !ok || pod == nil {
+			return
+		}
+	}
+	uid := strings.TrimSpace(string(pod.UID))
+	if uid == "" {
+		return
+	}
+	a.mu.Lock()
+	delete(a.healthyResetPersisted, uid)
+	delete(a.healthyResetBackoff, uid)
+	delete(a.healthyResetBaseline, uid)
+	resetJob := a.cancelHealthyResetLocked(uid)
+	if !a.activeRestores[uid] {
+		delete(a.restoreAttemptEpochs, uid)
+	}
+	a.mu.Unlock()
+	a.finishCanceledHealthyReset(resetJob)
+}
+
 func (a *HibernautAgent) hibernautInformerEventHandler() cache.ResourceEventHandler {
 	return cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -319,6 +365,7 @@ func (a *HibernautAgent) pollLoop(ctx context.Context) {
 			gcePreempt := a.checkGCEPreemption(ctx)
 			if gcePreempt {
 				a.latchPreemptionDetectedAt()
+				a.gangMgr.notifyPreemption(ctx, a.gcePreemptionGangCutReason())
 			}
 			if !hasInformers || gcePreempt {
 				a.reconcileNode(ctx)
@@ -591,6 +638,8 @@ func (a *HibernautAgent) reconcileNode(ctx context.Context) {
 		a.mu.Lock()
 		a.preemptionDetectedAt = time.Time{}
 		a.spotPreempted = false
+		a.gcePreemptedTrue = false
+		a.gceHostMaintenance = false
 		a.shutdownDetailsPending = false
 		a.shutdownMaxDuration = 0
 		a.shutdownRequestTime = time.Time{}
@@ -679,6 +728,10 @@ func (a *HibernautAgent) reconcileNode(ctx context.Context) {
 			continue
 		}
 
+		if !preempted && pod.DeletionTimestamp == nil && isHibernautManagedPod(pod) {
+			a.warmPodRuntimeNameCacheAsync(ctx, pod, containerName)
+		}
+
 		restoreID := strings.TrimSpace(pod.Annotations[annRestoreFrom])
 		podRestored := pod.Annotations[annRestoreDone] == "true"
 		deferExitCheck := false
@@ -710,6 +763,7 @@ func (a *HibernautAgent) reconcileNode(ctx context.Context) {
 					}
 					a.mu.Unlock()
 				}
+				a.gangMgr.markPodRestoreCompleted(ctx, pod)
 				needContainerIdentity := strings.TrimSpace(pod.Annotations[workload.AnnotationRestoredContainer]) == "" &&
 					a.getRestoredContainerIdentity(uid) == nil
 				if needContainerIdentity {
@@ -801,17 +855,52 @@ func (a *HibernautAgent) reconcileNode(ctx context.Context) {
 			a.ensureRunningStatus(ctx, pod)
 		}
 	}
-	a.mu.Lock()
-	if len(a.restoredSnapshotID) > 0 || len(a.plannedTermTriggered) > 0 {
-		seenUIDs := make(map[string]struct{}, len(pods))
-		for i := range pods {
-			if uid := string(pods[i].UID); uid != "" {
-				seenUIDs[uid] = struct{}{}
+	var sweptResetCancels []context.CancelFunc
+	var seenUIDs map[string]struct{}
+	buildSeenUIDs := func() map[string]struct{} {
+		if seenUIDs == nil {
+			seenUIDs = make(map[string]struct{}, len(pods))
+			for i := range pods {
+				if uid := string(pods[i].UID); uid != "" {
+					seenUIDs[uid] = struct{}{}
+				}
 			}
 		}
+		return seenUIDs
+	}
+	a.mu.Lock()
+	if len(a.restoredSnapshotID) > 0 || len(a.plannedTermTriggered) > 0 || len(a.healthyResetPersisted) > 0 || len(a.healthyResetBackoff) > 0 || len(a.healthyResetBaseline) > 0 || len(a.healthyResetInFlight) > 0 || len(a.restoreAttemptEpochs) > 0 {
+		seenUIDs = buildSeenUIDs()
 		for uid := range a.restoredSnapshotID {
 			if _, ok := seenUIDs[uid]; !ok && !a.activeRestores[uid] && !a.restoreDoneInFlight[uid] {
 				delete(a.restoredSnapshotID, uid)
+			}
+		}
+		for uid := range a.healthyResetPersisted {
+			if _, ok := seenUIDs[uid]; !ok {
+				delete(a.healthyResetPersisted, uid)
+			}
+		}
+		for uid := range a.healthyResetBackoff {
+			if _, ok := seenUIDs[uid]; !ok {
+				delete(a.healthyResetBackoff, uid)
+			}
+		}
+		for uid := range a.healthyResetBaseline {
+			if _, ok := seenUIDs[uid]; !ok {
+				delete(a.healthyResetBaseline, uid)
+			}
+		}
+		for uid := range a.healthyResetInFlight {
+			if _, ok := seenUIDs[uid]; !ok {
+				if job := a.cancelHealthyResetLocked(uid); job != nil && job.cancel != nil {
+					sweptResetCancels = append(sweptResetCancels, job.cancel)
+				}
+			}
+		}
+		for uid := range a.restoreAttemptEpochs {
+			if _, ok := seenUIDs[uid]; !ok && !a.activeRestores[uid] {
+				delete(a.restoreAttemptEpochs, uid)
 			}
 		}
 		seenKeys := make(map[string]struct{}, len(pods)*2)
@@ -837,6 +926,12 @@ func (a *HibernautAgent) reconcileNode(ctx context.Context) {
 		}
 	}
 	a.mu.Unlock()
+	for _, fn := range sweptResetCancels {
+		fn()
+	}
+	if a.gangMgr != nil {
+		a.gangMgr.sweepMissingPods(buildSeenUIDs())
+	}
 	a.recoverStrandedNVMLCollectorsIfIdle(ctx)
 }
 
@@ -1040,6 +1135,15 @@ func pendingStopCaptureBudget(maxDuration time.Duration, requestTime, detectedAt
 	if maxDuration <= 0 {
 		return 0, false
 	}
+	elapsed := pendingStopElapsed(requestTime, detectedAt, now)
+	if elapsed >= maxDuration {
+		return minPendingStopCaptureBudget, true
+	}
+	rem := maxDuration - elapsed - pendingStopSafetyMargin
+	return min(max(minPendingStopCaptureBudget, rem), maxPendingStopCaptureBudget), true
+}
+
+func pendingStopElapsed(requestTime, detectedAt, now time.Time) time.Duration {
 	var elapsed time.Duration
 	if !requestTime.IsZero() {
 		elapsed = now.Sub(requestTime)
@@ -1053,11 +1157,25 @@ func pendingStopCaptureBudget(maxDuration time.Duration, requestTime, detectedAt
 	} else if !detectedAt.IsZero() && now.After(detectedAt) {
 		elapsed = now.Sub(detectedAt)
 	}
-	if elapsed >= maxDuration {
-		return minPendingStopCaptureBudget, true
+	return elapsed
+}
+
+// activePendingStopDeadline returns when a PENDING_STOP VM actually stops, with
+// no capture floor or safety margin.
+func (a *HibernautAgent) activePendingStopDeadline(now time.Time) (time.Time, bool) {
+	if a == nil {
+		return time.Time{}, false
 	}
-	rem := maxDuration - elapsed - pendingStopSafetyMargin
-	return min(max(minPendingStopCaptureBudget, rem), maxPendingStopCaptureBudget), true
+	a.mu.Lock()
+	pending := a.shutdownDetailsPending && !a.spotPreempted
+	maxDur := a.shutdownMaxDuration
+	reqTime := a.shutdownRequestTime
+	detAt := a.shutdownDetectedAt
+	a.mu.Unlock()
+	if !pending || maxDur <= 0 {
+		return time.Time{}, false
+	}
+	return now.Add(maxDur - pendingStopElapsed(reqTime, detAt, a.flexNow())), true
 }
 
 func (a *HibernautAgent) activePendingStopCaptureBudget() (time.Duration, bool) {
@@ -1153,6 +1271,11 @@ func (a *HibernautAgent) maybeTriggerPlannedFlexStartCapture(ctx context.Context
 	a.mu.Unlock()
 	if alreadyTriggered {
 		return false
+	}
+	if a.gangMgr != nil {
+		if rem, _ := a.gangMgr.rollbackCooldownRemaining(string(pod.UID)); rem > 0 {
+			return false
+		}
 	}
 	if _, hasRS := workload.FindControllerOwnerRef(pod, workload.KindReplicaSet); hasRS {
 		rs, dep, dErr := a.resolveDeploymentForPod(lookupCtx, pod)
@@ -1303,6 +1426,34 @@ func (a *HibernautAgent) clearGCELiveMigrationActive(endpoint string) {
 	a.mu.Unlock()
 }
 
+func (a *HibernautAgent) isGCEHostMaintenanceOnly() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.gceHostMaintenance && !a.gcePreemptedTrue
+}
+
+func (a *HibernautAgent) isGCEPendingStopOnly() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.shutdownDetailsPending && !a.spotPreempted
+}
+
+func (a *HibernautAgent) gcePreemptionGangCutReason() string {
+	if a.isGCEHostMaintenanceOnly() {
+		return gang.CutReasonHostMaintenance
+	}
+	if a.isGCEPendingStopOnly() {
+		return gang.CutReasonNodeShutdown
+	}
+	return gang.CutReasonSpot
+}
+
 func (a *HibernautAgent) checkGCEPreemption(ctx context.Context) bool {
 	if a != nil && a.gcsClient != nil && a.gcsClient.IsS3() && gceMetadataBaseURL == "http://169.254.169.254" {
 		return false
@@ -1392,6 +1543,12 @@ func (a *HibernautAgent) checkGCEPreemption(ctx context.Context) bool {
 		if a != nil {
 			a.mu.Lock()
 			a.spotPreempted = true
+			if res.endpoint == "/computeMetadata/v1/instance/preempted" {
+				a.gcePreemptedTrue = true
+				a.gceHostMaintenance = false
+			} else if !a.gcePreemptedTrue && (res.endpoint == "/computeMetadata/v1/instance/maintenance-event" || res.endpoint == "/computeMetadata/v1/instance/upcoming-maintenance") {
+				a.gceHostMaintenance = true
+			}
 			a.mu.Unlock()
 		}
 		a.latchPreemptionDetectedAt()

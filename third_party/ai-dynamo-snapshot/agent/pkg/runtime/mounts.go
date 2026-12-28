@@ -190,7 +190,7 @@ func isDatasetFilesystem(fsType string) bool {
 // replacement node. Internal control mounts and /dev/shm are excluded.
 func IsPodLocalEmptyDirMount(m specs.Mount) bool {
 	dest := filepath.Clean(strings.TrimSpace(m.Destination))
-	if dest == "" || dest == "/" || dest == "/dev/shm" || dest == "/snapshot-control" || dest == "/spot-bin" || dest == "/tmp/snapshot-cuda" || dest == "/var/criu-work" {
+	if dest == "" || dest == "/" || dest == "/dev/shm" || dest == "/hibernaut-gang" || dest == "/snapshot-control" || dest == "/spot-bin" || dest == "/tmp/snapshot-cuda" || dest == "/var/criu-work" {
 		return false
 	}
 	if slices.Contains(m.Options, "ro") {

@@ -98,8 +98,15 @@ func (a *HibernautAgent) effectiveAllowedRuntimeClasses() []string {
 	return a.allowedRuntimeClasses
 }
 
+func (a *HibernautAgent) podRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
+	if a.multiNodeRayActive() && (isGangPod(pod) || workload.IsStampedRayHeadSlotPod(pod)) && workload.IsRayClusterMemberPod(pod) {
+		return workload.PodRequiresSecurityBypassAllowingRayTmp(pod)
+	}
+	return workload.PodRequiresSecurityBypass(pod)
+}
+
 func (a *HibernautAgent) isUnsupportedPod(pod *corev1.Pod) bool {
-	return isUnsupportedAgentPodWithAllowedRuntimes(pod, a.effectiveAllowedRuntimeClasses())
+	return isUnsupportedAgentPodWithChecks(pod, a.effectiveAllowedRuntimeClasses(), a.podRequiresSecurityBypass)
 }
 
 func isUnsupportedAgentPod(pod *corev1.Pod) bool {
@@ -107,6 +114,10 @@ func isUnsupportedAgentPod(pod *corev1.Pod) bool {
 }
 
 func isUnsupportedAgentPodWithAllowedRuntimes(pod *corev1.Pod, allowedRuntimeClasses []string) bool {
+	return isUnsupportedAgentPodWithChecks(pod, allowedRuntimeClasses, workload.PodRequiresSecurityBypass)
+}
+
+func isUnsupportedAgentPodWithChecks(pod *corev1.Pod, allowedRuntimeClasses []string, securityBypassFn func(*corev1.Pod) (bool, string)) bool {
 	if pod == nil {
 		return false
 	}
@@ -119,7 +130,10 @@ func isUnsupportedAgentPodWithAllowedRuntimes(pod *corev1.Pod, allowedRuntimeCla
 	if isPriv, _ := workload.HasPrivilegedContainer(pod); isPriv {
 		return true
 	}
-	if bypass, _ := workload.PodRequiresSecurityBypass(pod); bypass {
+	if securityBypassFn == nil {
+		securityBypassFn = workload.PodRequiresSecurityBypass
+	}
+	if bypass, _ := securityBypassFn(pod); bypass {
 		return true
 	}
 	if unsupRC, _ := workload.PodHasUnsupportedRuntimeClass(pod, allowedRuntimeClasses); unsupRC {
@@ -221,7 +235,7 @@ func (a *HibernautAgent) refuseUnsupportedAgentPod(pod *corev1.Pod, phase string
 			fmt.Sprintf("Refused Hibernaut checkpoint/restore for pod %s/%s running privileged container %q", pod.Namespace, pod.Name, cname))
 		return true
 	}
-	if bypass, reason := workload.PodRequiresSecurityBypass(pod); bypass {
+	if bypass, reason := a.podRequiresSecurityBypass(pod); bypass {
 		if a.shouldLogUnsupportedAgentPod(pod, phase) {
 			a.log.Info("Skipping unsupported security-bypass pod in defense-in-depth preflight",
 				"pod", pod.Name,

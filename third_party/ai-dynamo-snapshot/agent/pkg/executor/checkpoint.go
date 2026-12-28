@@ -89,6 +89,9 @@ type CheckpointRequest struct {
 	// every CUDA process loaded the shim. Without it, a loaded shim is still captured.
 	CuInterposeRequested bool
 
+	// Gang pins optional multi-node gang metadata written into manifest.yaml.
+	Gang *types.GangManifest
+
 	// PodEmptyDirMounts lists writable Pod-local emptyDir VolumeMounts from the
 	// Kubernetes Pod specification (including subPath directory mounts).
 	PodEmptyDirMounts []types.PodEmptyDirMountSpec
@@ -143,6 +146,12 @@ type CheckpointRequest struct {
 	// Returning a non-nil error unfreezes the cgroup, rolls back checkpointed
 	// GPU state, and aborts capture before CRIU dump begins.
 	BeforeCRIUDump func(ctx context.Context) error
+
+	// SkipOrphanEpoll sets HIBERNAUT_SKIP_ORPHAN_EPOLL=1 on the per-dump criu swrk
+	// subprocess so orphaned epoll targets closed by the owner are dropped instead
+	// of failing CRIU dump. Default false; enable only for admitted Ray gang Pods
+	// and non-gang 0-worker KubeRay head Pods.
+	SkipOrphanEpoll bool
 
 	// OnPhaseTimings, when non-nil, receives recorded checkpoint sub-phase durations.
 	OnPhaseTimings func(CheckpointPhaseTimings)
@@ -402,12 +411,12 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	}
 
 	enteredCapture = true
-	captureTimings, err := captureCheckpointWithRunOptions(ctx, criuOpts, &cfg.CRIU, data, state, tmpDir, cudaJobFile, log, gpu, func() {
+	captureTimings, err := captureCheckpointWithDumpOptions(ctx, criuOpts, &cfg.CRIU, data, state, tmpDir, cudaJobFile, log, gpu, func() {
 		if releaseQuiesced != nil {
 			releaseQuiesced()
 			releaseQuiesced = nil
 		}
-	}, wrappedBeforeCRIUDump, req.PageServerFile, req.LeaveRunning)
+	}, wrappedBeforeCRIUDump, req.PageServerFile, req.SkipOrphanEpoll, req.LeaveRunning)
 	if err != nil {
 		if req.OnPhaseTimings != nil && captureTimings != nil {
 			req.OnPhaseTimings(CheckpointPhaseTimings{
@@ -859,6 +868,7 @@ func configureCheckpoint(
 		overlayManifest,
 		types.NewHostManifest(cfg.HostKernelVersion).WithCPUFeatures(ReadHostCPUFeatures()),
 	)
+	m.Gang = req.Gang
 	if len(req.PodIPs) > 0 {
 		m.K8s.PodIPs = slices.Clone(req.PodIPs)
 	}
@@ -900,6 +910,7 @@ var (
 	captureOverlayFunc                  = captureOverlay
 	executeCRIUDumpFunc                 func(*criurpc.CriuOpts, string, *types.CRIUSettings, logr.Logger) (time.Duration, error)
 	executeCRIUDumpWithOptsFunc         = criu.ExecuteDumpWithOptions
+	countPreservedGangSocketsFunc       = criu.CountPreservedGangSockets
 	rollbackCheckpointedGPUFunc         = rollbackCheckpointedGPU
 	rollbackCheckpointedProcessTreeFunc = cuda.RollbackCheckpointedProcessTree
 	restoreCuInterposeInContainerFunc   = cuda.RestoreCuInterposeInContainer
@@ -1132,6 +1143,10 @@ func captureCheckpointWithHook(ctx context.Context, criuOpts *criurpc.CriuOpts, 
 }
 
 func captureCheckpointWithRunOptions(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSettings *types.CRIUSettings, data *types.CheckpointManifest, state *types.CheckpointContainerSnapshot, checkpointDir, cudaJobFile string, log logr.Logger, gpu *pagebroker.CustomStorageExecution, releaseQuiesced func(), beforeCRIUDump func(context.Context) error, pageServerFile *os.File, leaveRunning ...bool) (*checkpointPhaseTimings, error) {
+	return captureCheckpointWithDumpOptions(ctx, criuOpts, criuSettings, data, state, checkpointDir, cudaJobFile, log, gpu, releaseQuiesced, beforeCRIUDump, pageServerFile, false, leaveRunning...)
+}
+
+func captureCheckpointWithDumpOptions(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSettings *types.CRIUSettings, data *types.CheckpointManifest, state *types.CheckpointContainerSnapshot, checkpointDir, cudaJobFile string, log logr.Logger, gpu *pagebroker.CustomStorageExecution, releaseQuiesced func(), beforeCRIUDump func(context.Context) error, pageServerFile *os.File, skipOrphanEpoll bool, leaveRunning ...bool) (*checkpointPhaseTimings, error) {
 	keepRunning := len(leaveRunning) > 0 && leaveRunning[0]
 	timings := &checkpointPhaseTimings{}
 
@@ -1324,10 +1339,41 @@ func captureCheckpointWithRunOptions(ctx context.Context, criuOpts *criurpc.Criu
 		}
 	}
 
+	gangHookRefreshed := false
 	if beforeCRIUDump != nil {
+		var (
+			hadGang       bool
+			preCount      int
+			preTuples     []string
+			preTrunc      bool
+			prePeerVIPs   []string
+			preCPUCount   int
+			preNUMALayout string
+			preAffLen     int
+		)
+		if data != nil && data.Gang != nil {
+			hadGang = true
+			preCount = data.Gang.SocketCount
+			preTuples = slices.Clone(data.Gang.SocketTuples)
+			preTrunc = data.Gang.SocketTuplesTruncated
+			prePeerVIPs = slices.Clone(data.Gang.PeerVIPs)
+			preCPUCount = data.Gang.CPUCount
+			preNUMALayout = data.Gang.NUMALayout
+			preAffLen = len(data.Gang.ThreadAffinities)
+		}
 		if err := beforeCRIUDump(ctx); err != nil {
 			abortAfterGPUCapture("before_criu_dump_hook")
 			return timings, fmt.Errorf("before CRIU dump hook: %w", err)
+		}
+		if data != nil && data.Gang != nil && (!hadGang ||
+			data.Gang.SocketCount != preCount ||
+			data.Gang.SocketTuplesTruncated != preTrunc ||
+			!slices.Equal(data.Gang.SocketTuples, preTuples) ||
+			!slices.Equal(data.Gang.PeerVIPs, prePeerVIPs) ||
+			data.Gang.CPUCount != preCPUCount ||
+			data.Gang.NUMALayout != preNUMALayout ||
+			len(data.Gang.ThreadAffinities) != preAffLen) {
+			gangHookRefreshed = true
 		}
 	}
 
@@ -1342,7 +1388,8 @@ func captureCheckpointWithRunOptions(ctx context.Context, criuOpts *criurpc.Criu
 		criuDumpDuration, err = executeCRIUDumpFunc(criuOpts, checkpointDir, criuSettings, log)
 	} else {
 		dumpRunOpts := &criu.DumpRunOptions{
-			PageServerFile: pageServerFile,
+			PageServerFile:  pageServerFile,
+			SkipOrphanEpoll: skipOrphanEpoll,
 		}
 		if pageServerFile == nil {
 			if ps := criuOpts.GetPs(); ps != nil && ps.Fd != nil && ps.GetFd() >= 0 {
@@ -1416,13 +1463,45 @@ func captureCheckpointWithRunOptions(ctx context.Context, criuOpts *criurpc.Criu
 		abortAfterGPUCapture("pending_fatal_signal")
 		return timings, fmt.Errorf("post-dump signal safety check: %w", sigErr)
 	}
+	manifestNeedsWrite := false
 	if data != nil && len(lsmLabels) > 0 {
 		data.LSMLabels = lsmLabels
-		if data.Artifact.ContentUID != "" {
-			if err := types.WriteManifest(checkpointDir, data); err != nil {
-				abortAfterGPUCapture("write_lsm_manifest")
-				return timings, fmt.Errorf("update checkpoint manifest with LSM labels: %w", err)
+		manifestNeedsWrite = true
+	}
+	if data != nil && data.Gang != nil {
+		if gangHookRefreshed {
+			manifestNeedsWrite = true
+		}
+		gangFilter, gfErr := criu.GangSocketFilterFromManifest(data)
+		if gfErr != nil {
+			log.Info("Unable to compile gang socket filter after dump; keeping pre-freeze socket count", "error", gfErr)
+		} else if gangFilter != nil {
+			count, cntErr := countPreservedGangSocketsFunc(checkpointDir, gangFilter)
+			if cntErr != nil {
+				log.Info("Unable to count preserved gang sockets in files.img; keeping pre-freeze socket count", "error", cntErr)
+			} else if count != data.Gang.SocketCount {
+				if len(data.Gang.SocketTuples) > 0 || data.Gang.SocketTuplesTruncated {
+					log.Info("Warning: preserved gang socket count in files.img differs from manifest; invalidating stale socket tuples",
+						"manifestSocketCount", data.Gang.SocketCount,
+						"preservedSocketCount", count,
+						"tupleCount", len(data.Gang.SocketTuples),
+						"tuplesTruncated", data.Gang.SocketTuplesTruncated,
+					)
+				}
+				data.Gang.SocketCount = count
+				data.Gang.SocketTuples = nil
+				data.Gang.SocketTuplesTruncated = false
+				manifestNeedsWrite = true
 			}
+		}
+		if len(data.Gang.ThreadAffinities) > 0 {
+			manifestNeedsWrite = true
+		}
+	}
+	if data != nil && manifestNeedsWrite && data.Artifact.ContentUID != "" {
+		if err := types.WriteManifest(checkpointDir, data); err != nil {
+			abortAfterGPUCapture("write_post_dump_manifest")
+			return timings, fmt.Errorf("update checkpoint manifest after dump: %w", err)
 		}
 	}
 

@@ -881,6 +881,136 @@ func TestLocalQueueHoldBeforeWorkloadEvictAndRollback(t *testing.T) {
 	if holdUntil := revertedLQ.GetAnnotations()[annStockoutHoldUntil]; holdUntil != "" {
 		t.Fatalf("expected stockout-hold-until annotation removed on rollback, got %q", holdUntil)
 	}
+
+	newRollbackCase := func(initAnns map[string]string, mutate func(dyn *dynamicfake.FakeDynamicClient, held *unstructured.Unstructured)) (*dynamicfake.FakeDynamicClient, *atomic.Int32) {
+		t.Helper()
+		wl, lq := makeObjects()
+		lq.SetUID("uid-lq-1")
+		lq.SetResourceVersion("10")
+		if len(initAnns) > 0 {
+			lq.SetAnnotations(initAnns)
+		}
+		dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds, wl, lq)
+		var lqUpdates atomic.Int32
+		dyn.PrependReactor("update", "localqueues", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			lqUpdates.Add(1)
+			return false, nil, nil
+		})
+		dyn.PrependReactor("update", "workloads", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() == "status" {
+				if mutate != nil {
+					raw, gErr := dyn.Tracker().Get(kueueLocalQueueV1Beta2GVR, "default", "gpu-lq")
+					if gErr != nil {
+						t.Fatalf("tracker get gpu-lq: %v", gErr)
+					}
+					mutate(dyn, raw.(*unstructured.Unstructured).DeepCopy())
+				}
+				return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "workloads"}, "wl-order", fmt.Errorf("conflict"))
+			}
+			return false, nil, nil
+		})
+		return dyn, &lqUpdates
+	}
+	runRollback := func(dyn *dynamicfake.FakeDynamicClient) *unstructured.Unstructured {
+		t.Helper()
+		ctrl := &Controller{
+			dynClient:                      dyn,
+			multiKueueStockoutHoldEnabled:  true,
+			multiKueueStockoutHoldDuration: 45 * time.Second,
+			nowFn:                          func() time.Time { return now },
+			log:                            logr.Discard(),
+		}
+		if ctrl.evictKueueWorkloadForMigration(ctx, dm, "stockout") {
+			t.Fatal("expected evictKueueWorkloadForMigration to return false when UpdateStatus fails")
+		}
+		got, gErr := dyn.Resource(kueueLocalQueueV1Beta2GVR).Namespace("default").Get(ctx, "gpu-lq", metav1.GetOptions{})
+		if gErr != nil {
+			t.Fatal(gErr)
+		}
+		return got
+	}
+
+	// Case 3: Concurrent operator HoldAndDrain edit is preserved (rollback skipped).
+	dyn3, upd3 := newRollbackCase(nil, func(dyn *dynamicfake.FakeDynamicClient, held *unstructured.Unstructured) {
+		held.SetResourceVersion("11")
+		_ = unstructured.SetNestedField(held.Object, "HoldAndDrain", "spec", "stopPolicy")
+		a := held.GetAnnotations()
+		a["example.com/drain-by"] = "ops"
+		held.SetAnnotations(a)
+		if uErr := dyn.Tracker().Update(kueueLocalQueueV1Beta2GVR, held, "default"); uErr != nil {
+			t.Fatal(uErr)
+		}
+	})
+	got3 := runRollback(dyn3)
+	if sp, _, _ := unstructured.NestedString(got3.Object, "spec", "stopPolicy"); sp != "HoldAndDrain" || got3.GetAnnotations()["example.com/drain-by"] != "ops" || upd3.Load() != 1 {
+		t.Fatalf("expected rollback skipped on HoldAndDrain, got stopPolicy=%q anns=%v updates=%d", sp, got3.GetAnnotations(), upd3.Load())
+	}
+
+	// Case 4: Concurrent operator takeover (clearing or changing stockout-hold-until) is preserved.
+	dyn4, upd4 := newRollbackCase(nil, func(dyn *dynamicfake.FakeDynamicClient, held *unstructured.Unstructured) {
+		held.SetResourceVersion("11")
+		a := held.GetAnnotations()
+		delete(a, annStockoutHoldUntil)
+		held.SetAnnotations(a)
+		if uErr := dyn.Tracker().Update(kueueLocalQueueV1Beta2GVR, held, "default"); uErr != nil {
+			t.Fatal(uErr)
+		}
+	})
+	got4 := runRollback(dyn4)
+	if sp, _, _ := unstructured.NestedString(got4.Object, "spec", "stopPolicy"); sp != "Hold" || got4.GetAnnotations()[annStockoutHoldUntil] != "" || upd4.Load() != 1 {
+		t.Fatalf("expected rollback skipped on operator hold takeover, got stopPolicy=%q anns=%v updates=%d", sp, got4.GetAnnotations(), upd4.Load())
+	}
+
+	// Case 5: Concurrent unrelated operator annotation is preserved while only stockout-owned keys revert.
+	origReleased := now.Add(-2 * time.Minute).UTC().Format(time.RFC3339)
+	dyn5, upd5 := newRollbackCase(map[string]string{
+		"example.com/pre":         "orig",
+		annStockoutLastReleasedAt: origReleased,
+	}, func(dyn *dynamicfake.FakeDynamicClient, held *unstructured.Unstructured) {
+		held.SetResourceVersion("11")
+		a := held.GetAnnotations()
+		a["example.com/owner"] = "platform"
+		a["example.com/pre"] = "edited"
+		held.SetAnnotations(a)
+		if uErr := dyn.Tracker().Update(kueueLocalQueueV1Beta2GVR, held, "default"); uErr != nil {
+			t.Fatal(uErr)
+		}
+	})
+	got5 := runRollback(dyn5)
+	if sp, _, _ := unstructured.NestedString(got5.Object, "spec", "stopPolicy"); sp != "None" || upd5.Load() != 2 {
+		t.Fatalf("expected rollback to revert stopPolicy=None with 2 updates, got %q updates=%d", sp, upd5.Load())
+	}
+	if a := got5.GetAnnotations(); a["example.com/owner"] != "platform" || a["example.com/pre"] != "edited" ||
+		a[annStockoutLastReleasedAt] != origReleased || a[annStockoutHoldUntil] != "" || a[annStockoutPrevStopPolicy] != "" {
+		t.Fatalf("expected only stockout-owned keys restored and operator annotations preserved, got %v", a)
+	}
+
+	// Case 6: Queue recreation (new UID, even with identical Hold and holdUntil) skips rollback.
+	dyn6, upd6 := newRollbackCase(nil, func(dyn *dynamicfake.FakeDynamicClient, held *unstructured.Unstructured) {
+		held.SetUID("uid-lq-2")
+		held.SetResourceVersion("20")
+		if uErr := dyn.Tracker().Update(kueueLocalQueueV1Beta2GVR, held, "default"); uErr != nil {
+			t.Fatal(uErr)
+		}
+	})
+	got6 := runRollback(dyn6)
+	if sp, _, _ := unstructured.NestedString(got6.Object, "spec", "stopPolicy"); sp != "Hold" || got6.GetAnnotations()[annStockoutHoldUntil] == "" || upd6.Load() != 1 {
+		t.Fatalf("expected rollback skipped on recreated queue UID, got stopPolicy=%q anns=%v updates=%d", sp, got6.GetAnnotations(), upd6.Load())
+	}
+
+	// Case 7: Conflict on rollback Update skips without retrying.
+	dyn7, _ := newRollbackCase(nil, nil)
+	var lqAttempts7 atomic.Int32
+	dyn7.PrependReactor("update", "localqueues", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if lqAttempts7.Add(1) >= 2 {
+			return true, nil, apierrors.NewConflict(schema.GroupResource{Group: "kueue.x-k8s.io", Resource: "localqueues"}, "gpu-lq", fmt.Errorf("concurrent edit"))
+		}
+		return false, nil, nil
+	})
+	got7 := runRollback(dyn7)
+	if sp, _, _ := unstructured.NestedString(got7.Object, "spec", "stopPolicy"); sp != "Hold" || lqAttempts7.Load() != 2 {
+		t.Fatalf("expected single rollback attempt skipped on conflict, got stopPolicy=%q attempts=%d", sp, lqAttempts7.Load())
+	}
 }
 
 func TestHostNamespaceOwnerEventMetricAndNoStuckPendingCR(t *testing.T) {

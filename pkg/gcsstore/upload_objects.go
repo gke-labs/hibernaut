@@ -1017,7 +1017,7 @@ func (c *Client) GetObjectMetadata(ctx context.Context, objectName string) (*Obj
 		watchdog := newStallWatchdog(ctx, c.effectiveDownloadStallTimeout())
 		defer watchdog.Stop()
 
-		u := fmt.Sprintf("%s/storage/v1/b/%s/o/%s?fields=size,crc32c,name,bucket,generation,timeCreated",
+		u := fmt.Sprintf("%s/storage/v1/b/%s/o/%s?fields=size,crc32c,name,bucket,generation,timeCreated,updated",
 			c.baseURL(), url.PathEscape(c.Bucket), url.PathEscape(objectName))
 		req, err := http.NewRequestWithContext(watchdog.Context(), http.MethodGet, u, nil)
 		if err != nil {
@@ -1076,6 +1076,11 @@ func (c *Client) GetObjectMetadata(ctx context.Context, objectName string) (*Obj
 			if raw.TimeCreated != "" {
 				if ts, tErr := time.Parse(time.RFC3339Nano, raw.TimeCreated); tErr == nil {
 					meta.TimeCreated = ts
+				}
+			}
+			if raw.Updated != "" {
+				if ts, tErr := time.Parse(time.RFC3339Nano, raw.Updated); tErr == nil {
+					meta.Updated = ts
 				}
 			}
 			outMeta = meta

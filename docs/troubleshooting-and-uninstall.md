@@ -1,4 +1,4 @@
-# Troubleshooting & Clean Uninstall Guide (`v0.2.2`)
+# Troubleshooting & Clean Uninstall Guide (`v0.3.0`)
 
 This guide shows how to collect a diagnostic bundle, look up common symptoms by area, and uninstall Hibernaut cleanly.
 
@@ -25,7 +25,7 @@ bash ./hack/collect-debug.sh \
 
 Find your symptom in the section for its area. Event names appear on the `Hibernaut` resource, the Pod, or the Node; check them with `kubectl describe`.
 
-### 2.1 Safe Helm Upgrade Recipe (Upgrading to `v0.2.2`)
+### 2.1 Safe Helm Upgrade Recipe (Upgrading to `v0.3.0`)
 
 Upgrades have their own runbook: [Upgrade Hibernaut](./upgrading.md). In short, apply the new CRD before `helm upgrade`, upgrade with `-f my-values.yaml` instead of `--reuse-values`, and verify the Pod image digests afterward.
 
@@ -45,7 +45,7 @@ Upgrades have their own runbook: [Upgrade Hibernaut](./upgrading.md). In short, 
 | Symptom | Likely cause | Fix |
 | :--- | :--- | :--- |
 | Job `FailedCreate`, or Pod rejected with `forbidden: host field is not allowed` (`PodSecurity "baseline:latest"`) | The namespace enforces Pod Security `baseline` without pinning `enforce-version: v1.33`. On Kubernetes 1.34 and later, `baseline:latest` forbids the host field in the loopback `preStop` hook that Hibernaut injects. | Pin the policy version: `kubectl label namespace "${WORKLOAD_NS}" pod-security.kubernetes.io/enforce=baseline pod-security.kubernetes.io/enforce-version=v1.33 --overwrite`. `hack/setup-tester-namespace.sh` sets this automatically. For the residual risk, see [`security-model.md`](./security-model.md#41-why-prestophttpget-12700118443--psa-enforce-version-v133-are-used-and-kep-4940-ssrf-risk). |
-| The Pod runs, but `kubectl get hibernauts` is empty, and the Pod has `hibernaut.gke.io/bypassed: "true"` | Hibernaut bypassed the Pod: for example a bare Pod without a workload identity, a multi-Pod group without a replica discriminator, an active `WorkloadKeyCollision`, an RDMA-attached Pod (`RDMAUnsupported`), a KubeRay `RayCluster`/`RayJob` (`RayUnsupported`), a Cloud TPU Pod (`TPUUnsupported`), a 0-GPU Pod with no labeled CPU pool or eligible CPU-only ComputeClass (`CPUOnlyUnsupported`), an unsupported owner, a multi-node workload (`MultiNodeUnsupported`), or a privileged or host-namespace Pod. The warning event names the exact reason. | Check `kubectl describe pod` and `hibernaut_webhook_bypassed_total{reason}` on `hibernaut-controller:2112/metrics`, then adjust the workload (or label a Spot CPU pool with `hibernaut-enabled=true` / apply [`examples/spot-cpu-computeclass.yaml`](../examples/spot-cpu-computeclass.yaml) for x86_64 CPU-only workloads); see [Unsupported workloads and bypass](./workloads.md#unsupported-workloads-and-bypass). Mount scratch volumes outside `/tmp`, for example at `/workspace/scratch`. |
+| The Pod runs, but `kubectl get hibernauts` is empty, and the Pod has `hibernaut.gke.io/bypassed: "true"` | Hibernaut bypassed the Pod: for example a bare Pod without a workload identity, a multi-Pod group without a replica discriminator, an active `WorkloadKeyCollision`, an RDMA-attached Pod (`RDMAUnsupported`), a KubeRay `RayCluster`/`RayJob` (`RayUnsupported`, unless opted in via `multiNode.enabled=true` and `multiNode.ray.enabled=true`, plus `hibernaut.gke.io/multi-node: "true"` for multi-node), a Cloud TPU Pod (`TPUUnsupported`), a 0-GPU Pod with no labeled CPU pool or eligible CPU-only ComputeClass (`CPUOnlyUnsupported`), an unsupported owner, a multi-node workload (`MultiNodeUnsupported`, unless opted in via `multiNode.enabled=true` and `hibernaut.gke.io/multi-node: "true"`), or a privileged or host-namespace Pod. The warning event names the exact reason. | Check `kubectl describe pod` and `hibernaut_webhook_bypassed_total{reason}` on `hibernaut-controller:2112/metrics`, then adjust the workload (or label a Spot CPU pool with `hibernaut-enabled=true` / apply [`examples/spot-cpu-computeclass.yaml`](../examples/spot-cpu-computeclass.yaml) for x86_64 CPU-only workloads); see [Unsupported workloads and bypass](./workloads.md#unsupported-workloads-and-bypass). Mount scratch volumes outside `/tmp`, for example at `/workspace/scratch`. |
 | `hibernaut-pod-annotation-guard` or `hibernaut-spec-guard` denies `kubectl annotate pod` or `kubectl patch hibernaut` | Users cannot set internal `hibernaut.gke.io/*` annotations on Pods, create `Hibernaut` resources, or change their spec. | To test a capture, annotate the `Hibernaut` resource: `kubectl annotate hibernaut -n "${WORKLOAD_NS}" <HIBERNAUT_NAME> hibernaut.gke.io/trigger-preemption=true --overwrite`. To change `fallback-policy`, update the workload template and recreate the workload. |
 | Kueue PodGroup replacement Pods do not start after a warm restore, and their `kueue.x-k8s.io/role-hash` differs from the original Pod | The Hibernaut mutating webhook runs before the Kueue webhook, for example because a cluster upgraded from `v0.1.1` still has the old `hibernaut-webhook` configuration or uses a custom `controller.webhookName`. | Keep the default `controller.webhookName: "z-hibernaut-webhook"` (or another name that sorts after `kueue-mutating-webhook-configuration`) and delete any legacy configuration: `kubectl delete mutatingwebhookconfiguration hibernaut-webhook --ignore-not-found`. See [webhook ordering](./workloads.md#webhook-ordering). |
 | Brief `FailedCreatePodSandBox`, `CreateContainerConfigError`, or `CreateContainerError` (`hibernaut-runtime-default.json: no such file or directory`) on a new Spot node | A 1 s to 3 s startup race: the kubelet tried to start the workload before `hibernaut-agent` (or `hibernaut-agent-cpu` on CPU-only nodes) wrote its seccomp profile. | No action needed; the kubelet retries and the Pod starts with `restartCount` 0. Investigate only if the error lasts more than 30 s, and check that `hibernaut-agent` or `hibernaut-agent-cpu` runs on that node. |
@@ -133,7 +133,7 @@ Follow these steps in order, so that `Hibernaut` finalizers (`hibernaut.gke.io/g
 
 Delete opted-in workloads while `hibernaut-controller` is still running:
 
-- Delete parent workloads, such as JobSets and PyTorchJobs, before their child Jobs, so their controllers do not recreate children during teardown.
+- Delete parent workloads, such as RayJobs, RayClusters, TrainJobs, LeaderWorkerSets, JobSets, and PyTorchJobs, before their child Jobs and StatefulSets, so their controllers do not recreate children during teardown.
 - Run optional CRD types in separate commands, so that `kubectl` does not stop when a CRD is not installed.
 - On MultiKueue setups, annotate active `Hibernaut` resources on the workers with `hibernaut.gke.io/purge-on-delete="true"` before you delete the workloads on the manager, so that the worker copies are deleted without a failover checkpoint.
 
@@ -144,6 +144,10 @@ export WORKLOAD_NS="ml-spot"
 kubectl get hibernauts -A
 
 # Delete optional parent ecosystem CRD workloads first (safe when optional CRDs are absent):
+kubectl delete rayjobs -n "${WORKLOAD_NS}" --all --wait=true 2>/dev/null || true
+kubectl delete rayclusters -n "${WORKLOAD_NS}" --all --wait=true 2>/dev/null || true
+kubectl delete trainjobs -n "${WORKLOAD_NS}" --all --wait=true 2>/dev/null || true
+kubectl delete leaderworkersets -n "${WORKLOAD_NS}" --all --wait=true 2>/dev/null || true
 kubectl delete jobsets -n "${WORKLOAD_NS}" --all --wait=true 2>/dev/null || true
 kubectl delete pytorchjobs -n "${WORKLOAD_NS}" --all --wait=true 2>/dev/null || true
 

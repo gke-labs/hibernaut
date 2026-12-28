@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -1725,6 +1726,238 @@ class HelmChartStrictValuesTest(unittest.TestCase):
                     )
                     self.assertNotEqual(bad.returncode, 0)
                     self.assertIn(env_name, bad.stderr)
+
+    def test_multinode_vap_injected_annotation_allowlist(self) -> None:
+        types_src = (REPO_ROOT / "pkg" / "gang" / "types.go").read_text(encoding="utf-8")
+        admit_src = (REPO_ROOT / "cmd" / "hibernaut-controller" / "gang_admission.go").read_text(encoding="utf-8")
+        expected_consts = (
+            ("AnnGangID", types_src),
+            ("AnnGangIndex", types_src),
+            ("AnnGangSize", types_src),
+            ("AnnGangVIP", types_src),
+            ("AnnGangGen", types_src),
+            ("AnnGangDirective", types_src),
+            ("annGangOrigEnv", admit_src),
+        )
+        stamped_keys = []
+        for const_name, src in expected_consts:
+            match = re.search(rf'\b{const_name}\s*=\s*"(hibernaut\.gke\.io/[^"]+)"', src)
+            self.assertIsNotNone(match, msg=f"failed to parse {const_name} from Go source")
+            stamped_keys.append(match.group(1))
+        expected_ray_consts = (
+            ("AnnGangSlot", types_src),
+            ("AnnGangGhostLimit", types_src),
+            ("AnnGangRayOrig", types_src),
+        )
+        ray_stamped_keys = []
+        for const_name, src in expected_ray_consts:
+            match = re.search(rf'\b{const_name}\s*=\s*"(hibernaut\.gke\.io/[^"]+)"', src)
+            self.assertIsNotNone(match, msg=f"failed to parse {const_name} from Go source")
+            ray_stamped_keys.append(match.group(1))
+        user_and_gate_keys = {
+            "hibernaut.gke.io/gang-mode",
+            "hibernaut.gke.io/gang-hold-timeout",
+            "hibernaut.gke.io/gang-restore-barrier-timeout",
+            "hibernaut.gke.io/gang-restore",
+        }
+        discovered = set(re.findall(r'"(hibernaut\.gke\.io/gang-[^"]+)"', types_src + "\n" + admit_src)) - user_and_gate_keys
+        self.assertEqual(set(stamped_keys) | set(ray_stamped_keys), discovered, msg="stamped gang annotation constants drifted from test list")
+        enabled = helm_template(
+            "-s",
+            "templates/validatingadmissionpolicy.yaml",
+            "--set",
+            "multiNode.enabled=true",
+        )
+        self.assertEqual(enabled.returncode, 0, msg=enabled.stderr)
+        parts = enabled.stdout.split('"hibernaut.gke.io/orphan-grace-period"')
+        self.assertGreaterEqual(len(parts), 3, msg="expected injected and non-injected CREATE allowlists")
+        injected_tail = parts[1].split("]", 1)[0]
+        non_injected_tail = parts[2].split("]", 1)[0]
+        for key in stamped_keys:
+            self.assertIn(f'"{key}"', injected_tail, msg=f"missing {key} in injected CREATE allowlist")
+            self.assertNotIn(f'"{key}"', non_injected_tail, msg=f"unexpected {key} in non-injected CREATE allowlist")
+        self.assertIn('"hibernaut.gke.io/gang-restore-barrier-timeout"', injected_tail)
+        self.assertIn('"hibernaut.gke.io/gang-restore-barrier-timeout"', non_injected_tail)
+        for key in ray_stamped_keys:
+            self.assertNotIn(f'"{key}"', enabled.stdout, msg=f"unexpected Ray key {key} without multiNode.ray.enabled=true")
+
+        ray_enabled = helm_template(
+            "-s",
+            "templates/validatingadmissionpolicy.yaml",
+            "--set",
+            "multiNode.enabled=true",
+            "--set",
+            "multiNode.ray.enabled=true",
+        )
+        self.assertEqual(ray_enabled.returncode, 0, msg=ray_enabled.stderr)
+        ray_parts = ray_enabled.stdout.split('"hibernaut.gke.io/orphan-grace-period"')
+        self.assertGreaterEqual(len(ray_parts), 3, msg="expected injected and non-injected CREATE allowlists with Ray enabled")
+        ray_injected_tail = ray_parts[1].split("]", 1)[0]
+        ray_non_injected_tail = ray_parts[2].split("]", 1)[0]
+        for key in ray_stamped_keys:
+            self.assertIn(f'"{key}"', ray_injected_tail, msg=f"missing Ray key {key} in injected CREATE allowlist")
+            self.assertNotIn(f'"{key}"', ray_non_injected_tail, msg=f"unexpected Ray key {key} in non-injected CREATE allowlist")
+        self.assertEqual(ray_enabled.stdout.count('"hibernaut.gke.io/gang-slot"'), 2, msg="expected gang-slot in injected label and annotation allowlists only")
+
+        default_vap = helm_template("-s", "templates/validatingadmissionpolicy.yaml")
+        self.assertEqual(default_vap.returncode, 0, msg=default_vap.stderr)
+        for key in stamped_keys + ray_stamped_keys:
+            self.assertNotIn(f'"{key}"', default_vap.stdout, msg=f"unexpected {key} in default VAP render")
+        self.assertNotIn('"hibernaut.gke.io/gang-restore-barrier-timeout"', default_vap.stdout)
+
+        default_full = helm_template()
+        self.assertEqual(default_full.returncode, 0, msg=default_full.stderr)
+        disabled_full = helm_template("--set", "multiNode.enabled=false")
+        self.assertEqual(disabled_full.returncode, 0, msg=disabled_full.stderr)
+        self.assertEqual(default_full.stdout, disabled_full.stdout, msg="multiNode.enabled=false must match default render byte-for-byte")
+
+    def test_multinode_schema_nullable_enums_and_vip_cidr(self) -> None:
+        nullable = helm_template(
+            "--set",
+            "multiNode.enabled=true",
+            "--set",
+            "multiNode.conntrackPrimer=null",
+            "--set",
+            "multiNode.restoreMssFix=null",
+            "--set",
+            "multiNode.restoreBarrierTimeout=null",
+            "--set-string",
+            "multiNode.vipCIDR=",
+        )
+        self.assertEqual(nullable.returncode, 0, msg=nullable.stderr)
+        self.assertIn("HIBERNAUT_MULTI_NODE_RESTORE_BARRIER_TIMEOUT", nullable.stdout)
+        self.assertIn('value: "15m"', nullable.stdout)
+        for good_val in ("10s", "010s", "08m", "25m", "2h", "120m", "7200s", "000000000010s"):
+            custom_barrier = helm_template(
+                "--set",
+                "multiNode.enabled=true",
+                "--set-string",
+                f"multiNode.restoreBarrierTimeout={good_val}",
+            )
+            self.assertEqual(custom_barrier.returncode, 0, msg=f"{good_val}: {custom_barrier.stderr}")
+            self.assertIn(f'value: "{good_val}"', custom_barrier.stdout)
+        for bad_val in (
+            "forever",
+            "0",
+            "0s",
+            "00s",
+            "9s",
+            "09s",
+            "2h1s",
+            "3h",
+            "999h",
+            "999999999h",
+            "9999999999h",
+            "99999999999999999999s",
+        ):
+            bad_barrier = helm_template(
+                "--set",
+                "multiNode.enabled=true",
+                "--set-string",
+                f"multiNode.restoreBarrierTimeout={bad_val}",
+            )
+            self.assertNotEqual(bad_barrier.returncode, 0, msg=f"expected failure for restoreBarrierTimeout={bad_val}")
+        bad_barrier_num_zero = helm_template(
+            "--set", "multiNode.enabled=true",
+            "--set", "multiNode.restoreBarrierTimeout=0",
+        )
+        self.assertNotEqual(bad_barrier_num_zero.returncode, 0, msg="expected failure for numeric restoreBarrierTimeout=0")
+        rbac_on = helm_template("-s", "templates/rbac.yaml", "--set", "multiNode.enabled=true")
+        self.assertEqual(rbac_on.returncode, 0, msg=rbac_on.stderr)
+        self.assertIn('resources: ["configmaps"]\n  verbs: ["list", "watch"]', rbac_on.stdout)
+        rbac_off = helm_template("-s", "templates/rbac.yaml")
+        self.assertEqual(rbac_off.returncode, 0, msg=rbac_off.stderr)
+        self.assertNotIn('resources: ["configmaps"]\n  verbs: ["list", "watch"]', rbac_off.stdout)
+
+        # holdPolicy renders only when multiNode.enabled=true with default values and validation.
+        self.assertIn("HIBERNAUT_MULTI_NODE_HOLD_POLICY", nullable.stdout)
+        m_hp = re.search(r'name: HIBERNAUT_MULTI_NODE_HOLD_POLICY\n\s+value: ("(?:[^"\\]|\\.)*")', nullable.stdout)
+        self.assertIsNotNone(m_hp, msg="missing HIBERNAUT_MULTI_NODE_HOLD_POLICY value")
+        hp_doc = json.loads(json.loads(m_hp.group(1)))
+        self.assertEqual(
+            hp_doc,
+            {
+                "spotGPU": {"mode": "auto", "bindTimeout": "480s", "holdTimeout": "900s", "maxHoldNodes": 8},
+                "nonSpotGPU": {"mode": "auto", "bindTimeout": "480s", "holdTimeout": "900s", "maxHoldNodes": 8},
+                "spotCPU": {"mode": "auto", "bindTimeout": "180s", "holdTimeout": "300s", "maxHoldNodes": 16},
+                "nonSpotCPU": {"mode": "auto", "bindTimeout": "180s", "holdTimeout": "300s", "maxHoldNodes": 16},
+                "idleBudgetGPUHours": 0,
+            },
+        )
+        default_off = helm_template()
+        self.assertEqual(default_off.returncode, 0, msg=default_off.stderr)
+        self.assertNotIn("HIBERNAUT_MULTI_NODE_HOLD_POLICY", default_off.stdout)
+
+        custom_hp = helm_template(
+            "--set", "multiNode.enabled=true",
+            "--set-string", "multiNode.holdPolicy.spotGPU.holdTimeout=120s",
+            "--set", "multiNode.holdPolicy.nonSpotGPU.maxHoldNodes=0",
+            "--set", "multiNode.holdPolicy.idleBudgetGPUHours=2.5",
+        )
+        self.assertEqual(custom_hp.returncode, 0, msg=custom_hp.stderr)
+        m_chp = re.search(r'name: HIBERNAUT_MULTI_NODE_HOLD_POLICY\n\s+value: ("(?:[^"\\]|\\.)*")', custom_hp.stdout)
+        self.assertIsNotNone(m_chp)
+        chp_doc = json.loads(json.loads(m_chp.group(1)))
+        self.assertEqual(chp_doc["spotGPU"]["holdTimeout"], "120s")
+        self.assertEqual(chp_doc["spotGPU"]["bindTimeout"], "120s")
+        self.assertEqual(chp_doc["nonSpotGPU"]["maxHoldNodes"], 0)
+        self.assertEqual(chp_doc["spotCPU"]["mode"], "auto")
+        self.assertEqual(chp_doc["idleBudgetGPUHours"], 2.5)
+
+        spot_cpu_override = helm_template(
+            "--set", "multiNode.enabled=true",
+            "--set-string", "multiNode.holdPolicy.spotCPU.mode=full-gang",
+        )
+        self.assertEqual(spot_cpu_override.returncode, 0, msg=spot_cpu_override.stderr)
+        m_sc = re.search(r'name: HIBERNAUT_MULTI_NODE_HOLD_POLICY\n\s+value: ("(?:[^"\\]|\\.)*")', spot_cpu_override.stdout)
+        self.assertIsNotNone(m_sc)
+        self.assertEqual(
+            json.loads(json.loads(m_sc.group(1)))["spotCPU"],
+            {"mode": "full-gang", "bindTimeout": "180s", "holdTimeout": "300s", "maxHoldNodes": 16},
+        )
+
+        decimal_hp = helm_template(
+            "--set", "multiNode.enabled=true",
+            "--set-string", "multiNode.holdPolicy.spotGPU.bindTimeout=010s",
+            "--set-string", "multiNode.holdPolicy.spotGPU.holdTimeout=08m",
+            "--set-string", "multiNode.holdPolicy.spotCPU.bindTimeout=08m",
+            "--set-string", "multiNode.holdPolicy.spotCPU.holdTimeout=010m",
+        )
+        self.assertEqual(decimal_hp.returncode, 0, msg=decimal_hp.stderr)
+
+        for bad_args in (
+            ("--set-string", "multiNode.holdPolicy.spotGPU.bindTimeout=600s", "--set-string", "multiNode.holdPolicy.spotGPU.holdTimeout=300s"),
+            ("--set-string", "multiNode.holdPolicy.spotGPU.bindTimeout=010m", "--set-string", "multiNode.holdPolicy.spotGPU.holdTimeout=9m"),
+            ("--set-string", "multiNode.holdPolicy.spotGPU.bindTimeout=08m", "--set-string", "multiNode.holdPolicy.spotGPU.holdTimeout=7m"),
+            ("--set-string", "multiNode.holdPolicy.spotGPU.holdTimeout=0"),
+            ("--set", "multiNode.holdPolicy.spotGPU.holdTimeout=0"),
+            ("--set-string", "multiNode.holdPolicy.spotGPU.holdTimeout=0s"),
+            ("--set-string", "multiNode.holdPolicy.spotGPU.holdTimeout=00s"),
+            ("--set-string", "multiNode.holdPolicy.spotGPU.holdTimeout=9999999999h"),
+            ("--set-string", "multiNode.holdPolicy.spotGPU.holdTimeout=99999999999999999999s"),
+            ("--set", "multiNode.holdPolicy.spotCPU.maxHoldNodes=255"),
+            ("--set", "multiNode.holdPolicy.idleBudgetGPUHours=-1"),
+            ("--set-string", "multiNode.holdPolicy.nonSpotCPU.mode=invalid"),
+            ("--set-string", "multiNode.holdPolicy.spotGPU.holdTimeout=5s"),
+        ):
+            bad_res = helm_template("--set", "multiNode.enabled=true", *bad_args)
+            self.assertNotEqual(bad_res.returncode, 0, msg=f"expected failure for {bad_args}")
+
+        bad_env = helm_template(
+            "--set", "controller.extraEnv[0].name=HIBERNAUT_MULTI_NODE_HOLD_POLICY",
+            "--set", "controller.extraEnv[0].value={}",
+        )
+        self.assertNotEqual(bad_env.returncode, 0)
+        for bad_cidr in ("010.0.0.0/24", "198.018.0.0/24", "198.18.00.0/24", "198.18.0.0/08"):
+            bad = helm_template(
+                "--set",
+                "multiNode.enabled=true",
+                "--set-string",
+                f"multiNode.vipCIDR={bad_cidr}",
+            )
+            self.assertNotEqual(bad.returncode, 0, msg=f"expected leading-zero vipCIDR {bad_cidr} to be rejected")
+        values_text = (CHART_DIR / "values.yaml").read_text(encoding="utf-8")
+        self.assertIn("Drain or complete active multi-node workloads before disabling multiNode.enabled", values_text)
 
 
 if __name__ == "__main__":

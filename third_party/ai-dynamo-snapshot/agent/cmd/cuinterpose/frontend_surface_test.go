@@ -963,3 +963,348 @@ int main(void) {
 		t.Fatalf("unexpected unloaded_passthrough_probe output %q, want PASSTHROUGH_NODELETE_OK", string(unloadedOut))
 	}
 }
+
+func TestFrontendDlsymChainsWithNCCLGateBothOrders(t *testing.T) {
+	cc := findMusttailCC(t)
+	tmp := t.TempDir()
+
+	incDir := filepath.Join(tmp, "include")
+	if err := os.MkdirAll(incDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(incDir, "core_abi.h"), []byte(stubCoreABIHeader), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	noCoreDir := filepath.Join(tmp, "no-core")
+	if err := os.MkdirAll(noCoreDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prodSO := filepath.Join(noCoreDir, "libcuinterpose.so")
+	prodArgs := []string{
+		"-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+		"-shared", "-fPIC", "-fvisibility=hidden",
+		"-Wl,--build-id=sha1,-Bsymbolic-functions,--version-script=frontend/libcuinterpose.ldscript",
+		"-I" + incDir,
+		"frontend/frontend.c",
+		"-o", prodSO,
+		"-ldl", "-pthread",
+	}
+	if out, err := exec.Command(cc, prodArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("compile libcuinterpose.so failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("sh", "check-local-binding.sh", prodSO).CombinedOutput(); err != nil {
+		t.Fatalf("check-local-binding.sh on libcuinterpose.so failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("sh", "check-glibc.sh", prodSO).CombinedOutput(); err != nil {
+		t.Fatalf("check-glibc.sh on libcuinterpose.so failed: %v\n%s", err, out)
+	}
+
+	gateSO := filepath.Join(tmp, "libhibernaut_nccl_gate.so")
+	gateArgs := []string{
+		"-std=gnu11", "-O2", "-D_FORTIFY_SOURCE=3", "-Wall", "-Wextra", "-Werror",
+		"-fPIC", "-fvisibility=hidden", "-shared", "-Wl,-Bsymbolic-functions",
+		filepath.Join("..", "nccl-gate", "libhibernaut_nccl_gate.c"),
+		"-o", gateSO,
+		"-ldl", "-lpthread",
+	}
+	if out, err := exec.Command(cc, gateArgs...).CombinedOutput(); err != nil {
+		t.Fatalf("compile libhibernaut_nccl_gate.so failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("sh", "check-glibc.sh", gateSO).CombinedOutput(); err != nil {
+		t.Fatalf("check-glibc.sh on libhibernaut_nccl_gate.so failed: %v\n%s", err, out)
+	}
+	if out, err := exec.Command("sh", "check-local-binding.sh", gateSO).CombinedOutput(); err != nil {
+		t.Fatalf("check-local-binding.sh on libhibernaut_nccl_gate.so failed: %v\n%s", err, out)
+	}
+
+	mockDrvC := filepath.Join(tmp, "mock_cuda_chain.c")
+	const mockDrvSrc = `
+#include "core_abi.h"
+CUresult cuInit(unsigned flags) { (void)flags; return CUDA_SUCCESS; }
+CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t n) { (void)n; if (dptr) *dptr = 0xdeadULL; return CUDA_SUCCESS; }
+CUresult cuDriverGetVersion(int *v) { if (v) *v = 12080; return CUDA_SUCCESS; }
+`
+	if err := os.WriteFile(mockDrvC, []byte(mockDrvSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	drvSO := filepath.Join(tmp, "libcuda.so.1")
+	if out, err := exec.Command(cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", "-Wl,-soname,libcuda.so.1", "-I"+incDir, mockDrvC, "-o", drvSO).CombinedOutput(); err != nil {
+		t.Fatalf("compile mock libcuda.so.1 failed: %v\n%s", err, out)
+	}
+
+	mockNCCLC := filepath.Join(tmp, "mock_nccl_chain.c")
+	const mockNCCLSrc = `
+#include <stdatomic.h>
+#include <stddef.h>
+_Atomic int mock_ar_calls = 0;
+static _Atomic int g_nccl_ifunc_resolves = 0;
+static _Atomic int g_gated_ifunc_resolves = 0;
+static _Atomic int g_other_ifunc_resolves = 0;
+int ncclGetVersion(int *v) { if (v) *v = 22105; return 0; }
+int ncclGroupStart(void) { return 0; }
+int ncclGroupEnd(void) { return 0; }
+int ncclAllReduce(const void *s, void *r, size_t c, int d, int o, void *cm, void *st) {
+    (void)s; (void)r; (void)c; (void)d; (void)o; (void)cm; (void)st;
+    atomic_fetch_add(&mock_ar_calls, 1);
+    return 0;
+}
+static int ncclIfuncProbe_impl(void) { return 101; }
+static int (*resolve_ncclIfuncProbe(void))(void) {
+    atomic_fetch_add(&g_nccl_ifunc_resolves, 1);
+    return ncclIfuncProbe_impl;
+}
+int ncclIfuncProbe(void) __attribute__((ifunc("resolve_ncclIfuncProbe")));
+
+static int ncclBroadcast_impl(const void *s, void *r, size_t c, int d, int root, void *cm, void *st) {
+    (void)s; (void)r; (void)c; (void)d; (void)root; (void)cm; (void)st;
+    return 0;
+}
+static int (*resolve_ncclBroadcast(void))(const void *, void *, size_t, int, int, void *, void *) {
+    atomic_fetch_add(&g_gated_ifunc_resolves, 1);
+    return ncclBroadcast_impl;
+}
+int ncclBroadcast(const void *, void *, size_t, int, int, void *, void *) __attribute__((ifunc("resolve_ncclBroadcast")));
+
+static int otherIfuncProbe_impl(void) { return 202; }
+static int (*resolve_otherIfuncProbe(void))(void) {
+    atomic_fetch_add(&g_other_ifunc_resolves, 1);
+    return otherIfuncProbe_impl;
+}
+int otherIfuncProbe(void) __attribute__((ifunc("resolve_otherIfuncProbe")));
+
+int get_nccl_ifunc_resolves(void) { return atomic_load(&g_nccl_ifunc_resolves); }
+int get_gated_ifunc_resolves(void) { return atomic_load(&g_gated_ifunc_resolves); }
+int get_other_ifunc_resolves(void) { return atomic_load(&g_other_ifunc_resolves); }
+`
+	if err := os.WriteFile(mockNCCLC, []byte(mockNCCLSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ncclSO := filepath.Join(tmp, "libxla_nccl_local.so")
+	if out, err := exec.Command(cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", mockNCCLC, "-o", ncclSO).CombinedOutput(); err != nil {
+		t.Fatalf("compile mock libxla_nccl_local.so failed: %v\n%s", err, out)
+	}
+
+	probeC := filepath.Join(tmp, "chain_probe.c")
+	const probeSrc = `
+#define _GNU_SOURCE
+#include "core_abi.h"
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+struct gate_status {
+    uint32_t magic;
+    uint32_t version;
+    _Atomic uint32_t flags;
+    _Atomic uint32_t waiting;
+    _Atomic uint64_t entered;
+    _Atomic uint64_t issued;
+    _Atomic uint64_t synced_at;
+    _Atomic uint64_t parks;
+    _Atomic uint32_t pid;
+    _Atomic uint32_t stream_count;
+    uint8_t reserved[72];
+};
+
+static int in_dso(void *addr, const char *needle) {
+    Dl_info info;
+    if (!addr || !dladdr(addr, &info) || !info.dli_fname) return 0;
+    return strstr(info.dli_fname, needle) != NULL;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) return 2;
+    const char *cmd_path = getenv("HIBERNAUT_GANG_CMD_PATH");
+    if (!cmd_path) return 3;
+    int fd = open(cmd_path, O_RDWR | O_CREAT | O_TRUNC, 0444);
+    if (fd < 0) return 4;
+    uint8_t page[4096];
+    memset(page, 0, sizeof(page));
+    uint32_t magic = 0x474e4748u, ver = 1u, seq = 2u;
+    memcpy(page + 0, &magic, 4);
+    memcpy(page + 4, &ver, 4);
+    memcpy(page + 8, &seq, 4);
+    if (pwrite(fd, page, sizeof(page), 0) != (ssize_t)sizeof(page)) return 5;
+    close(fd);
+
+    void *drv = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    void *nccl = dlopen(argv[2], RTLD_NOW | RTLD_LOCAL);
+    if (!drv || !nccl) return 6;
+
+    void *cu_init = dlsym(drv, "cuInit");
+    CUresult (*cu_alloc)(CUdeviceptr *, size_t) = dlsym(drv, "cuMemAlloc_v2");
+    CUresult (*cu_ver)(int *) = dlsym(drv, "cuDriverGetVersion");
+    if (!in_dso(cu_init, "libcuinterpose.so")) return 10;
+    if (!in_dso((void *)cu_alloc, "libcuinterpose.so")) return 11;
+    if (!in_dso((void *)cu_ver, "libcuda.so.1")) return 12;
+    CUdeviceptr dptr = 99;
+    if (cu_alloc(&dptr, 4096) != CUDA_ERROR_NOT_INITIALIZED || dptr != 99) return 13;
+    int dv = 0;
+    if (cu_ver(&dv) != CUDA_SUCCESS || dv != 12080) return 14;
+
+    int (*ar)(const void *, void *, size_t, int, int, void *, void *) = dlsym(nccl, "ncclAllReduce");
+    int (*gs)(void) = dlsym(nccl, "ncclGroupStart");
+    int (*ge)(void) = dlsym(nccl, "ncclGroupEnd");
+    int (*nv)(int *) = dlsym(nccl, "ncclGetVersion");
+    _Atomic int *ar_calls = dlsym(nccl, "mock_ar_calls");
+    if (!in_dso((void *)ar, "libhibernaut_nccl_gate.so")) return 20;
+    if (!in_dso((void *)gs, "libhibernaut_nccl_gate.so")) return 21;
+    if (!in_dso((void *)ge, "libhibernaut_nccl_gate.so")) return 22;
+    if (!in_dso((void *)nv, "libxla_nccl_local.so")) return 23;
+    if (!ar_calls) return 24;
+    int nver = 0;
+    if (nv(&nver) != 0 || nver != 22105) return 25;
+
+    if (ar(NULL, NULL, 4, 0, 0, NULL, (void *)0x1000) != 0) return 26;
+    if (gs() != 0 || ar(NULL, NULL, 8, 0, 0, NULL, (void *)0x1000) != 0 || ge() != 0) return 27;
+
+    struct gate_status *st = dlsym(RTLD_DEFAULT, "hibernaut_gate_status");
+    if (!st || st->magic != 0x53474e48u) return 28;
+    if (atomic_load(&st->entered) != 2 || atomic_load(&st->issued) != 2) return 29;
+    if (atomic_load(ar_calls) != 2) return 30;
+
+    (void)dlerror();
+    if (dlsym(nccl, "ncclDoesNotExist") != NULL || dlerror() == NULL) return 31;
+    (void)dlerror();
+    if (dlsym(drv, "cuDoesNotExist") != NULL || dlerror() == NULL) return 32;
+
+    pid_t (*gp)(void) = dlsym(RTLD_NEXT, "getpid");
+    if (!gp || gp() != getpid()) return 33;
+
+    int (*get_ni)(void) = dlsym(nccl, "get_nccl_ifunc_resolves");
+    int (*get_gi)(void) = dlsym(nccl, "get_gated_ifunc_resolves");
+    int (*get_oi)(void) = dlsym(nccl, "get_other_ifunc_resolves");
+    if (!get_ni || !get_gi || !get_oi) return 34;
+    if (get_ni() != 0 || get_gi() != 0 || get_oi() != 0) return 35;
+    (void)dlerror();
+    int (*ni)(void) = dlsym(nccl, "ncclIfuncProbe");
+    if (!ni || dlerror() != NULL || ni() != 101 || get_ni() != 1) {
+        fprintf(stderr, "ncclIfuncProbe resolves=%d\n", get_ni());
+        return 36;
+    }
+    (void)dlerror();
+    int (*bc)(const void *, void *, size_t, int, int, void *, void *) = dlsym(nccl, "ncclBroadcast");
+    if (!bc || dlerror() != NULL || !in_dso((void *)bc, "libhibernaut_nccl_gate.so") || get_gi() != 1) {
+        fprintf(stderr, "ncclBroadcast resolves=%d\n", get_gi());
+        return 37;
+    }
+    if (bc(NULL, NULL, 4, 0, 0, NULL, (void *)0x1000) != 0) return 38;
+    if (atomic_load(&st->entered) != 3 || atomic_load(&st->issued) != 3) return 39;
+    (void)dlerror();
+    int (*oi)(void) = dlsym(nccl, "otherIfuncProbe");
+    if (!oi || dlerror() != NULL || oi() != 202 || get_oi() != 1) {
+        fprintf(stderr, "otherIfuncProbe resolves=%d\n", get_oi());
+        return 40;
+    }
+
+    printf("CHAIN_OK\n");
+    return 0;
+}
+`
+	if err := os.WriteFile(probeC, []byte(probeSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	probeBin := filepath.Join(tmp, "chain_probe")
+	if out, err := exec.Command(cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-I"+incDir, probeC, "-o", probeBin, "-ldl").CombinedOutput(); err != nil {
+		t.Fatalf("compile chain_probe failed: %v\n%s", err, out)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		preload string
+	}{
+		{name: "cuinterpose_then_gate", preload: prodSO + ":" + gateSO},
+		{name: "gate_then_cuinterpose", preload: gateSO + ":" + prodSO},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(probeBin, drvSO, ncclSO)
+			cmd.Env = []string{
+				"PATH=/usr/bin:/bin",
+				"LD_PRELOAD=" + tc.preload,
+				"HIBERNAUT_GANG_CMD_PATH=" + filepath.Join(tmp, "cmd_"+tc.name),
+			}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("chain_probe (%s) failed: %v\n%s", tc.name, err, out)
+			}
+			if strings.TrimSpace(string(out)) != "CHAIN_OK" {
+				t.Fatalf("unexpected chain_probe output %q, want CHAIN_OK", string(out))
+			}
+		})
+	}
+
+	t.Run("reentrant_downstream_dlsym", func(t *testing.T) {
+		reentC := filepath.Join(tmp, "reent_dlsym.c")
+		const reentSrc = `
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+typedef void *(*dlsym_fn)(void *, const char *);
+_Atomic int reent_hits = 0;
+static _Thread_local int reent_depth = 0;
+void *dlsym(void *handle, const char *name) {
+    if (++reent_depth > 2) abort();
+    atomic_fetch_add(&reent_hits, 1);
+    dlsym_fn volatile top = &dlsym;
+    void *res = top(handle, name);
+    reent_depth--;
+    return res;
+}
+`
+		if err := os.WriteFile(reentC, []byte(reentSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		reentSO := filepath.Join(tmp, "libreent_dlsym.so")
+		if out, err := exec.Command(cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-shared", "-fPIC", reentC, "-o", reentSO, "-ldl").CombinedOutput(); err != nil {
+			t.Fatalf("compile libreent_dlsym.so failed: %v\n%s", err, out)
+		}
+		rpC := filepath.Join(tmp, "reent_probe.c")
+		const rpSrc = `
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdatomic.h>
+#include <stdio.h>
+int main(int argc, char **argv) {
+    if (argc != 2) return 2;
+    void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    if (!h) return 3;
+    int (*oi)(void) = dlsym(h, "otherIfuncProbe");
+    if (!oi || oi() != 202) return 6;
+    _Atomic int *hits = dlsym(RTLD_DEFAULT, "reent_hits");
+    if (!hits || atomic_load(hits) != 0) return 7;
+    int (*nv)(int *) = dlsym(h, "ncclGetVersion");
+    int v = 0;
+    if (!nv || nv(&v) != 0 || v != 22105) return 4;
+    if (atomic_load(hits) != 1) return 5;
+    printf("REENT_OK\n");
+    return 0;
+}
+`
+		if err := os.WriteFile(rpC, []byte(rpSrc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rpBin := filepath.Join(tmp, "reent_probe")
+		if out, err := exec.Command(cc, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", rpC, "-o", rpBin, "-ldl").CombinedOutput(); err != nil {
+			t.Fatalf("compile reent_probe failed: %v\n%s", err, out)
+		}
+		cmd := exec.Command(rpBin, ncclSO)
+		cmd.Env = []string{
+			"PATH=/usr/bin:/bin",
+			"LD_PRELOAD=" + prodSO + ":" + reentSO,
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("reent_probe failed: %v\n%s", err, out)
+		}
+		if strings.TrimSpace(string(out)) != "REENT_OK" {
+			t.Fatalf("unexpected reent_probe output %q, want REENT_OK", string(out))
+		}
+	})
+}

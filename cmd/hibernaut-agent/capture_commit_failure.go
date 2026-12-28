@@ -18,9 +18,11 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -165,11 +167,13 @@ func (a *HibernautAgent) isWorkloadCurrentlyKueueSuspended(ctx context.Context, 
 		if err != nil || sts == nil || sts.DeletionTimestamp != nil {
 			return true
 		}
-		reps := int32(ptr.Deref(sts.Spec.Replicas, 1))
-		if ord, okOrd := parseAgentPodOrdinal(pod.Name); (okOrd && int32(ord) >= reps) || reps <= 0 {
+		reps := ptr.Deref(sts.Spec.Replicas, 1)
+		if ord, okOrd := parseAgentPodOrdinal(pod.Name); reps <= 0 || (okOrd && !workload.StatefulSetOrdinalInRange(sts, ord)) {
 			return true
 		}
 		return false
+	case workload.KindRayCluster, workload.KindRayJob:
+		return a.isRayRootInactiveForCommitFailure(checkCtx, pod, target)
 	case workload.KindDeployment:
 		if a.clientset == nil {
 			return true
@@ -197,6 +201,51 @@ func (a *HibernautAgent) promoteCommittedCaptureWithEarlyStatus(
 	earlyStatusPersisted *atomic.Bool,
 	earlyStatusDone <-chan struct{},
 ) {
+	_ = a.promoteCommittedCaptureWithBeforeDelete(ctx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, containerName, start, localDuration, totalBytes, throughputMBps, uploadSummary, intent, earlyStatusPersisted, earlyStatusDone, nil)
+}
+
+func (a *HibernautAgent) promoteCommittedCaptureWithBeforeDelete(
+	ctx context.Context,
+	pod *corev1.Pod,
+	contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, containerName string,
+	start time.Time,
+	localDuration time.Duration,
+	totalBytes int64,
+	throughputMBps float64,
+	uploadSummary string,
+	intent captureIntent,
+	earlyStatusPersisted *atomic.Bool,
+	earlyStatusDone <-chan struct{},
+	beforeDelete func(context.Context) bool,
+) bool {
+	deleteSkipped, _ := a.promoteCommittedCaptureDetailed(ctx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, containerName, start, localDuration, totalBytes, throughputMBps, uploadSummary, intent, earlyStatusPersisted, earlyStatusDone, beforeDelete, nil)
+	return deleteSkipped
+}
+
+func (a *HibernautAgent) promoteCommittedCaptureDetailed(
+	ctx context.Context,
+	pod *corev1.Pod,
+	contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, containerName string,
+	start time.Time,
+	localDuration time.Duration,
+	totalBytes int64,
+	throughputMBps float64,
+	uploadSummary string,
+	intent captureIntent,
+	earlyStatusPersisted *atomic.Bool,
+	earlyStatusDone <-chan struct{},
+	beforeDelete func(context.Context) bool,
+	podDeleted *bool,
+) (bool, promoteOutcome) {
+	recordDelete := func(ok bool) {
+		if podDeleted != nil {
+			*podDeleted = ok
+		}
+	}
+	if pod != nil {
+		releaseHealthyReset := a.blockAndCancelHealthyReset(string(pod.UID))
+		defer releaseHealthyReset()
+	}
 	nodeName := a.effectiveNodeName()
 	elapsed := time.Since(start)
 	duration := elapsed.Round(time.Millisecond).String()
@@ -294,7 +343,7 @@ func (a *HibernautAgent) promoteCommittedCaptureWithEarlyStatus(
 			)
 			refs := a.eventRefsForPod(ctx, pod, sm)
 			events.Emit(ctx, a.clientset, "hibernaut-agent", nodeName, corev1.EventTypeWarning, events.ReasonSnapshotRetainedOnAbort, retainMsg, refs...)
-			return
+			return false, outcome
 		}
 		a.log.Info("WARNING: Aborting late snapshot promotion because Hibernaut CR was already replaced by newer snapshot",
 			"pod", pod.Name,
@@ -303,11 +352,16 @@ func (a *HibernautAgent) promoteCommittedCaptureWithEarlyStatus(
 			"curLastSnapshotID", curLastSnap,
 		)
 		if a.gcsClient != nil && strings.TrimSpace(contentUID) != "" {
-			delCtx, cancelDel := context.WithTimeout(context.Background(), 45*time.Second)
-			defer cancelDel()
-			_, _ = a.deleteSnapshotFromBuckets(delCtx, pod.Namespace, contentUID, uploadBucket)
+			if shouldDeferCommittedGangSnapshotDelete(pod, sm) {
+				a.log.Info("Deferring committed gang snapshot deletion to controller GC after aborted promotion",
+					"pod", pod.Name, "contentUID", contentUID, "bucket", uploadBucket)
+			} else {
+				delCtx, cancelDel := context.WithTimeout(context.Background(), 45*time.Second)
+				defer cancelDel()
+				_, _ = a.deleteSnapshotFromBuckets(delCtx, pod.Namespace, contentUID, uploadBucket)
+			}
 		}
-		return
+		return false, outcome
 	}
 	if outcome == promoteSuperseded {
 		supReason := "SnapshotSuperseded"
@@ -322,35 +376,113 @@ func (a *HibernautAgent) promoteCommittedCaptureWithEarlyStatus(
 		refs := a.eventRefsForPod(ctx, pod, sm)
 		events.Emit(ctx, a.clientset, "hibernaut-agent", nodeName, corev1.EventTypeWarning, supReason, supMsg, refs...)
 		if intent.disownPod {
-			a.disownAndDeletePod(ctx, pod)
+			recordDelete(a.disownAndDeletePod(ctx, pod))
 		}
-		return
+		return false, outcome
 	}
 	if outcome == promoteFailedTransient {
 		a.log.Error(nil, "Skipping state.json overwrite and retaining committed snapshot and N-2 snapshot in GCS after transient Hibernaut status promotion error",
 			"pod", pod.Name, "contentUID", contentUID, "evictedPrevID", evictedPrevID)
 		if intent.disownPod {
-			a.disownAndDeletePod(ctx, pod)
+			recordDelete(a.disownAndDeletePod(ctx, pod))
 		}
-		return
+		return false, outcome
 	}
 
-	refs := a.eventRefsForPod(ctx, pod, sm)
-	events.Emit(ctx, a.clientset, "hibernaut-agent", nodeName, corev1.EventTypeNormal, events.ReasonSnapshotSaved, msg, refs...)
-	if intent.isKueueSuspend {
-		events.Emit(ctx, a.clientset, "hibernaut-agent", nodeName, corev1.EventTypeNormal, events.ReasonKueueSuspended, msg, refs...)
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
 	}
+	refCtx, cancelRef := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+	refs := a.eventRefsForPod(refCtx, pod, sm)
+	cancelRef()
 
 	// Section 4.2 & Persist cross-cluster WorkloadState in GCS only after status
 	// promotion succeeded or confirmed NotFound (MultiKueue mirror CR deleted), never on unknown transient API failure.
-	a.persistWorkloadState(ctx, pod, sm, containerName, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, intent.postPhase)
+	// Run this before emitting SnapshotSaved/KueueSuspended so a failed shared-state sync emits
+	// WorkloadStateSyncFailed first and operators never see SnapshotSaved ahead of the pointer write.
+	sharedTarget, hasSharedTarget := resolvePodMigrationTarget(pod)
+	sharedStateApplies := a.gcsClient != nil && hasSharedTarget && sharedTarget.LogicalKey != ""
+	savedState, statePersisted := a.persistWorkloadStateWithResult(ctx, pod, sm, containerName, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, intent.postPhase, workloadStatePersistOpts{
+		newSnapshotCommit: true,
+	})
 
+	eventMsg := msg
+	emitSaved := true
+	if sharedStateApplies {
+		wantSnapID := strings.TrimSpace(contentUID)
+		wantBucket := strings.TrimSpace(uploadBucket)
+		if wantBucket == "" && sm != nil {
+			if b, _, _ := unstructured.NestedString(sm.Object, "status", "snapshotBucket"); strings.TrimSpace(b) != "" {
+				wantBucket = strings.TrimSpace(b)
+			}
+		}
+		if !statePersisted {
+			if outcome != promoteSucceeded {
+				a.log.Info("WARNING: Skipping SnapshotSaved event for deleted Hibernaut CR because shared WorkloadState sync failed",
+					"pod", pod.Name, "contentUID", contentUID, "logicalKey", sharedTarget.LogicalKey)
+				emitSaved = false
+			} else {
+				eventMsg = msg + " (shared WorkloadState sync failed; local Hibernaut status updated only, not ready for cross-cluster transfer)"
+			}
+		} else {
+			var gotSnapID, gotBucket string
+			if savedState != nil {
+				gotSnapID = strings.TrimSpace(savedState.LastSnapshotID)
+				gotBucket = strings.TrimSpace(savedState.SnapshotBucket)
+			}
+			if savedState == nil || gotSnapID != wantSnapID || gotBucket != wantBucket {
+				mismatchErr := fmt.Errorf("shared WorkloadState selected snapshot %q (bucket %q) instead of %q (bucket %q)",
+					gotSnapID, gotBucket, wantSnapID, wantBucket)
+				a.log.Info("WARNING: Shared WorkloadState did not select newly committed snapshot",
+					"pod", pod.Name, "logicalKey", sharedTarget.LogicalKey,
+					"wantSnapshotID", wantSnapID, "wantBucket", wantBucket,
+					"gotSnapshotID", gotSnapID, "gotBucket", gotBucket)
+				a.recordWorkloadStateSyncFailure(baseCtx, pod, sm, sharedTarget.LogicalKey, contentUID, mismatchErr, true)
+				if outcome != promoteSucceeded {
+					emitSaved = false
+				} else {
+					eventMsg = fmt.Sprintf("%s (%s; not ready for cross-cluster transfer of this snapshot)", msg, mismatchErr.Error())
+				}
+			}
+		}
+	}
+
+	outerCtx := postPersistOuterContext(baseCtx)
+	if emitSaved {
+		// Use a fresh bounded context because the shared WorkloadState write can outlast commitCtx.
+		evCtx, cancelEv := a.boundedPostPersistContext(baseCtx, outerCtx, pod, 5*time.Second)
+		events.Emit(evCtx, a.clientset, "hibernaut-agent", nodeName, corev1.EventTypeNormal, events.ReasonSnapshotSaved, eventMsg, refs...)
+		if intent.isKueueSuspend {
+			events.Emit(evCtx, a.clientset, "hibernaut-agent", nodeName, corev1.EventTypeNormal, events.ReasonKueueSuspended, eventMsg, refs...)
+		}
+		cancelEv()
+	}
+
+	deleteSkipped := false
 	if intent.disownPod {
-		a.disownAndDeletePod(ctx, pod)
+		if beforeDelete == nil {
+			delCtx, cancelDel := a.boundedPostPersistContext(baseCtx, outerCtx, pod, 10*time.Second)
+			recordDelete(a.disownAndDeletePod(delCtx, pod))
+			cancelDel()
+		} else {
+			hookCtx, cancelHook := a.boundedPostPersistContext(baseCtx, outerCtx, pod, gangFinishCommittedBeforeDeleteTimeout)
+			proceed := beforeDelete(hookCtx)
+			cancelHook()
+			if proceed {
+				delCtx, cancelDel := a.boundedPostPersistContext(baseCtx, outerCtx, pod, 10*time.Second)
+				recordDelete(a.disownAndDeletePod(delCtx, pod))
+				cancelDel()
+			} else {
+				deleteSkipped = true
+				a.log.Info("Skipping synchronous pod deletion until gang MemberCommitted is confirmed",
+					"pod", pod.Name, "contentUID", contentUID)
+			}
+		}
 	}
 
 	if outcome != promoteSucceeded {
-		return
+		return deleteSkipped, outcome
 	}
 
 	// Retain prevCommittedID (N-1) in GCS so can fall back to N-1 if N fails restore;
@@ -358,9 +490,10 @@ func (a *HibernautAgent) promoteCommittedCaptureWithEarlyStatus(
 	if a.gcsClient != nil && evictedPrevID != "" && evictedPrevID != contentUID && evictedPrevID != prevCommittedID {
 		a.deleteEvictedSnapshotAfterCommit(pod, contentUID, uploadBucket, evictedPrevID, evictedPrevBucket, containerName)
 	}
+	return deleteSkipped, outcome
 }
 
-func (a *HibernautAgent) recordWorkloadStateSyncFailure(ctx context.Context, pod *corev1.Pod, sm *unstructured.Unstructured, logicalKey, lastSnapID string, saveErr error) {
+func (a *HibernautAgent) recordWorkloadStateSyncFailure(ctx context.Context, pod *corev1.Pod, sm *unstructured.Unstructured, logicalKey, lastSnapID string, saveErr error, bypassRateLimit bool) {
 	metrics.RecordWorkloadStateSyncFailure("agent")
 	if a != nil && a.metrics != nil && a.metrics != metrics.Default() {
 		a.metrics.RecordWorkloadStateSyncFailure("agent")
@@ -374,7 +507,7 @@ func (a *HibernautAgent) recordWorkloadStateSyncFailure(ctx context.Context, pod
 		a.lastWorkloadStateEvAt = make(map[string]time.Time)
 	}
 	lastAt := a.lastWorkloadStateEvAt[logicalKey]
-	if !lastAt.IsZero() && now.Sub(lastAt) < workloadStateSyncEventMinInterval {
+	if !bypassRateLimit && !lastAt.IsZero() && now.Sub(lastAt) < workloadStateSyncEventMinInterval {
 		a.workloadStateEventMu.Unlock()
 		return
 	}
@@ -385,10 +518,14 @@ func (a *HibernautAgent) recordWorkloadStateSyncFailure(ctx context.Context, pod
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	evCtx, cancelEv := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+	evCtx, cancelEv := a.boundedPostPersistContext(baseCtx, postPersistOuterContext(baseCtx), pod, 5*time.Second)
 	defer cancelEv()
+	bucket := "unknown"
+	if a.gcsClient != nil {
+		bucket = cmp.Or(a.gcsClient.Bucket, "unknown")
+	}
 	msg := fmt.Sprintf("Failed to sync cross-cluster WorkloadState for %s (snapshot %s) to %s bucket %s: %v",
-		logicalKey, lastSnapID, storageLabelForClient(a.gcsClient), cmp.Or(a.gcsClient.Bucket, "unknown"), saveErr)
+		logicalKey, lastSnapID, storageLabelForClient(a.gcsClient), bucket, saveErr)
 	refs := a.eventRefsForPod(evCtx, pod, sm)
 	events.Emit(evCtx, a.clientset, "hibernaut-agent", a.effectiveNodeName(), corev1.EventTypeWarning, events.ReasonWorkloadStateSyncFailed, msg, refs...)
 }
@@ -400,16 +537,131 @@ const (
 	workloadStateShutdownSafetyMargin  = 2 * time.Second
 )
 
+var workloadStatePreSaveMaxTimeout = 10 * time.Second
+
 func (a *HibernautAgent) markProcessShuttingDown() {
 	if a == nil {
 		return
 	}
 	a.agentShuttingDown.Store(true)
+	var resetCancels []context.CancelFunc
 	a.mu.Lock()
 	if a.processShutdownAt.IsZero() {
 		a.processShutdownAt = time.Now()
 	}
+	for _, job := range a.healthyResetInFlight {
+		if job != nil {
+			job.canceled = true
+			if job.cancel != nil {
+				resetCancels = append(resetCancels, job.cancel)
+			}
+		}
+	}
 	a.mu.Unlock()
+	for _, fn := range resetCancels {
+		fn()
+	}
+	a.cancelAllRuntimeWarms()
+}
+
+type postPersistOuterCtxKey struct{}
+
+func withPostPersistOuterContext(ctx, outer context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if outer == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, postPersistOuterCtxKey{}, outer)
+}
+
+func postPersistOuterContext(ctx context.Context) context.Context {
+	if ctx != nil {
+		if outer, ok := ctx.Value(postPersistOuterCtxKey{}).(context.Context); ok && outer != nil {
+			return outer
+		}
+	}
+	return ctx
+}
+
+// hardShutdownDeadline returns the earliest active hard shutdown deadline for
+// the agent or Pod without applying a minimum floor, so post-persist cleanup
+// never extends past an exhausted shutdown window. It intentionally omits a
+// synthetic Spot preemptionDetectedAt cap: the agent runs as
+// system-node-critical, and preemptionDetectedAt is latched across multiple
+// shutdown origins rather than marking kubelet shutdown start or a reliable VM
+// stop time. Post-persist work remains bounded by PENDING_STOP, agent SIGTERM
+// (processShutdownAt), Pod DeletionTimestamp on kubelet shutdown disruption,
+// and the per-action 5-15s budgets.
+func (a *HibernautAgent) hardShutdownDeadline(pod *corev1.Pod, now time.Time) (time.Time, bool) {
+	var (
+		best time.Time
+		ok   bool
+	)
+	consider := func(dl time.Time) {
+		if !ok || dl.Before(best) {
+			best = dl
+			ok = true
+		}
+	}
+	if a != nil {
+		if dl, hasPending := a.activePendingStopDeadline(now); hasPending {
+			consider(dl)
+		}
+		a.mu.Lock()
+		procStopAt := a.processShutdownAt
+		a.mu.Unlock()
+		if !procStopAt.IsZero() {
+			consider(procStopAt.Add(agentProcessShutdownPersistBudget))
+		}
+	}
+	if pod != nil && hasKubeletShutdownDisruption(pod) && pod.DeletionTimestamp != nil {
+		consider(pod.DeletionTimestamp.Time)
+	}
+	return best, ok
+}
+
+// boundedPostPersistContext derives a fresh bounded context detached from
+// base's cancellation so a slow WorkloadState persist outlasting commitCtx does
+// not starve post-persist finalization. It caps the budget by outer's remaining
+// deadline when outer is still live (and by any active hard shutdown deadline).
+func (a *HibernautAgent) boundedPostPersistContext(base, outer context.Context, pod *corev1.Pod, budget time.Duration) (context.Context, context.CancelFunc) {
+	if base == nil {
+		base = context.Background()
+	}
+	now := time.Now()
+	deadline := now.Add(budget)
+	if outer != nil && outer.Err() == nil {
+		if dl, ok := outer.Deadline(); ok && dl.After(now) && dl.Before(deadline) {
+			deadline = dl
+		}
+	}
+	if dl, ok := a.hardShutdownDeadline(pod, now); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	return context.WithDeadline(context.WithoutCancel(base), deadline)
+}
+
+// postPreSaveContext returns a fresh bounded context detached from ctx's
+// cancellation after a WorkloadState pre-save so subsequent CR status writes,
+// events, and Pod deletion never inherit a spent operation deadline. When a
+// hard shutdown deadline applies, it clamps to the remaining budget with a
+// non-zero floor so it never returns an already-expired context.
+func (a *HibernautAgent) postPreSaveContext(ctx context.Context, pod *corev1.Pod, budget time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := budget
+	now := time.Now()
+	if dl, ok := a.hardShutdownDeadline(pod, now); ok {
+		rem := dl.Sub(now)
+		floor := min(minWorkloadStatePersistTimeout, budget)
+		if rem < timeout {
+			timeout = max(rem, floor)
+		}
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
 }
 
 func (a *HibernautAgent) persistWorkloadStateTimeout(pod *corev1.Pod) time.Duration {
@@ -471,17 +723,196 @@ func (a *HibernautAgent) persistWorkloadStateTimeout(pod *corev1.Pod) time.Durat
 	return budget
 }
 
-func (a *HibernautAgent) persistWorkloadState(ctx context.Context, pod *corev1.Pod, sm *unstructured.Unstructured, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, phase string) {
-	a.persistWorkloadStateExcludingSnapshots(ctx, pod, sm, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, phase)
+var workloadStateRetryBackoffs = []time.Duration{50 * time.Millisecond, 150 * time.Millisecond}
+
+type restoreAttemptEpochKey struct {
+	crUID      string
+	snapshotID string
+	bucket     string
+	attempt    int64
 }
 
-func (a *HibernautAgent) persistWorkloadStateExcludingSnapshots(ctx context.Context, pod *corev1.Pod, sm *unstructured.Unstructured, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, phase string, excludedSnapshotIDs ...string) {
-	if a.gcsClient == nil {
+type restoreAttemptEpoch struct {
+	key      restoreAttemptEpochKey
+	epoch    uint64
+	observed bool
+	slot     gcsstore.WorkloadStateSlot
+	hasSlot  bool
+}
+
+type workloadStatePersistOpts struct {
+	excludedSnapshotIDs   []string
+	newSnapshotCommit     bool
+	bumpResetEpoch        bool
+	resetSnapshotID       string
+	resetSnapshotBucket   string
+	expectedResetEpoch    *uint64
+	expectedResetSlot     *gcsstore.WorkloadStateSlot
+	resetSkipped          *bool
+	onlyIfExists          bool
+	slotUpdate            *gcsstore.WorkloadStateSlot
+	observedResetEpoch    uint64
+	hasObservedResetEpoch bool
+	retryOnFailure        bool
+	respectCancel         bool
+	maxTimeout            time.Duration
+}
+
+func (a *HibernautAgent) resolveDeploymentTemplateHashV2(ctx context.Context, pod *corev1.Pod, sm *unstructured.Unstructured) string {
+	podHash := ""
+	if pod != nil && pod.Labels != nil {
+		podHash = strings.TrimSpace(pod.Labels[workload.LabelPodTemplateHash])
+	}
+	if a != nil && a.clientset != nil && pod != nil {
+		if rsRef, hasRS := workload.FindControllerOwnerRef(pod, workload.KindReplicaSet); hasRS {
+			if rs, err := a.clientset.AppsV1().ReplicaSets(pod.Namespace).Get(ctx, rsRef.Name, metav1.GetOptions{}); err == nil && rs != nil {
+				uidOK := rsRef.UID == "" || rs.UID == "" || rs.UID == rsRef.UID
+				rsHash := strings.TrimSpace(rs.Labels[workload.LabelPodTemplateHash])
+				if uidOK && (podHash == "" || rsHash == "" || rsHash == podHash) {
+					if th2, thErr := workload.ComputeTemplateHashV2(&rs.Spec.Template); thErr == nil {
+						return th2
+					}
+				}
+			}
+		}
+	}
+	if sm != nil && sm.Object != nil {
+		if storedTH2 := strings.TrimSpace(sm.GetAnnotations()[workload.AnnotationTemplateHashV2]); workload.IsValidTemplateHashV2(storedTH2) {
+			smHash, _, _ := unstructured.NestedString(sm.Object, "status", "templateHash")
+			smHash = strings.TrimSpace(smHash)
+			if podHash == "" || smHash == "" || smHash == podHash {
+				return storedTH2
+			}
+		}
+	}
+	return ""
+}
+
+func (a *HibernautAgent) recordRestoreAttemptEpoch(podUID, crUID, snapshotID, bucket string, attempt int64, epoch uint64) {
+	a.recordRestoreAttemptEpochWithSlot(podUID, crUID, snapshotID, bucket, attempt, epoch, nil)
+}
+
+func (a *HibernautAgent) recordRestoreAttemptEpochWithSlot(podUID, crUID, snapshotID, bucket string, attempt int64, epoch uint64, slot *gcsstore.WorkloadStateSlot) {
+	if a == nil {
 		return
+	}
+	podUID = strings.TrimSpace(podUID)
+	snapshotID = strings.TrimSpace(snapshotID)
+	if podUID == "" || snapshotID == "" {
+		return
+	}
+	entry := restoreAttemptEpoch{
+		key: restoreAttemptEpochKey{
+			crUID:      strings.TrimSpace(crUID),
+			snapshotID: snapshotID,
+			bucket:     strings.TrimSpace(bucket),
+			attempt:    attempt,
+		},
+		epoch:    epoch,
+		observed: true,
+	}
+	if slot != nil {
+		entry.slot = *slot
+		entry.hasSlot = true
+	}
+	a.mu.Lock()
+	if a.restoreAttemptEpochs == nil {
+		a.restoreAttemptEpochs = make(map[string]restoreAttemptEpoch)
+	}
+	a.restoreAttemptEpochs[podUID] = entry
+	a.mu.Unlock()
+}
+
+func (a *HibernautAgent) clearRestoreAttemptEpoch(podUID string) {
+	if a == nil {
+		return
+	}
+	podUID = strings.TrimSpace(podUID)
+	if podUID == "" {
+		return
+	}
+	a.mu.Lock()
+	delete(a.restoreAttemptEpochs, podUID)
+	a.mu.Unlock()
+}
+
+func (a *HibernautAgent) lookupRestoreAttemptEpoch(podUID, crUID, snapshotID, bucket string, attempt int64) (uint64, bool) {
+	if a == nil {
+		return 0, false
+	}
+	podUID = strings.TrimSpace(podUID)
+	if podUID == "" {
+		return 0, false
+	}
+	want := restoreAttemptEpochKey{
+		crUID:      strings.TrimSpace(crUID),
+		snapshotID: strings.TrimSpace(snapshotID),
+		bucket:     strings.TrimSpace(bucket),
+		attempt:    attempt,
+	}
+	a.mu.Lock()
+	entry, ok := a.restoreAttemptEpochs[podUID]
+	a.mu.Unlock()
+	if !ok || !entry.observed || entry.key != want {
+		return 0, false
+	}
+	return entry.epoch, true
+}
+
+func (a *HibernautAgent) workloadStateClientHasHMACKey(c *gcsstore.Client) bool {
+	return c != nil && (len(c.ManifestHMACKey) > 0 || len(c.PreviousManifestHMACKey) > 0)
+}
+
+func (a *HibernautAgent) loadVerifiedWorkloadStateV2(ctx context.Context, pod *corev1.Pod) (*gcsstore.WorkloadState, error) {
+	if a == nil || a.gcsClient == nil || pod == nil {
+		return nil, nil
 	}
 	target, ok := resolvePodMigrationTarget(pod)
 	if !ok || target.LogicalKey == "" {
-		return
+		return nil, nil
+	}
+	stateClient := a.clientForPodAndBucket(pod, a.gcsClient.Bucket).WithNamespace("")
+	if !a.workloadStateClientHasHMACKey(stateClient) {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	loadTimeout := min(5*time.Second, a.persistWorkloadStateTimeout(pod))
+	loadCtx, cancel := context.WithTimeout(ctx, loadTimeout)
+	defer cancel()
+	ws, err := stateClient.LoadWorkloadState(loadCtx, target.LogicalKey)
+	if err != nil {
+		return nil, err
+	}
+	if ws == nil || !ws.V2Verified || ws.Ext == nil {
+		return nil, nil
+	}
+	return ws, nil
+}
+
+func (a *HibernautAgent) persistWorkloadState(ctx context.Context, pod *corev1.Pod, sm *unstructured.Unstructured, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, phase string) {
+	a.persistWorkloadStateWithOptions(ctx, pod, sm, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, phase, workloadStatePersistOpts{})
+}
+
+func (a *HibernautAgent) persistWorkloadStateExcludingSnapshots(ctx context.Context, pod *corev1.Pod, sm *unstructured.Unstructured, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, phase string, excludedSnapshotIDs ...string) {
+	a.persistWorkloadStateWithOptions(ctx, pod, sm, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, phase, workloadStatePersistOpts{
+		excludedSnapshotIDs: excludedSnapshotIDs,
+	})
+}
+
+func (a *HibernautAgent) persistWorkloadStateWithOptions(ctx context.Context, pod *corev1.Pod, sm *unstructured.Unstructured, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, phase string, opts workloadStatePersistOpts) bool {
+	_, ok := a.persistWorkloadStateWithResult(ctx, pod, sm, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, phase, opts)
+	return ok
+}
+
+func (a *HibernautAgent) persistWorkloadStateWithResult(ctx context.Context, pod *corev1.Pod, sm *unstructured.Unstructured, containerName, lastSnapID, lastSnapBucket, prevSnapID, prevSnapBucket, phase string, opts workloadStatePersistOpts) (*gcsstore.WorkloadState, bool) {
+	if a.gcsClient == nil {
+		return nil, false
+	}
+	target, ok := resolvePodMigrationTarget(pod)
+	if !ok || target.LogicalKey == "" {
+		return nil, false
 	}
 	if target.WorkloadKind == workload.KindPod && sm != nil && sm.Object != nil {
 		if sk, _, _ := unstructured.NestedString(sm.Object, "spec", "workloadKind"); strings.TrimSpace(sk) != "" {
@@ -494,13 +925,23 @@ func (a *HibernautAgent) persistWorkloadStateExcludingSnapshots(ctx context.Cont
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	persistCtx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), a.persistWorkloadStateTimeout(pod))
+	persistTimeout := a.persistWorkloadStateTimeout(pod)
+	if opts.maxTimeout > 0 && opts.maxTimeout < persistTimeout {
+		persistTimeout = opts.maxTimeout
+	}
+	parentCtx := context.WithoutCancel(ctx)
+	if opts.respectCancel {
+		parentCtx = ctx
+	}
+	persistCtx, cancelPersist := context.WithTimeout(parentCtx, persistTimeout)
 	defer cancelPersist()
 
 	stateClient := a.clientForPodAndBucket(pod, a.gcsClient.Bucket).WithNamespace("")
-	if strings.TrimSpace(lastSnapID) == "" && len(excludedSnapshotIDs) == 0 {
-		_ = stateClient.DeleteWorkloadState(persistCtx, target.LogicalKey)
-		return
+	if strings.TrimSpace(lastSnapID) == "" && len(opts.excludedSnapshotIDs) == 0 {
+		if opts.onlyIfExists {
+			return nil, true
+		}
+		return nil, stateClient.DeleteWorkloadState(persistCtx, target.LogicalKey) == nil
 	}
 	var preempts, coldRestarts int64
 	var activeRestoreSnap string
@@ -508,8 +949,9 @@ func (a *HibernautAgent) persistWorkloadStateExcludingSnapshots(ctx context.Cont
 		preempts, _, _ = unstructured.NestedInt64(sm.Object, "status", "preemptionCount")
 		coldRestarts, _, _ = unstructured.NestedInt64(sm.Object, "status", "coldRestartCount")
 		activeRestoreSnap, _, _ = unstructured.NestedString(sm.Object, "status", "activeRestoreSnapshotID")
-		if strings.TrimSpace(lastSnapID) != "" && lastSnapBucket == "" {
+		if strings.TrimSpace(lastSnapID) != "" && strings.TrimSpace(lastSnapBucket) == "" {
 			lastSnapBucket, _, _ = unstructured.NestedString(sm.Object, "status", "snapshotBucket")
+			lastSnapBucket = strings.TrimSpace(lastSnapBucket)
 		}
 		if strings.TrimSpace(prevSnapID) != "" && prevSnapBucket == "" {
 			prevSnapBucket, _, _ = unstructured.NestedString(sm.Object, "status", "previousSnapshotBucket")
@@ -561,7 +1003,38 @@ func (a *HibernautAgent) persistWorkloadStateExcludingSnapshots(ctx context.Cont
 		specFingerprint = workload.ComputePodSpecFingerprint(target.WorkloadKind, &pod.Spec)
 	}
 	lastCreatedAt, prevCreatedAt := snapshotCreatedAtsForState(sm, lastSnapID, prevSnapID)
-	if saveErr := stateClient.SaveWorkloadStateExcludingSnapshots(persistCtx, gcsstore.WorkloadState{
+	trimmedLastBkt := strings.TrimSpace(lastSnapBucket)
+	trimmedPrevBkt := strings.TrimSpace(prevSnapBucket)
+	var templateHashV2 string
+	if target.WorkloadKind == workload.KindDeployment && (strings.TrimSpace(lastSnapID) != "" || strings.EqualFold(strings.TrimSpace(phase), "Failed")) {
+		templateHashV2 = a.resolveDeploymentTemplateHashV2(persistCtx, pod, sm)
+	}
+	var ext *gcsstore.WorkloadStateExt
+	if opts.newSnapshotCommit || opts.bumpResetEpoch || opts.slotUpdate != nil || templateHashV2 != "" {
+		var inEpoch uint64
+		if opts.hasObservedResetEpoch {
+			inEpoch = opts.observedResetEpoch
+		}
+		ext = &gcsstore.WorkloadStateExt{
+			V:              gcsstore.WorkloadStateExtVersion,
+			TemplateHashV2: templateHashV2,
+			ResetEpoch:     inEpoch,
+		}
+		if opts.slotUpdate != nil && strings.TrimSpace(opts.slotUpdate.SnapshotID) != "" {
+			slot := *opts.slotUpdate
+			slot.SnapshotID = strings.TrimSpace(slot.SnapshotID)
+			slot.Bucket = strings.TrimSpace(slot.Bucket)
+			if slot.Bucket == "" {
+				if slot.SnapshotID == strings.TrimSpace(lastSnapID) {
+					slot.Bucket = trimmedLastBkt
+				} else if slot.SnapshotID == strings.TrimSpace(prevSnapID) {
+					slot.Bucket = trimmedPrevBkt
+				}
+			}
+			ext.Slots = []gcsstore.WorkloadStateSlot{slot}
+		}
+	}
+	statePayload := gcsstore.WorkloadState{
 		LogicalKey:                target.LogicalKey,
 		Namespace:                 target.Namespace,
 		WorkloadKind:              target.WorkloadKind,
@@ -573,10 +1046,10 @@ func (a *HibernautAgent) persistWorkloadStateExcludingSnapshots(ctx context.Cont
 		SpecFingerprint:           specFingerprint,
 		ContainerName:             containerName,
 		LastSnapshotID:            lastSnapID,
-		SnapshotBucket:            strings.TrimSpace(lastSnapBucket),
+		SnapshotBucket:            trimmedLastBkt,
 		LastSnapshotCreatedAt:     lastCreatedAt,
 		PreviousSnapshotID:        prevSnapID,
-		PreviousSnapshotBucket:    strings.TrimSpace(prevSnapBucket),
+		PreviousSnapshotBucket:    trimmedPrevBkt,
 		PreviousSnapshotCreatedAt: prevCreatedAt,
 		ActiveRestoreSnapshotID:   strings.TrimSpace(activeRestoreSnap),
 		Phase:                     phase,
@@ -584,10 +1057,53 @@ func (a *HibernautAgent) persistWorkloadStateExcludingSnapshots(ctx context.Cont
 		ColdRestartCount:          coldRestarts,
 		FallbackPolicy:            getFallbackPolicy(pod),
 		UpdatedAt:                 time.Now().UTC(),
-	}, excludedSnapshotIDs...); saveErr != nil {
-		a.log.Error(saveErr, "Failed to persist cross-cluster WorkloadState to GCS", "logicalKey", target.LogicalKey, "snapshotID", lastSnapID)
-		a.recordWorkloadStateSyncFailure(persistCtx, pod, sm, target.LogicalKey, lastSnapID, saveErr)
+		Ext:                       ext,
 	}
+	saveOpts := gcsstore.WorkloadStateSaveOptions{
+		ExcludedSnapshotIDs: opts.excludedSnapshotIDs,
+		NewSnapshotCommit:   opts.newSnapshotCommit,
+		BumpResetEpoch:      opts.bumpResetEpoch,
+		ResetSnapshotID:     opts.resetSnapshotID,
+		ResetSnapshotBucket: opts.resetSnapshotBucket,
+		ExpectedResetEpoch:  opts.expectedResetEpoch,
+		ExpectedResetSlot:   opts.expectedResetSlot,
+		ResetSkipped:        opts.resetSkipped,
+		InheritResetEpoch:   !opts.hasObservedResetEpoch,
+		OnlyIfExists:        opts.onlyIfExists,
+	}
+	saved, saveErr := stateClient.SaveWorkloadStateWithOptions(persistCtx, statePayload, saveOpts)
+	if saveErr != nil && opts.retryOnFailure {
+		for _, delay := range workloadStateRetryBackoffs {
+			if persistCtx.Err() != nil || a.agentShuttingDown.Load() {
+				break
+			}
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-persistCtx.Done():
+					timer.Stop()
+				case <-timer.C:
+				}
+				if persistCtx.Err() != nil || a.agentShuttingDown.Load() {
+					break
+				}
+			}
+			statePayload.UpdatedAt = time.Now().UTC()
+			saved, saveErr = stateClient.SaveWorkloadStateWithOptions(persistCtx, statePayload, saveOpts)
+			if saveErr == nil {
+				break
+			}
+		}
+	}
+	if saveErr != nil {
+		if opts.respectCancel && (errors.Is(ctx.Err(), context.Canceled) || a.agentShuttingDown.Load()) {
+			return nil, false
+		}
+		a.log.Error(saveErr, "Failed to persist cross-cluster WorkloadState to GCS", "logicalKey", target.LogicalKey, "snapshotID", lastSnapID)
+		a.recordWorkloadStateSyncFailure(withPostPersistOuterContext(persistCtx, postPersistOuterContext(ctx)), pod, sm, target.LogicalKey, lastSnapID, saveErr, opts.newSnapshotCommit)
+		return nil, false
+	}
+	return saved, true
 }
 
 // snapshotCreatedAtsForState returns the commit timestamps that sm's status records for
@@ -892,6 +1408,68 @@ func resolvePodContainerHostPID(ctx context.Context, rt snapshotruntime.Runtime,
 	return pid, err
 }
 
+var (
+	fixedIdentityDeleteObserveTimeout  = 2 * time.Second
+	fixedIdentityDeleteObserveInterval = 50 * time.Millisecond
+)
+
+// waitForPodDeletionObserved waits until pod carries a DeletionTimestamp, is gone,
+// or has been replaced by a different UID so kubelet will not respawn a
+// restartPolicy=Always container once the stopped source container is killed.
+func (a *HibernautAgent) waitForPodDeletionObserved(ctx context.Context, pod *corev1.Pod) bool {
+	if a == nil || pod == nil {
+		return false
+	}
+	if pod.DeletionTimestamp != nil {
+		return true
+	}
+	wantUID := pod.UID
+	hasLister := a.podLister != nil && a.podInformerSynced != nil && a.podInformerSynced()
+	if !hasLister && a.clientset == nil {
+		return false
+	}
+	check := func() bool {
+		if a.podLister != nil && a.podInformerSynced != nil && a.podInformerSynced() {
+			cached, err := a.podLister.Pods(pod.Namespace).Get(pod.Name)
+			if apierrors.IsNotFound(err) {
+				return true
+			}
+			if err == nil && cached != nil && ((wantUID != "" && cached.UID != wantUID) || cached.DeletionTimestamp != nil) {
+				return true
+			}
+		}
+		if a.clientset != nil {
+			live, err := a.clientset.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+			if apierrors.IsNotFound(err) {
+				return true
+			}
+			if err == nil && live != nil && ((wantUID != "" && live.UID != wantUID) || live.DeletionTimestamp != nil) {
+				return true
+			}
+		}
+		return false
+	}
+	if check() {
+		return true
+	}
+	interval := fixedIdentityDeleteObserveInterval
+	if interval <= 0 {
+		interval = 50 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+			if check() {
+				return true
+			}
+		}
+	}
+}
+
 func (a *HibernautAgent) terminateFixedIdentityContainerBestEffort(ctx context.Context, pod *corev1.Pod) {
 	if a == nil || a.rt == nil || pod == nil || len(pod.Spec.Containers) == 0 {
 		return
@@ -907,8 +1485,12 @@ func (a *HibernautAgent) terminateFixedIdentityContainerBestEffort(ctx context.C
 	termCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if containerID == "" {
-		if resolved, err := resolvePodContainerID(termCtx, a.rt, pod, containerName); err == nil && resolved != "" {
-			containerID = resolved
+		// Never resolve a FixedPodIdentity container by Pod name alone, which could
+		// target a replacement Pod sharing the same ordinal name.
+		if uidRT, ok := a.rt.(snapshotruntime.PodUIDRuntime); ok && strings.TrimSpace(string(pod.UID)) != "" {
+			if resolved, err := uidRT.ResolveContainerIDByPodUID(termCtx, pod.Name, pod.Namespace, strings.TrimSpace(string(pod.UID)), containerName); err == nil && resolved != "" {
+				containerID = resolved
+			}
 		}
 	}
 	if containerID != "" {
@@ -916,40 +1498,56 @@ func (a *HibernautAgent) terminateFixedIdentityContainerBestEffort(ctx context.C
 	}
 }
 
-func (a *HibernautAgent) disownAndDeletePod(ctx context.Context, pod *corev1.Pod) {
+func (a *HibernautAgent) disownAndDeletePod(ctx context.Context, pod *corev1.Pod) bool {
 	if pod == nil {
-		return
+		return false
 	}
 	fixedIdentity := false
 	if t, ok := resolvePodMigrationTarget(pod); ok && t.FixedPodIdentity {
 		fixedIdentity = true
-		// Stop the checkpointed ordinal container in CRI before zero-grace pod deletion so
-		// restartPolicy=Always cannot respawn it or hold GPUs when the recreated ordinal schedules.
-		a.terminateFixedIdentityContainerBestEffort(ctx, pod)
 	}
+	// For FixedPodIdentity Pods, request graceful Pod deletion first so kubelet
+	// observes DeletionTimestamp and does not respawn a restartPolicy=Always
+	// container. Capture callers then wait for DeletionTimestamp and run the
+	// identity-checked local kill of the stopped source container; if the delete
+	// itself fails, terminate the original container in CRI directly.
 	if a.useControllerProxy() {
 		action := internalauth.ActionDisownAndDeletePod
 		if fixedIdentity {
 			action = internalauth.ActionDeleteFixedIdentityPod
 		}
-		if _, err := a.callControllerAgentAction(ctx, internalauth.AgentActionRequest{
+		resp, err := a.callControllerAgentAction(ctx, internalauth.AgentActionRequest{
 			Action:         action,
 			PodNamespace:   pod.Namespace,
 			PodName:        pod.Name,
 			ExpectedPodUID: string(pod.UID),
-		}); err != nil {
+		})
+		if err != nil {
 			a.log.Error(err, "Controller proxy pod delete failed", "pod", pod.Name, "action", action)
+			if fixedIdentity {
+				a.terminateFixedIdentityContainerBestEffort(ctx, pod)
+			}
+			return false
 		}
-		return
+		if fixedIdentity && resp.Skipped {
+			return false
+		}
+		return true
 	}
 	if a.clientset == nil {
-		return
+		if fixedIdentity {
+			a.terminateFixedIdentityContainerBestEffort(ctx, pod)
+		}
+		return false
 	}
 	if !fixedIdentity && !a.disownPodMetadataOnly(ctx, pod) {
 		a.log.Error(nil, "Refusing to force-delete still-owned Pod after disownment failed", "pod", pod.Name)
-		return
+		return false
 	}
 	grace := int64(0)
+	if fixedIdentity {
+		grace = 5
+	}
 	delOpts := metav1.DeleteOptions{
 		GracePeriodSeconds: &grace,
 	}
@@ -957,7 +1555,14 @@ func (a *HibernautAgent) disownAndDeletePod(ctx context.Context, pod *corev1.Pod
 		uid := pod.UID
 		delOpts.Preconditions = &metav1.Preconditions{UID: &uid}
 	}
-	_ = a.clientset.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, delOpts)
+	if err := a.clientset.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, delOpts); err != nil && !apierrors.IsNotFound(err) {
+		a.log.Error(err, "Direct pod delete failed", "pod", pod.Name, "fixedIdentity", fixedIdentity)
+		if fixedIdentity {
+			a.terminateFixedIdentityContainerBestEffort(ctx, pod)
+		}
+		return false
+	}
+	return true
 }
 
 func extractCommittedAndPreviousSnapshotInfo(sm *unstructured.Unstructured) (string, string, string, string, string) {
@@ -1156,8 +1761,25 @@ func (a *HibernautAgent) handleFailedCheckpointOrUploadWithSourceState(
 	failErr error,
 	earlyStatusPersisted *atomic.Bool,
 	earlyStatusDone <-chan struct{},
-) {
+) bool {
+	return a.handleFailedCheckpointOrUploadWithGang(ctx, pod, failedContentUID, failedBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID, containerName, containerID, extraTargets, sourceAlreadyKilled, start, intent, failErr, earlyStatusPersisted, earlyStatusDone, nil)
+}
+
+func (a *HibernautAgent) handleFailedCheckpointOrUploadWithGang(
+	ctx context.Context,
+	pod *corev1.Pod,
+	failedContentUID, failedBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID, containerName, containerID string,
+	extraTargets []capturedHostPID,
+	sourceAlreadyKilled bool,
+	start time.Time,
+	intent captureIntent,
+	failErr error,
+	earlyStatusPersisted *atomic.Bool,
+	earlyStatusDone <-chan struct{},
+	gangCut *gangCutSession,
+) bool {
 	quotaExhausted := gcsstore.IsQuotaExhausted(failErr)
+	commitVerifyUncertain := quotaExhausted
 	// (#642): Before treating the capture as failed or deleting any objects, check
 	// whether gcs-index.json actually committed in GCS right before the timeout/RPC error.
 	// Skip the remote verification retry loop when storage quota exhaustion already fast-failed.
@@ -1179,8 +1801,22 @@ func (a *HibernautAgent) handleFailedCheckpointOrUploadWithSourceState(
 			}
 			summary := fmt.Sprintf(" [%s recovered commit: %.1f MiB across %d chunks to %s://%s/%s/%s]",
 				storageLabel, mb, idx.TotalChunks, storageScheme, failedClient.Bucket, failedClient.Prefix, failedContentUID)
-			a.promoteCommittedCaptureWithEarlyStatus(ctx, pod, failedContentUID, failedClient.Bucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, containerName, start, localDur, idx.TotalBytes, 0, summary, intent, earlyStatusPersisted, earlyStatusDone)
-			return
+			if gangCut != nil {
+				deleteSkipped, outcome := a.promoteCommittedCaptureDetailed(ctx, pod, failedContentUID, failedClient.Bucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, containerName, start, localDur, idx.TotalBytes, 0, summary, intent, earlyStatusPersisted, earlyStatusDone, gangBeforeDeleteHook(gangCut, failedContentUID), nil)
+				_, _, _ = a.finishGangAfterPromotion(ctx, pod, gangCut, failedContentUID, deleteSkipped, outcome)
+			} else {
+				a.promoteCommittedCaptureWithEarlyStatus(ctx, pod, failedContentUID, failedClient.Bucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, containerName, start, localDur, idx.TotalBytes, 0, summary, intent, earlyStatusPersisted, earlyStatusDone)
+			}
+			return true
+		}
+		if vErr != nil {
+			if isGangPod(pod) {
+				if !gcsstore.IsHTTPStatusCode(vErr, http.StatusNotFound) {
+					commitVerifyUncertain = true
+				}
+			} else if gcsstore.IsTransientVerificationError(vErr) || isTimeoutOrCancelError(vErr) {
+				commitVerifyUncertain = true
+			}
 		}
 	}
 
@@ -1193,6 +1829,10 @@ func (a *HibernautAgent) handleFailedCheckpointOrUploadWithSourceState(
 			// goes to status rollback; controller orphan GC cleans uncommitted in-progress.json chunks.
 			partialNote = " (partial uncommitted objects deferred to controller orphan GC after timeout)"
 			a.log.Info("Skipping synchronous partial snapshot deletion after capture timeout/cancellation; controller orphan GC will clean uncommitted objects",
+				"contentUID", failedContentUID, "bucket", failedBucket)
+		} else if isGangPod(pod) && commitVerifyUncertain {
+			partialNote = " (gang snapshot cleanup deferred to controller GC because commit status is unverified)"
+			a.log.Info("Deferring failed gang snapshot cleanup to controller GC because commit status could not be ruled out",
 				"contentUID", failedContentUID, "bucket", failedBucket)
 		} else {
 			// Roll back Hibernaut.status, WorkloadState, and pod disownment FIRST
@@ -1358,7 +1998,7 @@ func (a *HibernautAgent) handleFailedCheckpointOrUploadWithSourceState(
 			if intent.disownPod {
 				a.disownAndDeletePod(ctx, pod)
 			}
-			return
+			return false
 		}
 	} else if prevCommittedID != "" && maxAge > 0 {
 		prevCreatedAt := a.resolveAgentSnapshotCreatedAt(ctx, pod, currentSM, prevCommittedID, prevCommittedBucket, containerName)
@@ -1425,7 +2065,7 @@ func (a *HibernautAgent) handleFailedCheckpointOrUploadWithSourceState(
 		if intent.disownPod {
 			a.disownAndDeletePod(ctx, pod)
 		}
-		return
+		return false
 	}
 
 	failMsg := failErr.Error() + partialNote
@@ -1462,6 +2102,7 @@ func (a *HibernautAgent) handleFailedCheckpointOrUploadWithSourceState(
 	// Under fallbackPolicy=Fail, keep the pod owned by its parent Job/JobSet so
 	// controller/webhook terminal enforcement halts the workload instead of hiding
 	// the failure via pod disownment.
+	return false
 }
 
 func getFallbackPolicy(pod *corev1.Pod) string {
@@ -1491,6 +2132,11 @@ func (a *HibernautAgent) deleteEvictedSnapshotAfterCommit(pod *corev1.Pod, newCo
 	if a.gcsClient == nil || evictedSnapshotID == "" || evictedSnapshotID == newCommittedID {
 		return
 	}
+	if shouldDeferCommittedGangSnapshotDelete(pod, nil) {
+		a.log.Info("Deferring evicted N-2 gang snapshot deletion to controller GC",
+			"pod", pod.Name, "evictedSnapshotID", evictedSnapshotID, "bucket", evictedSnapshotBucket)
+		return
+	}
 	bgCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
@@ -1507,6 +2153,11 @@ func (a *HibernautAgent) deleteEvictedSnapshotAfterCommit(pod *corev1.Pod, newCo
 			return
 		}
 		sm = fetched
+		if shouldDeferCommittedGangSnapshotDelete(pod, sm) {
+			a.log.Info("Deferring evicted N-2 gang snapshot deletion to controller GC",
+				"evictedSnapshotID", evictedSnapshotID, "bucket", evictedSnapshotBucket, "hibernaut", target.HibernautName)
+			return
+		}
 		now := time.Now()
 		lastID, _, _ := unstructured.NestedString(sm.Object, "status", "lastSnapshotID")
 		prevID, _, _ := unstructured.NestedString(sm.Object, "status", "previousSnapshotID")
@@ -1927,6 +2578,23 @@ func (a *HibernautAgent) prepareControllerlessInPlaceColdRestart(
 	return fmt.Errorf("timed out waiting for restarted container on controllerless pod %s", pod.Name)
 }
 
+func podHasLocalRestoreCompleteSentinel(pod *corev1.Pod) bool {
+	if pod == nil || string(pod.UID) == "" {
+		return false
+	}
+	volName := resolvePodControlVolumeName(pod)
+	for _, baseDir := range []string{hostKubeletPodsDir, altHostKubeletPodsDir} {
+		if strings.TrimSpace(baseDir) == "" {
+			continue
+		}
+		sentinelPath := filepath.Join(baseDir, string(pod.UID), "volumes/kubernetes.io~empty-dir", volName, podcontract.RestoreCompleteFile)
+		if regularSentinelExists(sentinelPath) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *HibernautAgent) checkPodAlreadyRestored(ctx context.Context, pod *corev1.Pod) (bool, error) {
 	if pod == nil {
 		return false, nil
@@ -1940,17 +2608,8 @@ func (a *HibernautAgent) checkPodAlreadyRestored(ctx context.Context, pod *corev
 	// gap 1: Check both local restore-complete filesystem sentinels BEFORE
 	// performing any remote dynamic client Get so transient apiserver errors cannot
 	// re-trigger restore on an already-restored container.
-	if string(pod.UID) != "" {
-		volName := resolvePodControlVolumeName(pod)
-		for _, baseDir := range []string{hostKubeletPodsDir, altHostKubeletPodsDir} {
-			if strings.TrimSpace(baseDir) == "" {
-				continue
-			}
-			sentinelPath := filepath.Join(baseDir, string(pod.UID), "volumes/kubernetes.io~empty-dir", volName, podcontract.RestoreCompleteFile)
-			if regularSentinelExists(sentinelPath) {
-				return true, nil
-			}
-		}
+	if podHasLocalRestoreCompleteSentinel(pod) {
+		return true, nil
 	}
 	if a != nil && a.rt != nil && len(pod.Spec.Containers) > 0 {
 		if hostPID, rErr := resolvePodContainerHostPID(ctx, a.rt, pod, pod.Spec.Containers[0].Name); rErr == nil && hostPID > 0 {

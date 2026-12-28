@@ -17,12 +17,17 @@
 #   1. Extracted /legal/ from the runtime image (CRIU source archive with
 #      verified SHA-256, patch, snapshot_inet_remap.c, BUILD_INSTRUCTIONS.txt,
 #      COPYING, LICENSE, NOTICE, THIRD_PARTY_NOTICES.md, Dockerfile,
-#      snapshot-binaries-dpkg-manifest.txt, and THIRD_PARTY_NOTICES/).
+#      snapshot-binaries-dpkg-manifest.txt, runtime-dpkg-manifest.txt, and
+#      THIRD_PARTY_NOTICES/).
 #   2. Matching Ubuntu 24.04 source packages (.dsc plus all referenced tarballs,
-#      verified against .dsc SHA-256 checksums) for all 12 required GPL/LGPL
-#      source packages backing /snapshot-binaries/{libc,lib}, plus any
-#      additional GPL/LGPL-licensed package detected dynamically in
-#      /legal/snapshot-binaries-dpkg-manifest.txt.
+#      including native .tar.xz and any .asc files, verified against .dsc
+#      Source/Version headers and SHA-256 checksums) for all 12 required
+#      GPL/LGPL source packages backing /snapshot-binaries/{libc,lib}, all 5
+#      required unmodified Ubuntu noble/main runtime apt source packages
+#      (ca-certificates, acl, libcap2, tar, and util-linux) cross-checked
+#      against /legal/runtime-dpkg-manifest.txt and dpkg-manifest.txt, plus any
+#      additional copyleft/MPL-referenced package detected dynamically in either
+#      manifest.
 #   3. Full verbatim github.com/cyphar/filepath-securejoin (MPL-2.0) module
 #      source matching the exact version pinned in go.mod / go.sum.
 #   4. Top-level THIRD_PARTY_NOTICES.md, dpkg-manifest.txt, MANIFEST.txt, and
@@ -77,13 +82,20 @@ for req_file in \
   hibernaut/Dockerfile \
   THIRD_PARTY_NOTICES.md \
   snapshot-binaries-dpkg-manifest.txt \
+  runtime-dpkg-manifest.txt \
   THIRD_PARTY_NOTICES/go-stdlib/LICENSE \
   THIRD_PARTY_NOTICES/rust-stdlib/COPYRIGHT \
   THIRD_PARTY_NOTICES/rust-stdlib/LICENSE-APACHE \
   THIRD_PARTY_NOTICES/rust-stdlib/LICENSE-MIT \
   THIRD_PARTY_NOTICES/musl-rust-self-contained/COPYRIGHT \
   THIRD_PARTY_NOTICES/musl-ubuntu/ubuntu-musl-dpkg.txt \
-  THIRD_PARTY_NOTICES/musl-ubuntu/musl-dev.copyright; do
+  THIRD_PARTY_NOTICES/musl-ubuntu/musl-dev.copyright \
+  THIRD_PARTY_NOTICES/ubuntu-runtime/ca-certificates/copyright \
+  THIRD_PARTY_NOTICES/ubuntu-runtime/libacl1/copyright \
+  THIRD_PARTY_NOTICES/ubuntu-runtime/libcap2/copyright \
+  THIRD_PARTY_NOTICES/ubuntu-runtime/libuuid1/copyright \
+  THIRD_PARTY_NOTICES/ubuntu-runtime/tar/copyright \
+  THIRD_PARTY_NOTICES/ubuntu-runtime/util-linux/copyright; do
   if [[ ! -f "${LEGAL_DIR}/${req_file}" ]]; then
     echo "ERROR: missing required extracted legal file: ${LEGAL_DIR}/${req_file}" >&2
     exit 1
@@ -93,6 +105,15 @@ done
 printf '%s  %s\n' "${EXPECTED_CRIU_SRC_SHA256}" "${LEGAL_DIR}/CRIU/criu-src.tar.gz" | sha256sum -c -
 if ! cmp -s "${LEGAL_DIR}/CRIU/criu-gke-hibernaut.patch" "${REPO_ROOT}/third_party/criu/criu-gke-hibernaut.patch"; then
   echo "ERROR: image /legal/CRIU/criu-gke-hibernaut.patch differs from repository patch" >&2
+  exit 1
+fi
+CRIU_PATCH_SHA256="$(sha256sum "${LEGAL_DIR}/CRIU/criu-gke-hibernaut.patch" | awk '{print $1}')"
+if ! grep -qF "sha256=${CRIU_PATCH_SHA256}" "${LEGAL_DIR}/CRIU/BUILD_INSTRUCTIONS.txt"; then
+  echo "ERROR: /legal/CRIU/BUILD_INSTRUCTIONS.txt missing patch sha256=${CRIU_PATCH_SHA256}" >&2
+  exit 1
+fi
+if ! grep -qF "criu swrk" "${LEGAL_DIR}/CRIU/BUILD_INSTRUCTIONS.txt"; then
+  echo "ERROR: /legal/CRIU/BUILD_INSTRUCTIONS.txt missing criu swrk boundary note" >&2
   exit 1
 fi
 if ! cmp -s "${LEGAL_DIR}/CRIU/snapshot_inet_remap.c" "${REPO_ROOT}/third_party/ai-dynamo-snapshot/agent/plugins/inet-remap/snapshot_inet_remap.c"; then
@@ -150,7 +171,17 @@ REQ_TSV="${WORK_TMP}/required-ubuntu-sources.tsv"
 python3 -B "${REPO_ROOT}/hack/release/legal_source_resolver.py" \
   "${LEGAL_DIR}/snapshot-binaries-dpkg-manifest.txt" \
   "${LEGAL_DIR}/THIRD_PARTY_NOTICES/ubuntu-snapshot-binaries" \
-  "${REQ_TSV}"
+  "${REQ_TSV}" \
+  --runtime-manifest "${LEGAL_DIR}/runtime-dpkg-manifest.txt" \
+  --runtime-notices "${LEGAL_DIR}/THIRD_PARTY_NOTICES/ubuntu-runtime" \
+  --dpkg-manifest "${DPKG_MANIFEST}"
+
+for req_rt_src in acl ca-certificates libcap2 tar util-linux; do
+  if ! awk -F '\t' -v p="${req_rt_src}" '$1 == p { found = 1 } END { exit(found ? 0 : 1) }' "${REQ_TSV}"; then
+    echo "ERROR: required runtime source package '${req_rt_src}' missing from ${REQ_TSV}" >&2
+    exit 1
+  fi
+done
 
 UBUNTU_SRC_DIR="${WORK_TMP}/ubuntu-source-packages"
 GO_SRC_DIR="${WORK_TMP}/go-source/filepath-securejoin"
@@ -184,67 +215,8 @@ docker run --rm \
     chown -R "${HOST_UID}:${HOST_GID}" /out
   '
 
-python3 -B - "${REQ_TSV}" "${UBUNTU_SRC_DIR}" <<'PY'
-import hashlib
-import pathlib
-import sys
-
-req_path = pathlib.Path(sys.argv[1])
-src_root = pathlib.Path(sys.argv[2])
-
-def sha256_file(path: pathlib.Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-for raw in req_path.read_text(encoding="utf-8").splitlines():
-    if not raw.strip():
-        continue
-    srcpkg, srcver = raw.split("\t", 1)
-    ver_no_epoch = srcver.split(":", 1)[1] if ":" in srcver else srcver
-    pkg_dir = src_root / srcpkg
-    dsc_path = pkg_dir / f"{srcpkg}_{ver_no_epoch}.dsc"
-    if not dsc_path.is_file():
-        found = sorted(p.name for p in pkg_dir.iterdir()) if pkg_dir.is_dir() else []
-        raise SystemExit(
-            f"ERROR: expected {dsc_path.name} for {srcpkg}={srcver}, found {found}"
-        )
-    in_sha256 = False
-    referenced = []
-    for line in dsc_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        if line == "Checksums-Sha256:":
-            in_sha256 = True
-            continue
-        if in_sha256:
-            if not line.startswith(" "):
-                in_sha256 = False
-                continue
-            parts = line.strip().split()
-            if len(parts) != 3:
-                raise SystemExit(f"ERROR: malformed Checksums-Sha256 line in {dsc_path}: {line!r}")
-            referenced.append((parts[0], int(parts[1]), parts[2]))
-    if not referenced:
-        raise SystemExit(f"ERROR: {dsc_path} contained no Checksums-Sha256 entries")
-    for expected_sha, expected_size, fname in referenced:
-        if "/" in fname or fname in {".", ".."}:
-            raise SystemExit(f"ERROR: unsafe filename {fname!r} in {dsc_path}")
-        fpath = pkg_dir / fname
-        if not fpath.is_file():
-            raise SystemExit(f"ERROR: missing source file {fpath} referenced by {dsc_path.name}")
-        actual_size = fpath.stat().st_size
-        if actual_size != expected_size:
-            raise SystemExit(
-                f"ERROR: size mismatch for {fpath}: expected {expected_size}, got {actual_size}"
-            )
-        actual_sha = sha256_file(fpath)
-        if actual_sha != expected_sha:
-            raise SystemExit(
-                f"ERROR: SHA-256 mismatch for {fpath}: expected {expected_sha}, got {actual_sha}"
-            )
-    print(f"Verified {dsc_path.name} ({len(referenced)} referenced files)")
-PY
+python3 -B "${REPO_ROOT}/hack/release/legal_source_resolver.py" \
+  --verify-downloads "${REQ_TSV}" "${UBUNTU_SRC_DIR}"
 
 echo "Downloading verbatim github.com/cyphar/filepath-securejoin@${SECUREJOIN_VER} source"
 docker run --rm \
@@ -299,15 +271,22 @@ cp -a "${GO_SRC_DIR}" "${STAGE_DIR}/go-source/filepath-securejoin"
 
 FILE_COUNT="$(wc -l < "${STAGE_DIR}/MANIFEST.sha256" | tr -d '[:space:]')"
 UBUNTU_PKG_COUNT="$(wc -l < "${REQ_TSV}" | tr -d '[:space:]')"
+if [[ "${UBUNTU_PKG_COUNT}" -lt 17 ]]; then
+  echo "ERROR: expected at least 17 bundled Ubuntu 24.04 source packages (12 snapshot + 5 runtime), got ${UBUNTU_PKG_COUNT}" >&2
+  exit 1
+fi
+UBUNTU_EXTRA_COUNT=$((UBUNTU_PKG_COUNT - 17))
 {
   printf 'Hibernaut v%s Legal and Corresponding Source Archive\n' "${VERSION}"
   printf 'Image digest: %s\n' "${IMAGE_DIGEST}"
   printf 'CRIU upstream source SHA-256: %s\n' "${EXPECTED_CRIU_SRC_SHA256}"
+  printf 'CRIU patch SHA-256: %s\n' "${CRIU_PATCH_SHA256}"
   printf 'Ubuntu 24.04 base digest: %s\n' "${UBUNTU_DIGEST}"
-  printf 'Ubuntu 24.04 GPL/LGPL source packages bundled: %s\n' "${UBUNTU_PKG_COUNT}"
+  printf 'Ubuntu 24.04 source packages bundled: %s (12 /snapshot-binaries GPL/LGPL + 5 noble/main runtime apt + %s extra)\n' "${UBUNTU_PKG_COUNT}" "${UBUNTU_EXTRA_COUNT}"
   while IFS=$'\t' read -r srcpkg srcver; do
     printf '  - %s=%s\n' "${srcpkg}" "${srcver}"
   done < "${REQ_TSV}"
+  printf 'Ubuntu 24.04 musl notices (MIT, distinct from Rust self-contained musl 1.2.5): legal/THIRD_PARTY_NOTICES/musl-ubuntu/\n'
   printf 'Go MPL-2.0 module bundled: github.com/cyphar/filepath-securejoin@%s\n' "${SECUREJOIN_VER}"
   printf 'Rust runtime crate notice directories: %s\n' "${RUST_CRATE_DIR_COUNT}"
   printf 'Total hashed files (see MANIFEST.sha256): %s\n' "${FILE_COUNT}"

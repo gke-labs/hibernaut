@@ -1,0 +1,116 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Zero-worker (head-only) KubeRay RayCluster (ray.io/v1) using Hibernaut's
+# non-gang 127.0.0.2 loopback path (Experimental, double opt-in; see
+# docs/multi-node.md).
+#
+# Prerequisites and 127.0.0.2 loopback caveats:
+# - Hibernaut installed with BOTH `multiNode.enabled: true` AND
+#   `multiNode.ray.enabled: true`.
+# - KubeRay operator installed (verified with KubeRay v1.6.2 and Ray 2.52.0).
+# - A labeled x86_64 CPU-only node pool (`hibernaut-enabled: "true"`) or the
+#   ComputeClass in `examples/spot-cpu-computeclass.yaml` (to run on GPU, swap
+#   to a CUDA Ray image, add `nvidia.com/gpu`, and select a GPU ComputeClass).
+# - Namespace with Pod Security Admission `baseline` (`enforce-version: v1.33`).
+# - Because `workerGroupSpecs` is empty (no workers and no positive
+#   `minReplicas`/`maxReplicas`), Hibernaut enrolls the head Pod as a
+#   single-Pod non-gang workload (0 gang-state ConfigMap entries) with only
+#   `hibernaut.gke.io/enabled: "true"` on the head Pod template;
+#   `hibernaut.gke.io/multi-node: "true"` is not required.
+# - Hibernaut binds `--node-ip-address=127.0.0.2` (avoiding Ray's
+#   `resolve_ip_for_localhost` rewrite of `127.0.0.1` to the ephemeral Pod IP),
+#   sets `--dashboard-host=0.0.0.0`, and rewrites `RAY_ADDRESS=127.0.0.2:6379`:
+#   - Include `127.0.0.2` in `NO_PROXY`/`no_proxy` if your Pod uses an HTTP
+#     proxy, and include `IP:127.0.0.2` in TLS certificate SANs if Ray TLS is
+#     enabled.
+#   - Ray Client (`:10001`) binds to `127.0.0.2` (Pod-local only); submit jobs
+#     externally through the Ray Dashboard / Jobs API on `:8265`, or wrap this
+#     spec in a `RayJob` (standalone `RayJob` requires explicit
+#     `spec.submissionMode: HTTPMode` and no `spec.clusterSelector`; omitting
+#     `submissionMode` defaults to `K8sJobMode` and is declined fail-open with
+#     `Warning GangConfigConflict`, while `K8sJobMode` or omitted is supported
+#     only for Kueue-managed `RayJob`).
+#   - When running vLLM on a GPU 0-worker head, set `VLLM_HOST_IP=127.0.0.2`.
+#   - CRIU `GhostLimit` is derived as `object-store-memory + 64 MiB` and
+#     clamped to `[512 MiB, 4294967295]` (4 GiB uint32 ceiling, emitting
+#     `Warning GangRayGhostLimitCapped` only when exceeding the `4294967295`
+#     upper ceiling, not on the `512 MiB` floor; deleted files above the
+#     limit refuse capture with `GhostFileTooLarge`).
+#
+# Usage:
+#   kubectl apply -n "${WORKLOAD_NS}" -f ./examples/multi-node/kuberay-zero-worker.yaml
+#   kubectl get hibernauts,rayclusters,pods -n "${WORKLOAD_NS}" -w
+#   kubectl delete -n "${WORKLOAD_NS}" -f ./examples/multi-node/kuberay-zero-worker.yaml --wait=true
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: raycluster-zero-worker
+spec:
+  rayVersion: "2.52.0"
+  enableInTreeAutoscaling: false
+  headGroupSpec:
+    rayStartParams:
+      dashboard-host: "0.0.0.0"
+      # 1 GiB Plasma store (+ 64 MiB headroom = 1,088 MiB GhostLimit).
+      object-store-memory: "1073741824"
+    template:
+      metadata:
+        labels:
+          app.kubernetes.io/name: raycluster-zero-worker
+          hibernaut.gke.io/enabled: "true"
+        annotations:
+          hibernaut.gke.io/fallback-policy: "ColdRestart"
+      spec:
+        terminationGracePeriodSeconds: 300
+        nodeSelector:
+          hibernaut-enabled: "true"
+        tolerations:
+        - key: cloud.google.com/gke-spot
+          operator: Equal
+          value: "true"
+          effect: NoSchedule
+        volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+        containers:
+        - name: ray-head
+          image: rayproject/ray:2.52.0-py311-cpu@sha256:86579d39fedfa00705ee7711db1a2ef0cfcbd9a5dd55c29d1053224c22d1a283
+          env:
+          - name: NO_PROXY
+            value: "127.0.0.1,127.0.0.2,localhost"
+          - name: no_proxy
+            value: "127.0.0.1,127.0.0.2,localhost"
+          # Uncomment when running vLLM inside a GPU 0-worker Ray head:
+          # - name: VLLM_HOST_IP
+          #   value: "127.0.0.2"
+          ports:
+          - name: gcs-server
+            containerPort: 6379
+          - name: dashboard
+            containerPort: 8265
+          - name: client
+            containerPort: 10001
+          resources:
+            requests:
+              cpu: "2"
+              memory: "4Gi"
+            limits:
+              memory: "8Gi"
+          volumeMounts:
+          - name: dshm
+            mountPath: /dev/shm
+  workerGroupSpecs: []

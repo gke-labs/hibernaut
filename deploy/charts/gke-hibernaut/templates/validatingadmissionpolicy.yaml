@@ -218,7 +218,8 @@ spec:
             "hibernaut.gke.io/allow-statefulset",
             "hibernaut.gke.io/workload-key",
             "hibernaut.gke.io/cross-cluster",
-            "hibernaut.gke.io/replica-index"
+            "hibernaut.gke.io/replica-index"{{- if include "gke-hibernaut.multiNodeRay" . }},
+            "hibernaut.gke.io/gang-slot"{{- end }}
           ]
         ) &&
         object.metadata.annotations.all(k,
@@ -256,7 +257,21 @@ spec:
               "hibernaut.gke.io/max-snapshot-age",
               "hibernaut.gke.io/replica-index",
               "hibernaut.gke.io/orphan-grace-period",
-              "hibernaut.gke.io/hibernate-on-scale-zero"
+              "hibernaut.gke.io/hibernate-on-scale-zero"{{- if include "gke-hibernaut.multiNode" . }},
+              "hibernaut.gke.io/multi-node",
+              "hibernaut.gke.io/gang-mode",
+              "hibernaut.gke.io/gang-hold-timeout",
+              "hibernaut.gke.io/gang-restore-barrier-timeout",
+              "hibernaut.gke.io/gang-id",
+              "hibernaut.gke.io/gang-index",
+              "hibernaut.gke.io/gang-size",
+              "hibernaut.gke.io/gang-vip",
+              "hibernaut.gke.io/gang-gen",
+              "hibernaut.gke.io/gang-directive",
+              "hibernaut.gke.io/gang-orig-env"{{- if include "gke-hibernaut.multiNodeRay" . }},
+              "hibernaut.gke.io/gang-slot",
+              "hibernaut.gke.io/gang-ray-orig",
+              "hibernaut.gke.io/gang-ghost-limit"{{- end }}{{- end }}
             ]
           )
         )
@@ -316,7 +331,11 @@ spec:
                 "hibernaut.gke.io/max-snapshot-age",
                 "hibernaut.gke.io/replica-index",
                 "hibernaut.gke.io/orphan-grace-period",
-                "hibernaut.gke.io/hibernate-on-scale-zero"
+                "hibernaut.gke.io/hibernate-on-scale-zero"{{- if include "gke-hibernaut.multiNode" . }},
+                "hibernaut.gke.io/multi-node",
+                "hibernaut.gke.io/gang-mode",
+                "hibernaut.gke.io/gang-hold-timeout",
+                "hibernaut.gke.io/gang-restore-barrier-timeout"{{- end }}
               ]
             )
           )

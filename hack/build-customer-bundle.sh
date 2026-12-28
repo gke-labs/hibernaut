@@ -163,6 +163,9 @@ if [[ -d "${REPO_ROOT}/test" ]]; then
   if [[ -f "${REPO_ROOT}/test/collect_debug_test.py" ]]; then
     cp -p "${REPO_ROOT}/test/collect_debug_test.py" "${STAGE_DIR}/test/collect_debug_test.py"
   fi
+  if [[ -d "${REPO_ROOT}/test/gang" ]]; then
+    cp -a "${REPO_ROOT}/test/gang" "${STAGE_DIR}/test/gang"
+  fi
   for live_item in README.md single_digest_gates.py single_digest_gates_test.py sdk_compat_gate.py sdk_compat_gate_test.py drivers; do
     if [[ -e "${REPO_ROOT}/test/live/${live_item}" ]]; then
       cp -a "${REPO_ROOT}/test/live/${live_item}" "${STAGE_DIR}/test/live/${live_item}"
@@ -201,6 +204,9 @@ EXTRACTED_DIR="${VERIFY_TMP}/${BUNDLE_NAME}"
   test -f .gcloudignore
   test -f .github/workflows/ci.yml
   test -f hack/check-go-test-skips.py
+  test -f test/gang/run_nccl_gate_test.sh
+  test -f test/gang/nccl_gate_test.c
+  test -f test/gang/nccl_gate_dlsym_test.c
   if [[ -f "${REPO_ROOT}/docs/internal/internal-compliance-patterns.json" ]]; then
     INTERNAL_COMPLIANCE_PATTERNS="${REPO_ROOT}/docs/internal/internal-compliance-patterns.json" \
       bash hack/verify-compliance.sh --customer-bundle

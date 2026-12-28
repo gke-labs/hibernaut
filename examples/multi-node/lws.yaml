@@ -1,0 +1,172 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Multi-node LeaderWorkerSet (leaderworkerset.x-k8s.io/v1, size: 2) running a
+# 2-node PyTorch NCCL collective loop on GKE Spot L4 GPUs (Experimental,
+# opt-in; see docs/multi-node.md).
+#
+# Prerequisites:
+# - Hibernaut installed with `multiNode.enabled: true` (grants read-only
+#   `leaderworkerset.x-k8s.io/leaderworkersets` RBAC to `hibernaut-controller`).
+# - LeaderWorkerSet controller installed (verified with v1.1.0).
+# - Namespace with Pod Security Admission `baseline` (`enforce-version: v1.33`).
+# - Restart policy behavior:
+#   - `RecreateGroupOnPodRestart` (the LWS v1 default, shown below) always runs
+#     full-gang (M2) checkpoint/restore.
+#   - `None` enables survivor-hold (M1) when a worker Pod is disrupted; a
+#     disruption of the leader Pod (index 0) still forces full-gang (M2).
+#   - Do not combine `hibernaut.gke.io/multi-node: "true"` with
+#     `hibernaut.gke.io/independent-tasks: "true"` (declined with
+#     `GangConfigConflict`).
+# - Each LWS replica group forms its own gang; member `Hibernaut` resources use
+#   `sts-<pod>` names (for example `sts-lws-gang-0` and `sts-lws-gang-0-1`).
+#
+# Usage:
+#   kubectl apply -n "${WORKLOAD_NS}" -f ./examples/multi-node/lws.yaml
+#   kubectl get hibernauts,leaderworkersets,pods -n "${WORKLOAD_NS}" -w
+#   kubectl delete -n "${WORKLOAD_NS}" -f ./examples/multi-node/lws.yaml --wait=true
+apiVersion: leaderworkerset.x-k8s.io/v1
+kind: LeaderWorkerSet
+metadata:
+  name: lws-gang
+  annotations:
+    hibernaut.gke.io/multi-node: "true"
+    hibernaut.gke.io/gang-mode: "auto"
+spec:
+  replicas: 1
+  networkConfig:
+    subdomainPolicy: Shared
+  leaderWorkerTemplate:
+    size: 2
+    # Change to `None` to allow survivor-hold (M1) on worker-only disruptions.
+    restartPolicy: RecreateGroupOnPodRestart
+    leaderTemplate:
+      metadata:
+        labels:
+          app.kubernetes.io/name: lws-gang
+          hibernaut.gke.io/enabled: "true"
+        annotations:
+          hibernaut.gke.io/multi-node: "true"
+          hibernaut.gke.io/gang-mode: "auto"
+          hibernaut.gke.io/fallback-policy: "ColdRestart"
+      spec:
+        terminationGracePeriodSeconds: 300
+        nodeSelector:
+          cloud.google.com/compute-class: hibernaut-spot-l4
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: lws-gang
+              topologyKey: kubernetes.io/hostname
+        volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+        containers:
+        - name: worker
+          image: pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime@sha256:417bd75df6365104c283ea4c1651fb3530d9eb5a4c2fafa51943cff2a94e6385
+          env:
+          - name: MASTER_PORT
+            value: "29500"
+          command: ["python3", "-u", "-c"]
+          args:
+          - &lws_script |
+            import os, time
+            import torch
+            import torch.distributed as dist
+
+            os.environ["MASTER_ADDR"] = os.environ["LWS_LEADER_ADDRESS"]
+            rank = int(os.environ["LWS_WORKER_INDEX"])
+            world_size = int(os.environ["LWS_GROUP_SIZE"])
+            os.environ["RANK"] = str(rank)
+            os.environ["WORLD_SIZE"] = str(world_size)
+
+            torch.cuda.set_device(0)
+            device = torch.device("cuda:0")
+            dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+
+            torch.manual_seed(42)
+            state = torch.ones(1024, 1024, dtype=torch.float32, device=device) * (rank + 1)
+            step = 0
+            while True:
+                step += 1
+                buf = state.clone()
+                dist.all_reduce(buf, op=dist.ReduceOp.SUM)
+                state.add_(1e-4)
+                torch.cuda.synchronize(device)
+                print(
+                    f"[LWS rank={rank}/{world_size} vip={os.environ.get('HIBERNAUT_GANG_VIP')} "
+                    f"step={step:04d}] mean={buf.mean().item():.6f}",
+                    flush=True,
+                )
+                time.sleep(2.0)
+          resources:
+            requests:
+              cpu: "4"
+              memory: "8Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              memory: "24Gi"
+              nvidia.com/gpu: "1"
+          volumeMounts:
+          - name: dshm
+            mountPath: /dev/shm
+    workerTemplate:
+      metadata:
+        labels:
+          app.kubernetes.io/name: lws-gang
+          hibernaut.gke.io/enabled: "true"
+        annotations:
+          hibernaut.gke.io/multi-node: "true"
+          hibernaut.gke.io/gang-mode: "auto"
+          hibernaut.gke.io/fallback-policy: "ColdRestart"
+      spec:
+        terminationGracePeriodSeconds: 300
+        nodeSelector:
+          cloud.google.com/compute-class: hibernaut-spot-l4
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: lws-gang
+              topologyKey: kubernetes.io/hostname
+        volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+        containers:
+        - name: worker
+          image: pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime@sha256:417bd75df6365104c283ea4c1651fb3530d9eb5a4c2fafa51943cff2a94e6385
+          env:
+          - name: MASTER_PORT
+            value: "29500"
+          command: ["python3", "-u", "-c"]
+          args:
+          - *lws_script
+          resources:
+            requests:
+              cpu: "4"
+              memory: "8Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              memory: "24Gi"
+              nvidia.com/gpu: "1"
+          volumeMounts:
+          - name: dshm
+            mountPath: /dev/shm

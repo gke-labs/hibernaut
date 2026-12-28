@@ -1,0 +1,223 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Multi-node JAX/XLA on CUDA (2 nodes, 1 GPU per process) using `jax.jit` and
+# `NamedSharding(Mesh, P("dp"))` on GKE Spot L4 GPUs (Experimental, opt-in;
+# see docs/multi-node.md).
+#
+# Prerequisites and JAX/XLA requirements:
+# - Hibernaut installed with `multiNode.enabled: true`.
+# - Namespace with Pod Security Admission `baseline` (`enforce-version: v1.33`).
+# - Run strictly 1 GPU per process (serialized collective launches). Hibernaut
+#   intercepts XLA's `RTLD_LOCAL` NCCL calls transparently via `dlsym`.
+#   Multi-GPU-per-process concurrent launches (such as 1-process-2-GPU
+#   `jax.pmap`) emit `Warning GangNCCLUnalignable` and decline cuts fail-open.
+# - Raise the JAX coordination-service heartbeat timeout well above the default
+#   100 s (for example 1800 s) so coordinator heartbeats survive capture,
+#   scheduling, and restore. JAX releases exposing `heartbeat_timeout_seconds`
+#   pass it directly to `jax.distributed.initialize`; JAX 0.6.2 (in the pinned
+#   image below) configures `interval * max_missing = 180 * 10 = 1800 s` via
+#   `jax._src.distributed.global_state.initialize`.
+# - XLA command buffers (CUDA Graphs) demote CuInterpose carriers to native
+#   `cuda-checkpoint` host-RAM evacuation. Set
+#   `XLA_PYTHON_CLIENT_PREALLOCATE=false` (as below), or size node host RAM
+#   above `XLA_PYTHON_CLIENT_MEM_FRACTION * VRAM + host RSS`.
+#
+# Usage:
+#   kubectl apply -n "${WORKLOAD_NS}" -f ./examples/multi-node/jax-multinode-gpu.yaml
+#   kubectl get hibernauts,jobs,pods -n "${WORKLOAD_NS}" -w
+#   kubectl delete -n "${WORKLOAD_NS}" -f ./examples/multi-node/jax-multinode-gpu.yaml --wait=true
+apiVersion: v1
+kind: Service
+metadata:
+  name: jax-multinode-svc
+  labels:
+    app.kubernetes.io/name: jax-multinode
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    job-name: jax-multinode
+  ports:
+  - name: jaxcoord
+    port: 29710
+    targetPort: 29710
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: jax-multinode
+  labels:
+    app.kubernetes.io/name: jax-multinode
+    hibernaut.gke.io/enabled: "true"
+  annotations:
+    hibernaut.gke.io/multi-node: "true"
+    hibernaut.gke.io/gang-mode: "full-gang"
+spec:
+  completionMode: Indexed
+  completions: 2
+  parallelism: 2
+  podReplacementPolicy: Failed
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: jax-multinode
+        hibernaut.gke.io/enabled: "true"
+      annotations:
+        hibernaut.gke.io/multi-node: "true"
+        hibernaut.gke.io/gang-mode: "full-gang"
+        hibernaut.gke.io/fallback-policy: "ColdRestart"
+    spec:
+      restartPolicy: Never
+      subdomain: jax-multinode-svc
+      terminationGracePeriodSeconds: 300
+      nodeSelector:
+        cloud.google.com/compute-class: hibernaut-spot-l4
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: jax-multinode
+            topologyKey: kubernetes.io/hostname
+      volumes:
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 1Gi
+      containers:
+      - name: jax
+        image: nvcr.io/nvidia/jax:25.08-py3@sha256:bd77a12a0affcc7e10c668966e0e4feec4585a304bfb62f46867251ac44aea9f
+        env:
+        - name: JAX_COORDINATOR_ADDRESS
+          value: jax-multinode-0.jax-multinode-svc:29710
+        - name: JAX_NUM_PROCESSES
+          value: "2"
+        - name: JAX_HEARTBEAT_TIMEOUT_S
+          value: "1800"
+        - name: XLA_PYTHON_CLIENT_PREALLOCATE
+          value: "false"
+        command: ["python3", "-u", "-c"]
+        args:
+        - |
+          import inspect, os, socket, time
+          import numpy as np
+          import jax
+          import jax.numpy as jnp
+          from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+          coord_host, port = os.environ["JAX_COORDINATOR_ADDRESS"].rsplit(":", 1)
+          num_procs = int(os.environ["JAX_NUM_PROCESSES"])
+          proc_id = int(os.environ["JOB_COMPLETION_INDEX"])
+          hb_s = int(os.environ.get("JAX_HEARTBEAT_TIMEOUT_S", "1800"))
+          vip = os.environ.get("HIBERNAUT_GANG_VIP", "")
+
+          if proc_id == 0 and vip:
+              coord_ip = vip
+          else:
+              for _ in range(60):
+                  try:
+                      coord_ip = socket.gethostbyname(coord_host)
+                      break
+                  except OSError:
+                      time.sleep(1)
+              else:
+                  coord_ip = socket.gethostbyname(coord_host)
+          coord = f"{coord_ip}:{port}"
+
+          init_kwargs = {
+              "coordinator_address": coord,
+              "num_processes": num_procs,
+              "process_id": proc_id,
+              "local_device_ids": [0],
+              "cluster_detection_method": "deactivate",
+              "coordinator_bind_address": f"0.0.0.0:{port}",
+              "initialization_timeout": 300,
+          }
+          sig = inspect.signature(jax.distributed.initialize)
+          if "heartbeat_timeout_seconds" in sig.parameters:
+              jax.distributed.initialize(**init_kwargs, heartbeat_timeout_seconds=hb_s)
+          else:
+              import jax._src.distributed as jax_dist_internal
+
+              max_miss = 10
+              hb_interval = max(10, hb_s // max_miss)
+              st_sig = inspect.signature(jax_dist_internal.State.initialize)
+              if "service_heartbeat_interval_seconds" in st_sig.parameters:
+                  init_kwargs.update(
+                      service_heartbeat_interval_seconds=hb_interval,
+                      service_max_missing_heartbeats=max_miss,
+                      client_heartbeat_interval_seconds=hb_interval,
+                      client_max_missing_heartbeats=max_miss,
+                  )
+              jax_dist_internal.global_state.initialize(**init_kwargs)
+
+          mesh = Mesh(np.array(jax.devices("gpu")), ("dp",))
+          rep_sharding = NamedSharding(mesh, P())
+          dp_sharding = NamedSharding(mesh, P("dp"))
+          local_gpu = jax.local_devices(backend="gpu")[0]
+
+          def make_rep(arr):
+              return jax.make_array_from_single_device_arrays(
+                  arr.shape, rep_sharding, [jax.device_put(arr, local_gpu)]
+              )
+
+          def step_fn(w, opt_m, rng, x_sharded, step_f):
+              rng_next, sub = jax.random.split(rng)
+              y = jnp.matmul(x_sharded, w)
+              target = jnp.sin(x_sharded + step_f * jnp.float32(0.01))
+              diff = y - target
+              loss = jnp.mean(diff * diff)
+              grad = jnp.matmul(x_sharded.T, diff) / jnp.float32(x_sharded.shape[0])
+              grad = grad + jnp.float32(1e-4) * jnp.sin(w + step_f)
+              noise = jax.random.uniform(sub, shape=w.shape, dtype=jnp.float32, minval=-1e-5, maxval=1e-5)
+              opt_m_next = jnp.float32(0.9) * opt_m + grad
+              w_next = w - jnp.float32(0.01) * opt_m_next + noise
+              return w_next, opt_m_next, rng_next, loss
+
+          train_step = jax.jit(
+              step_fn,
+              out_shardings=(rep_sharding, rep_sharding, rep_sharding, rep_sharding),
+          )
+
+          dim, local_rows = 512, 64
+          rng = make_rep(np.asarray(jax.random.PRNGKey(20260330)))
+          w = make_rep(((np.arange(dim * dim, dtype=np.float32).reshape(dim, dim) % 97) / 97.0) - 0.5)
+          opt_m = make_rep(np.zeros((dim, dim), dtype=np.float32))
+          base_x = ((np.arange(local_rows * dim, dtype=np.float32).reshape(local_rows, dim) + proc_id * 13) % 53) / 53.0
+
+          for step in range(1, 101):
+              x_local = (base_x + np.float32(step * 1e-3)).astype(np.float32)
+              x_sharded = jax.make_array_from_single_device_arrays(
+                  (local_rows * num_procs, dim), dp_sharding, [jax.device_put(x_local, local_gpu)]
+              )
+              w, opt_m, rng, loss = train_step(w, opt_m, rng, x_sharded, jnp.float32(step))
+              loss_val = float(jax.device_get(loss))
+              print(f"[JAX proc={proc_id}/{num_procs} vip={vip} step={step:03d}/100] loss={loss_val:.6f}", flush=True)
+              time.sleep(1.0)
+
+          jax.distributed.shutdown()
+        resources:
+          requests:
+            cpu: "4"
+            memory: "8Gi"
+            nvidia.com/gpu: "1"
+          limits:
+            memory: "24Gi"
+            nvidia.com/gpu: "1"
+        volumeMounts:
+        - name: dshm
+          mountPath: /dev/shm

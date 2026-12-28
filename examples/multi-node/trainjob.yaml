@@ -1,0 +1,130 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Multi-node Kubeflow Trainer v2 TrainJob (trainer.kubeflow.org/v1alpha1,
+# numNodes: 2) running PyTorch NCCL DDP on GKE Spot L4 GPUs (Experimental,
+# opt-in; see docs/multi-node.md).
+#
+# Prerequisites:
+# - Hibernaut installed with `multiNode.enabled: true` (grants read-only
+#   `trainer.kubeflow.org/trainjobs` RBAC to `hibernaut-controller`).
+# - Kubeflow Trainer v2 (verified with v2.4.0) and the `torch-distributed`
+#   ClusterTrainingRuntime installed in the cluster.
+# - Namespace with Pod Security Admission `baseline` (`enforce-version: v1.33`).
+# - Attach `hibernaut.gke.io/enabled: "true"` and
+#   `hibernaut.gke.io/multi-node: "true"` to the trainer (`node`) replicatedJob
+#   Pod template via `runtimePatches`. Non-opted-in initializer replicatedJobs
+#   reached via `dependsOn` with `status: Complete` are excluded from the gang.
+#
+# Usage:
+#   kubectl apply -n "${WORKLOAD_NS}" -f ./examples/multi-node/trainjob.yaml
+#   kubectl get hibernauts,trainjobs,jobsets,pods -n "${WORKLOAD_NS}" -w
+#   kubectl delete -n "${WORKLOAD_NS}" -f ./examples/multi-node/trainjob.yaml --wait=true
+apiVersion: trainer.kubeflow.org/v1alpha1
+kind: TrainJob
+metadata:
+  name: trainjob-ddp
+  annotations:
+    hibernaut.gke.io/multi-node: "true"
+    hibernaut.gke.io/gang-mode: "auto"
+spec:
+  runtimeRef:
+    name: torch-distributed
+  trainer:
+    numNodes: 2
+    numProcPerNode: 1
+    image: pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime@sha256:417bd75df6365104c283ea4c1651fb3530d9eb5a4c2fafa51943cff2a94e6385
+    command: ["python3", "-u", "-c"]
+    args:
+    - |
+      import os, time
+      import torch
+      import torch.distributed as dist
+      import torch.nn as nn
+      from torch.nn.parallel import DistributedDataParallel as DDP
+
+      os.environ.setdefault(
+          "MASTER_ADDR",
+          os.environ.get("PET_MASTER_ADDR", "trainjob-ddp-node-0-0.trainjob-ddp"),
+      )
+      os.environ.setdefault("MASTER_PORT", os.environ.get("PET_MASTER_PORT", "29500"))
+      rank = int(os.environ.get("PET_NODE_RANK", os.environ["JOB_COMPLETION_INDEX"]))
+      world_size = int(os.environ.get("PET_NNODES", "2"))
+      os.environ["RANK"] = str(rank)
+      os.environ["WORLD_SIZE"] = str(world_size)
+
+      torch.cuda.set_device(0)
+      device = torch.device("cuda:0")
+      dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+
+      torch.manual_seed(42)
+      model = DDP(
+          nn.Sequential(nn.Linear(2048, 2048), nn.GELU(), nn.Linear(2048, 1024)).to(device),
+          device_ids=[0],
+      )
+      opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+      gen = torch.Generator(device=device).manual_seed(4000 + rank)
+
+      for step in range(1, 121):
+          x = torch.randn(64, 2048, generator=gen, device=device)
+          loss = model(x).pow(2).mean()
+          opt.zero_grad()
+          loss.backward()
+          opt.step()
+          torch.cuda.synchronize(device)
+          print(
+              f"[TrainJob rank={rank}/{world_size} vip={os.environ.get('HIBERNAUT_GANG_VIP')} "
+              f"step={step:03d}/120] loss={loss.item():.6f}",
+              flush=True,
+          )
+          time.sleep(1.5)
+
+      dist.destroy_process_group()
+    resourcesPerNode:
+      requests:
+        cpu: "4"
+        memory: "8Gi"
+        nvidia.com/gpu: "1"
+      limits:
+        memory: "24Gi"
+        nvidia.com/gpu: "1"
+  runtimePatches:
+  - manager: hibernaut.gke.io/opt-in
+    trainingRuntimeSpec:
+      template:
+        spec:
+          replicatedJobs:
+          - name: node
+            template:
+              spec:
+                template:
+                  metadata:
+                    labels:
+                      app.kubernetes.io/name: trainjob-ddp
+                      hibernaut.gke.io/enabled: "true"
+                    annotations:
+                      hibernaut.gke.io/multi-node: "true"
+                      hibernaut.gke.io/gang-mode: "auto"
+                      hibernaut.gke.io/fallback-policy: "ColdRestart"
+                  spec:
+                    terminationGracePeriodSeconds: 300
+                    nodeSelector:
+                      cloud.google.com/compute-class: hibernaut-spot-l4
+                    affinity:
+                      podAntiAffinity:
+                        requiredDuringSchedulingIgnoredDuringExecution:
+                        - labelSelector:
+                            matchLabels:
+                              app.kubernetes.io/name: trainjob-ddp
+                          topologyKey: kubernetes.io/hostname

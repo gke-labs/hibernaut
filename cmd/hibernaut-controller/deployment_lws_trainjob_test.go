@@ -328,6 +328,7 @@ func TestDeploymentRolloutAbandonsOwnedBucketsOnlyAndDryRunSafe(t *testing.T) {
 		asyncDeletePending: make(map[string]bool),
 		log:                logr.Discard(),
 	}
+	wireSyncedEmptyPodIndexerForTest(cFail)
 	respFail := callMutatePod(t, cFail, podNew, false)
 	if respFail.Allowed || respFail.Result == nil || respFail.Result.Code != 500 {
 		t.Fatalf("expected HTTP 500 on UpdateStatus failure, got %+v", respFail)
@@ -348,6 +349,7 @@ func TestDeploymentRolloutAbandonsOwnedBucketsOnlyAndDryRunSafe(t *testing.T) {
 		asyncDeletePending: make(map[string]bool),
 		log:                logr.Discard(),
 	}
+	wireSyncedEmptyPodIndexerForTest(cOK)
 	respOK := callMutatePod(t, cOK, podNew, false)
 	if !respOK.Allowed {
 		t.Fatalf("rollout admission denied: %+v", respOK.Result)
@@ -381,6 +383,16 @@ func TestDeploymentRolloutAbandonsOwnedBucketsOnlyAndDryRunSafe(t *testing.T) {
 	if len(deleted) != 1 || deleted[0].bucket != "owned-bkt" || deleted[0].snapID != "aaaa-snap-deploy-svc-2" {
 		t.Fatalf("unexpected async delete tasks: %+v", deleted)
 	}
+}
+
+func wireSyncedEmptyPodIndexerForTest(ctrl *Controller) {
+	ctrl.podIndexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
+		cache.NamespaceIndex:  cache.MetaNamespaceIndexFunc,
+		podByMigrationIndex:   podMigrationIndexFunc,
+		podByRestoreFromIndex: podRestoreFromIndexFunc,
+	})
+	ctrl.podInformerSynced = func() bool { return true }
+	ctrl.informersSynced.Store(true)
 }
 
 func TestDeploymentRolloutSnapshottingIneligibleBypassCollisionAndHydration(t *testing.T) {
@@ -444,6 +456,7 @@ func TestDeploymentRolloutSnapshottingIneligibleBypassCollisionAndHydration(t *t
 		nowFn:              func() time.Time { return now },
 		log:                logr.Discard(),
 	}
+	wireSyncedEmptyPodIndexerForTest(cActive)
 	resActive := callMutatePod(t, cActive, podNew, false)
 	if resActive.Allowed || resActive.Result == nil || resActive.Result.Code != 500 {
 		t.Fatalf("expected HTTP 500 during active Snapshotting rollout, got %+v", resActive)
@@ -469,6 +482,7 @@ func TestDeploymentRolloutSnapshottingIneligibleBypassCollisionAndHydration(t *t
 		nowFn:              func() time.Time { return now },
 		log:                logr.Discard(),
 	}
+	wireSyncedEmptyPodIndexerForTest(cExp)
 	resExp := callMutatePod(t, cExp, podNew, false)
 	if !resExp.Allowed {
 		t.Fatalf("expected rollout allowed past captureDeadline grace, got %+v", resExp.Result)
@@ -510,6 +524,7 @@ func TestDeploymentRolloutSnapshottingIneligibleBypassCollisionAndHydration(t *t
 		nowFn:              func() time.Time { return now },
 		log:                logr.Discard(),
 	}
+	wireSyncedEmptyPodIndexerForTest(cInelig)
 	resInelig := callMutatePod(t, cInelig, podNew, false)
 	if !resInelig.Allowed {
 		t.Fatalf("expected ineligible Deployment bypassed cleanly, got %+v", resInelig.Result)
@@ -544,6 +559,7 @@ func TestDeploymentRolloutSnapshottingIneligibleBypassCollisionAndHydration(t *t
 		nowFn:              func() time.Time { return now },
 		log:                logr.Discard(),
 	}
+	wireSyncedEmptyPodIndexerForTest(cIneligSnap)
 	_ = callMutatePod(t, cIneligSnap, podNew, false)
 	for _, act := range dynIneligSnap.Actions() {
 		if act.GetVerb() == "update" {
@@ -1205,6 +1221,7 @@ func TestDeploymentActiveRestoreGuardOrphanCollisionBypassAndDetachedGCTail(t *t
 		nowFn:              func() time.Time { return now },
 		log:                logr.Discard(),
 	}
+	wireSyncedEmptyPodIndexerForTest(cInelig)
 	res := callMutatePod(t, cInelig, podNew, false)
 	if !res.Allowed {
 		t.Fatalf("expected ineligible bypass allowed, got %+v", res.Result)

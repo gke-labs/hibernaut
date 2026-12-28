@@ -409,6 +409,51 @@ var (
 )
 
 type quiesceHookTargetContextKey struct{}
+type quiesceGateHeldContextKey struct{}
+
+const maxGateHeldQuiesceRetryBudget = 15 * time.Second
+
+// GateHeldQuiesceOptions configures pre-destructive CUDA quiesce when all
+// collective ranks are already held at an external barrier. When attached via
+// WithGateHeldQuiesce, QuiesceProcessTreeForCuInterpose skips single-node
+// split-collective lagging-rank reopening, keeps all seized threads stopped
+// after unlocking, and retries the lock once within min(15s, 20% of remaining
+// cut budget) if all ranks remain held.
+type GateHeldQuiesceOptions struct {
+	CutDeadline  time.Time
+	AllRanksHeld func(context.Context) bool
+}
+
+// WithGateHeldQuiesce marks ctx as a pre-destructive quiesce whose collective
+// ranks are externally gate-held.
+func WithGateHeldQuiesce(ctx context.Context, opts GateHeldQuiesceOptions) context.Context {
+	return context.WithValue(ctx, quiesceGateHeldContextKey{}, opts)
+}
+
+func gateHeldQuiesceFromContext(ctx context.Context) (GateHeldQuiesceOptions, bool) {
+	if ctx == nil {
+		return GateHeldQuiesceOptions{}, false
+	}
+	opts, ok := ctx.Value(quiesceGateHeldContextKey{}).(GateHeldQuiesceOptions)
+	return opts, ok
+}
+
+func gateHeldQuiesceRetryBudget(now, cutDeadline time.Time, ctx context.Context) time.Duration {
+	dl := cutDeadline
+	if ctx != nil {
+		if ctxDl, ok := ctx.Deadline(); ok && (dl.IsZero() || ctxDl.Before(dl)) {
+			dl = ctxDl
+		}
+	}
+	if dl.IsZero() {
+		return maxGateHeldQuiesceRetryBudget
+	}
+	rem := dl.Sub(now)
+	if rem <= 0 {
+		return 0
+	}
+	return min(maxGateHeldQuiesceRetryBudget, rem/5)
+}
 
 // WithQuiesceCuInterposeTarget attaches an explicit CuInterposeTarget to ctx so
 // QuiesceProcessTreeForCuInterpose pauses CuInterpose shim hooks prior to CUDA lock
@@ -2557,6 +2602,8 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 	}
 
 	hookTarget, hasHookTarget := resolveQuiesceHookTarget(ctx, quiesceProcRoot, validPIDs)
+	gateHeldOpts, gateHeld := gateHeldQuiesceFromContext(ctx)
+	gateHeldRetried := false
 	hooksPaused := false
 	resumePausedHooks := func() {
 		if !hasHookTarget || !hooksPaused {
@@ -2695,9 +2742,9 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 			}
 			probeAttemptMs := attemptMs
 			usedFastMultiRankInitProbe := false
-			if splitRound > 0 || prevAttemptSplitCollective {
+			if !gateHeld && (splitRound > 0 || prevAttemptSplitCollective) {
 				probeAttemptMs = min(probeAttemptMs, splitCollectiveProbeLockTimeoutMs)
-			} else if jobFile == "" && len(validPIDs) > 1 && probeAttemptMs > splitCollectiveInitialProbeTimeoutMs {
+			} else if !gateHeld && jobFile == "" && len(validPIDs) > 1 && probeAttemptMs > splitCollectiveInitialProbeTimeoutMs {
 				probeAttemptMs = splitCollectiveInitialProbeTimeoutMs
 				usedFastMultiRankInitProbe = true
 			}
@@ -2731,7 +2778,7 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 				sawSplitCollective = true
 			}
 			var partialUnlockErr *partialQuiesceUnlockError
-			if jobFile != "" || len(validPIDs) <= 1 || len(pool.workers) <= 1 ||
+			if gateHeld || jobFile != "" || len(validPIDs) <= 1 || len(pool.workers) <= 1 ||
 				errors.As(lockErr, &partialUnlockErr) ||
 				lockedCount <= 0 || lockedCount >= len(validPIDs) ||
 				splitRound >= maxSplitCollectiveSubRounds ||
@@ -2896,6 +2943,86 @@ func QuiesceProcessTreeForCuInterpose(ctx context.Context, pids []int, jobFile s
 			return nil, fmt.Errorf("seize application threads for %v: %w", validPIDs, fatalReseizeErr)
 		}
 
+		if lockErr != nil && gateHeld {
+			var stuckUnlockErr *partialQuiesceUnlockError
+			if errors.As(lockErr, &stuckUnlockErr) {
+				_ = unlockAllForQuiesce(context.Background(), stuckUnlockErr.pids, jobFile, cudaCheckpointHelperBinary, log)
+				for _, pid := range stuckUnlockErr.pids {
+					delete(uncertainAmbiguousPIDs, pid)
+				}
+				return nil, fmt.Errorf("quiesce CUDA process tree %v aborted fail-closed after partial unlock error on attempt %d: %w", validPIDs, attempts, lockErr)
+			}
+			if IsUnsupportedCUDADriverOutput(lockErr.Error()) || ctx.Err() != nil {
+				return nil, fmt.Errorf("quiesce CUDA process tree %v failed after %d attempt(s): %w", validPIDs, attempts, lockErr)
+			}
+			if !gateHeldRetried {
+				gateHeldRetried = true
+				if len(uncertainAmbiguousPIDs) > 0 {
+					sweepPIDs := make([]int, 0, len(uncertainAmbiguousPIDs))
+					for pid := range uncertainAmbiguousPIDs {
+						sweepPIDs = append(sweepPIDs, pid)
+					}
+					slices.Sort(sweepPIDs)
+					allLocked := make([]bool, len(sweepPIDs))
+					for i := range allLocked {
+						allLocked[i] = true
+					}
+					if sweepErr := unlockLockedQuiescePIDs(sweepPIDs, allLocked, nil, jobFile, cudaCheckpointHelperBinary, log); sweepErr != nil {
+						return nil, fmt.Errorf("quiesce CUDA process tree %v aborted fail-closed unlocking uncertain PIDs before gate-held retry: %w", validPIDs, errors.Join(lockErr, sweepErr))
+					}
+					clear(uncertainAmbiguousPIDs)
+				}
+				if gateHeldOpts.AllRanksHeld != nil && !gateHeldOpts.AllRanksHeld(ctx) {
+					return nil, fmt.Errorf("quiesce CUDA process tree %v failed and skipped gate-held retry because not all ranks remain held: %w", validPIDs, lockErr)
+				}
+				retryBudget := gateHeldQuiesceRetryBudget(time.Now(), gateHeldOpts.CutDeadline, ctx)
+				minLockDur := time.Duration(minExplicitLockTimeoutMs) * time.Millisecond
+				if retryBudget < minLockDur {
+					return nil, fmt.Errorf("quiesce CUDA process tree %v failed with insufficient gate-held retry budget (%s): %w", validPIDs, retryBudget, lockErr)
+				}
+				retryCtx, cancelRetry := context.WithTimeout(ctx, retryBudget)
+				backoff := min(quiesceRetryBackoffDuration(retryCtx), retryBudget/4)
+				if retryBudget-backoff >= minLockDur && backoff > 0 {
+					select {
+					case <-time.After(backoff):
+					case <-retryCtx.Done():
+						cancelRetry()
+						return nil, fmt.Errorf("timed out quiescing gate-held CUDA process tree %v before retry: %w", validPIDs, lockErr)
+					}
+				}
+				remRetryMs := int(retryBudget.Milliseconds())
+				if rdl, ok := retryCtx.Deadline(); ok {
+					remRetryMs = int(time.Until(rdl).Milliseconds())
+				}
+				retryLockMs := max(minExplicitLockTimeoutMs, min(remRetryMs-quiesceDeadlineSafetyReserveMs, maxLockTimeoutMs))
+				if remRetryMs < minExplicitLockTimeoutMs {
+					cancelRetry()
+					return nil, fmt.Errorf("quiesce CUDA process tree %v failed with insufficient gate-held retry budget: %w", validPIDs, lockErr)
+				}
+				log.Info("Gate-held CUDA lock failed; unlocked and retrying once while keeping all threads stopped",
+					"pids", validPIDs,
+					"retry_budget_ms", retryBudget.Milliseconds(),
+					"retry_lock_ms", retryLockMs,
+					"err", lockErr.Error(),
+				)
+				var retryUncertain, retryVerified []int
+				_, _, retryUncertain, retryVerified, _, lockErr = lockAllForQuiesceWithUncertain(retryCtx, retryLockMs, validPIDs, jobFile, log)
+				cancelRetry()
+				updateUncertainPIDs(retryUncertain, retryVerified)
+				attempts++
+			}
+			if lockErr != nil {
+				if errors.As(lockErr, &stuckUnlockErr) {
+					_ = unlockAllForQuiesce(context.Background(), stuckUnlockErr.pids, jobFile, cudaCheckpointHelperBinary, log)
+					for _, pid := range stuckUnlockErr.pids {
+						delete(uncertainAmbiguousPIDs, pid)
+					}
+					return nil, fmt.Errorf("quiesce CUDA process tree %v aborted fail-closed after partial unlock error on gate-held retry: %w", validPIDs, lockErr)
+				}
+				return nil, fmt.Errorf("quiesce CUDA process tree %v failed after gate-held stopped retry: %w", validPIDs, lockErr)
+			}
+		}
+
 		if lockErr != nil {
 			var stuckUnlockErr *partialQuiesceUnlockError
 			if errors.As(lockErr, &stuckUnlockErr) {
@@ -2987,6 +3114,11 @@ func stopProcessGroup(pidGroups ...[]int) int {
 		}
 	}
 	return stopped
+}
+
+// StopProcesses sends SIGSTOP to every unique positive PID across pidGroups.
+func StopProcesses(pidGroups ...[]int) int {
+	return stopProcessGroup(pidGroups...)
 }
 
 // QuiesceRestoredProcessTreeForCuInterpose seizes all non-excluded threads across

@@ -5,7 +5,107 @@ This page reports measured checkpoint and restore times for Hibernaut on GKE Sta
 **Test platform:** GKE Standard 1.37 (Ubuntu and Container-Optimized OS containerd node images), GKE-managed NVIDIA R580 or later drivers, and CRIU built from upstream development snapshot `f3c21d7092fc81a4a4b7751f6bb6d190e2c7b03b` (after v4.2.1).
 
 > [!NOTE]
-> Sections 1 to 6 report the `v0.1.2` 9-SKU benchmark and 48 h Spot soak, measured in November 2026. The [`v0.2.0` verification results](#v020-verification-results) were measured in December 2026 on the final `v0.2.0` runtime code. The [`v0.2.1` verification results](#v021-verification-results) and the `v0.2.1` 36.10 h soak in [section 4](#4-multi-day-organic-gce-spot-soak-validation) reflect point-in-time test runs completed on 2026-12-14 on the final `v0.2.1` runtime code (with the `a2-ultragpu-8g` Flex-Start check and 8-family CPU-only envelope measured immediately prior to the final release-candidate freeze). The [`v0.2.2` verification results](#v022-verification-results) and the `v0.2.2` 48.04 h soak, 7-day extended multi-zone run, and CPU-only organic Spot follow-on run in [section 4](#4-multi-day-organic-gce-spot-soak-validation) reflect point-in-time test runs executed from 2026-12-16 to 2026-12-23 on the single frozen `v0.2.2` release-candidate image digest (with pre-freeze checks on `2026-12-15` and `2026-12-16` covering the `n4d`/`c2d`/`t2d` smoke checks, 6-case SDK compatibility gate, dual-stack IPv6 check, and 5/5 `gcs.bucketsByQueue` tier-precedence check, as noted below). Measurements reflect point-in-time test runs on the listed configurations; actual save and restore times vary by workload memory layout, region, bucket bandwidth, and cluster conditions.
+> Sections 1 to 6 report the `v0.1.2` 9-SKU benchmark and 48 h Spot soak, measured in November 2026. The [`v0.2.0` verification results](#v020-verification-results) were measured in December 2026 on the final `v0.2.0` runtime code. The [`v0.2.1` verification results](#v021-verification-results) and the `v0.2.1` 36.10 h soak in [section 4](#4-multi-day-organic-gce-spot-soak-validation) reflect point-in-time test runs completed on 2026-12-14 on the final `v0.2.1` runtime code (with the `a2-ultragpu-8g` Flex-Start check and 8-family CPU-only envelope measured immediately prior to the final release-candidate freeze). The [`v0.2.2` verification results](#v022-verification-results) and the `v0.2.2` 48.04 h soak, 7-day extended multi-zone run, and CPU-only organic Spot follow-on run in [section 4](#4-multi-day-organic-gce-spot-soak-validation) reflect point-in-time test runs executed from 2026-12-16 to 2026-12-23 on the single frozen `v0.2.2` release-candidate image digest (with pre-freeze checks on `2026-12-15` and `2026-12-16` covering the `n4d`/`c2d`/`t2d` smoke checks, 6-case SDK compatibility gate, dual-stack IPv6 check, and 5/5 `gcs.bucketsByQueue` tier-precedence check, as noted below). The [`v0.3.0` verification results](#v030-verification-results) reflect point-in-time test runs executed from 2026-12-24 to 2026-12-27 on **pre-freeze** `v0.3.0` builds (frozen-digest release-candidate soak and single-node 8-GPU re-measurements are not yet included). Measurements reflect point-in-time test runs on the listed configurations; actual save and restore times vary by workload memory layout, region, bucket bandwidth, and cluster conditions.
+
+## v0.3.0 verification results
+
+All `v0.3.0` results below were measured on **pre-freeze** `v0.3.0` builds on GKE `1.37.3-gke.1094000` (Container-Optimized OS, Linux `6.18.60+`, gVNIC MTU `1460`, regional Cloud Storage, `conntrackPrimer: "auto"`, `restoreMssFix: "criu"`).
+
+### Multi-node GPU step-time parity and cross-cluster MultiKueue (pre-freeze, v0.3.0)
+
+Measured on `2026-12-26` (Dataplane V2, NVIDIA driver `580.196.07`, PyTorch `2.8.0+cu128`, NCCL `2.27.3`, `NCCL_NVLS_ENABLE=0`). Every run restored with bit-exact outputs and `0` cold restarts:
+
+| Workload & shape | Zone / path (runs) | Save / restore | Incremental `M2` vs. pre-cut | Post-restore vs. golden | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| H100 Mega 2x8 DDP, 671M FP32, stock 2-flow (`2x a3-megagpu-8g`, 16 GPUs) | `us-central1-b` (`n = 5`, 3/5 swapped nodes, 110 steps) | 15 to 19 s / 22 to 42 s | Median `-13.12%`; pooled `-10.11%` (95% CI `[-12.44%, -8.03%]`) | Pooled `-1.41%` (`904.45` vs. `917.35 ms`, CI `[-3.06%, +0.68%]`); median `-4.13%` | `0/5` slow bimodal (vs. `6/8` prior); `72` VIP sockets/Pod; mean `p50` `916.85` vs. `894.80 ms` (`+2.46%`) |
+| H100 Mega 2x8 DDP, 671M FP32, 16-flow (`NCCL_SOCKET_NTHREADS=4`, `NCCL_NSOCKS_PERTHREAD=4`) | `us-central1-b` (`n = 1` golden, `n = 2` `M2`, 110 steps) | 15 to 18 s / 26 to 32 s | Median `-11.25%` | Median `-10.54%` vs. 16-flow golden (`720.20 ms`) | Golden `-19.5%` (`-19.51%`) vs. stock `894.80 ms`; `200` VIP sockets/Pod; `rwnd_limited=0.0%` |
+| 8n RTX PRO 6000 DDP, 134M FP32 (`8x g4-standard-48`, `JobSet`) | `europe-west4-b` (`n = 4`, same 8 nodes, 70 steps) | 6 to 7 s / 11 to 12 s | Median `+1.12%`, mean `-0.43%`, pooled `+0.37%` (95% CI `[-2.39%, +2.87%]`) | Pooled `+13.82%` vs. `259.45 ms` (CI `[+10.69%, +16.49%]`); median `+11.31%` | All 4 `< +2.4%` vs. pre-cut; static VIP opt-in overhead `+13.32%` pre-cut (see note 2) |
+| 8n RTX PRO 6000 FSDP bf16 (`8x g4-standard-48`, `JobSet`) | `europe-west4-b` (`n = 1`, same 8 nodes, 70 steps) | 6 s / 12 s | `-2.01%` (`219.10 -> 214.70 ms`) | `+1.47%` vs. `211.60 ms` (95% CI `[-2.39%, +8.31%]`) | Pre-cut `+3.54%` vs. golden |
+| 4n A100 DDP, 134M FP32, MultiKueue (`4x a2-highgpu-1g`) | `us-central1-c -> europe-west4-b` (`n = 3`, 70 steps) | 14 to 17 s / 21 to 25 s | Unadjusted cross-region median `-1.69%` | Mean `+2.70%` (`709.53` vs. `690.85 ms`), median `+5.32%`, pooled `+4.35%` (CI `[+2.48%, +6.74%]`) | `3/3` bit-exact, `0` overlaps (`0/18`, `0/21`, `0/22`); see note 3 |
+
+Notes and caveats:
+
+1. **H100 Mega 2x8 NUMA affinity and multi-flow tuning:** `a3-highgpu-8g` was unavailable due to Spot capacity unavailability, so tests ran on `a3-megagpu-8g`. Across all 14 restored Pods, NUMA thread-affinity sets restored completely (`18/18` stock 2-flow, `42/42` 16-flow, `0` skipped). Stock 2-flow recorded `0/5` slow bimodal restores (`> +15%` vs. pre-cut) on hardware-equivalent `a3-megagpu-8g` compared to `6/8` prior on `a3-highgpu-8g` (`+46%` to `+75%`; two-sided Fisher exact `p = 0.021`; Clopper-Pearson 95% upper bound `45.1%` one-sided / `52.2%` two-sided; no matched no-affinity ablation was run). Stock pooled pre-cut was `1006.2 ms` (`+9.7%` vs. `917.35 ms`) amid 2-flow jitter (`sd` `112.8 to 319.6 ms`). Adding 16-flow socket tuning lowered golden step time to `720.20 ms` (`-19.51%` vs. mean `894.80 ms`; `-21.49%` vs. pooled `917.35 ms`) and reduced pre-cut `sd` to `48.8 to 54.5 ms`. An `NCCL_NVLS_ENABLE=1` reference golden measured `1129.50 ms` (`NVLS=0` was `20.8%` faster).
+2. **8n RTX PRO 6000 static VIP opt-in overhead (disclosed separately from `M2` restore):** While incremental `M2` restore added only `+1.12%` median (`+0.37%` pooled) over pre-cut, enrolling this wire-bound DDP workload in the VIP dataplane raised pre-cut mean step time from `260.70 ms` (unprotected golden) to `295.43 ms` (`+13.32%`). Per-step compute stayed unchanged (`2.33 to 2.51 ms`), while the 671 MB AllReduce rose from `227.7 to 236.9 ms` to `269.7 to 295.1 ms` pre-cut (`262.1 to 269.5 ms` post-restore). This is hypothesized (not yet verified by ablation) to stem from stateless IPv4 `nftables` `raw` rewrites (8 field rewrites across 4 hook traversals per RTT) and `hvn0`/MSS-1408 interaction on 50+ Gbps gVNIC.
+3. **4n A100 cross-cluster MultiKueue variance:** Target-region golden (`690.85 ms`, pooled `690.65 ms`) was `-9.99%` faster than source-region golden (`767.50 ms`). Individual restored runs measured `-5.58%`, `+5.32%`, and `+8.37%` vs. target golden (pooled `720.70 ms`), and a same-cluster target `M2` control measured `+0.60%` vs. pre-cut and `+3.52%` vs. target golden (95% CI `[+2.05%, +5.43%]`). All values fall within the `11.56%` fresh-run variance observed on the same 4 VMs (`688.0 to 767.5 ms`): there is no evidence of large restore overhead, though the result is inconclusive at a strict 5% upper bound.
+
+### Survivor-hold (`M1`) and escalation checks (pre-freeze, v0.3.0)
+
+Measured on `2026-12-26` (all non-escalated `M1` runs had `0` survivor dumps, `0` survivor restarts, and `0` PID drift; see [`multi-node.md`](./multi-node.md#6-preemption-and-survivor-hold-policy) for the modeled `holdPolicy` defaults and `full-gang` override criteria):
+
+| Scenario | Shape | Hold / escalation timing | Outcome |
+| :--- | :--- | :--- | :--- |
+| GPU `M1` (warm spare, `N = 2`) | `g2-standard-4` | `10.49 s` hold (`20.89 s` total) | `60/60` steps bit-exact |
+| GPU `M1` (warm spare, `N = 4`) | `g2-standard-4` | `8.79 s` hold (`19.08 s` total) | `60/60` steps bit-exact |
+| CPU `M1` (warm spare, `N = 4`) | `n2d-standard-4` | `2.95 s` hold (`5.24 s` total) | Bit-exact, `0` cold restarts |
+| GPU `M1` (cold-autoscaled, `N = 2`) | `g2-standard-4` | `819 s` hold | `90/90` steps complete |
+| GPU `M1 -> M2` (2nd preemption, `N = 4`) | `g2-standard-4` | 2nd preemption at `+12.02 s`; `Suspended` in `13.22 s` | `44/44` steps bit-exact |
+
+Measured Kueue backfill latency after immediate `full-gang` release (`H = 0`) was `16.77 s` (GPU) and `7.59 s` (CPU).
+
+### JAX/XLA on CUDA and `CuInterpose` GPU suite (pre-freeze, v0.3.0)
+
+- **2-node JAX/XLA GPU warm restore (`2026-12-27`, `2x g2-standard-8`, 2x L4, `us-central1-c`):** `nvcr.io/nvidia/jax:25.08-py3` (JAX `0.6.2`), stock `XLA_FLAGS=""`, `XLA_PYTHON_CLIENT_PREALLOCATE=false`, heartbeat `180 s * 10 = 1800 s`, 1 GPU per process, 65-step `jax.jit` + `NamedSharding(Mesh, P("dp"))`: **`9 s`** `M2` cut and **`2.35 s`** warm restore, `11` VIP sockets on rank 0 (`7` peer at `mss=1408`, `4` self-VIP loopback at `mss=32755`), `0` `nft` drop/violation counters, `0` cold restarts, and bit-exact match vs. the 65-step uninterrupted golden (`params_sha`, `opt_sha`, `loss_acc_u32`, `rng_hex`, and step chain).
+- **Negative multi-GPU-per-process JAX guard (`2026-12-27`, `2x a2-highgpu-2g`, 4x A100, `europe-west4-b`):** 1-process-2-GPU `jax.pmap` + `psum` emitted steady-state `Warning GangNCCLUnalignable` on both Pod and Job before any cut and declined the cut fail-open before freezing (`0` `SnapshotSaved`, `0` Cloud Storage objects written).
+- **Single-node GPU and 2-node CPU JAX (`2026-12-26`):** Single-node cross-node JAX/XLA on `g2-standard-12` (48 GiB RAM, `us-central1-a`) passed bit-exact for both `XLA_PYTHON_CLIENT_PREALLOCATE=true` (18 GiB VRAM) and `false` (on `g2-standard-4` with 16 GiB RAM, XLA CUDA-Graph carrier demotion exceeded host RAM with `CUDA_ERROR_OPERATING_SYSTEM` and fell back to `ColdRestart`). 2-node CPU `jax.distributed` (`2x n2d-standard-4`, `us-central1-c`, `1800 s` heartbeat, 120 steps) passed bit-exact (`0` cold restarts).
+- **`CuInterpose` GPU test suite (`2026-12-27`, `1x a3-megagpu-8g`, driver `580.178.04`):** `72/72` passed (`0` skips, `100.24 s`) with the updated `libcuinterpose.so` `dlsym` chaining.
+
+### Parallel `/dev/shm` compression (`hibernaut-gzip` A/B, pre-freeze, v0.3.0)
+
+Measured on `2026-12-27` across `2x c2d-standard-8` Spot nodes in `us-central1-c` (cross-node warm restore, 512 MiB mixed deterministic `/dev/shm` payload, bit-exact SHA-256 on both arms):
+
+| Mode | `HIBERNAUT_FAST_TMPFS_GZIP` | CRIU dump | Local capture | Total committed capture | CRIU restore (total) |
+| :--- | :---: | ---: | ---: | ---: | ---: |
+| Baseline GNU `gzip` | `false` | `7.75 s` (`7.7464 s`) | `8.055 s` | `9.71 s` (`9.705 s`) | `522.90 ms` (`572.37 ms`) |
+| Default `hibernaut-gzip` | `true` (default) | **`0.50 s`** (`0.5040 s`) | **`0.809 s`** | **`2.00 s`** (`2.001 s`) | **`377.80 ms`** (`434.15 ms`) |
+| Speedup | - | **`15.37x`** | **`9.96x`** | **`4.85x`** | **`1.38x`** (CRIU phase) |
+
+### Multi-node CPU scale ladder and synthetic controller scale (pre-freeze, v0.3.0)
+
+**Live CPU scale ladder** (`2026-12-26`, `n2d-standard-4` Spot, `us-central1-c`, all bit-exact, `0` cold restarts, `mss=1408`, `0` `nft` violations; shard admission soft limit is `700 KiB` / `716,800 B`):
+
+| Gang size (`N`) | Backend | Cut (align) | Restore | VIP sockets (rank 0) | Shard size |
+| :---: | :--- | ---: | ---: | ---: | ---: |
+| `16` | Gloo | `15 s` (`1,495 ms`) | `12 s` | `45` | `7,170 B` |
+| `16` | OpenMPI | `6 s` (`1,000 ms`) | `12 s` | `34` | `7,120 B` |
+| `32` | Gloo | `12 s` (`2,631 ms`) | `19 s` | `93` | `13,762 B` |
+| `32` | OpenMPI | `9 s` (`2,661 ms`) | `19 s` | `67` | `13,664 B` |
+| `64` | Gloo | `19 s` (`5,687 ms`) | `29 s` | `189` | `27,011 B` |
+| `64` | OpenMPI | `12 s` (`3,966 ms`) | `29 s` | `132` | `26,817 B` |
+
+**Synthetic in-process gang scale** (`TestGangScaleGate`, non-race, `0` live API list calls and `0` Pod patches at every size):
+
+| Gang size (`N`) | Barrier p50 / p99 | Webhook p99 | Max shard size |
+| :---: | ---: | ---: | ---: |
+| `64` | `173 ms` / `216 ms` | `41 ms` | `40.6 KiB` |
+| `128` | `278 ms` / `299 ms` | `50 ms` | `71.7 KiB` |
+| `254` | `451 ms` / **`500 ms`** | `90 ms` | `133.4 KiB` |
+
+**Large-cluster controller scale** (`TestControllerScaleGateLargeCluster`, non-race, same 50k Workload / 50k Job / 100k Pod / 10k `Hibernaut` / 500 node fixture as `v0.2.2`): reconcile p50 `492.1 ms`, p99 `624.2 ms`; webhook p99 `505 us` (opted-in) and `51 us` (unopted); RSS `946.5 MiB`; `0` live API list calls.
+
+### 10-case SDK compatibility matrix (pre-freeze, v0.3.0)
+
+Measured on `2026-12-27` (`test/live/sdk_compat_gate.py`, `us-central1-c`, `2x c2d-standard-8` Spot, cross-node): **10 of 10** passed with `0` cold restarts (`bigquery`, `grpc`, `otel`, and `wandb` use in-cluster mock servers; `postgres` uses in-cluster `postgres:16-alpine`):
+
+| Case | Total case time | Post-restore verification |
+| :--- | ---: | :--- |
+| `gcs` | `38.86 s` | `fresh_client=false` |
+| `hf_streaming` | `47.68 s` | `rows=5`, `fresh_client=false` |
+| `grpc` | `27.69 s` | `unary=1`, `stream=3`, `reconnected=False` |
+| `otel` | `30.71 s` | `requests=2`, `fresh_client=false` |
+| `wandb` | `35.96 s` | Offline + sync: `sync_rc=0`, `graphql=5`, `file_stream=2`, `uploads=7`, `files=6` |
+| `token_refresh` | `79.72 s` | `expired_status=401`, `elapsed_wall_s=65.0`, `t2_seq=2`, `distinct=True` |
+| `bigquery` | `35.25 s` | `rows=2`, `inserts=2`, `queries=2`, `fresh_client=false`, `pre_conn_id=1`, `post_conn_id=2` |
+| `postgres` | `27.62 s` | `rows=2`, `fresh_client=true` (PostgreSQL 16) |
+| `sqlite` | `27.91 s` | `rows=2`, `mode=wal`, `integrity=ok`, `fresh_client=false` |
+| `ipython_kernel` | `35.47 s` | `kernel_pid=10`, `counter=2`, `fresh_client=true` |
+
+### KubeRay, legacy `netd`, dual-stack, and Kueue `v0.20.x` checks (pre-freeze, v0.3.0)
+
+- **KubeRay (`v1.6.2`, Ray `2.52.0`, `2026-12-26`):** 0-worker `127.0.0.2` loopback head (1 GiB Plasma + 640 MiB ghost file passed; 5 GiB capped and refused with `GhostFileTooLarge`), 2-node L4 `RayCluster` DDP + actor (90 steps, `88` VIP sockets), `RayJob` `HTTPMode` (`110` VIP sockets), Kueue `RayJob` `K8sJobMode` (`102` VIP sockets), 2-node x 2 A100 (`a2-highgpu-2g`, `world_size=4`, `139` VIP sockets), and KubeRay + MultiKueue (`us-central1-c -> europe-west4-b`, `18 s` drain, `116` VIP sockets, `0/202` overlaps) all passed with `0` cold restarts.
+- **Legacy `netd` (without Calico NetworkPolicy, `conntrackPrimer: "auto"`):** `12/12` CPU cuts in `us-west4` (`2n`/`4n` Gloo and `2n` OpenMPI, `M1` + `M2`, bit-exact, `mss=1408`, `0` primer activations) and 2-node L4 GPU MultiKueue (`us-east1-c -> us-west4-a`, `19 s` drain, `25 s` restore, `0/38` overlaps, `0` primer activations, bit-exact).
+- **Dual-stack `IPV4_IPV6` (Dataplane V2):** `M1` + `M2` warm restores with external IPv6 remapping passed, and direct IPv6 peer TCP sockets declined fail-open with `Warning GangDirectPeerConnect`.
+- **Kueue `v0.20.11` (`v1beta2` only, `v1beta1` unserved):** Passed with `0` `v1beta1` errors across TAS, FairSharing, `WorkloadPriorityClass` preemption, `waitForPodsReady.timeout=45m`, `WorkloadRequestUseMergePatch` (`true` and `false`), and MultiKueue (`AdmissionCheck` `Active=True`).
 
 ## v0.2.2 verification results
 

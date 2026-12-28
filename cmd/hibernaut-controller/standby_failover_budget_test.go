@@ -44,6 +44,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gang"
 	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/internalauth"
 	"github.com/gke-labs/hibernaut/pkg/workload"
@@ -841,51 +842,132 @@ func TestStatefulSetRestoringDeadNodeGuardAndGracefulPostCommitDelete(t *testing
 		}
 	})
 
-	t.Run("deleteFixedIdentityPodScoped uses GracePeriodSeconds=5 on Ready node and falls back to 0 if lingering", func(t *testing.T) {
+	t.Run("deleteFixedIdentityPodScoped uses GracePeriodSeconds=5 on Ready node without force-delete fallback", func(t *testing.T) {
+		makeSTSPod := func(name, uid, node string, anns map[string]string) *corev1.Pod {
+			return &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        name,
+					Namespace:   "default",
+					UID:         types.UID(uid),
+					Labels:      map[string]string{labelEnabled: "true", workload.LabelAllowStatefulSet: "true"},
+					Annotations: anns,
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: "apps/v1", Kind: "StatefulSet", Name: "train-sts", UID: "uid-sts", Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
+					}},
+				},
+				Spec: corev1.PodSpec{NodeName: node, Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}}},
+			}
+		}
 		readyNode := &corev1.Node{
 			ObjectMeta: metav1.ObjectMeta{Name: "sts-node-ready"},
 			Status: corev1.NodeStatus{
 				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
 			},
 		}
-		stsPod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "train-sts-1",
-				Namespace: "default",
-				UID:       "uid-sts-1",
-				Labels:    map[string]string{labelEnabled: "true", workload.LabelAllowStatefulSet: "true"},
-				OwnerReferences: []metav1.OwnerReference{{
-					APIVersion: "apps/v1", Kind: "StatefulSet", Name: "train-sts", UID: "uid-sts", Controller: ptr.To(true), BlockOwnerDeletion: ptr.To(true),
-				}},
-			},
-			Spec: corev1.PodSpec{NodeName: "sts-node-ready", Containers: []corev1.Container{{Name: "trainer", Image: "pytorch:2.5"}}},
-		}
+		stsPod := makeSTSPod("train-sts-1", "uid-sts-1", "sts-node-ready", nil)
 		k8sClient := k8sfake.NewSimpleClientset(readyNode, stsPod)
 		var deleteGraces []int64
-		// Keep Pod alive on GracePeriodSeconds=5 so we observe BOTH graceful=5 AND fallback=0!
+		var deleteUIDs []types.UID
+		var podGets int
+		k8sClient.PrependReactor("get", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			podGets++
+			return false, nil, nil
+		})
+		// Keep Pod alive on GracePeriodSeconds=5 to verify no poll loop or grace=0 fallback occurs.
 		k8sClient.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			delAct := action.(k8stesting.DeleteActionImpl)
 			g := int64(-1)
 			if delAct.DeleteOptions.GracePeriodSeconds != nil {
 				g = *delAct.DeleteOptions.GracePeriodSeconds
 			}
+			if delAct.DeleteOptions.Preconditions != nil && delAct.DeleteOptions.Preconditions.UID != nil {
+				deleteUIDs = append(deleteUIDs, *delAct.DeleteOptions.Preconditions.UID)
+			}
 			deleteGraces = append(deleteGraces, g)
 			if g == 5 {
-				return true, nil, nil // simulate kubelet taking > wait budget to unmount
+				return true, nil, nil
 			}
 			return false, nil, nil
 		})
 
 		ctrl := &Controller{
-			clientset:                       k8sClient,
-			fixedIdentityGracefulDeleteWait: 80 * time.Millisecond,
-			log:                             logr.Discard(),
+			clientset: k8sClient,
+			log:       logr.Discard(),
 		}
 		if skipped, err := ctrl.deleteFixedIdentityPodScoped(ctx, "sts-node-ready", "default", "train-sts-1", "uid-sts-1"); err != nil || skipped {
 			t.Fatalf("deleteFixedIdentityPodScoped failed: skipped=%t err=%v", skipped, err)
 		}
-		if !slices.Equal(deleteGraces, []int64{5, 0}) {
-			t.Fatalf("expected graceful GracePeriodSeconds=5 followed by fallback=0, got %v", deleteGraces)
+		if !slices.Equal(deleteGraces, []int64{5}) {
+			t.Fatalf("expected single graceful GracePeriodSeconds=5 without fallback=0, got %v", deleteGraces)
+		}
+		if !slices.Equal(deleteUIDs, []types.UID{"uid-sts-1"}) {
+			t.Fatalf("expected UID-preconditioned delete for uid-sts-1, got %v", deleteUIDs)
+		}
+		if podGets != 1 {
+			t.Fatalf("expected 1 initial Pod Get with no poll loop, got %d", podGets)
+		}
+
+		// Unavailable (NotReady) node preserves GracePeriodSeconds=0 force-delete.
+		downNode := &corev1.Node{
+			ObjectMeta: metav1.ObjectMeta{Name: "sts-node-down"},
+			Status: corev1.NodeStatus{
+				Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionFalse}},
+			},
+		}
+		downPod := makeSTSPod("train-sts-2", "uid-sts-2", "sts-node-down", nil)
+		downClient := k8sfake.NewSimpleClientset(downNode, downPod)
+		var downGraces []int64
+		downClient.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			delAct := action.(k8stesting.DeleteActionImpl)
+			g := int64(-1)
+			if delAct.DeleteOptions.GracePeriodSeconds != nil {
+				g = *delAct.DeleteOptions.GracePeriodSeconds
+			}
+			downGraces = append(downGraces, g)
+			return false, nil, nil
+		})
+		downCtrl := &Controller{clientset: downClient, log: logr.Discard()}
+		if skipped, err := downCtrl.deleteFixedIdentityPodScoped(ctx, "sts-node-down", "default", "train-sts-2", "uid-sts-2"); err != nil || skipped {
+			t.Fatalf("deleteFixedIdentityPodScoped on NotReady node failed: skipped=%t err=%v", skipped, err)
+		}
+		if !slices.Equal(downGraces, []int64{0}) {
+			t.Fatalf("expected GracePeriodSeconds=0 on NotReady node, got %v", downGraces)
+		}
+
+		// Gang Pod delete routes through gangClientset rather than webhookClientset (and never patches).
+		gangPod := makeSTSPod("train-sts-3", "uid-sts-3", "sts-node-ready", map[string]string{
+			gang.AnnGangID: "g-sts",
+		})
+		webhookClient := k8sfake.NewSimpleClientset(readyNode.DeepCopy(), gangPod.DeepCopy())
+		gangClient := k8sfake.NewSimpleClientset(readyNode.DeepCopy(), gangPod.DeepCopy())
+		var webhookDeletes, gangDeletes, gangPatches int
+		webhookClient.PrependReactor("delete", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			webhookDeletes++
+			return false, nil, nil
+		})
+		gangClient.PrependReactor("delete", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			gangDeletes++
+			delAct := action.(k8stesting.DeleteActionImpl)
+			if delAct.DeleteOptions.GracePeriodSeconds == nil || *delAct.DeleteOptions.GracePeriodSeconds != 5 {
+				t.Errorf("expected gang Pod delete GracePeriodSeconds=5, got %v", delAct.DeleteOptions.GracePeriodSeconds)
+			}
+			return false, nil, nil
+		})
+		gangClient.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
+			gangPatches++
+			return false, nil, nil
+		})
+		gangCtrl := &Controller{
+			clientset:        webhookClient,
+			webhookClientset: webhookClient,
+			gangClientset:    gangClient,
+			log:              logr.Discard(),
+		}
+		if skipped, err := gangCtrl.deleteFixedIdentityPodScoped(ctx, "sts-node-ready", "default", "train-sts-3", "uid-sts-3"); err != nil || skipped {
+			t.Fatalf("deleteFixedIdentityPodScoped for gang Pod failed: skipped=%t err=%v", skipped, err)
+		}
+		if gangDeletes != 1 || webhookDeletes != 0 || gangPatches != 0 {
+			t.Fatalf("expected gangDeletes=1 webhookDeletes=0 gangPatches=0, got %d/%d/%d", gangDeletes, webhookDeletes, gangPatches)
 		}
 	})
 }

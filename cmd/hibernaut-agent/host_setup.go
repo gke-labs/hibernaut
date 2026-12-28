@@ -219,6 +219,11 @@ func ensureHostPrerequisites(log logr.Logger) error {
 		if installedCuInterpose == len(cuInterposeAssets) {
 			log.Info("Installed CuInterpose NVLink/cuMem shim bundle on node hostPath for rolling-upgrade continuity", "dir", hostSnapshotCudaDir)
 		}
+		if err := copyHostAssetAtomic(bundledGateLibPath, filepath.Join(hostSnapshotCudaDir, "libhibernaut_nccl_gate.so"), 0o644); err == nil {
+			log.Info("Installed NCCL gang gate library on node hostPath for restore continuity", "dir", hostSnapshotCudaDir)
+		} else {
+			log.Error(err, "Failed to install NCCL gang gate library on node hostPath", "src", bundledGateLibPath, "dir", hostSnapshotCudaDir)
+		}
 	}
 
 	// Configure host systemd-logind InhibitDelayMaxSec=150s via 99-zz-hibernaut.conf

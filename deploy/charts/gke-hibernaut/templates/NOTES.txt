@@ -66,12 +66,12 @@ Remove the conflicting hibernaut-enabled value or set agent.nodeSelector.hiberna
 to enable hibernaut-agent-cpu.
 {{- end }}
 
-To enable zero-code GPU (or x86_64 CPU-only on labeled Spot CPU pools; n2d/n4 Supported,
-other x86_64 families Experimental) workload checkpoint/restore on any single-node Job,
-JobSet, PyTorchJob, Kueue Pod/PodGroup, custom-CRD-owned Pod (with
-hibernaut.gke.io/workload-key), opted-in StatefulSet, or (Experimental) single-replica
-Deployment, LeaderWorkerSet (size: 1), or TrainJob (numNodes: 1) Pod template, add the
-Pod label:
+To enable zero-code GPU (or x86_64 CPU-only on labeled Spot CPU pools;
+n2d/n4/c4d/n2/c4 Supported, c3d/c3/e2/n4d/c2d/t2d Experimental) workload
+checkpoint/restore on any single-node Job, JobSet, PyTorchJob, Kueue Pod/PodGroup,
+custom-CRD-owned Pod (with hibernaut.gke.io/workload-key), single-replica Deployment,
+or (Experimental) opted-in StatefulSet, LeaderWorkerSet (size: 1), or
+TrainJob (numNodes: 1) Pod template, add the Pod label:
 
   labels:
     hibernaut.gke.io/enabled: "true"

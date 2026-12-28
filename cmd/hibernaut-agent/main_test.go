@@ -1627,17 +1627,20 @@ func TestUnsafeCheckpointForceKillAndNodeTimeline(t *testing.T) {
 }
 
 type fakeAgentGCSObj struct {
-	data    []byte
-	crc32c  string
-	created time.Time
+	data       []byte
+	crc32c     string
+	created    time.Time
+	generation int64
 }
 
 type fakeAgentGCSServer struct {
 	mu                 sync.RWMutex
 	buckets            map[string]map[string]fakeAgentGCSObj
+	nextGen            int64
 	deleteCalls        int
 	transientGet503Rem atomic.Int32
 	onUpload           func(bucket, name string, body []byte)
+	uploadFault        func(bucket, name string) int
 }
 
 func newFakeAgentGCS(t *testing.T, bucket, prefix string) (*gcsstore.Client, *fakeAgentGCSServer) {
@@ -1667,6 +1670,15 @@ func newFakeAgentGCS(t *testing.T, bucket, prefix string) (*gcsstore.Client, *fa
 			}
 			bkt, _ := url.PathUnescape(parts[0])
 			name := r.URL.Query().Get("name")
+			st.mu.RLock()
+			upFault := st.uploadFault
+			st.mu.RUnlock()
+			if upFault != nil {
+				if code := upFault(bkt, name); code != 0 {
+					http.Error(w, "injected upload fault", code)
+					return
+				}
+			}
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1674,11 +1686,26 @@ func newFakeAgentGCS(t *testing.T, bucket, prefix string) (*gcsstore.Client, *fa
 			}
 			crcB64 := encCRC(crc32.Checksum(body, castagnoli))
 			now := time.Now().UTC()
+			wantGen := strings.TrimSpace(r.URL.Query().Get("ifGenerationMatch"))
 			st.mu.Lock()
 			if st.buckets[bkt] == nil {
 				st.buckets[bkt] = make(map[string]fakeAgentGCSObj)
 			}
-			st.buckets[bkt][name] = fakeAgentGCSObj{data: body, crc32c: crcB64, created: now}
+			if wantGen != "" {
+				curGen := "0"
+				if cur, ok := st.buckets[bkt][name]; ok {
+					curGen = strconv.FormatInt(max(cur.generation, 1), 10)
+				}
+				if curGen != wantGen {
+					st.mu.Unlock()
+					http.Error(w, "Precondition Failed: generation mismatch", http.StatusPreconditionFailed)
+					return
+				}
+			}
+			st.nextGen++
+			gen := st.nextGen
+			genStr := strconv.FormatInt(gen, 10)
+			st.buckets[bkt][name] = fakeAgentGCSObj{data: body, crc32c: crcB64, created: now, generation: gen}
 			cb := st.onUpload
 			st.mu.Unlock()
 			if cb != nil {
@@ -1686,11 +1713,13 @@ func newFakeAgentGCS(t *testing.T, bucket, prefix string) (*gcsstore.Client, *fa
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Goog-Hash", "crc32c="+crcB64)
+			w.Header().Set("X-Goog-Generation", genStr)
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"name":        name,
 				"bucket":      bkt,
 				"size":        strconv.Itoa(len(body)),
 				"crc32c":      crcB64,
+				"generation":  genStr,
 				"timeCreated": now.Format(time.RFC3339Nano),
 			})
 			return
@@ -1781,7 +1810,9 @@ func newFakeAgentGCS(t *testing.T, bucket, prefix string) (*gcsstore.Client, *fa
 						http.Error(w, "not found", http.StatusNotFound)
 						return
 					}
+					genStr := strconv.FormatInt(max(o.generation, 1), 10)
 					w.Header().Set("X-Goog-Hash", "crc32c="+o.crc32c)
+					w.Header().Set("X-Goog-Generation", genStr)
 					if r.URL.Query().Get("alt") == "media" {
 						w.WriteHeader(http.StatusOK)
 						_, _ = w.Write(o.data)
@@ -1793,11 +1824,18 @@ func newFakeAgentGCS(t *testing.T, bucket, prefix string) (*gcsstore.Client, *fa
 						"bucket":      bkt,
 						"size":        strconv.Itoa(len(o.data)),
 						"crc32c":      o.crc32c,
+						"generation":  genStr,
 						"timeCreated": o.created.Format(time.RFC3339Nano),
 					})
 					return
 				case http.MethodDelete:
+					wantGen := strings.TrimSpace(r.URL.Query().Get("ifGenerationMatch"))
 					st.mu.Lock()
+					if cur, ok := st.buckets[bkt][objName]; ok && wantGen != "" && strconv.FormatInt(max(cur.generation, 1), 10) != wantGen {
+						st.mu.Unlock()
+						http.Error(w, "Precondition Failed: generation mismatch", http.StatusPreconditionFailed)
+						return
+					}
 					if !strings.HasSuffix(objName, "/in-progress.json") {
 						st.deleteCalls++
 					}
@@ -7987,7 +8025,7 @@ func TestAgentStatusMessagesNameS3Backend(t *testing.T) {
 		lastWorkloadStateEvAt: make(map[string]time.Time),
 		log:                   logr.Discard(),
 	}
-	agent.recordWorkloadStateSyncFailure(ctx, pod, nil, "default/s3-label-job", "snap-s3-label", errors.New("S3 upload hibernaut/workloads status 403"))
+	agent.recordWorkloadStateSyncFailure(ctx, pod, nil, "default/s3-label-job", "snap-s3-label", errors.New("S3 upload hibernaut/workloads status 403"), false)
 	evList, err := k8sClient.CoreV1().Events("default").List(ctx, metav1.ListOptions{})
 	if err != nil {
 		t.Fatalf("list events: %v", err)

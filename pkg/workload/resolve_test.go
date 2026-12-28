@@ -1622,6 +1622,27 @@ func TestReservedHibernautMountAndVolumeIsolation(t *testing.T) {
 			},
 		},
 		{
+			name: "snapshot-control mounted on hibernaut-gang-init",
+			pod: &corev1.Pod{
+				Spec: corev1.PodSpec{
+					Volumes: []corev1.Volume{{
+						Name:         "snapshot-control",
+						VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+					}},
+					InitContainers: []corev1.Container{{
+						Name:         "hibernaut-gang-init",
+						Image:        "busybox",
+						VolumeMounts: []corev1.VolumeMount{{Name: "snapshot-control", MountPath: "/snapshot-control"}},
+					}},
+					Containers: []corev1.Container{{
+						Name:         "trainer",
+						Image:        "pytorch:2.5",
+						VolumeMounts: []corev1.VolumeMount{{Name: "snapshot-control", MountPath: "/snapshot-control"}},
+					}},
+				},
+			},
+		},
+		{
 			name: "snapshot-control mounted on user initContainer",
 			pod: &corev1.Pod{
 				Spec: corev1.PodSpec{

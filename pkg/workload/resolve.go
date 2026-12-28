@@ -38,35 +38,39 @@ import (
 )
 
 const (
-	LabelEnabled                   = "hibernaut.gke.io/enabled"
-	LabelMigration                 = "hibernaut.gke.io/migration"
-	AnnotationFallbackPolicy       = "hibernaut.gke.io/fallback-policy"
-	AnnotationWorkloadKey          = "hibernaut.gke.io/workload-key"
-	LabelWorkloadKey               = "hibernaut.gke.io/workload-key"
-	AnnotationCrossCluster         = "hibernaut.gke.io/cross-cluster"
-	LabelCrossCluster              = "hibernaut.gke.io/cross-cluster"
-	AnnotationPurgeOnDelete        = "hibernaut.gke.io/purge-on-delete"
-	AnnotationKueuePreempted       = "hibernaut.gke.io/kueue-preempted"
-	AnnotationStockoutEvict        = "hibernaut.gke.io/stockout-evict-after"
-	AnnotationMemoryLimitAdvisory  = "hibernaut.gke.io/memory-limit-advisory"
-	AnnotationRelaxMemcgOnEvacuate = "hibernaut.gke.io/relax-memcg-on-evacuate"
-	AnnotationAllowStatefulSet     = "hibernaut.gke.io/allow-statefulset"
-	LabelAllowStatefulSet          = "hibernaut.gke.io/allow-statefulset"
-	AnnotationBypassed             = "hibernaut.gke.io/bypassed"
-	AnnotationDisownedOnPreemption = "hibernaut.gke.io/disowned-on-preemption"
-	AnnotationMigrationName        = "hibernaut.gke.io/migration-name"
-	AnnotationOriginalMigration    = "hibernaut.gke.io/original-migration"
-	AnnotationRestoredAt           = "hibernaut.gke.io/restored-at"
-	AnnotationRestoredContainer    = "hibernaut.gke.io/restored-container"
-	AnnotationIndependentTasks     = "hibernaut.gke.io/independent-tasks"
-	AnnotationLastDisownedPod      = "hibernaut.gke.io/last-disowned-pod"
-	AnnotationMaxFallbackSnapshots = "hibernaut.gke.io/max-fallback-snapshots"
-	AnnotationMaxSnapshotAge       = "hibernaut.gke.io/max-snapshot-age"
-	AnnotationReplicaIndex         = "hibernaut.gke.io/replica-index"
-	LabelReplicaIndex              = "hibernaut.gke.io/replica-index"
-	AnnotationOrphanGracePeriod    = "hibernaut.gke.io/orphan-grace-period"
-	AnnotationUploadBucket         = "hibernaut.gke.io/upload-bucket"
-	AnnotationHibernateOnScaleZero = "hibernaut.gke.io/hibernate-on-scale-zero"
+	LabelEnabled                      = "hibernaut.gke.io/enabled"
+	LabelMigration                    = "hibernaut.gke.io/migration"
+	AnnotationFallbackPolicy          = "hibernaut.gke.io/fallback-policy"
+	AnnotationWorkloadKey             = "hibernaut.gke.io/workload-key"
+	LabelWorkloadKey                  = "hibernaut.gke.io/workload-key"
+	AnnotationCrossCluster            = "hibernaut.gke.io/cross-cluster"
+	LabelCrossCluster                 = "hibernaut.gke.io/cross-cluster"
+	AnnotationPurgeOnDelete           = "hibernaut.gke.io/purge-on-delete"
+	AnnotationKueuePreempted          = "hibernaut.gke.io/kueue-preempted"
+	AnnotationStockoutEvict           = "hibernaut.gke.io/stockout-evict-after"
+	AnnotationMemoryLimitAdvisory     = "hibernaut.gke.io/memory-limit-advisory"
+	AnnotationRelaxMemcgOnEvacuate    = "hibernaut.gke.io/relax-memcg-on-evacuate"
+	AnnotationAllowStatefulSet        = "hibernaut.gke.io/allow-statefulset"
+	LabelAllowStatefulSet             = "hibernaut.gke.io/allow-statefulset"
+	AnnotationBypassed                = "hibernaut.gke.io/bypassed"
+	AnnotationDisownedOnPreemption    = "hibernaut.gke.io/disowned-on-preemption"
+	AnnotationMigrationName           = "hibernaut.gke.io/migration-name"
+	AnnotationOriginalMigration       = "hibernaut.gke.io/original-migration"
+	AnnotationRestoredAt              = "hibernaut.gke.io/restored-at"
+	AnnotationRestoredContainer       = "hibernaut.gke.io/restored-container"
+	AnnotationIndependentTasks        = "hibernaut.gke.io/independent-tasks"
+	AnnotationLastDisownedPod         = "hibernaut.gke.io/last-disowned-pod"
+	AnnotationMaxFallbackSnapshots    = "hibernaut.gke.io/max-fallback-snapshots"
+	AnnotationMaxSnapshotAge          = "hibernaut.gke.io/max-snapshot-age"
+	AnnotationReplicaIndex            = "hibernaut.gke.io/replica-index"
+	LabelReplicaIndex                 = "hibernaut.gke.io/replica-index"
+	AnnotationOrphanGracePeriod       = "hibernaut.gke.io/orphan-grace-period"
+	AnnotationUploadBucket            = "hibernaut.gke.io/upload-bucket"
+	AnnotationHibernateOnScaleZero    = "hibernaut.gke.io/hibernate-on-scale-zero"
+	AnnotationTemplateHashV2          = "hibernaut.gke.io/template-hash-v2"
+	AnnotationHydratedRestoreAttempts = "hibernaut.gke.io/hydrated-restore-attempts"
+	AnnotationHydratedRestoreSnapshot = "hibernaut.gke.io/hydrated-restore-snapshot"
+	AnnotationHydratedResetEpoch      = "hibernaut.gke.io/hydrated-reset-epoch"
 
 	// CPUStartupTaintKey is the opt-in startup taint placed on NAP-provisioned CPU
 	// ComputeClass nodes until the hibernaut-agent-cpu Pod on that node is Ready
@@ -108,10 +112,17 @@ const (
 	LabelAppsPodIndex       = "apps.kubernetes.io/pod-index"
 	LabelPodTemplateHash    = "pod-template-hash"
 
-	LabelLWSSize       = "leaderworkerset.sigs.k8s.io/size"
-	LabelLWSName       = "leaderworkerset.sigs.k8s.io/name"
-	LabelLWSGroupIndex = "leaderworkerset.sigs.k8s.io/group-index"
-	LabelRayNodeType   = "ray.io/node-type"
+	LabelLWSSize               = "leaderworkerset.sigs.k8s.io/size"
+	LabelLWSName               = "leaderworkerset.sigs.k8s.io/name"
+	LabelLWSGroupIndex         = "leaderworkerset.sigs.k8s.io/group-index"
+	LabelLWSWorkerIndex        = "leaderworkerset.sigs.k8s.io/worker-index"
+	LabelRayNodeType           = "ray.io/node-type"
+	LabelRayCluster            = "ray.io/cluster"
+	LabelRayGroup              = "ray.io/group"
+	LabelRayWorkerReplicaIndex = "ray.io/worker-group-replica-index"
+	AnnotationGangSlot         = "hibernaut.gke.io/gang-slot"
+	LabelGangSlot              = "hibernaut.gke.io/gang-slot"
+	RayHeadGroupName           = "headgroup"
 
 	LabelKueueQueueName          = "kueue.x-k8s.io/queue-name"
 	LabelKueuePrebuiltWorkload   = "kueue.x-k8s.io/prebuilt-workload-name"
@@ -122,6 +133,7 @@ const (
 
 	KindJob             = "Job"
 	KindJobSet          = "JobSet"
+	KindTrainJob        = "TrainJob"
 	KindPyTorchJob      = "PyTorchJob"
 	KindStatefulSet     = "StatefulSet"
 	KindDeployment      = "Deployment"
@@ -370,6 +382,32 @@ func IsSingleWorkerLWSPod(pod *corev1.Pod) (lwsName, groupIdx string, ok bool) {
 		return "", "", false
 	}
 	return lwsName, groupIdx, true
+}
+
+// StatefulSetStartOrdinal returns the configured starting ordinal for sts
+// (spec.ordinals.start), defaulting to 0 when unset or negative.
+func StatefulSetStartOrdinal(sts *appsv1.StatefulSet) int {
+	if sts == nil || sts.Spec.Ordinals == nil || sts.Spec.Ordinals.Start <= 0 {
+		return 0
+	}
+	return int(sts.Spec.Ordinals.Start)
+}
+
+// StatefulSetOrdinalInRange reports whether absolute Pod ordinal ord falls
+// within sts's active replica range [start, start+replicas).
+func StatefulSetOrdinalInRange(sts *appsv1.StatefulSet, ord int) bool {
+	if sts == nil || ord < 0 {
+		return false
+	}
+	reps := int64(1)
+	if sts.Spec.Replicas != nil {
+		reps = int64(*sts.Spec.Replicas)
+	}
+	if reps <= 0 {
+		return false
+	}
+	start := int64(StatefulSetStartOrdinal(sts))
+	return int64(ord) >= start && int64(ord) < start+reps
 }
 
 // LWSMigrationNameForStatefulSetOrdinal returns the native Hibernaut CR name for
@@ -1018,6 +1056,20 @@ func IsRayPod(pod *corev1.Pod) (bool, string) {
 	return HasRayOwnerOrLabel(pod.OwnerReferences, pod.Labels)
 }
 
+// IsRayClusterMemberPod reports whether pod is a KubeRay head or worker Pod directly
+// owned by a ray.io RayCluster controller OwnerReference.
+func IsRayClusterMemberPod(pod *corev1.Pod) bool {
+	if pod == nil || pod.Labels == nil {
+		return false
+	}
+	nt := strings.TrimSpace(pod.Labels[LabelRayNodeType])
+	if nt != "head" && nt != "worker" {
+		return false
+	}
+	ref, ok := findControllerOwnerRef(pod, KindRayCluster)
+	return ok && isRayAPIGroup(ref.APIVersion) && strings.TrimSpace(ref.Name) != ""
+}
+
 // ContainerGPUCount returns the number of nvidia.com/gpu devices requested by c.
 func ContainerGPUCount(c *corev1.Container) int64 {
 	if c == nil {
@@ -1180,6 +1232,7 @@ func IsReservedHibernautVolumeName(name string) bool {
 	switch trimmed {
 	case "hibernaut-tmp",
 		"hibernaut-criu-work",
+		"hibernaut-gang",
 		"snapshot-control",
 		"snapshot-cuda",
 		"hibernaut-cuinterpose",
@@ -1237,16 +1290,157 @@ func PodHasAnyTmpVolumeMount(pod *corev1.Pod) (bool, string) {
 // mounts any volume at /tmp, /tmp/*, /var, /var/criu-work, /var/criu-work/*,
 // /snapshot-control, /snapshot-control/*, /spot-bin, or /spot-bin/*.
 func PodHasReservedHibernautMountOrVolume(pod *corev1.Pod) (bool, string) {
+	return podHasReservedHibernautMountOrVolume(pod, false)
+}
+
+const rayWaitGCSInitContainerName = "wait-gcs-ready"
+
+type rayTmpMountCounts struct {
+	primary map[string]int
+	waitGCS map[string]int
+}
+
+func isRayWorkerPod(pod *corev1.Pod) bool {
+	return IsRayClusterMemberPod(pod) && strings.TrimSpace(pod.Labels[LabelRayNodeType]) == "worker"
+}
+
+func isCleanRayTmpVolumeMount(vm corev1.VolumeMount, cleanPath string) (string, bool) {
+	vName := strings.TrimSpace(vm.Name)
+	if vName == "" || cleanPath != "/tmp/ray" || vm.ReadOnly || vm.SubPath != "" || vm.SubPathExpr != "" {
+		return "", false
+	}
+	return vName, true
+}
+
+func collectRayTmpMountCounts(pod *corev1.Pod) rayTmpMountCounts {
+	counts := rayTmpMountCounts{
+		primary: make(map[string]int),
+		waitGCS: make(map[string]int),
+	}
+	if pod == nil || !IsRayClusterMemberPod(pod) {
+		return counts
+	}
+	if len(pod.Spec.Containers) > 0 {
+		for _, vm := range pod.Spec.Containers[0].VolumeMounts {
+			clean, ok := cleanContainerMountPath(vm.MountPath)
+			if !ok {
+				continue
+			}
+			if vName, valid := isCleanRayTmpVolumeMount(vm, clean); valid {
+				counts.primary[vName]++
+			}
+		}
+	}
+	if isRayWorkerPod(pod) {
+		for i := range pod.Spec.InitContainers {
+			ic := &pod.Spec.InitContainers[i]
+			if ic.Name != rayWaitGCSInitContainerName || ic.RestartPolicy != nil {
+				continue
+			}
+			for _, vm := range ic.VolumeMounts {
+				clean, ok := cleanContainerMountPath(vm.MountPath)
+				if !ok {
+					continue
+				}
+				if vName, valid := isCleanRayTmpVolumeMount(vm, clean); valid {
+					counts.waitGCS[vName]++
+				}
+			}
+		}
+	}
+	return counts
+}
+
+// PodHasReservedHibernautMountOrVolumeAllowingRayTmp matches PodHasReservedHibernautMountOrVolume
+// while permitting a single Pod-local writable emptyDir mounted at exact path /tmp/ray
+// on containers[0] of a RayCluster head or worker Pod (plus, on worker Pods, the same
+// emptyDir mounted at /tmp/ray by KubeRay's non-sidecar wait-gcs-ready init container).
+// Callers must gate this strictly to opted-in multi-node Ray Pods when multiNode.ray.enabled is true.
+func PodHasReservedHibernautMountOrVolumeAllowingRayTmp(pod *corev1.Pod) (bool, string) {
+	return podHasReservedHibernautMountOrVolume(pod, true)
+}
+
+func isAllowedRayTmpMount(
+	pod *corev1.Pod,
+	allowRayTmp bool,
+	role string,
+	cname string,
+	containerIdx int,
+	isSidecarInit bool,
+	vm corev1.VolumeMount,
+	cleanPath string,
+	volumesByName map[string]*corev1.Volume,
+	duplicateVolName map[string]bool,
+	volMountCount map[string]int,
+	rayTmpCounts rayTmpMountCounts,
+) bool {
+	if !allowRayTmp || isSidecarInit || !IsRayClusterMemberPod(pod) {
+		return false
+	}
+	allowedContainer := (role == "Container" && containerIdx == 0) ||
+		(role == "InitContainer" && cname == rayWaitGCSInitContainerName && isRayWorkerPod(pod))
+	if !allowedContainer {
+		return false
+	}
+	vName, valid := isCleanRayTmpVolumeMount(vm, cleanPath)
+	if !valid || IsReservedHibernautVolumeName(vName) || duplicateVolName[vName] {
+		return false
+	}
+	waitCount := rayTmpCounts.waitGCS[vName]
+	if rayTmpCounts.primary[vName] != 1 || waitCount > 1 || volMountCount[vName] != 1+waitCount {
+		return false
+	}
+	return isPureEmptyDirVolumeWithMediums(volumesByName[vName], corev1.StorageMediumDefault, corev1.StorageMediumMemory)
+}
+
+func podHasReservedHibernautMountOrVolume(pod *corev1.Pod, allowRayTmp bool) (bool, string) {
 	if pod == nil {
 		return false, ""
+	}
+	var (
+		volumesByName    map[string]*corev1.Volume
+		duplicateVolName map[string]bool
+		volMountCount    map[string]int
+		rayTmpCounts     rayTmpMountCounts
+	)
+	if allowRayTmp {
+		volumesByName = make(map[string]*corev1.Volume, len(pod.Spec.Volumes))
+		duplicateVolName = make(map[string]bool)
+		volMountCount = make(map[string]int)
+		rayTmpCounts = collectRayTmpMountCounts(pod)
 	}
 	for i := range pod.Spec.Volumes {
 		vName := strings.TrimSpace(pod.Spec.Volumes[i].Name)
 		if IsReservedHibernautVolumeName(vName) {
 			return true, fmt.Sprintf("Pod declares reserved Hibernaut volume name %q, which is not supported in GKE Hibernaut; pod admitted unmutated", vName)
 		}
+		if allowRayTmp && vName != "" {
+			if _, exists := volumesByName[vName]; exists {
+				duplicateVolName[vName] = true
+			} else {
+				volumesByName[vName] = &pod.Spec.Volumes[i]
+			}
+		}
 	}
-	check := func(role, cname string, mounts []corev1.VolumeMount) (bool, string) {
+	if allowRayTmp {
+		countMounts := func(mounts []corev1.VolumeMount) {
+			for _, vm := range mounts {
+				if vName := strings.TrimSpace(vm.Name); vName != "" {
+					volMountCount[vName]++
+				}
+			}
+		}
+		for i := range pod.Spec.Containers {
+			countMounts(pod.Spec.Containers[i].VolumeMounts)
+		}
+		for i := range pod.Spec.InitContainers {
+			countMounts(pod.Spec.InitContainers[i].VolumeMounts)
+		}
+		for i := range pod.Spec.EphemeralContainers {
+			countMounts(pod.Spec.EphemeralContainers[i].VolumeMounts)
+		}
+	}
+	check := func(role, cname string, containerIdx int, isSidecarInit bool, mounts []corev1.VolumeMount) (bool, string) {
 		for _, vm := range mounts {
 			vName := strings.TrimSpace(vm.Name)
 			if IsReservedHibernautVolumeName(vName) {
@@ -1258,6 +1452,9 @@ func PodHasReservedHibernautMountOrVolume(pod *corev1.Pod) (bool, string) {
 			}
 			switch {
 			case clean == "/tmp" || strings.HasPrefix(clean, "/tmp/"):
+				if isAllowedRayTmpMount(pod, allowRayTmp, role, cname, containerIdx, isSidecarInit, vm, clean, volumesByName, duplicateVolName, volMountCount, rayTmpCounts) {
+					continue
+				}
 				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/tmp or beneath /tmp/), which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 			case clean == "/var":
 				return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q covering /var/criu-work, which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
@@ -1272,17 +1469,18 @@ func PodHasReservedHibernautMountOrVolume(pod *corev1.Pod) (bool, string) {
 		return false, ""
 	}
 	for i := range pod.Spec.Containers {
-		if ok, reason := check("Container", pod.Spec.Containers[i].Name, pod.Spec.Containers[i].VolumeMounts); ok {
+		if ok, reason := check("Container", pod.Spec.Containers[i].Name, i, false, pod.Spec.Containers[i].VolumeMounts); ok {
 			return true, reason
 		}
 	}
 	for i := range pod.Spec.InitContainers {
-		if ok, reason := check("InitContainer", pod.Spec.InitContainers[i].Name, pod.Spec.InitContainers[i].VolumeMounts); ok {
+		isSidecar := pod.Spec.InitContainers[i].RestartPolicy != nil
+		if ok, reason := check("InitContainer", pod.Spec.InitContainers[i].Name, i, isSidecar, pod.Spec.InitContainers[i].VolumeMounts); ok {
 			return true, reason
 		}
 	}
 	for i := range pod.Spec.EphemeralContainers {
-		if ok, reason := check("EphemeralContainer", pod.Spec.EphemeralContainers[i].Name, pod.Spec.EphemeralContainers[i].VolumeMounts); ok {
+		if ok, reason := check("EphemeralContainer", pod.Spec.EphemeralContainers[i].Name, i, false, pod.Spec.EphemeralContainers[i].VolumeMounts); ok {
 			return true, reason
 		}
 	}
@@ -1395,6 +1593,19 @@ func PodHasUnsupportedRuntimeClass(pod *corev1.Pod, extraAllowed []string) (bool
 // agent hostPorts (18443/2113) that must bypass Hibernaut checkpoint/restore
 // mutation.
 func PodRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
+	return podRequiresSecurityBypass(pod, false)
+}
+
+// PodRequiresSecurityBypassAllowingRayTmp matches PodRequiresSecurityBypass while permitting
+// a single Pod-local writable emptyDir mounted at exact path /tmp/ray on containers[0] of a
+// RayCluster head or worker Pod (plus, on worker Pods, the same emptyDir mounted at /tmp/ray
+// by KubeRay's non-sidecar wait-gcs-ready init container). Callers must gate this strictly to
+// opted-in multi-node Ray Pods when multiNode.ray.enabled is true.
+func PodRequiresSecurityBypassAllowingRayTmp(pod *corev1.Pod) (bool, string) {
+	return podRequiresSecurityBypass(pod, true)
+}
+
+func podRequiresSecurityBypass(pod *corev1.Pod, allowRayTmp bool) (bool, string) {
 	if pod == nil {
 		return false, ""
 	}
@@ -1465,18 +1676,30 @@ func PodRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
 	}
 
 	volMountCount := make(map[string]int)
+	var rayTmpCounts rayTmpMountCounts
+	if allowRayTmp {
+		rayTmpCounts = collectRayTmpMountCounts(pod)
+	}
 	cudaVolTainted := false
 	controlVolTainted := false
+	gangVolTainted := false
+	podHasGangID := pod.Annotations != nil && strings.TrimSpace(pod.Annotations["hibernaut.gke.io/gang-id"]) != ""
 	recordMounts := func(role, cname string, containerIdx int, isSidecarInit bool, mounts []corev1.VolumeMount) {
 		for _, vm := range mounts {
 			vName := strings.TrimSpace(vm.Name)
 			volMountCount[vName]++
 			clean, _ := cleanContainerMountPath(vm.MountPath)
 			if vName == "snapshot-cuda" {
-				authorizedInit := role == "InitContainer" && !isSidecarInit && cname == "hibernaut-cuinterpose-init"
+				authorizedInit := role == "InitContainer" && !isSidecarInit && (cname == "hibernaut-cuinterpose-init" || (cname == "hibernaut-gang-init" && podHasGangID))
 				authorizedMain := role == "Container" && containerIdx == 0 && vm.ReadOnly
 				if clean != "/tmp/snapshot-cuda" || vm.SubPath != "" || vm.SubPathExpr != "" || (!authorizedInit && !authorizedMain) {
 					cudaVolTainted = true
+				}
+			}
+			if vName == "hibernaut-gang" {
+				authorizedMain := role == "Container" && containerIdx == 0 && vm.ReadOnly && podHasGangID
+				if clean != "/hibernaut-gang" || vm.SubPath != "" || vm.SubPathExpr != "" || !authorizedMain {
+					gangVolTainted = true
 				}
 			}
 			if vName == "snapshot-control" {
@@ -1507,7 +1730,7 @@ func PodRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
 			return false
 		}
 		if cleanPath == "/tmp/snapshot-cuda" && vName == "snapshot-cuda" && !cudaVolTainted {
-			authorizedInit := role == "InitContainer" && !isSidecarInit && cname == "hibernaut-cuinterpose-init"
+			authorizedInit := role == "InitContainer" && !isSidecarInit && (cname == "hibernaut-cuinterpose-init" || (cname == "hibernaut-gang-init" && podHasGangID))
 			authorizedMain := role == "Container" && containerIdx == 0 && vm.ReadOnly
 			if !authorizedInit && !authorizedMain {
 				return false
@@ -1550,6 +1773,20 @@ func PodRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
 			return false
 		}
 		return true
+	}
+
+	isAllowedInternalGangMount := func(role string, containerIdx int, vm corev1.VolumeMount, cleanPath string) bool {
+		vName := strings.TrimSpace(vm.Name)
+		if !podHasGangID || cleanPath != "/hibernaut-gang" || vName != "hibernaut-gang" || !vm.ReadOnly || gangVolTainted {
+			return false
+		}
+		if duplicateVolName[vName] || vm.SubPath != "" || vm.SubPathExpr != "" || volMountCount[vName] != 1 {
+			return false
+		}
+		if hasExplicitVolumes && !isPureEmptyDirVolumeWithMediums(volumesByName[vName], corev1.StorageMediumMemory) {
+			return false
+		}
+		return role == "Container" && containerIdx == 0
 	}
 
 	isAllowedInternalControlMount := func(role, cname string, containerIdx int, isSidecarInit bool, vm corev1.VolumeMount, cleanPath string) bool {
@@ -1623,7 +1860,8 @@ func PodRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
 				case cleanPath == "/spot-bin" || strings.HasPrefix(cleanPath, "/spot-bin/"):
 					return true, fmt.Sprintf("%s %q mounts volume %q at %q (/spot-bin or beneath /spot-bin/), which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 				case cleanPath == "/tmp" || strings.HasPrefix(cleanPath, "/tmp/"):
-					if !isAllowedInternalTmpMount(role, cname, containerIdx, isSidecarInit, roRoot, vm, cleanPath) {
+					if !isAllowedInternalTmpMount(role, cname, containerIdx, isSidecarInit, roRoot, vm, cleanPath) &&
+						!isAllowedRayTmpMount(pod, allowRayTmp, role, cname, containerIdx, isSidecarInit, vm, cleanPath, volumesByName, duplicateVolName, volMountCount, rayTmpCounts) {
 						return true, fmt.Sprintf("%s %q mounts user-defined volume %q at %q (/tmp or beneath /tmp/), which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 					}
 				case cleanPath == "/var/criu-work" || strings.HasPrefix(cleanPath, "/var/criu-work/"):
@@ -1634,11 +1872,18 @@ func PodRequiresSecurityBypass(pod *corev1.Pod) (bool, string) {
 					if !isAllowedInternalControlMount(role, cname, containerIdx, isSidecarInit, vm, cleanPath) {
 						return true, fmt.Sprintf("%s %q mounts unauthorized volume %q at %q (/snapshot-control or beneath /snapshot-control/), which is not supported in GKE Hibernaut; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
 					}
+				case cleanPath == "/hibernaut-gang" || strings.HasPrefix(cleanPath, "/hibernaut-gang/"):
+					if !isAllowedInternalGangMount(role, containerIdx, vm, cleanPath) {
+						return true, fmt.Sprintf("%s %q mounts unauthorized volume %q at %q (/hibernaut-gang or beneath /hibernaut-gang/), which is reserved for Hibernaut multi-node coordination; pod admitted unmutated", role, cname, vm.Name, vm.MountPath)
+					}
 				}
 			}
 			if IsReservedHibernautVolumeName(vName) {
 				allowedReserved := false
 				switch {
+				case vName == "hibernaut-gang":
+					allowedReserved = hasPath && cleanPath == "/hibernaut-gang" &&
+						isAllowedInternalGangMount(role, containerIdx, vm, cleanPath)
 				case vName == "snapshot-cuda":
 					allowedReserved = hasPath && cleanPath == "/tmp/snapshot-cuda" &&
 						isAllowedInternalTmpMount(role, cname, containerIdx, isSidecarInit, roRoot, vm, cleanPath)
@@ -1891,7 +2136,7 @@ func IsStatefulSetAllowed(labels, annotations map[string]string) bool {
 // ordinal pod, or Job completion.
 func ReplicaMigrationName(workloadKind, workloadName, replicaType string, jobIdx, completionIdx int) string {
 	switch workloadKind {
-	case KindJobSet:
+	case KindJobSet, KindTrainJob:
 		base := fmt.Sprintf("%s-%s-%d", workloadName, replicaType, jobIdx)
 		if completionIdx > 0 {
 			base = fmt.Sprintf("%s-%d", base, completionIdx)
@@ -1903,11 +2148,17 @@ func ReplicaMigrationName(workloadKind, workloadName, replicaType string, jobIdx
 			rt = "master"
 		}
 		return SanitizeDNSName(fmt.Sprintf("%s-%s-%d", workloadName, rt, jobIdx))
-	case KindStatefulSet:
+	case KindStatefulSet, KindLWS:
 		if strings.TrimSpace(replicaType) != "" {
 			return FixedPodMigrationName(KindStatefulSet, replicaType)
 		}
 		return FixedPodMigrationName(KindStatefulSet, fmt.Sprintf("%s-%d", workloadName, jobIdx))
+	case KindRayCluster, KindRayJob:
+		rt := strings.ToLower(strings.TrimSpace(replicaType))
+		if rt == "" {
+			rt = RayHeadGroupName
+		}
+		return sanitizeDNSNameWithReplicaSuffix(fmt.Sprintf("%s-%s", workloadName, rt), strconv.Itoa(jobIdx))
 	case KindDeployment:
 		return DeploymentMigrationName(workloadName)
 	default:
@@ -1994,6 +2245,128 @@ func findControllerOwnerRef(pod *corev1.Pod, kind string) (metav1.OwnerReference
 // FindControllerOwnerRef returns the Pod's controller OwnerReference matching kind, if any.
 func FindControllerOwnerRef(pod *corev1.Pod, kind string) (metav1.OwnerReference, bool) {
 	return findControllerOwnerRef(pod, kind)
+}
+
+// FormatRayGangSlotAnnotation encodes a verified Ray gang slot identity into AnnotationGangSlot.
+func FormatRayGangSlotAnnotation(rootKind, rootName, group string, slot int) string {
+	return fmt.Sprintf("%s|%s|%s|%d", strings.TrimSpace(rootKind), strings.TrimSpace(rootName), strings.TrimSpace(group), slot)
+}
+
+// ParseRayGangSlotAnnotation parses AnnotationGangSlot written by the mutating webhook.
+func ParseRayGangSlotAnnotation(raw string) (rootKind, rootName, group string, slot int, ok bool) {
+	parts := strings.Split(strings.TrimSpace(raw), "|")
+	if len(parts) != 4 {
+		return "", "", "", -1, false
+	}
+	rootKind = strings.TrimSpace(parts[0])
+	rootName = strings.TrimSpace(parts[1])
+	group = strings.TrimSpace(parts[2])
+	if (rootKind != KindRayCluster && rootKind != KindRayJob) || rootName == "" || group == "" {
+		return "", "", "", -1, false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(parts[3]))
+	if err != nil || n < 0 {
+		return "", "", "", -1, false
+	}
+	return rootKind, rootName, group, n, true
+}
+
+// BuildMultiNodeRayPodTarget constructs the deterministic Hibernaut Target for a resolved Ray slot.
+func BuildMultiNodeRayPodTarget(namespace, rootKind, rootName, group string, slot int, explicitKey string) Target {
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		ns = "default"
+	}
+	grp := strings.ToLower(strings.TrimSpace(group))
+	if grp == "" {
+		grp = RayHeadGroupName
+	}
+	smName := ReplicaMigrationName(rootKind, rootName, grp, slot, 0)
+	repKey := fmt.Sprintf("%s-%d", grp, slot)
+	return Target{
+		Namespace:        ns,
+		HibernautName:    smName,
+		LogicalKey:       BuildLogicalKey(ns, smName, repKey, explicitKey),
+		WorkloadKind:     rootKind,
+		WorkloadName:     strings.TrimSpace(rootName),
+		ReplicaKey:       repKey,
+		FixedPodIdentity: true,
+	}
+}
+
+// IsStampedRayHeadSlotPod reports whether pod is an admission-injected KubeRay
+// head Pod stamped with slot 0 of the head group (including non-gang 0-worker
+// KubeRay heads when Ray support is enabled). Callers must still gate on Ray
+// support and re-verify the live owner chain for authorization.
+func IsStampedRayHeadSlotPod(pod *corev1.Pod) bool {
+	if !IsRayClusterMemberPod(pod) || pod.Annotations == nil {
+		return false
+	}
+	if strings.TrimSpace(pod.Labels[LabelRayNodeType]) != "head" {
+		return false
+	}
+	if strings.TrimSpace(pod.Annotations["hibernaut.gke.io/injected"]) != "true" {
+		return false
+	}
+	_, _, group, slot, ok := ParseRayGangSlotAnnotation(pod.Annotations[AnnotationGangSlot])
+	if !ok || group != RayHeadGroupName || slot != 0 {
+		return false
+	}
+	if podGroup := strings.TrimSpace(pod.Labels[LabelRayGroup]); podGroup != "" && podGroup != RayHeadGroupName {
+		return false
+	}
+	return true
+}
+
+// ResolveMultiNodeRayPodTarget maps a stamped multi-node KubeRay Pod onto its root-anchored
+// companion Hibernaut target. Callers must gate this strictly to gang-stamped Ray Pods and
+// re-verify the live Pod -> RayCluster -> optional RayJob owner chain for authorization.
+func ResolveMultiNodeRayPodTarget(pod *corev1.Pod) (Target, bool) {
+	if !IsRayClusterMemberPod(pod) || pod.Annotations == nil {
+		return Target{}, false
+	}
+	rootKind, rootName, group, slot, ok := ParseRayGangSlotAnnotation(pod.Annotations[AnnotationGangSlot])
+	if !ok {
+		return Target{}, false
+	}
+	if podGroup := strings.TrimSpace(pod.Labels[LabelRayGroup]); podGroup != "" && podGroup != group {
+		return Target{}, false
+	}
+	explicitKey := ExplicitWorkloadKey(pod.Labels, pod.Annotations)
+	return BuildMultiNodeRayPodTarget(pod.Namespace, rootKind, rootName, group, slot, explicitKey), true
+}
+
+// ResolveMultiNodeLWSPodTarget maps a multi-worker LeaderWorkerSet Pod onto its fixed-identity
+// StatefulSet companion Hibernaut target. Callers must gate this strictly to multi-node gang Pods
+// validated by LWSResolver or already stamped with a gang ID by admission.
+func ResolveMultiNodeLWSPodTarget(pod *corev1.Pod) (Target, bool) {
+	if pod == nil || pod.Labels == nil || strings.TrimSpace(pod.Labels[LabelLWSName]) == "" {
+		return Target{}, false
+	}
+	stsOwner, hasSTSOwner := findControllerOwnerRef(pod, KindStatefulSet)
+	if !hasSTSOwner {
+		return Target{}, false
+	}
+	stsName := strings.TrimSpace(stsOwner.Name)
+	podName := resolveFixedIdentityPodName(pod, stsName)
+	if podName == "" {
+		return Target{}, false
+	}
+	ns := strings.TrimSpace(pod.Namespace)
+	if ns == "" {
+		ns = "default"
+	}
+	explicitKey := ExplicitWorkloadKey(pod.Labels, pod.Annotations)
+	smName := FixedPodMigrationName(KindStatefulSet, podName)
+	return Target{
+		Namespace:        ns,
+		HibernautName:    smName,
+		LogicalKey:       BuildLogicalKey(ns, smName, podName, explicitKey),
+		WorkloadKind:     KindStatefulSet,
+		WorkloadName:     stsName,
+		ReplicaKey:       podName,
+		FixedPodIdentity: true,
+	}, true
 }
 
 // ResolvePodTarget resolves the workload owner and deterministic Hibernaut CR name
@@ -2972,6 +3345,16 @@ func ComputePodSpecFingerprint(kind string, spec *corev1.PodSpec) string {
 			gpuVal = q.Value()
 		} else if q, ok := c.Resources.Requests[gpuResource]; ok && !q.IsZero() {
 			gpuVal = q.Value()
+		}
+		trimmedKind := strings.TrimSpace(kind)
+		if trimmedKind == KindRayCluster || trimmedKind == KindRayJob {
+			// KubeRay renders command/args from rayStartParams and embeds the ephemeral child
+			// RayCluster head-service name in worker --address flags, while admission rewrites
+			// --node-ip-address; bind the companion CR fingerprint to container identity, image,
+			// and GPU count so raw templates and RayJob recreates remain stable.
+			_, _ = fmt.Fprintf(h, "c[%d]=%s|img=%s|gpu=%d\n",
+				i, strings.TrimSpace(c.Name), strings.TrimSpace(c.Image), gpuVal)
+			continue
 		}
 		hasCmd, argv := canonicalContainerArgv(i, c)
 		_, _ = fmt.Fprintf(h, "c[%d]=%s|img=%s|gpu=%d|hasCmd=%t|argv=%q\n",

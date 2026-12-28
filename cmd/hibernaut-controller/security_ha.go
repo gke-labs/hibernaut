@@ -37,10 +37,12 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/go-logr/logr"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -53,6 +55,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gang"
 	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/internalauth"
 	"github.com/gke-labs/hibernaut/pkg/metrics"
@@ -60,7 +63,7 @@ import (
 )
 
 const (
-	defaultHibernautInitImage  = "gke-hibernaut:v0.2.2"
+	defaultHibernautInitImage  = "gke-hibernaut:v0.3.0"
 	leaderElectionLeaseName    = "hibernaut-controller-leader"
 	restoreSlotsConfigMapName  = "hibernaut-restore-slots"
 	restoreSlotWaiterStaleTTL  = 15 * time.Second
@@ -1215,6 +1218,8 @@ func boundedAgentActionMetricLabel(action string) string {
 		internalauth.ActionCheckPoolKernelDriverCompat,
 		internalauth.ActionReportNodeGPUDriver,
 		internalauth.ActionRecordSnapshotGC,
+		internalauth.ActionGangCutRequest,
+		internalauth.ActionGangReport,
 		internalauth.ActionMintWIToken,
 		workload.ActionAcquireRestoreSlot,
 		workload.ActionReleaseRestoreSlot:
@@ -1605,6 +1610,11 @@ func (c *Controller) handleAgentAction(w http.ResponseWriter, r *http.Request) {
 			OK:        true,
 			Token:     tok,
 			ExpiresIn: int(expSec),
+		})
+
+	case internalauth.ActionGangCutRequest, internalauth.ActionGangReport:
+		c.handleGangAgentActionTyped(ctx, req.Action, verifiedNode, body, func(code int, resp any, denyErr error, errMsg string, leaderForwarded bool) {
+			writeErrorResp(code, resp, denyErr, errMsg, "", leaderForwarded)
 		})
 
 	default:
@@ -2379,7 +2389,7 @@ func (c *Controller) verifyAcquireRestoreSlotPod(ctx context.Context, verifiedNo
 	}
 	if dynClient := c.webhookDynamicClient(); !isNilDynamicClient(dynClient) {
 		var migName string
-		if t, ok := workload.ResolvePodTarget(livePod); ok && t.HibernautName != "" {
+		if t, ok, _, _, _ := c.resolvePodTargetDetailed(ctx, livePod); ok && t.HibernautName != "" {
 			migName = t.HibernautName
 		} else {
 			migName = cmp.Or(
@@ -2883,7 +2893,9 @@ func (c *Controller) claimRestoreTargetScoped(ctx context.Context, verifiedNode,
 			if livePod.DeletionTimestamp == nil || !ownerNotFound {
 				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: %s", spoofReason)
 			}
-			if fbReason := verifyTerminatingMissingOwnerClaim(target, livePod, existingSM, expectedUID); fbReason != "" {
+			if fbReason, fbErr := c.verifyTerminatingMissingOwnerClaim(ctx, target, livePod, existingSM, verifiedNode, expectedUID); fbErr != nil {
+				return false, fbErr
+			} else if fbReason != "" {
 				return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: %s (%s)", spoofReason, fbReason)
 			}
 		}
@@ -3121,6 +3133,370 @@ func verifyTerminatingMissingOwnerClaim(
 	return ""
 }
 
+// verifyTerminatingMissingOwnerClaim checks injected-pod status, delegates to the direct
+// ownerReference check when existingSM is present, and otherwise allows a terminating Pod
+// only when an active cross-cluster gang record binds its UID, node, and generation.
+func (c *Controller) verifyTerminatingMissingOwnerClaim(
+	ctx context.Context,
+	target workload.Target,
+	livePod *corev1.Pod,
+	existingSM *unstructured.Unstructured,
+	verifiedNode, expectedUID string,
+) (string, error) {
+	if livePod == nil || livePod.DeletionTimestamp == nil {
+		return "pod is not terminating", nil
+	}
+	if livePod.Annotations == nil || livePod.Annotations["hibernaut.gke.io/injected"] != "true" || livePod.Annotations["hibernaut.gke.io/bypassed"] == "true" {
+		return "pod is not an injected Hibernaut pod", nil
+	}
+	var podRefUID types.UID
+	if target.WorkloadKind != workload.KindJobSet && target.WorkloadKind != workload.KindRayJob {
+		podRef, ok := workload.FindControllerOwnerRef(livePod, target.WorkloadKind)
+		if !ok || podRef.Name != target.WorkloadName || podRef.UID == "" {
+			return fmt.Sprintf("pod is missing controller OwnerReference UID for %s %q", target.WorkloadKind, target.WorkloadName), nil
+		}
+		podRefUID = podRef.UID
+	}
+	if existingSM != nil {
+		checkSMHeader := func() string {
+			specKind, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadKind")
+			specName, _, _ := unstructured.NestedString(existingSM.Object, "spec", "workloadName")
+			if specKind != target.WorkloadKind || specName != target.WorkloadName {
+				return fmt.Sprintf("Hibernaut %s/%s target %s/%s does not match %s/%s", target.Namespace, existingSM.GetName(), specKind, specName, target.WorkloadKind, target.WorkloadName)
+			}
+			if activeUID, _, _ := unstructured.NestedString(existingSM.Object, "status", "activePodUID"); strings.TrimSpace(activeUID) != "" && strings.TrimSpace(activeUID) != expectedUID {
+				return fmt.Sprintf("Hibernaut %s/%s is bound to activePodUID %q", target.Namespace, existingSM.GetName(), strings.TrimSpace(activeUID))
+			}
+			return verifyPodMatchesTemplateAndCR(target, livePod, nil, existingSM, true)
+		}
+		if target.WorkloadKind == workload.KindJobSet {
+			if reason := checkSMHeader(); reason != "" {
+				return reason, nil
+			}
+			var childJSUID types.UID
+			for _, ref := range existingSM.GetOwnerReferences() {
+				if ref.UID == "" {
+					continue
+				}
+				if ref.Kind != workload.KindJobSet || ref.Name != target.WorkloadName {
+					return fmt.Sprintf("Hibernaut %s/%s ownerReference %s/%s (%s) does not match JobSet target", target.Namespace, existingSM.GetName(), ref.Kind, ref.Name, ref.UID), nil
+				}
+				childJSUID = ref.UID
+			}
+			return c.verifyTerminatingCrossClusterGangMember(ctx, target, livePod, childJSUID, verifiedNode, expectedUID)
+		}
+		if target.WorkloadKind == workload.KindRayJob {
+			if !c.multiNodeRayConfigured() {
+				return "Ray multi-node support is inactive", nil
+			}
+			if reason := checkSMHeader(); reason != "" {
+				return reason, nil
+			}
+			var rayJobUID types.UID
+			for _, ref := range existingSM.GetOwnerReferences() {
+				if ref.UID == "" {
+					continue
+				}
+				if ref.Kind != workload.KindRayJob || ref.Name != target.WorkloadName {
+					return fmt.Sprintf("Hibernaut %s/%s ownerReference %s/%s (%s) does not match RayJob target", target.Namespace, existingSM.GetName(), ref.Kind, ref.Name, ref.UID), nil
+				}
+				rayJobUID = ref.UID
+			}
+			if rayJobUID == "" {
+				return fmt.Sprintf("Hibernaut %s/%s lacks matching ownerReference to %s %s", target.Namespace, existingSM.GetName(), workload.KindRayJob, target.WorkloadName), nil
+			}
+			rj, rErr := (controllerGangReader{c: c}).GetRayJob(ctx, target.Namespace, target.WorkloadName, rayJobUID)
+			if rErr != nil && !apierrors.IsNotFound(rErr) && !meta.IsNoMatchError(rErr) {
+				return "", rErr
+			}
+			if rj != nil && rj.GetDeletionTimestamp() == nil && rj.GetUID() == rayJobUID {
+				if !isStampedGangPod(livePod) && workload.IsStampedRayHeadSlotPod(livePod) &&
+					livePod.Annotations["hibernaut.gke.io/bypassed"] != "true" {
+					if layout, _ := gang.InspectZeroWorkerRayJob(rj, labelEnabled); layout != nil {
+						if activeUID, _, _ := unstructured.NestedString(existingSM.Object, "status", "activePodUID"); strings.TrimSpace(activeUID) == expectedUID {
+							return "", nil
+						}
+					}
+				}
+				return c.verifyTerminatingLiveRayJobGangMember(ctx, target, livePod, rayJobUID, verifiedNode, expectedUID)
+			}
+			rjTerminating := rj != nil && rj.GetDeletionTimestamp() != nil && rj.GetUID() == rayJobUID
+			rjMissing := rj == nil && (rErr == nil || apierrors.IsNotFound(rErr))
+			if (rjTerminating || rjMissing) &&
+				!isStampedGangPod(livePod) &&
+				workload.IsStampedRayHeadSlotPod(livePod) &&
+				livePod.Annotations["hibernaut.gke.io/bypassed"] != "true" &&
+				expectedUID != "" &&
+				(verifiedNode == "" || strings.TrimSpace(livePod.Spec.NodeName) == verifiedNode) &&
+				(smIsCrossCluster(existingSM) || hasCrossClusterMetadata(existingSM.GetLabels(), existingSM.GetAnnotations())) {
+				activeUID, _, _ := unstructured.NestedString(existingSM.Object, "status", "activePodUID")
+				specFP, _, _ := unstructured.NestedString(existingSM.Object, "spec", "specFingerprint")
+				if strings.TrimSpace(activeUID) == expectedUID && strings.TrimSpace(specFP) != "" {
+					if rjTerminating {
+						if layout, _ := gang.InspectZeroWorkerRayJob(rj, labelEnabled); layout != nil {
+							return "", nil
+						}
+					} else if rcRef, hasRC := workload.FindControllerOwnerRef(livePod, workload.KindRayCluster); hasRC && rcRef.UID != "" {
+						rc, rcErr := (controllerGangReader{c: c}).GetRayCluster(ctx, target.Namespace, rcRef.Name, rcRef.UID)
+						if rcErr != nil && !apierrors.IsNotFound(rcErr) && !meta.IsNoMatchError(rcErr) {
+							return "", rcErr
+						}
+						if rc == nil || apierrors.IsNotFound(rcErr) || meta.IsNoMatchError(rcErr) {
+							return "", nil
+						}
+						if rc.GetUID() == rcRef.UID {
+							if rcOwner, hasOwner := findControllerOwnerRefInSlice(rc.GetOwnerReferences(), workload.KindRayJob); hasOwner &&
+								rcOwner.Name == target.WorkloadName && rcOwner.UID == rayJobUID {
+								return "", nil
+							}
+						}
+					}
+				}
+			}
+			return c.verifyTerminatingCrossClusterGangMember(ctx, target, livePod, rayJobUID, verifiedNode, expectedUID)
+		}
+		if target.WorkloadKind == workload.KindStatefulSet {
+			if lwsRef, hasLWSRef := controllerLWSOwnerRef(existingSM); hasLWSRef {
+				if !c.multiNodeConfigured() {
+					return "multi-node gang mode is inactive", nil
+				}
+				if reason := checkSMHeader(); reason != "" {
+					return reason, nil
+				}
+				if strings.TrimSpace(livePod.Labels[workload.LabelLWSName]) != lwsRef.Name {
+					return fmt.Sprintf("Hibernaut %s/%s ownerReference %s/%s does not match pod LeaderWorkerSet label", target.Namespace, existingSM.GetName(), lwsRef.Kind, lwsRef.Name), nil
+				}
+				if lwsRef.UID == "" {
+					return fmt.Sprintf("Hibernaut %s/%s lacks LeaderWorkerSet ownerReference UID for %s", target.Namespace, existingSM.GetName(), lwsRef.Name), nil
+				}
+				lws, lErr := (controllerGangReader{c: c}).GetLWS(ctx, target.Namespace, lwsRef.Name, lwsRef.UID)
+				if lErr != nil && !apierrors.IsNotFound(lErr) && !meta.IsNoMatchError(lErr) {
+					return "", lErr
+				}
+				if lws != nil && lws.GetDeletionTimestamp() == nil && lws.GetUID() == lwsRef.UID {
+					if activeUID, _, _ := unstructured.NestedString(existingSM.Object, "status", "activePodUID"); strings.TrimSpace(activeUID) == expectedUID {
+						return "", nil
+					}
+					return c.verifyTerminatingLiveLWSGangMember(ctx, target, livePod, lwsRef, verifiedNode, expectedUID)
+				}
+				return c.verifyTerminatingCrossClusterGangMemberWithLWSRoot(ctx, target, livePod, lwsRef.UID, lwsRef.UID, verifiedNode, expectedUID)
+			}
+		}
+		return verifyTerminatingMissingOwnerClaim(target, livePod, existingSM, expectedUID), nil
+	}
+	return c.verifyTerminatingCrossClusterGangMember(ctx, target, livePod, podRefUID, verifiedNode, expectedUID)
+}
+
+func (c *Controller) verifyTerminatingLiveRayJobGangMember(
+	ctx context.Context,
+	target workload.Target,
+	livePod *corev1.Pod,
+	rayJobUID types.UID,
+	verifiedNode, expectedUID string,
+) (string, error) {
+	if !c.multiNodeRayConfigured() {
+		return "Ray multi-node support is inactive", nil
+	}
+	if livePod.Annotations == nil || livePod.Annotations["hibernaut.gke.io/injected"] != "true" || livePod.Annotations["hibernaut.gke.io/bypassed"] == "true" {
+		return "pod is not an injected Hibernaut pod", nil
+	}
+	gangID := strings.TrimSpace(livePod.Annotations[gang.AnnGangID])
+	if gangID == "" {
+		return "pod is missing gang-id annotation", nil
+	}
+	idx, idxErr := strconv.Atoi(strings.TrimSpace(livePod.Annotations[gang.AnnGangIndex]))
+	if idxErr != nil {
+		return "pod has invalid gang-index annotation", nil
+	}
+	podGen, genErr := strconv.ParseUint(strings.TrimSpace(livePod.Annotations[gang.AnnGangGen]), 10, 64)
+	if genErr != nil || podGen == 0 {
+		return "pod has invalid gang-gen annotation", nil
+	}
+	rec, err := c.getGangRecord(ctx, types.UID(gangID))
+	if err != nil {
+		return "", err
+	}
+	if rec == nil || rec.Namespace != target.Namespace || rec.RootKind != workload.KindRayJob || rec.RootName != target.WorkloadName || rec.RootUID != string(rayJobUID) {
+		return "no matching active RayJob gang record", nil
+	}
+	if rec.Gen == 0 || podGen != rec.Gen {
+		return "pod gang generation does not match active RayJob gang record", nil
+	}
+	if idx < 0 || idx >= rec.Size {
+		return "pod gang index out of range", nil
+	}
+	m := rec.Members[idx]
+	if m == nil || m.PodUID != expectedUID || m.NodeName == "" || m.NodeName != verifiedNode {
+		return "terminating pod is not bound to active RayJob gang member", nil
+	}
+	rcRef, hasRC := workload.FindControllerOwnerRef(livePod, workload.KindRayCluster)
+	if !hasRC || rcRef.UID == "" || !matchesRayRecordChildCluster(rec, strings.TrimSpace(livePod.Labels[workload.LabelRayCluster]), rcRef.UID) {
+		return "terminating RayJob pod RayCluster owner does not match active gang record", nil
+	}
+	return "", nil
+}
+
+func (c *Controller) verifyTerminatingLiveLWSGangMember(
+	ctx context.Context,
+	target workload.Target,
+	livePod *corev1.Pod,
+	lwsRef metav1.OwnerReference,
+	verifiedNode, expectedUID string,
+) (string, error) {
+	if !c.multiNodeConfigured() {
+		return "multi-node gang mode is inactive", nil
+	}
+	if livePod.Annotations == nil || livePod.Annotations["hibernaut.gke.io/injected"] != "true" || livePod.Annotations["hibernaut.gke.io/bypassed"] == "true" {
+		return "pod is not an injected Hibernaut pod", nil
+	}
+	gangID := strings.TrimSpace(livePod.Annotations[gang.AnnGangID])
+	if gangID == "" {
+		return "pod is missing gang-id annotation", nil
+	}
+	idx, idxErr := strconv.Atoi(strings.TrimSpace(livePod.Annotations[gang.AnnGangIndex]))
+	if idxErr != nil {
+		return "pod has invalid gang-index annotation", nil
+	}
+	podGen, genErr := strconv.ParseUint(strings.TrimSpace(livePod.Annotations[gang.AnnGangGen]), 10, 64)
+	if genErr != nil || podGen == 0 {
+		return "pod has invalid gang-gen annotation", nil
+	}
+	rec, err := c.getGangRecord(ctx, types.UID(gangID))
+	if err != nil {
+		return "", err
+	}
+	if rec == nil || rec.Namespace != target.Namespace || rec.RootKind != workload.KindLWS ||
+		rec.RootName != lwsRef.Name || rec.RootUID != string(lwsRef.UID) || rec.GroupIndex == nil {
+		return "no matching active LeaderWorkerSet gang record", nil
+	}
+	if gang.LWSGroupGangID(lwsRef.UID, *rec.GroupIndex) != types.UID(gangID) {
+		return "LeaderWorkerSet gang record group identity mismatch", nil
+	}
+	workerSTS := fmt.Sprintf("%s-%d", rec.RootName, *rec.GroupIndex)
+	if target.WorkloadName != rec.RootName && target.WorkloadName != workerSTS {
+		return "LeaderWorkerSet gang record group index mismatch", nil
+	}
+	if rec.Gen == 0 || podGen != rec.Gen {
+		return "pod gang generation does not match active LeaderWorkerSet gang record", nil
+	}
+	if idx < 0 || idx >= rec.Size {
+		return "pod gang index out of range", nil
+	}
+	m := rec.Members[idx]
+	if m == nil || m.PodUID != expectedUID || m.NodeName == "" || m.NodeName != verifiedNode {
+		return "terminating pod is not bound to active LeaderWorkerSet gang member", nil
+	}
+	return "", nil
+}
+
+func (c *Controller) verifyTerminatingCrossClusterGangMember(
+	ctx context.Context,
+	target workload.Target,
+	livePod *corev1.Pod,
+	wantRootUID types.UID,
+	verifiedNode, expectedUID string,
+) (string, error) {
+	return c.verifyTerminatingCrossClusterGangMemberWithLWSRoot(ctx, target, livePod, wantRootUID, "", verifiedNode, expectedUID)
+}
+
+func (c *Controller) verifyTerminatingCrossClusterGangMemberWithLWSRoot(
+	ctx context.Context,
+	target workload.Target,
+	livePod *corev1.Pod,
+	wantRootUID types.UID,
+	wantLWSRootUID types.UID,
+	verifiedNode, expectedUID string,
+) (string, error) {
+	if !c.multiNodeConfigured() {
+		return "Hibernaut CR not found and multi-node gang mode is inactive", nil
+	}
+	if livePod.Annotations == nil || livePod.Annotations["hibernaut.gke.io/injected"] != "true" || livePod.Annotations["hibernaut.gke.io/bypassed"] == "true" {
+		return "pod is not an injected Hibernaut pod", nil
+	}
+	gangID := strings.TrimSpace(livePod.Annotations[gang.AnnGangID])
+	if gangID == "" {
+		return "pod is missing gang-id annotation", nil
+	}
+	idx, idxErr := strconv.Atoi(strings.TrimSpace(livePod.Annotations[gang.AnnGangIndex]))
+	if idxErr != nil {
+		return "pod has invalid gang-index annotation", nil
+	}
+	podGen, genErr := strconv.ParseUint(strings.TrimSpace(livePod.Annotations[gang.AnnGangGen]), 10, 64)
+	if genErr != nil || podGen == 0 {
+		return "pod has invalid gang-gen annotation", nil
+	}
+	cur, err := c.getGangRecord(ctx, types.UID(gangID))
+	if err != nil {
+		return "", err
+	}
+	if cur == nil || !cur.CrossCluster {
+		return "no active cross-cluster gang record", nil
+	}
+	if !matchesCrossClusterGangTarget(cur, target, livePod, wantRootUID) {
+		return "cross-cluster gang record identity mismatch", nil
+	}
+	if wantLWSRootUID != "" && (cur.RootKind != workload.KindLWS || cur.RootUID != string(wantLWSRootUID)) {
+		return "cross-cluster gang record LeaderWorkerSet UID mismatch", nil
+	}
+	if cur.Gen == 0 || podGen > cur.Gen {
+		return "pod gang generation exceeds active gang record", nil
+	}
+	if podGen != cur.Gen {
+		return "pod gang generation does not match active gang record", nil
+	}
+	switch cur.Phase {
+	case gang.PhaseRunning, gang.PhaseQuiescing, gang.PhaseCutting, gang.PhaseEscalating:
+	case gang.PhaseHoldM1:
+		if !gang.IsHoldM1Active(cur, c.now()) {
+			return "cross-cluster gang HoldM1 deadline expired", nil
+		}
+	default:
+		return fmt.Sprintf("cross-cluster gang phase %s does not permit terminating root-deleted claim", cur.Phase), nil
+	}
+	if idx < 0 || idx >= cur.Size {
+		return "pod gang index out of range", nil
+	}
+	m := cur.Members[idx]
+	if m == nil || m.PodUID != expectedUID || m.NodeName == "" || m.NodeName != verifiedNode {
+		return "terminating pod is not bound to active cross-cluster gang member", nil
+	}
+	return "", nil
+}
+
+func matchesCrossClusterGangTarget(cur *gang.Record, target workload.Target, livePod *corev1.Pod, wantOwnerUID types.UID) bool {
+	if cur == nil || livePod == nil || cur.Namespace != livePod.Namespace {
+		return false
+	}
+	switch cur.RootKind {
+	case workload.KindTrainJob:
+		wantJS := cmp.Or(cur.ChildRootName, cur.RootName)
+		if target.WorkloadKind != workload.KindJobSet || target.WorkloadName != wantJS {
+			return false
+		}
+		if wantOwnerUID != "" && cur.ChildRootUID != "" && string(wantOwnerUID) != cur.ChildRootUID {
+			return false
+		}
+		return true
+	case workload.KindLWS:
+		if target.WorkloadKind != workload.KindStatefulSet || cur.GroupIndex == nil {
+			return false
+		}
+		if strings.TrimSpace(livePod.Labels[workload.LabelLWSName]) != cur.RootName {
+			return false
+		}
+		workerSTS := fmt.Sprintf("%s-%d", cur.RootName, *cur.GroupIndex)
+		return target.WorkloadName == cur.RootName || target.WorkloadName == workerSTS
+	default:
+		if cur.RootKind != target.WorkloadKind || cur.RootName != target.WorkloadName {
+			return false
+		}
+		if wantOwnerUID != "" && cur.ID != string(wantOwnerUID) {
+			return false
+		}
+		return true
+	}
+}
+
 var disownWatchFlushDelay = 150 * time.Millisecond
 
 func sleepDisownWatchFlush(ctx context.Context) {
@@ -3140,7 +3516,7 @@ func sleepDisownWatchFlush(ctx context.Context) {
 	}
 }
 
-func wakeParentBatchJobAfterDisown(ctx context.Context, kubeClient kubernetes.Interface, ns, jobName, podName string) {
+func wakeParentBatchJobAfterDisown(ctx context.Context, log logr.Logger, kubeClient kubernetes.Interface, ns, jobName, podName string) {
 	jobName = strings.TrimSpace(jobName)
 	podName = strings.TrimSpace(podName)
 	if kubeClient == nil || ns == "" || jobName == "" || podName == "" {
@@ -3155,11 +3531,14 @@ func wakeParentBatchJobAfterDisown(ctx context.Context, kubeClient kubernetes.In
 	}
 	patchBytes, err := json.Marshal(patchObj)
 	if err != nil {
+		log.Error(err, "Failed to marshal parent Job wake patch after disown", "namespace", ns, "job", jobName, "pod", podName)
 		return
 	}
 	patchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	_, _ = kubeClient.BatchV1().Jobs(ns).Patch(patchCtx, jobName, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+	if _, err := kubeClient.BatchV1().Jobs(ns).Patch(patchCtx, jobName, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		log.Error(err, "Failed to patch parent Job wake annotation after disown", "namespace", ns, "job", jobName, "pod", podName)
+	}
 }
 
 func (c *Controller) disownPodScoped(ctx context.Context, verifiedNode, ns, podName, expectedUID string, deleteAfter bool) (bool, error) {
@@ -3193,7 +3572,7 @@ func (c *Controller) disownPodScoped(ctx context.Context, verifiedNode, ns, podN
 		if err != nil {
 			if apierrors.IsNotFound(err) {
 				if parentJobName != "" && !wokeParentJob {
-					wakeParentBatchJobAfterDisown(ctx, kubeClient, ns, parentJobName, podName)
+					wakeParentBatchJobAfterDisown(ctx, c.log, kubeClient, ns, parentJobName, podName)
 				}
 				return true, nil
 			}
@@ -3211,7 +3590,7 @@ func (c *Controller) disownPodScoped(ctx context.Context, verifiedNode, ns, podN
 		if !isHibernautManagedPod(livePod) && livePod.Annotations[workload.AnnotationDisownedOnPreemption] != "true" {
 			return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is not managed by Hibernaut", ns, podName)
 		}
-		if t, ok := workload.ResolvePodTarget(livePod); ok && t.FixedPodIdentity {
+		if t, ok, _, _, _ := c.resolvePodTargetDetailed(ctx, livePod); ok && t.FixedPodIdentity {
 			// FixedPodIdentity pods (opt-in StatefulSet) must NEVER
 			// be disowned, because their controllers recreate <name>-<ordinal> only after the
 			// owned Pod is deleted.
@@ -3264,7 +3643,7 @@ func (c *Controller) disownPodScoped(ctx context.Context, verifiedNode, ns, podN
 			if uErr != nil {
 				if apierrors.IsNotFound(uErr) {
 					if parentJobName != "" && !wokeParentJob {
-						wakeParentBatchJobAfterDisown(ctx, kubeClient, ns, parentJobName, podName)
+						wakeParentBatchJobAfterDisown(ctx, c.log, kubeClient, ns, parentJobName, podName)
 					}
 					return true, nil
 				}
@@ -3280,7 +3659,7 @@ func (c *Controller) disownPodScoped(ctx context.Context, verifiedNode, ns, podN
 		}
 
 		if parentJobName != "" && !wokeParentJob {
-			wakeParentBatchJobAfterDisown(ctx, kubeClient, ns, parentJobName, podName)
+			wakeParentBatchJobAfterDisown(ctx, c.log, kubeClient, ns, parentJobName, podName)
 			wokeParentJob = true
 		}
 		if phase1Updated && hadJobTracking && livePod.DeletionTimestamp != nil {
@@ -3391,6 +3770,11 @@ func (c *Controller) deleteFixedIdentityPodScoped(ctx context.Context, verifiedN
 		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden namespace %q", ns)
 	}
 	kubeClient := c.webhookKubeClient()
+	if cached := c.getCachedPodReadOnly(ns, podName); cached != nil && isStampedGangPod(cached) {
+		if gc := c.gangKubeClient(); gc != nil {
+			kubeClient = gc
+		}
+	}
 	if kubeClient == nil {
 		return false, fmt.Errorf("kubernetes client unavailable")
 	}
@@ -3400,6 +3784,12 @@ func (c *Controller) deleteFixedIdentityPodScoped(ctx context.Context, verifiedN
 			return true, nil
 		}
 		return false, err
+	}
+	isGang := isStampedGangPod(livePod)
+	if isGang {
+		if gc := c.gangKubeClient(); gc != nil {
+			kubeClient = gc
+		}
 	}
 	if strings.TrimSpace(livePod.Spec.NodeName) != verifiedNode {
 		return false, newAgentActionDenial(agentActionDenyNodeScope, "forbidden: pod %s/%s is scheduled on %q, not caller node %q", ns, podName, livePod.Spec.NodeName, verifiedNode)
@@ -3413,7 +3803,7 @@ func (c *Controller) deleteFixedIdentityPodScoped(ctx context.Context, verifiedN
 	if !isHibernautManagedPod(livePod) {
 		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is not managed by Hibernaut", ns, podName)
 	}
-	target, ok := workload.ResolvePodTarget(livePod)
+	target, ok, _, _, _ := c.resolvePodTargetDetailed(ctx, livePod)
 	if !ok || !target.FixedPodIdentity {
 		return false, newAgentActionDenial(agentActionDenyPolicy, "forbidden: pod %s/%s is not a FixedPodIdentity workload", ns, podName)
 	}
@@ -3425,15 +3815,23 @@ func (c *Controller) deleteFixedIdentityPodScoped(ctx context.Context, verifiedN
 			return
 		}
 		persistedGC = true
-		if !c.isNodeFencedOnHibernaut(ctx, c.webhookDynamicClient(), ns, target.HibernautName, verifiedNode) {
+		dynClient := c.webhookDynamicClient()
+		if isGang {
+			if gd := c.gangDynamicClient(); gd != nil {
+				dynClient = gd
+			}
+		}
+		if !c.isNodeFencedOnHibernaut(ctx, dynClient, ns, target.HibernautName, verifiedNode) {
 			c.persistAuthorizedGCOnHibernaut(ctx, ns, target.HibernautName, verifiedNode, restoreSnapID)
 		}
 	}
 	targetUID := livePod.UID
 	if c.isNodeCurrentlyReady(ctx, verifiedNode) {
-		// When the host node is still Ready, request a short graceful deletion
-		// (GracePeriodSeconds: 5) first so kubelet cleanly unmounts ReadWriteOnce CSI
-		// volumes before falling back to GracePeriodSeconds: 0 if the Pod lingers.
+		// When the host node is still Ready, request a UID-preconditioned graceful
+		// deletion (GracePeriodSeconds: 5) and return promptly once acknowledged.
+		// The agent observes DeletionTimestamp and terminates its stopped container
+		// locally so kubelet skips respawn and finishes RWO CSI unmount cleanly
+		// without polling or force-deleting on a timer.
 		graceFive := int64(5)
 		delErr := kubeClient.CoreV1().Pods(ns).Delete(ctx, podName, metav1.DeleteOptions{
 			GracePeriodSeconds: &graceFive,
@@ -3442,35 +3840,12 @@ func (c *Controller) deleteFixedIdentityPodScoped(ctx context.Context, verifiedN
 		if delErr != nil && !apierrors.IsNotFound(delErr) {
 			return false, delErr
 		}
-		if apierrors.IsNotFound(delErr) {
-			c.log.Info("Deleted FixedPodIdentity Pod post-commit via graceful node-scoped controller proxy",
-				"pod", podName, "namespace", ns, "node", verifiedNode, "workloadKind", target.WorkloadKind, "workloadName", target.WorkloadName)
-			return false, nil
+		if !apierrors.IsNotFound(delErr) {
+			persistFixedIdentityGC()
 		}
-		persistFixedIdentityGC()
-		waitBudget := c.effectiveFixedIdentityGracefulDeleteWait()
-		deadline := time.Now().Add(waitBudget)
-		gone := false
-		for time.Now().Before(deadline) {
-			curPod, gErr := kubeClient.CoreV1().Pods(ns).Get(ctx, podName, metav1.GetOptions{})
-			if apierrors.IsNotFound(gErr) || (gErr == nil && curPod != nil && curPod.UID != targetUID) {
-				gone = true
-				break
-			}
-			select {
-			case <-ctx.Done():
-				break
-			case <-time.After(50 * time.Millisecond):
-			}
-			if ctx.Err() != nil {
-				break
-			}
-		}
-		if gone {
-			c.log.Info("Deleted FixedPodIdentity Pod post-commit cleanly within graceful 5s window",
-				"pod", podName, "namespace", ns, "node", verifiedNode, "workloadKind", target.WorkloadKind, "workloadName", target.WorkloadName)
-			return false, nil
-		}
+		c.log.Info("Requested graceful FixedPodIdentity Pod deletion post-commit via node-scoped controller proxy",
+			"pod", podName, "namespace", ns, "node", verifiedNode, "workloadKind", target.WorkloadKind, "workloadName", target.WorkloadName)
+		return false, nil
 	}
 	grace := int64(0)
 	delErr := kubeClient.CoreV1().Pods(ns).Delete(ctx, podName, metav1.DeleteOptions{
@@ -4436,7 +4811,7 @@ func isMultiPodJob(job *batchv1.Job) (bool, string) {
 }
 
 func (c *Controller) detectMultiPodDistributedWorkload(ctx context.Context, pod *corev1.Pod, target workload.Target, hasTarget bool) (bool, string, events.ObjectRef) {
-	if pod == nil {
+	if pod == nil || isStampedGangPod(pod) {
 		return false, "", events.ObjectRef{}
 	}
 	podIndep := pod.Annotations[annIndependentTasks] == "true"
@@ -4577,16 +4952,6 @@ func buildInjectedInitSecurityContext(podSecCtx *corev1.PodSecurityContext) *cor
 			Drop: []corev1.Capability{"ALL"},
 		},
 	}
-}
-
-func (c *Controller) effectiveFixedIdentityGracefulDeleteWait() time.Duration {
-	if c != nil && c.fixedIdentityGracefulDeleteWait > 0 {
-		return c.fixedIdentityGracefulDeleteWait
-	}
-	if c != nil && c.fixedIdentityGracefulDeleteWait < 0 {
-		return 0
-	}
-	return 5 * time.Second
 }
 
 func (c *Controller) isNodeCurrentlyReady(ctx context.Context, nodeName string) bool {
@@ -4934,18 +5299,63 @@ func (c *Controller) persistAuthorizedGCOnHibernaut(ctx context.Context, ns, smN
 	c.persistAuthorizedGCOnHibernautWithClient(ctx, c.webhookDynamicClient(), ns, smName, verifiedNode, extraSnapIDs...)
 }
 
+var errHibernautUIDReplaced = errors.New("Hibernaut UID replaced")
+
+type hibernautUIDReplacedError struct {
+	msg  string
+	live *unstructured.Unstructured
+}
+
+func (e *hibernautUIDReplacedError) Error() string { return e.msg }
+func (e *hibernautUIDReplacedError) Unwrap() error { return errHibernautUIDReplaced }
+
+func newHibernautUIDReplacedError(live *unstructured.Unstructured, format string, args ...any) error {
+	return &hibernautUIDReplacedError{msg: fmt.Sprintf(format, args...), live: live}
+}
+
+func observedReplacementOr(err error, fallbacks ...*unstructured.Unstructured) *unstructured.Unstructured {
+	var repErr *hibernautUIDReplacedError
+	if errors.As(err, &repErr) && repErr.live != nil {
+		return repErr.live
+	}
+	for _, fb := range fallbacks {
+		if fb != nil {
+			return fb
+		}
+	}
+	return nil
+}
+
+func hibernautUIDChanged(expected, got types.UID) bool {
+	return (expected != "" || got != "") && got != expected
+}
+
 func (c *Controller) persistAuthorizedGCOnHibernautWithClient(ctx context.Context, dynClient dynamic.Interface, ns, smName, verifiedNode string, extraSnapIDs ...string) *unstructured.Unstructured {
+	updated, _, _ := c.persistAuthorizedGCOnHibernautImpl(ctx, dynClient, ns, smName, "", false, verifiedNode, extraSnapIDs...)
+	return updated
+}
+
+// persistAuthorizedGCOnHibernautForUIDWithClient refreshes GC authorization only
+// while the live Hibernaut UID matches expectedUID (empty expectedUID is not a
+// wildcard). On UID replacement it returns (live, true, nil) without mutating
+// node authorization state or the replacement CR; on NotFound it returns
+// (nil, true, err) so callers abort downstream sync and deletion.
+func (c *Controller) persistAuthorizedGCOnHibernautForUIDWithClient(ctx context.Context, dynClient dynamic.Interface, ns, smName string, expectedUID types.UID, verifiedNode string, extraSnapIDs ...string) (*unstructured.Unstructured, bool, error) {
+	return c.persistAuthorizedGCOnHibernautImpl(ctx, dynClient, ns, smName, expectedUID, true, verifiedNode, extraSnapIDs...)
+}
+
+func (c *Controller) persistAuthorizedGCOnHibernautImpl(ctx context.Context, dynClient dynamic.Interface, ns, smName string, expectedUID types.UID, checkUID bool, verifiedNode string, extraSnapIDs ...string) (*unstructured.Unstructured, bool, error) {
 	ns = strings.TrimSpace(ns)
 	smName = strings.TrimSpace(smName)
 	verifiedNode = strings.TrimSpace(verifiedNode)
 	if c == nil || ns == "" || smName == "" {
-		return nil
+		return nil, false, nil
 	}
 	if isNilDynamicClient(dynClient) {
 		if verifiedNode != "" {
 			c.rememberAuthorizedNodeForHibernaut(ns, smName, verifiedNode)
 		}
-		return nil
+		return nil, false, nil
 	}
 	now := c.now()
 	nowUnix := now.Unix()
@@ -4953,7 +5363,10 @@ func (c *Controller) persistAuthorizedGCOnHibernautWithClient(ctx context.Contex
 	for attempt := 0; attempt < 3; attempt++ {
 		sm, err := dynClient.Resource(hibernautGVR).Namespace(ns).Get(ctx, smName, metav1.GetOptions{})
 		if err != nil || sm == nil {
-			return nil
+			return nil, checkUID && apierrors.IsNotFound(err), err
+		}
+		if checkUID && hibernautUIDChanged(expectedUID, sm.GetUID()) {
+			return sm, true, nil
 		}
 		curPhase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
 		curCurrent, _, _ := unstructured.NestedString(sm.Object, "status", "currentNode")
@@ -4974,11 +5387,11 @@ func (c *Controller) persistAuthorizedGCOnHibernautWithClient(ctx context.Contex
 		if verifiedNode != "" {
 			// Never grant node-level GC bindings on terminal CRs.
 			if curPhase == "Completed" || curPhase == "Failed" {
-				return nil
+				return nil, false, nil
 			}
 			// Never copy another active holder node's snapshots into state.Nodes[verifiedNode].
 			if curCurrent != "" && curCurrent != verifiedNode && curTarget != verifiedNode {
-				return nil
+				return nil, false, nil
 			}
 			if curCurrent == verifiedNode || curTarget == verifiedNode {
 				c.rememberAuthorizedNodeForHibernaut(ns, smName, verifiedNode)
@@ -5004,7 +5417,7 @@ func (c *Controller) persistAuthorizedGCOnHibernautWithClient(ctx context.Contex
 				}
 				snapIDs = appendBoundedUniqueSnapshotIDs(nil, maxAuthorizedGCSnapshots, filtered...)
 				if len(snapIDs) == 0 {
-					return nil
+					return nil, false, nil
 				}
 				if curTarget == "" {
 					c.rememberAuthorizedNodeForHibernaut(ns, smName, verifiedNode)
@@ -5054,15 +5467,15 @@ func (c *Controller) persistAuthorizedGCOnHibernautWithClient(ctx context.Contex
 			}
 		}
 		if len(state.Nodes) == 0 && len(state.KnownIDs) == 0 {
-			return nil
+			return nil, false, nil
 		}
 		encodedBytes, mErr := json.Marshal(state)
 		if mErr != nil {
-			return nil
+			return nil, false, mErr
 		}
 		encoded := string(encodedBytes)
 		if encoded == prevRaw {
-			return nil
+			return nil, false, nil
 		}
 		smCopy := sm.DeepCopy()
 		anns := smCopy.GetAnnotations()
@@ -5072,12 +5485,15 @@ func (c *Controller) persistAuthorizedGCOnHibernautWithClient(ctx context.Contex
 		anns[annAuthorizedGC] = encoded
 		smCopy.SetAnnotations(anns)
 		if updated, uErr := dynClient.Resource(hibernautGVR).Namespace(ns).Update(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil {
-			return updated
+			if checkUID && updated != nil && hibernautUIDChanged(expectedUID, updated.GetUID()) {
+				return updated, true, nil
+			}
+			return updated, false, nil
 		} else if !apierrors.IsConflict(uErr) {
-			return nil
+			return nil, checkUID && apierrors.IsNotFound(uErr), uErr
 		}
 	}
-	return nil
+	return nil, false, nil
 }
 
 // refreshActiveHolderGCAuthIfNeeded refreshes annAuthorizedGC's node lease ONLY for the
@@ -5136,7 +5552,7 @@ func (c *Controller) refreshActiveHolderGCAuthIfNeeded(ctx context.Context, dynC
 	if !needsRefresh {
 		return sm
 	}
-	if refreshed := c.persistAuthorizedGCOnHibernautWithClient(ctx, dynClient, sm.GetNamespace(), sm.GetName(), activeNode); refreshed != nil {
+	if refreshed, replaced, _ := c.persistAuthorizedGCOnHibernautForUIDWithClient(ctx, dynClient, sm.GetNamespace(), sm.GetName(), sm.GetUID(), activeNode); replaced || refreshed != nil {
 		return refreshed
 	}
 	if refreshed, gErr := dynClient.Resource(hibernautGVR).Namespace(sm.GetNamespace()).Get(ctx, sm.GetName(), metav1.GetOptions{}); gErr == nil && refreshed != nil {

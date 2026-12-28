@@ -17,6 +17,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -142,23 +143,29 @@ func (c *Controller) activeScheduledReplacementNode(ctx context.Context, ns, smN
 }
 
 func (c *Controller) syncScheduledTargetNode(ctx context.Context, sm *unstructured.Unstructured, dm desiredMigration) *unstructured.Unstructured {
+	out, _ := c.syncScheduledTargetNodeChecked(ctx, sm, dm)
+	return out
+}
+
+func (c *Controller) syncScheduledTargetNodeChecked(ctx context.Context, sm *unstructured.Unstructured, dm desiredMigration) (*unstructured.Unstructured, bool) {
 	if c == nil || c.clientset == nil || c.dynClient == nil || sm == nil || dm.Completed || dm.Suspended {
-		return sm
+		return sm, false
 	}
+	origUID := sm.GetUID()
 	initPhase, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
 	initPhase = strings.TrimSpace(initPhase)
 	if initPhase == "Completed" || initPhase == "Failed" {
 		c.clearMigrationSourceMachineFamily(dm.Namespace, dm.Name)
 		if anns := sm.GetAnnotations(); anns != nil && strings.TrimSpace(anns[workload.AnnotationSourceMachineFamily]) != "" {
 			if cleared := c.persistSourceMachineFamilyOnHibernautWithClient(ctx, c.dynClient, dm.Namespace, dm.Name, ""); cleared != nil {
-				return cleared
+				return cleared, hibernautUIDChanged(origUID, cleared.GetUID())
 			}
 		}
-		return sm
+		return sm, false
 	}
 	pods, err := c.listPodsForMigrationReadOnly(ctx, dm.Namespace, dm.Name)
 	if err != nil {
-		return sm
+		return sm, false
 	}
 	var liveMatching []*corev1.Pod
 	var bestPod *corev1.Pod
@@ -183,23 +190,26 @@ func (c *Controller) syncScheduledTargetNode(ctx context.Context, sm *unstructur
 			c.clearMigrationSourceMachineFamily(dm.Namespace, dm.Name)
 			if anns := sm.GetAnnotations(); anns != nil && strings.TrimSpace(anns[workload.AnnotationSourceMachineFamily]) != "" {
 				if cleared := c.persistSourceMachineFamilyOnHibernautWithClient(ctx, c.dynClient, dm.Namespace, dm.Name, ""); cleared != nil {
-					return cleared
+					return cleared, hibernautUIDChanged(origUID, cleared.GetUID())
 				}
 			}
 		}
-		return sm
+		return sm, false
 	}
 	if bestPod.Status.Phase == corev1.PodRunning {
-		c.maybeResetLocalQueueStockoutStreakOnPodRunning(ctx, dm, bestPod)
+		c.maybeResetLocalQueueStockoutStreakOnDurableResumed(ctx, sm, dm, bestPod)
 	}
 	curPhaseCheck, _, _ := unstructured.NestedString(sm.Object, "status", "phase")
 	if curPhaseCheck == "Migrating" || curPhaseCheck == "Pending" || curPhaseCheck == "Suspended" {
-		updatedSM, expired, failClosed, _ := c.expireStaleSnapshotsIfNeeded(ctx, sm, dm.Namespace, bestPod, &dm, false)
+		updatedSM, expired, failClosed, _, expErr := c.expireStaleSnapshotsIfNeededChecked(ctx, sm, dm.Namespace, bestPod, &dm, false)
+		if errors.Is(expErr, errHibernautUIDReplaced) || apierrors.IsNotFound(expErr) || (updatedSM != nil && hibernautUIDChanged(origUID, updatedSM.GetUID())) {
+			return observedReplacementOr(expErr, updatedSM, sm), true
+		}
 		if updatedSM != nil {
 			sm = updatedSM
 		}
 		if expired && failClosed {
-			return sm
+			return sm, false
 		}
 	}
 	targetNode := strings.TrimSpace(bestPod.Spec.NodeName)
@@ -214,10 +224,10 @@ func (c *Controller) syncScheduledTargetNode(ctx context.Context, sm *unstructur
 		c.clearMigrationSourceMachineFamily(dm.Namespace, dm.Name)
 		if anns := sm.GetAnnotations(); anns != nil && strings.TrimSpace(anns[workload.AnnotationSourceMachineFamily]) != "" {
 			if cleared := c.persistSourceMachineFamilyOnHibernautWithClient(ctx, c.dynClient, dm.Namespace, dm.Name, ""); cleared != nil {
-				return cleared
+				return cleared, hibernautUIDChanged(origUID, cleared.GetUID())
 			}
 		}
-		return sm
+		return sm, false
 	}
 	curInProg = strings.TrimSpace(curInProg)
 	curCurrent = strings.TrimSpace(curCurrent)
@@ -261,12 +271,17 @@ func (c *Controller) syncScheduledTargetNode(ctx context.Context, sm *unstructur
 		}
 	}
 	if curTarget == targetNode && (activeParallelSnap || curCurrent == "" || curCurrent == targetNode) && !needActivePodUIDSync && !needKindPodActiveSync && !needMigratingActivePodSync && !needRunningActivePodRebind {
+		prevSM := sm
 		if curCurrent != "" && curCurrent == targetNode {
 			sm = c.refreshActiveHolderGCAuthIfNeeded(ctx, c.dynClient, sm, curCurrent)
 		} else if curCurrent == "" && curTarget == targetNode {
 			sm = c.refreshActiveHolderGCAuthIfNeeded(ctx, c.dynClient, sm, curTarget)
 		}
-		return c.syncSourceMachineFamilyAfterStatus(ctx, sm, dm, curPhase, bestPod, targetNode, bestIsUnrestoredPlaceholder, activeParallelSnap)
+		if sm == nil || hibernautUIDChanged(origUID, sm.GetUID()) {
+			return cmp.Or(sm, prevSM), true
+		}
+		out := c.syncSourceMachineFamilyAfterStatus(ctx, sm, dm, curPhase, bestPod, targetNode, bestIsUnrestoredPlaceholder, activeParallelSnap)
+		return out, out != nil && hibernautUIDChanged(origUID, out.GetUID())
 	}
 	hasOtherReachableLivePod := false
 	for _, p := range liveMatching {
@@ -280,7 +295,7 @@ func (c *Controller) syncScheduledTargetNode(ctx context.Context, sm *unstructur
 	}
 	holderless := (curCurrent == "" && curTarget == "") || isHolderlessMigrationPhase(curPhase)
 	if !holderless && hasOtherReachableLivePod && curCurrent != targetNode && curTarget != targetNode {
-		return sm
+		return sm, false
 	}
 	smCopy := sm.DeepCopy()
 	status, _, _ := unstructured.NestedMap(smCopy.Object, "status")
@@ -305,16 +320,22 @@ func (c *Controller) syncScheduledTargetNode(ctx context.Context, sm *unstructur
 		status["activePodUID"] = bestPodUID
 	}
 	_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
-	if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil {
+	if updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{}); uErr == nil && updated != nil {
 		resSM := updated
-		if refreshed := c.persistAuthorizedGCOnHibernautWithClient(ctx, c.dynClient, dm.Namespace, dm.Name, targetNode, podRestoreFromSnapshotID(bestPod)); refreshed != nil {
+		if refreshed, replaced, _ := c.persistAuthorizedGCOnHibernautForUIDWithClient(ctx, c.dynClient, dm.Namespace, dm.Name, origUID, targetNode, podRestoreFromSnapshotID(bestPod)); replaced {
+			return cmp.Or(refreshed, resSM), true
+		} else if refreshed != nil {
 			resSM = refreshed
 		} else if refreshed, gErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).Get(ctx, dm.Name, metav1.GetOptions{}); gErr == nil && refreshed != nil {
+			if hibernautUIDChanged(origUID, refreshed.GetUID()) {
+				return refreshed, true
+			}
 			resSM = refreshed
 		}
-		return c.syncSourceMachineFamilyAfterStatus(ctx, resSM, dm, curPhase, bestPod, targetNode, bestIsUnrestoredPlaceholder, activeParallelSnap)
+		out := c.syncSourceMachineFamilyAfterStatus(ctx, resSM, dm, curPhase, bestPod, targetNode, bestIsUnrestoredPlaceholder, activeParallelSnap)
+		return out, out != nil && hibernautUIDChanged(origUID, out.GetUID())
 	}
-	return sm
+	return sm, false
 }
 
 // syncSourceMachineFamilyAfterStatus runs strictly AFTER UpdateStatus (or on the
@@ -1498,9 +1519,13 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 			return sm
 		}
 
+		origUID := sm.GetUID()
 		liveSM, gErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).Get(ctx, dm.Name, metav1.GetOptions{})
 		if gErr != nil || liveSM == nil {
 			return sm
+		}
+		if hibernautUIDChanged(origUID, liveSM.GetUID()) {
+			return liveSM
 		}
 		if liveUID, _ := pendingRecreateIntent(liveSM); liveUID != "" {
 			return liveSM
@@ -1596,8 +1621,11 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 			status["lastRestoreFailureTime"] = nowStr
 			_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
 			updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{})
-			if uErr != nil {
+			if uErr != nil || updated == nil {
 				return liveSM
+			}
+			if hibernautUIDChanged(origUID, updated.GetUID()) {
+				return updated
 			}
 			sm = updated
 			c.recordFailedSnapshotProtection(sm, now)
@@ -1606,7 +1634,9 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 				eventReason = failureReasonIncompatibleRestoreNodeUnschedulable
 			}
 			c.emitEvent(ctx, corev1.EventTypeWarning, eventReason, msg, refs...)
-			c.syncWorkloadStateToGCS(ctx, sm, dm.LogicalKey)
+			if live, stop := c.syncWorkloadStateToGCSChecked(ctx, sm, origUID, dm.LogicalKey); stop && (live == nil || hibernautUIDChanged(origUID, live.GetUID())) {
+				return live
+			}
 		} else {
 			// Persist abandoned snapshot IDs + expiry atomically in
 			// Hibernaut.status before clearing status.lastSnapshotID / previousSnapshotID so
@@ -1658,8 +1688,11 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 			status["lastTransitionTime"] = nowStr
 			_ = unstructured.SetNestedMap(smCopy.Object, status, "status")
 			updated, uErr := c.dynClient.Resource(hibernautGVR).Namespace(dm.Namespace).UpdateStatus(ctx, smCopy, metav1.UpdateOptions{})
-			if uErr != nil {
+			if uErr != nil || updated == nil {
 				return liveSM
+			}
+			if hibernautUIDChanged(origUID, updated.GetUID()) {
+				return updated
 			}
 			sm = updated
 			c.recordFailedSnapshotProtection(sm, now)
@@ -1675,7 +1708,9 @@ func (c *Controller) checkPendingIncompatibleAcceleratorFallback(ctx context.Con
 				coldRefs = append(coldRefs, ownerRef)
 			}
 			c.emitEvent(ctx, corev1.EventTypeWarning, events.ReasonColdRestartFallback, msg, coldRefs...)
-			c.syncWorkloadStateToGCS(ctx, sm, dm.LogicalKey)
+			if live, stop := c.syncWorkloadStateToGCSChecked(ctx, sm, origUID, dm.LogicalKey); stop && (live == nil || hibernautUIDChanged(origUID, live.GetUID())) {
+				return live
+			}
 		}
 
 		// Hibernaut.status (Failed, or ColdRestart with cleared incompatibleAccelerators) and the

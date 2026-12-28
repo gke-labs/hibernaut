@@ -212,6 +212,7 @@ func TestReconcileClusterWideABISkewGC(t *testing.T) {
 			nowFn:       func() time.Time { return baseNow },
 			log:         logr.Discard(),
 		}
+		wireSyncedTestInformersForExplicitDelete(t, ctrlYoung)
 		ctrlYoung.startAsyncDeleteWorkers(ctx, 1)
 		ctrlYoung.reconcileClusterWideABISkewGC(ctx, smYoung, &desiredMigration{
 			Namespace:      "ml",
@@ -236,6 +237,7 @@ func TestReconcileClusterWideABISkewGC(t *testing.T) {
 			nowFn:       func() time.Time { return baseNow },
 			log:         logr.Discard(),
 		}
+		wireSyncedTestInformersForExplicitDelete(t, ctrlFail)
 		ctrlFail.startAsyncDeleteWorkers(ctx, 1)
 		ctrlFail.reconcileClusterWideABISkewGC(ctx, smFail, &desiredMigration{
 			Namespace:      "ml",
@@ -271,6 +273,7 @@ func TestReconcileClusterWideABISkewGC(t *testing.T) {
 			nowFn:       func() time.Time { return baseNow },
 			log:         logr.Discard(),
 		}
+		wireSyncedTestInformersForExplicitDelete(t, ctrl)
 		ctrl.startAsyncDeleteWorkers(ctx, 1)
 		ctrl.reconcileClusterWideABISkewGC(ctx, sm, &desiredMigration{
 			Namespace:      "ml",
@@ -411,6 +414,7 @@ func TestReconcileClusterWideABISkewGC(t *testing.T) {
 			nowFn:       func() time.Time { return baseNow },
 			log:         logr.Discard(),
 		}
+		wireSyncedTestInformersForExplicitDelete(t, ctrl)
 		ctrl.startAsyncDeleteWorkers(ctx, 1)
 		ctrl.reconcileClusterWideABISkewGC(ctx, sm, &desiredMigration{
 			Namespace:      "ml",
@@ -522,6 +526,7 @@ func TestReconcileClusterWideABISkewGC(t *testing.T) {
 		fakeSrv.mu.RLock()
 		beforeDel := fakeSrv.deleteCount
 		fakeSrv.mu.RUnlock()
+		wireSyncedTestInformersForExplicitDelete(t, ctrl)
 		ctrl.startAsyncDeleteWorkers(ctx, 1)
 		updated := ctrl.reconcileClusterWideABISkewGC(ctx, sm, &desiredMigration{
 			Namespace:      "ml",
@@ -581,6 +586,7 @@ func TestReconcileClusterWideABISkewGC(t *testing.T) {
 		fakeSrv.mu.RLock()
 		beforeDel := fakeSrv.deleteCount
 		fakeSrv.mu.RUnlock()
+		wireSyncedTestInformersForExplicitDelete(t, ctrl)
 		ctrl.startAsyncDeleteWorkers(ctx, 1)
 		updated := ctrl.reconcileClusterWideABISkewGC(ctx, sm, &desiredMigration{
 			Namespace:      "ml",
@@ -631,6 +637,7 @@ func TestReconcileClusterWideABISkewGC(t *testing.T) {
 			nowFn:            func() time.Time { return baseNow },
 			log:              logr.Discard(),
 		}
+		wireSyncedTestInformersForExplicitDelete(t, ctrl)
 		ctrl.startAsyncDeleteWorkers(ctx, 1)
 		updated := ctrl.reconcileClusterWideABISkewGC(ctx, sm, &desiredMigration{
 			Namespace:      "ml",
@@ -682,6 +689,7 @@ func TestReconcileClusterWideABISkewGC(t *testing.T) {
 			nowFn:                func() time.Time { return baseNow },
 			log:                  logr.Discard(),
 		}
+		wireSyncedTestInformersForExplicitDelete(t, ctrl)
 		ctrl.startAsyncDeleteWorkers(ctx, 1)
 		updated := ctrl.reconcileClusterWideABISkewGC(ctx, sm, &desiredMigration{
 			Namespace:      "ml",
@@ -783,6 +791,7 @@ func TestReconcileClusterWideABISkewGC(t *testing.T) {
 			nowFn:       func() time.Time { return baseNow },
 			log:         logr.Discard(),
 		}
+		wireSyncedTestInformersForExplicitDelete(t, ctrl)
 		ctrl.startAsyncDeleteWorkers(ctx, 1)
 		updated := ctrl.reconcileClusterWideABISkewGC(ctx, sm, &desiredMigration{
 			Namespace:      "ml",
@@ -829,6 +838,7 @@ func TestReconcileClusterWideABISkewGC(t *testing.T) {
 			nowFn:       func() time.Time { return curNow },
 			log:         logr.Discard(),
 		}
+		wireSyncedTestInformersForExplicitDelete(t, ctrl)
 		dm := &desiredMigration{
 			Namespace:      "ml",
 			Name:           "abi-backoff",

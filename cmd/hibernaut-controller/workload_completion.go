@@ -33,6 +33,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 
+	"github.com/gke-labs/hibernaut/pkg/gang"
 	"github.com/gke-labs/hibernaut/pkg/workload"
 )
 
@@ -73,6 +74,18 @@ func (c *Controller) confirmWorkloadLiveCompleted(ctx context.Context, dm desire
 			return false
 		}
 		return isUnstructuredConditionTrue(ptj, "Succeeded")
+	case workload.KindRayJob:
+		if !c.multiNodeRayConfigured() {
+			return false
+		}
+		if c.dynClient == nil {
+			return true
+		}
+		rj, err := c.dynClient.Resource(rayJobGVR).Namespace(dm.Namespace).Get(ctx, dm.WorkloadName, metav1.GetOptions{})
+		if err != nil || rj == nil {
+			return false
+		}
+		return gang.IsRayJobSucceeded(rj)
 	case workload.KindPod:
 		if c.clientset == nil {
 			return true
@@ -411,6 +424,10 @@ func unstructuredParentSucceeded(kind string, u *unstructured.Unstructured) bool
 		return termState == "Completed" || isUnstructuredConditionTrue(u, "Completed")
 	case workload.KindPyTorchJob:
 		return isUnstructuredConditionTrue(u, "Succeeded")
+	case workload.KindTrainJob:
+		return isUnstructuredConditionTrue(u, "Complete") || isUnstructuredConditionTrue(u, "Completed")
+	case workload.KindRayJob:
+		return gang.IsRayJobSucceeded(u)
 	}
 	return false
 }
@@ -440,6 +457,12 @@ func unstructuredParentTemplateEnabled(kind string, u *unstructured.Unstructured
 				}
 			}
 		}
+	case workload.KindTrainJob:
+		return gang.TrainJobTemplateEnabled(u, labelEnabled)
+	case workload.KindRayCluster:
+		return gang.RayClusterTemplateEnabled(u, labelEnabled)
+	case workload.KindRayJob:
+		return gang.RayJobTemplateEnabled(u, labelEnabled)
 	}
 	return false
 }
@@ -519,7 +542,7 @@ func (c *Controller) recordParentTombstone(kind string, obj interface{}) {
 			return
 		}
 		k := cmp.Or(strings.TrimSpace(kind), v.GetKind())
-		if k != workload.KindJobSet && k != workload.KindPyTorchJob {
+		if k != workload.KindJobSet && k != workload.KindPyTorchJob && k != workload.KindTrainJob && k != workload.KindRayJob {
 			return
 		}
 		if !c.parentWorkloadManagedByHibernaut(k, v, unstructuredParentTemplateEnabled(k, v)) {
@@ -603,7 +626,7 @@ func hibernautParentWorkload(sm *unstructured.Unstructured) (kind, name string, 
 		if name == "" {
 			name = ref.Name
 		}
-		if ref.Kind == kind && ref.Name == name {
+		if (ref.Kind == kind && ref.Name == name) || (kind == workload.KindStatefulSet && ref.Kind == workload.KindLWS) {
 			uid = ref.UID
 		}
 		break
@@ -636,6 +659,10 @@ func (c *Controller) cachedParentWorkloadCompleted(kind, ns, name string, uid ty
 	case workload.KindPyTorchJob:
 		if ptj := c.getCachedPyTorchJobReadOnly(ns, name); ptj != nil && ptj.GetUID() == uid {
 			return unstructuredParentSucceeded(kind, ptj)
+		}
+	case workload.KindRayJob:
+		if rj := c.getCachedRayJobReadOnly(ns, name); rj != nil && rj.GetUID() == uid {
+			return unstructuredParentSucceeded(kind, rj)
 		}
 	}
 	return false

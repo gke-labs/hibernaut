@@ -447,26 +447,34 @@ func (c *Client) downloadFinalManifestHMAC(ctx context.Context, basePrefix, cand
 }
 
 func (c *Client) downloadOptionalBytesWithRetry(ctx context.Context, objectName string) ([]byte, bool, error) {
+	data, _, notFound, err := c.downloadOptionalBytesWithGenRetry(ctx, objectName)
+	return data, notFound, err
+}
+
+func (c *Client) downloadOptionalBytesWithGenRetry(ctx context.Context, objectName string) ([]byte, string, bool, error) {
 	var result []byte
+	var generation string
 	var notFound bool
 	err := c.doWithGCSRetry(ctx, "download", objectName, func(_ int) error {
-		data, code, attemptErr := c.downloadBytesOnceStatus(ctx, objectName)
+		data, gen, code, attemptErr := c.downloadBytesRangeOnceStatusWithGen(ctx, objectName, "")
 		if attemptErr != nil {
 			return attemptErr
 		}
 		if code == http.StatusNotFound {
 			notFound = true
 			result = nil
+			generation = ""
 			return nil
 		}
 		result = data
+		generation = gen
 		notFound = false
 		return nil
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
-	return result, notFound, nil
+	return result, generation, notFound, nil
 }
 
 func (c *Client) downloadBytesOnceStatus(ctx context.Context, objectName string) ([]byte, int, error) {
@@ -474,6 +482,11 @@ func (c *Client) downloadBytesOnceStatus(ctx context.Context, objectName string)
 }
 
 func (c *Client) downloadBytesRangeOnceStatus(ctx context.Context, objectName, rangeHeader string) ([]byte, int, error) {
+	data, _, code, err := c.downloadBytesRangeOnceStatusWithGen(ctx, objectName, rangeHeader)
+	return data, code, err
+}
+
+func (c *Client) downloadBytesRangeOnceStatusWithGen(ctx context.Context, objectName, rangeHeader string) ([]byte, string, int, error) {
 	if c.IsS3() {
 		return c.downloadBytesS3OnceStatus(ctx, objectName, rangeHeader)
 	}
@@ -481,7 +494,7 @@ func (c *Client) downloadBytesRangeOnceStatus(ctx context.Context, objectName, r
 		return c.downloadBytesGCSXMLOnceStatus(ctx, objectName, rangeHeader)
 	}
 	if err := c.ValidateEndpoint(); err != nil {
-		return nil, 0, c.redactClientError(err)
+		return nil, "", 0, c.redactClientError(err)
 	}
 	watchdog := newStallWatchdog(ctx, c.effectiveDownloadStallTimeout())
 	defer watchdog.Stop()
@@ -489,13 +502,13 @@ func (c *Client) downloadBytesRangeOnceStatus(ctx context.Context, objectName, r
 
 	tok, err := c.getAccessToken(attemptCtx)
 	if err != nil {
-		return nil, 0, watchdog.NormalizeError(err)
+		return nil, "", 0, watchdog.NormalizeError(err)
 	}
 	u := fmt.Sprintf("%s/storage/v1/b/%s/o/%s?alt=media",
 		c.baseURL(), url.PathEscape(c.Bucket), url.PathEscape(objectName))
 	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, "", 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	if rangeHeader != "" {
@@ -505,7 +518,7 @@ func (c *Client) downloadBytesRangeOnceStatus(ctx context.Context, objectName, r
 	if err != nil {
 		err = watchdog.NormalizeError(err)
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, err))
-		return nil, 0, err
+		return nil, "", 0, err
 	}
 	defer resp.Body.Close()
 	watchdog.Touch()
@@ -513,7 +526,7 @@ func (c *Client) downloadBytesRangeOnceStatus(ctx context.Context, objectName, r
 	if resp.StatusCode == http.StatusNotFound {
 		_, _ = io.Copy(io.Discard, io.LimitReader(&progressReader{r: resp.Body, watchdog: watchdog}, 4096))
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
-		return nil, http.StatusNotFound, nil
+		return nil, "", http.StatusNotFound, nil
 	}
 	okStatus := (rangeHeader == "" && resp.StatusCode == http.StatusOK) ||
 		(rangeHeader != "" && resp.StatusCode == http.StatusPartialContent)
@@ -525,7 +538,7 @@ func (c *Client) downloadBytesRangeOnceStatus(ctx context.Context, objectName, r
 			return c.downloadBytesGCSXMLOnceStatus(ctx, objectName, rangeHeader)
 		}
 		ra, hasRA := parseRetryAfterHeader(resp.Header.Get("Retry-After"))
-		return nil, resp.StatusCode, &gcsHTTPStatusError{
+		return nil, "", resp.StatusCode, &gcsHTTPStatusError{
 			Op:         "download",
 			ObjectName: objectName,
 			StatusCode: resp.StatusCode,
@@ -538,17 +551,17 @@ func (c *Client) downloadBytesRangeOnceStatus(ctx context.Context, objectName, r
 	if readErr != nil {
 		readErr = watchdog.NormalizeError(readErr)
 		metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(0, readErr))
-		return nil, resp.StatusCode, readErr
+		return nil, "", resp.StatusCode, readErr
 	}
 	if resp.ContentLength >= 0 && int64(len(body)) != resp.ContentLength {
 		metrics.Default().RecordGCSRequest("download", "transport_error")
-		return nil, resp.StatusCode, watchdog.NormalizeError(
+		return nil, "", resp.StatusCode, watchdog.NormalizeError(
 			fmt.Errorf("short read on %s: got %d bytes, Content-Length %d", objectName, len(body), resp.ContentLength))
 	}
 	if rangeHeader != "" {
 		if rErr := validateRangeDownloadResponse(resp, rangeHeader, body, objectName); rErr != nil {
 			metrics.Default().RecordGCSRequest("download", "transport_error")
-			return nil, resp.StatusCode, rErr
+			return nil, "", resp.StatusCode, rErr
 		}
 	}
 	metrics.Default().RecordGCSRequest("download", metrics.StatusClassFromHTTP(resp.StatusCode, nil))
@@ -556,11 +569,11 @@ func (c *Client) downloadBytesRangeOnceStatus(ctx context.Context, objectName, r
 		if hdrCRC, ok := extractGoogHashCRC32C(resp.Header.Values("X-Goog-Hash")); ok {
 			gotCRC := crc32.Checksum(body, castagnoliTable)
 			if gotCRC != hdrCRC {
-				return nil, resp.StatusCode, fmt.Errorf("CRC32C mismatch on %s: got %#08x, X-Goog-Hash %#08x", objectName, gotCRC, hdrCRC)
+				return nil, "", resp.StatusCode, fmt.Errorf("CRC32C mismatch on %s: got %#08x, X-Goog-Hash %#08x", objectName, gotCRC, hdrCRC)
 			}
 		}
 	}
-	return body, resp.StatusCode, nil
+	return body, strings.TrimSpace(resp.Header.Get("X-Goog-Generation")), resp.StatusCode, nil
 }
 
 func interleaveChunkTasks(perFileChunks [][]downloadTask) []downloadTask {
@@ -1333,31 +1346,178 @@ func verifyFileRangeDigest(f *os.File, offset, length int64, expCRC uint32, hasC
 // failovers can discover and restore the latest committed checkpoint on a
 // replacement worker cluster after an eviction or regional Spot stockout.
 type WorkloadState struct {
-	LogicalKey                string    `json:"logicalKey"`
-	Namespace                 string    `json:"namespace,omitempty"`
-	WorkloadKind              string    `json:"workloadKind,omitempty"`
-	WorkloadName              string    `json:"workloadName,omitempty"`
-	HibernautUID              string    `json:"hibernautUid,omitempty"`
-	OwnerUID                  string    `json:"ownerUid,omitempty"`
-	ContainerName             string    `json:"containerName,omitempty"`
-	PrebuiltWorkloadName      string    `json:"prebuiltWorkloadName,omitempty"`
-	ExplicitWorkloadKey       bool      `json:"explicitWorkloadKey,omitempty"`
-	SpecFingerprint           string    `json:"specFingerprint,omitempty"`
-	LastSnapshotID            string    `json:"lastSnapshotID"`
-	SnapshotBucket            string    `json:"snapshotBucket,omitempty"`
-	LastSnapshotCreatedAt     string    `json:"lastSnapshotCreatedAt,omitempty"`
-	PreviousSnapshotID        string    `json:"previousSnapshotID,omitempty"`
-	PreviousSnapshotBucket    string    `json:"previousSnapshotBucket,omitempty"`
-	PreviousSnapshotCreatedAt string    `json:"previousSnapshotCreatedAt,omitempty"`
-	ActiveRestoreSnapshotID   string    `json:"activeRestoreSnapshotID,omitempty"`
-	Phase                     string    `json:"phase,omitempty"`
-	PreemptionCount           int64     `json:"preemptionCount,omitempty"`
-	ColdRestartCount          int64     `json:"coldRestartCount,omitempty"`
-	FallbackPolicy            string    `json:"fallbackPolicy,omitempty"`
-	SourceCluster             string    `json:"sourceCluster,omitempty"`
-	UpdatedAt                 time.Time `json:"updatedAt"`
-	HMACKeyID                 string    `json:"hmacKeyId,omitempty"`
-	HMACSHA256                string    `json:"hmacSha256,omitempty"`
+	LogicalKey                string            `json:"logicalKey"`
+	Namespace                 string            `json:"namespace,omitempty"`
+	WorkloadKind              string            `json:"workloadKind,omitempty"`
+	WorkloadName              string            `json:"workloadName,omitempty"`
+	HibernautUID              string            `json:"hibernautUid,omitempty"`
+	OwnerUID                  string            `json:"ownerUid,omitempty"`
+	ContainerName             string            `json:"containerName,omitempty"`
+	PrebuiltWorkloadName      string            `json:"prebuiltWorkloadName,omitempty"`
+	ExplicitWorkloadKey       bool              `json:"explicitWorkloadKey,omitempty"`
+	SpecFingerprint           string            `json:"specFingerprint,omitempty"`
+	LastSnapshotID            string            `json:"lastSnapshotID"`
+	SnapshotBucket            string            `json:"snapshotBucket,omitempty"`
+	LastSnapshotCreatedAt     string            `json:"lastSnapshotCreatedAt,omitempty"`
+	PreviousSnapshotID        string            `json:"previousSnapshotID,omitempty"`
+	PreviousSnapshotBucket    string            `json:"previousSnapshotBucket,omitempty"`
+	PreviousSnapshotCreatedAt string            `json:"previousSnapshotCreatedAt,omitempty"`
+	ActiveRestoreSnapshotID   string            `json:"activeRestoreSnapshotID,omitempty"`
+	Phase                     string            `json:"phase,omitempty"`
+	PreemptionCount           int64             `json:"preemptionCount,omitempty"`
+	ColdRestartCount          int64             `json:"coldRestartCount,omitempty"`
+	FallbackPolicy            string            `json:"fallbackPolicy,omitempty"`
+	SourceCluster             string            `json:"sourceCluster,omitempty"`
+	UpdatedAt                 time.Time         `json:"updatedAt"`
+	HMACKeyID                 string            `json:"hmacKeyId,omitempty"`
+	HMACSHA256                string            `json:"hmacSha256,omitempty"`
+	Ext                       *WorkloadStateExt `json:"ext,omitempty"`
+	HMACV2                    string            `json:"hmacV2,omitempty"`
+
+	// V1Verified and V2Verified are populated during verification and never serialized.
+	V1Verified bool `json:"-"`
+	V2Verified bool `json:"-"`
+
+	rawHasExt     bool
+	rawHasHMACV2  bool
+	rawExtInvalid bool
+}
+
+const (
+	// WorkloadStateExtVersion is the supported version of WorkloadState.Ext.
+	// Future schema revisions use sibling fields (for example extV3/hmacV3).
+	WorkloadStateExtVersion = 2
+	// WorkloadStateHMACV2Domain is the domain-separation prefix for WorkloadState.HMACV2.
+	WorkloadStateHMACV2Domain = "hibernaut/workload-state/v2\n"
+	// MaxWorkloadStateSlots bounds WorkloadStateExt.Slots to [newest, previous].
+	MaxWorkloadStateSlots = 2
+	// MaxLocalRestoreAttemptsPerSnapshot is the default per-cluster charged restore attempt cap.
+	MaxLocalRestoreAttemptsPerSnapshot int64 = 2
+	// MaxGlobalRestoreAttemptsPerSnapshot is the global charged restore attempt cap across rehydrations.
+	MaxGlobalRestoreAttemptsPerSnapshot int64 = 6
+	// MaxGlobalRestoreInterruptionsPerSnapshot is the global exempt restore interruption cap
+	// across rehydrations; the 7th and subsequent interruptions charge restoreAttempts up to
+	// MaxGlobalRestoreAttemptsPerSnapshot instead of marking the snapshot exhausted directly.
+	MaxGlobalRestoreInterruptionsPerSnapshot int64 = 6
+	// WorkloadStateReasonSecurityFingerprintMismatch matches
+	// workload.EventReasonSecurityFingerprintMismatch and marks a snapshot globally
+	// exhausted, preserving it against stale-epoch merges until a healthy restore
+	// explicitly clears that snapshot's slot via BumpResetEpoch.
+	WorkloadStateReasonSecurityFingerprintMismatch = "SecurityFingerprintMismatch"
+	maxWorkloadStateSlotReasonBytes                = 256
+)
+
+// WorkloadStateSlot tracks per-snapshot restore attempt accounting keyed by (SnapshotID, Bucket).
+type WorkloadStateSlot struct {
+	SnapshotID            string `json:"snapshotID"`
+	Bucket                string `json:"bucket,omitempty"`
+	Attempts              int64  `json:"attempts,omitempty"`
+	Interruptions         int64  `json:"interruptions,omitempty"`
+	PostRestoreCrashCount int64  `json:"postRestoreCrashCount,omitempty"`
+	Exhausted             bool   `json:"exhausted,omitempty"`
+	Reason                string `json:"reason,omitempty"`
+}
+
+// WorkloadStateExt carries the optional v2 extension signed by WorkloadState.HMACV2
+// while keeping all v1 fields and HMACSHA256 byte-identical for v0.2.2 compatibility.
+type WorkloadStateExt struct {
+	V              int                 `json:"v"`
+	TemplateHashV2 string              `json:"templateHashV2,omitempty"`
+	ResetEpoch     uint64              `json:"resetEpoch,omitempty"`
+	Slots          []WorkloadStateSlot `json:"slots,omitempty"`
+}
+
+// Clone returns a deep copy of e.
+func (e *WorkloadStateExt) Clone() *WorkloadStateExt {
+	if e == nil {
+		return nil
+	}
+	cp := *e
+	if len(e.Slots) > 0 {
+		cp.Slots = append([]WorkloadStateSlot(nil), e.Slots...)
+	} else {
+		cp.Slots = nil
+	}
+	return &cp
+}
+
+// FindSlot returns the slot matching (snapshotID, bucket), if present.
+func (e *WorkloadStateExt) FindSlot(snapshotID, bucket string) (WorkloadStateSlot, bool) {
+	if e == nil {
+		return WorkloadStateSlot{}, false
+	}
+	id := strings.TrimSpace(snapshotID)
+	bkt := strings.TrimSpace(bucket)
+	if id == "" {
+		return WorkloadStateSlot{}, false
+	}
+	for _, s := range e.Slots {
+		if strings.TrimSpace(s.SnapshotID) == id && strings.TrimSpace(s.Bucket) == bkt {
+			return s, true
+		}
+	}
+	return WorkloadStateSlot{}, false
+}
+
+// WorkloadStateSaveOptions controls CAS merge behavior in SaveWorkloadStateWithOptions.
+type WorkloadStateSaveOptions struct {
+	ExcludedSnapshotIDs []string
+	// NewSnapshotCommit indicates a freshly captured LastSnapshotID commit. It bumps
+	// ResetEpoch when LastSnapshotID changes and permits replacing a corrupt prior
+	// state.json under RequireSignedManifests.
+	NewSnapshotCommit bool
+	// BumpResetEpoch bumps ResetEpoch and clears counters on ResetSnapshotID (used
+	// exclusively after the >= 60s healthy post-restore window, never immediately on Resumed).
+	BumpResetEpoch      bool
+	ResetSnapshotID     string
+	ResetSnapshotBucket string
+	// ExpectedResetEpoch, when non-nil under BumpResetEpoch, requires the
+	// CAS-current state to exist and carry this exact ResetEpoch (0 when Ext is
+	// nil) on every CAS attempt; otherwise the save is skipped without writing.
+	ExpectedResetEpoch *uint64
+	// ExpectedResetSlot, when non-nil under BumpResetEpoch, caps the allowed
+	// slot charges on (ResetSnapshotID, ResetSnapshotBucket) on every CAS
+	// attempt so a delayed healthy reset never wipes a newer attempt,
+	// interruption, post-restore crash, or exhaustion charge. UpdatedAt is
+	// intentionally never compared because controller syncs refresh it.
+	ExpectedResetSlot *WorkloadStateSlot
+	// ResetSkipped, when non-nil, is set to true when SaveWorkloadStateWithOptions
+	// skips a BumpResetEpoch write because the CAS-current state no longer
+	// satisfied the healthy-reset guard (returning existing, nil).
+	ResetSkipped *bool
+	// InheritResetEpoch lets a writer with no known ResetEpoch (Ext.ResetEpoch == 0)
+	// merge into the existing object's current ResetEpoch instead of being dropped.
+	InheritResetEpoch bool
+	// OnlyIfExists skips writing when no prior state.json exists in storage.
+	OnlyIfExists bool
+	// SecuritySlotOnly merges only surviving Exhausted SecurityFingerprintMismatch
+	// slots (plus any ExcludedSnapshotIDs) onto the CAS-current verified state,
+	// preserving its identity, phase, and UpdatedAt even at an equal ResetEpoch,
+	// except when ExcludedSnapshotIDs clears the existing LastSnapshotID or
+	// PreviousSnapshotID (in which case UpdatedAt advances to existing.UpdatedAt
+	// plus 1ms if not already strictly newer, preserving pruning order under clock
+	// skew). It implies OnlyIfExists, ignores NewSnapshotCommit and BumpResetEpoch,
+	// and skips writing when no verified prior exists.
+	SecuritySlotOnly bool
+	// PreserveExistingSelection flushes a previous-snapshot slot charge when the
+	// caller's local LastSnapshotID is empty without blanking or overwriting the
+	// stored snapshot selection. It ignores NewSnapshotCommit and BumpResetEpoch
+	// and is evaluated after stale-epoch checks.
+	PreserveExistingSelection bool
+	// VerifyPreviousSnapshotCommitted is consulted on each CAS attempt under
+	// PreserveExistingSelection when no state exists, when LastSnapshotID is empty
+	// with a matching PreviousSnapshotID (before promoting that snapshot to
+	// LastSnapshotID), or when resolving a missing bucket on a matching stored
+	// LastSnapshotID or PreviousSnapshotID. When nil, the client calls
+	// VerifySnapshotCommitted directly.
+	VerifyPreviousSnapshotCommitted func(ctx context.Context, snapshotID, bucket, container string) (resolvedContainer string, resolvedBucket string, ok bool, err error)
+}
+
+type canonicalWorkloadStateV2 struct {
+	V1        canonicalWorkloadState `json:"v1"`
+	UpdatedAt time.Time              `json:"updatedAt"`
+	KeyID     string                 `json:"keyId"`
+	Ext       WorkloadStateExt       `json:"ext"`
 }
 
 type canonicalWorkloadState struct {

@@ -81,6 +81,13 @@ fi
 
 METADATA_PATH="${OUT_DIR}/build-metadata.json"
 echo "Building ${STAGING_IMAGE} runtime stage (VERSION=${VER}, GIT_COMMIT=${GIT_COMMIT})"
+# Override org.opencontainers.image.ref.name so the image does not inherit
+# "ubuntu" from the base image; use the release tag v${VER} because this image
+# is pushed to staging by digest only and promoted unchanged by digest.
+# org.opencontainers.image.revision intentionally records SOURCE_COMMIT (the
+# 12-hex runtime source provenance SHA, or the runtime-pathspec git log fallback
+# above when SOURCE_COMMIT is absent), matching binary --version and digests.txt
+# rather than the GitHub repository commit SHA (GITHUB_SHA).
 docker buildx build \
   --builder "${BUILDER_NAME}" \
   --platform linux/amd64 \
@@ -89,6 +96,7 @@ docker buildx build \
   --sbom=false \
   --label "org.opencontainers.image.source=https://github.com/gke-labs/hibernaut" \
   --label "org.opencontainers.image.title=hibernaut" \
+  --label "org.opencontainers.image.ref.name=v${VER}" \
   --label "org.opencontainers.image.version=v${VER}" \
   --label "org.opencontainers.image.revision=${GIT_COMMIT}" \
   --build-arg "VERSION=${VER}" \

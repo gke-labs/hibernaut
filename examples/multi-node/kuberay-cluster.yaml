@@ -1,0 +1,150 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Multi-node KubeRay RayCluster (ray.io/v1) with 1 GPU head and 1 GPU worker on
+# GKE Spot L4 GPUs (Experimental, double opt-in; see docs/multi-node.md).
+#
+# Prerequisites and KubeRay requirements:
+# - Hibernaut installed with BOTH `multiNode.enabled: true` AND
+#   `multiNode.ray.enabled: true`.
+# - KubeRay operator installed (verified with KubeRay v1.6.2 and Ray 2.52.0).
+# - Namespace with Pod Security Admission `baseline` (`enforce-version: v1.33`).
+# - Multi-node KubeRay always checkpoints as a whole-cluster full-gang (M2)
+#   cut (survivor-hold is disabled so the Ray GCS and raylets stay consistent).
+#   Silent GPU workers (zero NCCL) are supported; at most one NCCL collective
+#   group is supported per gang.
+# - `containers[0]` must be named `ray-head` on the head and `ray-worker` on
+#   every worker group. Omit `rayStartParams.node-ip-address` (Hibernaut binds
+#   it to each Pod's gang VIP) and keep `dashboard-host: "0.0.0.0"`.
+# - Set `object-store-memory` explicitly (positive integer bytes, keeping
+#   `object-store-memory + 64 MiB` below the 4 GiB uint32 CRIU GhostLimit
+#   ceiling of 4,294,967,295 bytes) and mount a memory-backed `/dev/shm` with
+#   matching headroom. On high-RAM GPU nodes, omitting `object-store-memory`
+#   lets Ray size Plasma above 4 GiB, which triggers `GhostFileTooLarge`.
+# - Keep `enableInTreeAutoscaling` disabled, omit `gcsFaultToleranceOptions`
+#   and `RAY_REDIS_ADDRESS`, and keep `replicas == minReplicas == maxReplicas`.
+# - Submit jobs via the Ray Jobs API (`:8265`) or wrap this spec in a `RayJob`
+#   (standalone `RayJob` requires explicit `spec.submissionMode: HTTPMode` and
+#   no `spec.clusterSelector`; omitting `submissionMode` defaults to
+#   `K8sJobMode` and is declined fail-open with `Warning GangConfigConflict`,
+#   while `K8sJobMode` or omitted is supported only for Kueue-managed `RayJob`).
+#
+# Usage:
+#   kubectl apply -n "${WORKLOAD_NS}" -f ./examples/multi-node/kuberay-cluster.yaml
+#   kubectl get hibernauts,rayclusters,pods -n "${WORKLOAD_NS}" -w
+#   kubectl delete -n "${WORKLOAD_NS}" -f ./examples/multi-node/kuberay-cluster.yaml --wait=true
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: raycluster-gang
+  annotations:
+    hibernaut.gke.io/multi-node: "true"
+spec:
+  rayVersion: "2.52.0"
+  enableInTreeAutoscaling: false
+  headGroupSpec:
+    rayStartParams:
+      dashboard-host: "0.0.0.0"
+      # 1 GiB Plasma store (+ 64 MiB Hibernaut headroom = 1,088 MiB GhostLimit).
+      object-store-memory: "1073741824"
+    template:
+      metadata:
+        labels:
+          app.kubernetes.io/name: raycluster-gang
+          hibernaut.gke.io/enabled: "true"
+        annotations:
+          hibernaut.gke.io/multi-node: "true"
+          hibernaut.gke.io/fallback-policy: "ColdRestart"
+      spec:
+        terminationGracePeriodSeconds: 300
+        nodeSelector:
+          cloud.google.com/compute-class: hibernaut-spot-l4
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: raycluster-gang
+              topologyKey: kubernetes.io/hostname
+        volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+        containers:
+        - name: ray-head
+          image: rayproject/ray-llm:2.52.0-py311-cu128@sha256:07423991b9a4016ec913f15256a75cd113e26595de44a1620f4e76813acbee6c
+          ports:
+          - name: gcs-server
+            containerPort: 6379
+          - name: dashboard
+            containerPort: 8265
+          - name: client
+            containerPort: 10001
+          resources:
+            requests:
+              cpu: "4"
+              memory: "12Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              memory: "24Gi"
+              nvidia.com/gpu: "1"
+          volumeMounts:
+          - name: dshm
+            mountPath: /dev/shm
+  workerGroupSpecs:
+  - groupName: gpu-workers
+    replicas: 1
+    minReplicas: 1
+    maxReplicas: 1
+    rayStartParams:
+      object-store-memory: "1073741824"
+    template:
+      metadata:
+        labels:
+          app.kubernetes.io/name: raycluster-gang
+          hibernaut.gke.io/enabled: "true"
+        annotations:
+          hibernaut.gke.io/multi-node: "true"
+          hibernaut.gke.io/fallback-policy: "ColdRestart"
+      spec:
+        terminationGracePeriodSeconds: 300
+        nodeSelector:
+          cloud.google.com/compute-class: hibernaut-spot-l4
+        affinity:
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: raycluster-gang
+              topologyKey: kubernetes.io/hostname
+        volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 2Gi
+        containers:
+        - name: ray-worker
+          image: rayproject/ray-llm:2.52.0-py311-cu128@sha256:07423991b9a4016ec913f15256a75cd113e26595de44a1620f4e76813acbee6c
+          resources:
+            requests:
+              cpu: "4"
+              memory: "12Gi"
+              nvidia.com/gpu: "1"
+            limits:
+              memory: "24Gi"
+              nvidia.com/gpu: "1"
+          volumeMounts:
+          - name: dshm
+            mountPath: /dev/shm

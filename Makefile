@@ -15,7 +15,7 @@
 .DEFAULT_GOAL := check
 .NOTPARALLEL:
 
-VERSION    ?= $(shell tr -d '[:space:]' < VERSION 2>/dev/null || echo 0.2.2)
+VERSION    ?= $(shell tr -d '[:space:]' < VERSION 2>/dev/null || echo 0.3.0)
 GIT_COMMIT := $(shell if [ -f SOURCE_COMMIT ]; then tr -d '[:space:]' < SOURCE_COMMIT; elif top="$$(git rev-parse --show-toplevel 2>/dev/null)" && [ -n "$$top" ] && [ "$$(cd "$$top" 2>/dev/null && pwd -P)" = "$$(pwd -P)" ]; then git log -n 1 --format=%h --abbrev=12 -- cmd pkg third_party Dockerfile go.mod go.sum ':(exclude)third_party/ai-dynamo-snapshot/agent/cmd/cuinterpose/rust/gpu-tests' ':(exclude)*_test.go' 2>/dev/null || git rev-parse --short=12 HEAD 2>/dev/null || echo unknown; else echo unknown; fi)
 GOARCH     ?= amd64
 IMAGE_REPO ?= us-central1-docker.pkg.dev/my-project/gke-hibernaut/gke-hibernaut
@@ -33,6 +33,7 @@ build:
 	mkdir -p "$(CURDIR)/bin"
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -ldflags="$(LDFLAGS)" -o "$(CURDIR)/bin/hibernaut-controller" ./cmd/hibernaut-controller
 	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -ldflags="$(LDFLAGS)" -o "$(CURDIR)/bin/hibernaut-agent" ./cmd/hibernaut-agent
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(GOARCH) go build -ldflags="$(LDFLAGS)" -o "$(CURDIR)/bin/hibernaut-gzip" ./cmd/hibernaut-gzip
 	$(MAKE) -C third_party/ai-dynamo-snapshot/agent build GOARCH="$(GOARCH)" OUT_DIR="$(CURDIR)/bin"
 
 test:

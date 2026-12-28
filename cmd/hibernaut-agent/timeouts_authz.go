@@ -949,6 +949,140 @@ func (a *HibernautAgent) lookupLiveDirectRestoreOwner(ctx context.Context, targe
 	return "", false, false, "", nil
 }
 
+func (a *HibernautAgent) verifyRestoreLWSOwnerChain(ctx context.Context, pod *corev1.Pod, target workload.Target, smOwnerRefs []metav1.OwnerReference, snap string) error {
+	if a.clientset == nil {
+		return &unauthorizedRestoreSnapshotError{
+			err: fmt.Errorf("unauthorized restore-from snapshot %q: kubernetes client unavailable for LeaderWorkerSet Pod %s/%s", snap, pod.Namespace, pod.Name),
+		}
+	}
+	lwsName := strings.TrimSpace(pod.Labels[workload.LabelLWSName])
+	groupRaw := strings.TrimSpace(pod.Labels[workload.LabelLWSGroupIndex])
+	groupIdx, gErr := strconv.Atoi(groupRaw)
+	if lwsName == "" || gErr != nil || groupIdx < 0 {
+		return &unauthorizedRestoreSnapshotError{
+			err: fmt.Errorf("unauthorized restore-from snapshot %q: LeaderWorkerSet Pod %s/%s lacks valid name/group labels", snap, pod.Namespace, pod.Name),
+		}
+	}
+	podRef, ok := workload.FindControllerOwnerRef(pod, workload.KindStatefulSet)
+	if !ok || strings.TrimSpace(podRef.Name) != target.WorkloadName {
+		return &unauthorizedRestoreSnapshotError{
+			err: fmt.Errorf("unauthorized restore-from snapshot %q: Pod %s/%s lacks matching controller OwnerReference to StatefulSet %q",
+				snap, pod.Namespace, pod.Name, target.WorkloadName),
+		}
+	}
+	sts, err := a.clientset.AppsV1().StatefulSets(target.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: StatefulSet %s/%s not found for LeaderWorkerSet Pod %s/%s",
+					snap, target.Namespace, target.WorkloadName, pod.Namespace, pod.Name),
+			}
+		}
+		return fmt.Errorf("lookup StatefulSet %s/%s for LWS restore authorization: %w", target.Namespace, target.WorkloadName, err)
+	}
+	if sts.UID == "" || sts.UID != podRef.UID {
+		return &unauthorizedRestoreSnapshotError{
+			err: fmt.Errorf("unauthorized restore-from snapshot %q: Pod %s/%s controller StatefulSet %s UID %q does not match live UID %q",
+				snap, pod.Namespace, pod.Name, target.WorkloadName, podRef.UID, sts.UID),
+		}
+	}
+	var lwsRef metav1.OwnerReference
+	workerSTSName := fmt.Sprintf("%s-%d", lwsName, groupIdx)
+	switch sts.Name {
+	case lwsName:
+		ref, hasLWS := findControllerOwnerRefInList(sts.OwnerReferences, workload.KindLWS)
+		if !hasLWS || !strings.HasPrefix(ref.APIVersion, "leaderworkerset.x-k8s.io/") || strings.TrimSpace(ref.Name) != lwsName {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: leader StatefulSet %s/%s lacks controller OwnerReference to LeaderWorkerSet %q",
+					snap, target.Namespace, sts.Name, lwsName),
+			}
+		}
+		lwsRef = ref
+	case workerSTSName:
+		leaderPodRef, hasPod := findControllerOwnerRefInList(sts.OwnerReferences, workload.KindPod)
+		if !hasPod || (leaderPodRef.APIVersion != "" && leaderPodRef.APIVersion != "v1") || strings.TrimSpace(leaderPodRef.Name) != sts.Name {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: worker StatefulSet %s/%s lacks controller OwnerReference to leader Pod %q",
+					snap, target.Namespace, sts.Name, sts.Name),
+			}
+		}
+		leaderPod, pErr := a.clientset.CoreV1().Pods(target.Namespace).Get(ctx, leaderPodRef.Name, metav1.GetOptions{})
+		if pErr != nil {
+			if apierrors.IsNotFound(pErr) {
+				return &unauthorizedRestoreSnapshotError{
+					err: fmt.Errorf("unauthorized restore-from snapshot %q: LWS leader Pod %s/%s not found for worker StatefulSet %q",
+						snap, target.Namespace, leaderPodRef.Name, sts.Name),
+				}
+			}
+			return fmt.Errorf("lookup LWS leader Pod %s/%s for restore authorization: %w", target.Namespace, leaderPodRef.Name, pErr)
+		}
+		if leaderPod.UID == "" || leaderPod.UID != leaderPodRef.UID {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: worker StatefulSet %s/%s leader Pod UID %q does not match live UID %q",
+					snap, target.Namespace, sts.Name, leaderPodRef.UID, leaderPod.UID),
+			}
+		}
+		if strings.TrimSpace(leaderPod.Labels[workload.LabelLWSName]) != lwsName || strings.TrimSpace(leaderPod.Labels[workload.LabelLWSGroupIndex]) != groupRaw {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: LWS leader Pod %s/%s labels do not match %s group %s",
+					snap, target.Namespace, leaderPod.Name, lwsName, groupRaw),
+			}
+		}
+		leaderSTSRef, hasLeaderSTS := findControllerOwnerRefInList(leaderPod.OwnerReferences, workload.KindStatefulSet)
+		if !hasLeaderSTS || !strings.HasPrefix(leaderSTSRef.APIVersion, "apps/") || strings.TrimSpace(leaderSTSRef.Name) != lwsName {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: LWS leader Pod %s/%s lacks controller OwnerReference to leader StatefulSet %q",
+					snap, target.Namespace, leaderPod.Name, lwsName),
+			}
+		}
+		leaderSTS, lsErr := a.clientset.AppsV1().StatefulSets(target.Namespace).Get(ctx, leaderSTSRef.Name, metav1.GetOptions{})
+		if lsErr != nil {
+			if apierrors.IsNotFound(lsErr) {
+				return &unauthorizedRestoreSnapshotError{
+					err: fmt.Errorf("unauthorized restore-from snapshot %q: LWS leader StatefulSet %s/%s not found",
+						snap, target.Namespace, leaderSTSRef.Name),
+				}
+			}
+			return fmt.Errorf("lookup LWS leader StatefulSet %s/%s for restore authorization: %w", target.Namespace, leaderSTSRef.Name, lsErr)
+		}
+		if leaderSTS.UID == "" || leaderSTS.UID != leaderSTSRef.UID {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: LWS leader Pod %s/%s leader StatefulSet UID %q does not match live UID %q",
+					snap, target.Namespace, leaderPod.Name, leaderSTSRef.UID, leaderSTS.UID),
+			}
+		}
+		ref, hasLWS := findControllerOwnerRefInList(leaderSTS.OwnerReferences, workload.KindLWS)
+		if !hasLWS || !strings.HasPrefix(ref.APIVersion, "leaderworkerset.x-k8s.io/") || strings.TrimSpace(ref.Name) != lwsName {
+			return &unauthorizedRestoreSnapshotError{
+				err: fmt.Errorf("unauthorized restore-from snapshot %q: LWS leader StatefulSet %s/%s lacks controller OwnerReference to LeaderWorkerSet %q",
+					snap, target.Namespace, leaderSTS.Name, lwsName),
+			}
+		}
+		lwsRef = ref
+	default:
+		return &unauthorizedRestoreSnapshotError{
+			err: fmt.Errorf("unauthorized restore-from snapshot %q: StatefulSet %s/%s does not match LeaderWorkerSet %q group %d",
+				snap, target.Namespace, sts.Name, lwsName, groupIdx),
+		}
+	}
+	for _, ref := range smOwnerRefs {
+		if ref.UID == "" {
+			continue
+		}
+		if ref.Kind == workload.KindLWS && ref.Name == lwsName && ref.UID == lwsRef.UID {
+			continue
+		}
+		if ref.Kind == workload.KindStatefulSet && ref.Name == sts.Name && ref.UID == sts.UID {
+			continue
+		}
+		return &unauthorizedRestoreSnapshotError{
+			err: fmt.Errorf("unauthorized restore-from snapshot %q: LeaderWorkerSet Pod %s/%s owner does not match Hibernaut owner %s/%s (%s)",
+				snap, pod.Namespace, pod.Name, ref.Kind, ref.Name, ref.UID),
+		}
+	}
+	return nil
+}
+
 func (a *HibernautAgent) verifyRestorePodOwnerChain(ctx context.Context, pod *corev1.Pod, target workload.Target, sm *unstructured.Unstructured, snap string) error {
 	var specKind, specName string
 	var smOwnerRefs []metav1.OwnerReference
@@ -1153,9 +1287,26 @@ func (a *HibernautAgent) verifyRestorePodOwnerChain(ctx context.Context, pod *co
 					snap, pod.Namespace, pod.Name, podHash, storedHash),
 			}
 		}
+		if sm != nil {
+			if storedTH2 := strings.TrimSpace(sm.GetAnnotations()[workload.AnnotationTemplateHashV2]); storedTH2 != "" {
+				liveTH2, thErr := workload.ComputeTemplateHashV2(&liveRS.Spec.Template)
+				if thErr != nil {
+					return fmt.Errorf("compute ReplicaSet %s/%s template hash v2 for restore authorization: %w", target.Namespace, liveRS.Name, thErr)
+				}
+				if !workload.IsValidTemplateHashV2(storedTH2) || liveTH2 != storedTH2 {
+					return &unauthorizedRestoreSnapshotError{
+						err: fmt.Errorf("unauthorized restore-from snapshot %q: ReplicaSet %s/%s template-hash-v2 %q does not match Hibernaut %s %q",
+							snap, target.Namespace, liveRS.Name, liveTH2, workload.AnnotationTemplateHashV2, storedTH2),
+					}
+				}
+			}
+		}
 		return nil
 
 	case workload.KindPyTorchJob, workload.KindJob, workload.KindStatefulSet:
+		if target.WorkloadKind == workload.KindStatefulSet && isGangPod(pod) && pod.Labels != nil && strings.TrimSpace(pod.Labels[workload.LabelLWSName]) != "" {
+			return a.verifyRestoreLWSOwnerChain(ctx, pod, target, smOwnerRefs, snap)
+		}
 		podRef, ok := workload.FindControllerOwnerRef(pod, target.WorkloadKind)
 		if !ok || strings.TrimSpace(podRef.Name) != target.WorkloadName {
 			return &unauthorizedRestoreSnapshotError{
@@ -1238,6 +1389,9 @@ func (a *HibernautAgent) verifyRestorePodOwnerChain(ctx context.Context, pod *co
 			}
 		}
 		return nil
+
+	case workload.KindRayCluster, workload.KindRayJob:
+		return a.verifyRayRestorePodOwnerChain(ctx, pod, target, smOwnerRefs, snap)
 
 	default:
 		return &unauthorizedRestoreSnapshotError{

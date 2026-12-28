@@ -15,6 +15,7 @@
 package main
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"errors"
@@ -52,6 +53,8 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/pkg/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/gke-labs/hibernaut/pkg/events"
+	"github.com/gke-labs/hibernaut/pkg/gang"
+	"github.com/gke-labs/hibernaut/pkg/gang/dataplane"
 	"github.com/gke-labs/hibernaut/pkg/gcsstore"
 	"github.com/gke-labs/hibernaut/pkg/metrics"
 	"github.com/gke-labs/hibernaut/pkg/workload"
@@ -71,6 +74,59 @@ func isRDMAInfinibandDeviceTarget(target string) bool {
 	return strings.HasPrefix(t, "/dev/infiniband/uverbs") ||
 		strings.HasPrefix(t, "/dev/infiniband/rdma_cm") ||
 		strings.HasPrefix(t, "/dev/aperture_devices")
+}
+
+func matchRDMAMappedLib(line string) (string, bool) {
+	idx := strings.IndexByte(line, '/')
+	if idx < 0 {
+		return "", false
+	}
+	rawPath := strings.TrimSpace(line[idx:])
+	cleanPath := strings.TrimSpace(strings.TrimSuffix(rawPath, " (deleted)"))
+	base := strings.ToLower(filepath.Base(cleanPath))
+	if strings.HasPrefix(base, "libnccl-net") && (strings.HasSuffix(base, ".so") || strings.Contains(base, ".so.")) {
+		return cleanPath, true
+	}
+	return "", false
+}
+
+func isRDMATransportUnixPath(path string) bool {
+	low := strings.ToLower(strings.TrimSpace(path))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "tcpx") || strings.Contains(low, "fastrak") || strings.Contains(low, "rxdm")
+}
+
+func isAllowedGangNetdev(name string) bool {
+	switch name {
+	case "lo", "eth0", dataplane.VIPInterfaceName, dataplane.ReadyMarkerLinkName,
+		"tunl0", "sit0", "ip6tnl0", "gre0", "gretap0", "ip6gre0", "erspan0", "ip_vti0", "ip6_vti0", "teql0":
+		return true
+	default:
+		return false
+	}
+}
+
+type procSocketOwner struct {
+	pid int
+	fd  string
+}
+
+func parseSocketInode(target string) (uint64, bool) {
+	inner, ok := strings.CutPrefix(strings.TrimSpace(target), "socket:[")
+	if !ok {
+		return 0, false
+	}
+	numStr, ok := strings.CutSuffix(inner, "]")
+	if !ok || numStr == "" {
+		return 0, false
+	}
+	ino, err := strconv.ParseUint(numStr, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return ino, true
 }
 
 func collectProcessTreePIDsAt(procRoot string, rootPID int) []int {
@@ -135,37 +191,285 @@ func scanProcessTreeRDMAFDsAt(procRoot string, rootPID int) (bool, int, string, 
 }
 
 func scanProcessTreeRDMAFDsAtWithDeadline(procRoot string, rootPID int, deadline time.Time) (bool, int, string, string) {
-	if rootPID <= 1 {
-		return false, 0, "", ""
+	return scanProcessTreeRuntimeRDMAAtWithDeadline(procRoot, rootPID, false, nil, deadline)
+}
+
+func scanProcessTreeRuntimeRDMAAtWithDeadline(procRoot string, rootPID int, checkSecondaryNetdevs bool, ns *dataplane.NetNS, deadline time.Time) (bool, int, string, string) {
+	hit, pid, src, target, _ := scanProcessTreeRuntimeRDMAAtWithDeadlineStatus(procRoot, rootPID, checkSecondaryNetdevs, ns, deadline)
+	return hit, pid, src, target
+}
+
+func scanProcessTreeRuntimeRDMAAtWithDeadlineStatus(procRoot string, rootPID int, checkSecondaryNetdevs bool, ns *dataplane.NetNS, deadline time.Time) (bool, int, string, string, bool) {
+	if !deadline.IsZero() && time.Now().After(deadline) {
+		return false, 0, "", "", true
 	}
+	root := cmp.Or(strings.TrimRight(strings.TrimSpace(procRoot), "/"), snapshotruntime.HostProcPath)
+	// Check secondary netdevs before walking potentially large /proc/<pid>/fd trees
+	// so an FD-heavy process cannot exhaust the scan deadline before netdev inspection.
+	if checkSecondaryNetdevs {
+		var names []string
+		var ok bool
+		if rootPID > 1 {
+			names, ok = readProcNetDevNames(filepath.Join(root, strconv.Itoa(rootPID), "net", "dev"))
+		}
+		if !ok && ns != nil {
+			if nlNames, err := dataplane.ListNetdevNames(ns); err == nil {
+				names = nlNames
+			}
+		}
+		for _, name := range names {
+			if !isAllowedGangNetdev(name) {
+				return true, rootPID, "netdev", name, false
+			}
+		}
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			return false, 0, "", "", true
+		}
+	}
+	var (
+		pids         []int
+		socketInodes map[uint64]procSocketOwner
+	)
+	if rootPID > 1 {
+		pids = collectProcessTreePIDsAtWithDeadline(root, rootPID, deadline)
+		for _, pid := range pids {
+			if !deadline.IsZero() && time.Now().After(deadline) {
+				return false, 0, "", "", true
+			}
+			fdDir := filepath.Join(root, strconv.Itoa(pid), "fd")
+			entries, err := os.ReadDir(fdDir)
+			if err != nil {
+				continue
+			}
+			for _, ent := range entries {
+				if !deadline.IsZero() && time.Now().After(deadline) {
+					return false, 0, "", "", true
+				}
+				linkTarget, lErr := os.Readlink(filepath.Join(fdDir, ent.Name()))
+				if lErr != nil {
+					continue
+				}
+				if isRDMAInfinibandDeviceTarget(linkTarget) {
+					return true, pid, ent.Name(), linkTarget, false
+				}
+				if checkSecondaryNetdevs {
+					if ino, ok := parseSocketInode(linkTarget); ok {
+						if socketInodes == nil {
+							socketInodes = make(map[uint64]procSocketOwner)
+						}
+						if _, exists := socketInodes[ino]; !exists {
+							socketInodes[ino] = procSocketOwner{pid: pid, fd: ent.Name()}
+						}
+					}
+				}
+			}
+		}
+	}
+	if checkSecondaryNetdevs {
+		for _, pid := range pids {
+			if !deadline.IsZero() && time.Now().After(deadline) {
+				return false, 0, "", "", true
+			}
+			if mappedPath, ok := scanProcMapsForRDMALib(filepath.Join(root, strconv.Itoa(pid), "maps"), deadline); ok {
+				return true, pid, "maps", mappedPath, false
+			}
+		}
+		if rootPID > 1 && len(socketInodes) > 0 {
+			if hit, pid, src, target := scanUnixSocketsForRDMA(root, rootPID, ns, socketInodes, deadline); hit {
+				return true, pid, src, target, false
+			}
+		}
+	}
+	if !deadline.IsZero() && time.Now().After(deadline) {
+		return false, 0, "", "", true
+	}
+	return false, 0, "", "", false
+}
+
+func scanProcMapsForRDMALib(mapsPath string, deadline time.Time) (string, bool) {
+	f, err := os.Open(mapsPath)
+	if err != nil {
+		return "", false
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	for i := 0; sc.Scan(); i++ {
+		if i&63 == 0 && !deadline.IsZero() && time.Now().After(deadline) {
+			return "", false
+		}
+		if mapped, ok := matchRDMAMappedLib(sc.Text()); ok {
+			return mapped, true
+		}
+	}
+	return "", false
+}
+
+var listUnixSocketsForRDMAFn = func(procRoot string, rootPID int, ns *dataplane.NetNS) []dataplane.UnixSocketInfo {
+	if ns != nil {
+		socks, err := dataplane.ListUnixSockets(ns)
+		if err == nil {
+			return socks
+		}
+		return nil
+	}
+	if rootPID <= 1 || (procRoot != "/proc" && procRoot != snapshotruntime.HostProcPath) {
+		return nil
+	}
+	opened, err := dataplane.OpenPodNetNS("", rootPID)
+	if err != nil {
+		return nil
+	}
+	defer func() {
+		_ = opened.Close()
+	}()
+	socks, err := dataplane.ListUnixSockets(opened)
+	if err != nil {
+		return nil
+	}
+	return socks
+}
+
+func scanUnixSocketsForRDMA(procRoot string, rootPID int, ns *dataplane.NetNS, socketInodes map[uint64]procSocketOwner, deadline time.Time) (bool, int, string, string) {
 	if !deadline.IsZero() && time.Now().After(deadline) {
 		return false, 0, "", ""
 	}
-	root := cmp.Or(strings.TrimRight(strings.TrimSpace(procRoot), "/"), snapshotruntime.HostProcPath)
-	pids := collectProcessTreePIDsAtWithDeadline(root, rootPID, deadline)
-	for _, pid := range pids {
-		if !deadline.IsZero() && time.Now().After(deadline) {
-			return false, 0, "", ""
-		}
-		fdDir := filepath.Join(root, strconv.Itoa(pid), "fd")
-		entries, err := os.ReadDir(fdDir)
-		if err != nil {
-			continue
-		}
-		for _, ent := range entries {
-			if !deadline.IsZero() && time.Now().After(deadline) {
-				return false, 0, "", ""
+	watch := make(map[uint64]procSocketOwner, len(socketInodes))
+	for ino, own := range socketInodes {
+		watch[ino] = own
+	}
+	var peerOnly map[uint64]procSocketOwner
+	if listUnixSocketsForRDMAFn != nil {
+		if socks := listUnixSocketsForRDMAFn(procRoot, rootPID, ns); len(socks) > 0 {
+			diagPaths := make(map[uint64]string, len(socks))
+			for _, s := range socks {
+				ino := uint64(s.Inode)
+				if s.Path != "" {
+					diagPaths[ino] = s.Path
+				}
+				if own, ok := socketInodes[ino]; ok {
+					if s.Path != "" && isRDMATransportUnixPath(s.Path) {
+						return true, own.pid, "unix:" + own.fd, s.Path
+					}
+					if s.PeerInode != 0 {
+						pIno := uint64(s.PeerInode)
+						watch[pIno] = own
+						if peerOnly == nil {
+							peerOnly = make(map[uint64]procSocketOwner)
+						}
+						peerOnly[pIno] = own
+					}
+				}
 			}
-			linkTarget, lErr := os.Readlink(filepath.Join(fdDir, ent.Name()))
-			if lErr != nil {
-				continue
-			}
-			if isRDMAInfinibandDeviceTarget(linkTarget) {
-				return true, pid, ent.Name(), linkTarget
+			for pIno, own := range peerOnly {
+				if p, ok := diagPaths[pIno]; ok && isRDMATransportUnixPath(p) {
+					return true, own.pid, "unix:" + own.fd, p
+				}
 			}
 		}
 	}
+	if hit, pid, src, target := scanProcNetUnixFile(filepath.Join(procRoot, strconv.Itoa(rootPID), "net", "unix"), watch, deadline); hit {
+		return true, pid, src, target
+	}
+	if len(peerOnly) > 0 {
+		hostUnixPath := filepath.Join(procRoot, "1", "net", "unix")
+		if _, err := os.Stat(hostUnixPath); err != nil {
+			hostUnixPath = filepath.Join(procRoot, "net", "unix")
+		}
+		if hit, pid, src, target := scanProcNetUnixFile(hostUnixPath, peerOnly, deadline); hit {
+			return true, pid, src, target
+		}
+	}
 	return false, 0, "", ""
+}
+
+func scanProcNetUnixFile(path string, targetInodes map[uint64]procSocketOwner, deadline time.Time) (bool, int, string, string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, 0, "", ""
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	sc := bufio.NewScanner(f)
+	for i := 0; sc.Scan(); i++ {
+		if i == 0 {
+			continue
+		}
+		if i&63 == 0 && !deadline.IsZero() && time.Now().After(deadline) {
+			return false, 0, "", ""
+		}
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 8 {
+			continue
+		}
+		ino, pErr := strconv.ParseUint(fields[6], 10, 64)
+		if pErr != nil {
+			continue
+		}
+		own, ok := targetInodes[ino]
+		if !ok {
+			continue
+		}
+		sockPath := strings.Join(fields[7:], " ")
+		if isRDMATransportUnixPath(sockPath) {
+			return true, own.pid, "unix:" + own.fd, sockPath
+		}
+	}
+	return false, 0, "", ""
+}
+
+func readProcNetDevNames(path string) ([]string, bool) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, false
+	}
+	lines := strings.Split(string(raw), "\n")
+	var names []string
+	for i, line := range lines {
+		if i < 2 {
+			continue
+		}
+		if iface, _, ok := strings.Cut(line, ":"); ok {
+			if name := strings.TrimSpace(iface); name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+	return names, true
+}
+
+func formatRuntimeRDMAMessage(pod *corev1.Pod, pid int, source, target string) string {
+	return fmt.Sprintf("Refused Hibernaut checkpoint for pod %s/%s because process PID %d matched unsupported RDMA or GPUDirect transport (%s=%s); CRIU cannot safely checkpoint active RDMA resources",
+		pod.Namespace, pod.Name, pid, source, target)
+}
+
+func (a *HibernautAgent) scanRuntimeRDMA(rootPID int, checkSecondaryNetdevs bool, ns *dataplane.NetNS) (bool, int, string, string) {
+	timeout := rdmaFDScanTimeout
+	if timeout <= 0 {
+		timeout = defaultRDMAFDScanTimeout
+	}
+	if !checkSecondaryNetdevs {
+		if rootPID <= 1 || scanProcessTreeRDMAFDsFn == nil {
+			return false, 0, "", ""
+		}
+		started := time.Now()
+		hit, pid, src, target := scanProcessTreeRDMAFDsFn(rootPID)
+		if !hit && time.Since(started) >= timeout && a != nil {
+			a.log.Info("WARNING: runtime RDMA scan reached deadline before completing",
+				"rootPID", rootPID, "timeout", timeout.String(), "checkSecondaryNetdevs", false)
+		}
+		return hit, pid, src, target
+	}
+	procRoot := cmp.Or(strings.TrimRight(strings.TrimSpace(agentProcRootPath), "/"), snapshotruntime.HostProcPath)
+	hit, pid, src, target, timedOut := scanProcessTreeRuntimeRDMAAtWithDeadlineStatus(procRoot, rootPID, true, ns, time.Now().Add(timeout))
+	if timedOut && a != nil {
+		a.log.Info("WARNING: runtime RDMA scan reached deadline before completing",
+			"rootPID", rootPID, "timeout", timeout.String(), "checkSecondaryNetdevs", true)
+	}
+	return hit, pid, src, target
 }
 
 var scanProcessTreeRDMAFDsFn = func(rootPID int) (bool, int, string, string) {
@@ -435,12 +739,14 @@ func (a *HibernautAgent) classifyCaptureIntent(ctx context.Context, pod *corev1.
 
 	if gcePreempting {
 		return captureIntent{
-			shouldCapture:  true,
-			isKueueSuspend: false,
-			disownPod:      disownForMigrating,
-			preemptedNode:  a.effectiveNodeName(),
-			postPhase:      "Migrating",
-			reasonLabel:    cmp.Or(reason, "GCESpotPreemption"),
+			shouldCapture:     true,
+			isKueueSuspend:    false,
+			isHostMaintenance: a.isGCEHostMaintenanceOnly(),
+			isPendingStop:     a.isGCEPendingStopOnly(),
+			disownPod:         disownForMigrating,
+			preemptedNode:     a.effectiveNodeName(),
+			postPhase:         "Migrating",
+			reasonLabel:       cmp.Or(reason, "GCESpotPreemption"),
 		}
 	}
 	// Planned Flex-Start handoff ahead of machine-termination-datetime cordons the expiring
@@ -507,6 +813,16 @@ func (a *HibernautAgent) classifyCaptureIntent(ctx context.Context, pod *corev1.
 	if livePod.Annotations[workload.AnnotationPurgeOnDelete] == "true" || livePod.Labels[workload.AnnotationPurgeOnDelete] == "true" {
 		return captureIntent{shouldCapture: false}
 	}
+	if a.isGangEscalationCapture(livePod) {
+		return captureIntent{
+			shouldCapture:  true,
+			isKueueSuspend: true,
+			disownPod:      false,
+			preemptedNode:  "",
+			postPhase:      "Suspended",
+			reasonLabel:    "GangEscalation",
+		}
+	}
 
 	// Inspect root workload (JobSet, PyTorchJob, standalone Job, StatefulSet, or Pod)
 	// to distinguish Kueue suspension / MultiKueue mirror eviction from normal user deletion.
@@ -567,6 +883,21 @@ func (a *HibernautAgent) classifyCaptureIntent(ctx context.Context, pod *corev1.
 		} else if !apierrors.IsNotFound(err) {
 			rootFound = true
 		}
+	case workload.KindRayCluster, workload.KindRayJob:
+		if !a.multiNodeRayActive() {
+			return captureIntent{shouldCapture: false}
+		}
+		found, deleting, completed, suspended, rayCross, purge := a.inspectRayCaptureRoot(ctx, pod, target)
+		if purge {
+			return captureIntent{shouldCapture: false}
+		}
+		rootFound = found
+		rootDeleting = deleting
+		rootCompleted = completed
+		rootSuspended = suspended
+		if rayCross {
+			crossCluster = true
+		}
 	case workload.KindJob:
 		job, err := a.clientset.BatchV1().Jobs(pod.Namespace).Get(ctx, target.WorkloadName, metav1.GetOptions{})
 		if err == nil {
@@ -607,15 +938,32 @@ func (a *HibernautAgent) classifyCaptureIntent(ctx context.Context, pod *corev1.
 					sts.Labels[workload.LabelCrossCluster] == "true" {
 					crossCluster = true
 				}
-				reps := int32(ptr.Deref(sts.Spec.Replicas, 1))
-				if ord, okOrd := parseAgentPodOrdinal(pod.Name); (okOrd && int32(ord) >= reps) || reps <= 0 {
-					if sts.Annotations["hibernaut.gke.io/checkpoint-on-scale-down"] != "true" {
-						return captureIntent{shouldCapture: false}
-					}
+				if rootDeleting && a.isLiveLWSWorkerGangCut(ctx, livePod, sm, target.WorkloadName) {
+					// Leader replacement triggers cascaded deletion of the worker StatefulSet;
+					// keep checkpointing while the owning LeaderWorkerSet itself remains live.
+					rootDeleting = false
 					rootSuspended = true
+				} else {
+					reps := ptr.Deref(sts.Spec.Replicas, 1)
+					if ord, okOrd := parseAgentPodOrdinal(pod.Name); reps <= 0 || (okOrd && !workload.StatefulSetOrdinalInRange(sts, ord)) {
+						if reps <= 0 && (smKueueEvicted ||
+							(sm != nil && sm.GetAnnotations()[workload.AnnotationKueuePreempted] == "true") ||
+							hasPodTerminationTargetCondition(livePod) ||
+							a.isGangEscalationCapture(livePod) ||
+							a.hasLiveKueueWorkloadEvictedForPod(ctx, livePod)) {
+							rootSuspended = true
+						} else if sts.Annotations["hibernaut.gke.io/checkpoint-on-scale-down"] != "true" {
+							return captureIntent{shouldCapture: false}
+						} else {
+							rootSuspended = true
+						}
+					}
 				}
 			} else if !apierrors.IsNotFound(err) {
 				rootFound = true
+			} else if a.isLiveLWSWorkerGangCut(ctx, livePod, sm, target.WorkloadName) {
+				rootFound = true
+				rootSuspended = true
 			}
 		}
 	case workload.KindDeployment:
@@ -938,6 +1286,10 @@ func (a *HibernautAgent) resolvePodTargetWithDeployment(ctx context.Context, pod
 		}
 		return t, true, nil, nil, nil
 	}
+	if t, ok := a.resolveGangStampedPodTarget(pod); ok {
+		t.LogicalKey = sanitizeTargetLogicalKey(t.Namespace, t.HibernautName, t.ReplicaKey, workload.ExplicitWorkloadKey(pod.Labels, pod.Annotations))
+		return t, true, nil, nil, nil
+	}
 	if _, hasRS := workload.FindControllerOwnerRef(pod, workload.KindReplicaSet); hasRS {
 		rs, dep, err := a.resolveDeploymentForPod(ctx, pod)
 		if err != nil {
@@ -1220,6 +1572,32 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		a.mu.Unlock()
 		return
 	}
+	a.mu.Unlock()
+	if rem, _ := a.gangMgr.rollbackCooldownRemaining(uid); rem > 0 {
+		bypass := a.isGangEscalationCapture(pod)
+		if !bypass && isGangPod(pod) && (reason == "KubeletPreStopHook" || pod.DeletionTimestamp != nil) && a.clientset != nil {
+			getCtx, cancelGet := context.WithTimeout(ctx, 2*time.Second)
+			livePod, gErr := a.clientset.CoreV1().Pods(pod.Namespace).Get(getCtx, pod.Name, metav1.GetOptions{})
+			cancelGet()
+			if gErr == nil && livePod != nil && livePod.UID == pod.UID && a.isGangEscalationCapture(livePod) {
+				pod = livePod
+				bypass = true
+			}
+		}
+		if !bypass {
+			return
+		}
+	}
+	a.mu.Lock()
+	if ch, active := a.activeCaptures[uid]; active {
+		a.mu.Unlock()
+		<-ch
+		return
+	}
+	if a.capturedPods[uid] {
+		a.mu.Unlock()
+		return
+	}
 	ch := make(chan struct{})
 	if a.activeCaptures == nil {
 		a.activeCaptures = make(map[string]chan struct{})
@@ -1232,6 +1610,7 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		a.activeCapturePods[uid] = pod.DeepCopy()
 	}
 	a.mu.Unlock()
+	a.cancelAndWaitHealthyReset(uid, false)
 	a.syncShutdownInhibitor(true)
 
 	start := time.Now()
@@ -1295,6 +1674,7 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		containerID, err = resolvePodContainerID(captureCtx, a.rt, pod, containerName)
 		if err != nil {
 			a.log.Error(err, "Failed to resolve container ID for capture", "pod", pod.Name)
+			a.reportOrderedGangCaptureFailed(statusCtx, pod, fmt.Sprintf("resolve container ID for capture: %v", err))
 			return
 		}
 	}
@@ -1307,7 +1687,8 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		return
 	}
 
-	if ok, _ := a.verifyContainerRuntimeAllowed(captureCtx, pod, containerID, "capture"); !ok {
+	if ok, rtReason := a.verifyContainerRuntimeAllowed(captureCtx, pod, containerID, "capture"); !ok {
+		a.reportOrderedGangCaptureFailed(statusCtx, pod, cmp.Or(strings.TrimSpace(rtReason), "container runtime refused for capture"))
 		return
 	}
 
@@ -1320,20 +1701,32 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		}
 	}
 
-	// Defense-in-depth pre-checkpoint RDMA guard: inspect open file descriptors of the
-	// container process tree before touching GPU/CRIU/Hibernaut state and refuse capture
-	// cleanly if any process holds open InfiniBand uverbs or rdma_cm descriptors.
-	if preCaptureInitPID > 1 && scanProcessTreeRDMAFDsFn != nil {
-		if hasRDMA, rdmaPID, rdmaFD, rdmaTarget := scanProcessTreeRDMAFDsFn(preCaptureInitPID); hasRDMA {
-			rdmaMsg := fmt.Sprintf("Refused Hibernaut checkpoint for pod %s/%s because process PID %d holds open RDMA InfiniBand descriptor fd=%s (%s); CRIU cannot safely checkpoint active RDMA resources",
-				pod.Namespace, pod.Name, rdmaPID, rdmaFD, rdmaTarget)
-			a.log.Info("Refusing pre-checkpoint capture due to open InfiniBand RDMA file descriptor",
-				"pod", pod.Name, "namespace", pod.Namespace, "pid", rdmaPID, "fd", rdmaFD, "target", rdmaTarget)
-			events.Emit(statusCtx, a.clientset, "hibernaut-agent", a.effectiveNodeName(),
-				corev1.EventTypeWarning, workload.EventReasonRDMAUnsupported, rdmaMsg,
-				a.eventRefsForPod(statusCtx, pod, nil)...)
-			return
+	// Defense-in-depth pre-checkpoint RDMA/GPUDirect guard: inspect open device FDs across all
+	// Pods, plus (for gang Pods only) mapped libnccl-net*.so libraries, tcpx/fastrak/rxdm UNIX
+	// socket peers, and secondary netdevs before touching GPU/CRIU/Hibernaut state.
+	isGang := isGangPod(pod)
+	var (
+		gangNS        *dataplane.NetNS
+		releaseGangNS func()
+	)
+	if isGang && a.gangMgr != nil {
+		gangNS, releaseGangNS = a.gangMgr.acquirePodNetNSRef(string(pod.UID))
+	}
+	hasRDMA, rdmaPID, rdmaSrc, rdmaTarget := a.scanRuntimeRDMA(preCaptureInitPID, isGang, gangNS)
+	if releaseGangNS != nil {
+		releaseGangNS()
+	}
+	if hasRDMA {
+		rdmaMsg := formatRuntimeRDMAMessage(pod, rdmaPID, rdmaSrc, rdmaTarget)
+		a.log.Info("Refusing pre-checkpoint capture due to unsupported runtime RDMA/GPUDirect transport",
+			"pod", pod.Name, "namespace", pod.Namespace, "pid", rdmaPID, "source", rdmaSrc, "target", rdmaTarget, "gang", isGang)
+		events.Emit(statusCtx, a.clientset, "hibernaut-agent", a.effectiveNodeName(),
+			corev1.EventTypeWarning, workload.EventReasonRDMAUnsupported, rdmaMsg,
+			a.eventRefsForPod(statusCtx, pod, nil)...)
+		if isGang {
+			a.reportGangRDMAFailed(statusCtx, pod, rdmaMsg)
 		}
+		return
 	}
 
 	// WorkloadKeyCollision defense-in-depth: fetch the Hibernaut CR once pre-capture
@@ -1370,12 +1763,65 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		"previousCommittedSnapshotID", prevCommittedID,
 	)
 
+	if a.multiNodeRayActive() && workload.IsRayClusterMemberPod(pod) {
+		rayCfg, ghostClamped, ghostErr := applyRayGhostLimitOverrideChecked(a.cfg, pod, true)
+		if ghostErr != nil {
+			a.log.Error(ghostErr, "Refusing pre-freeze Ray capture due to malformed ghost limit annotation", "pod", pod.Name, "contentUID", contentUID)
+			events.Emit(statusCtx, a.clientset, "hibernaut-agent", a.effectiveNodeName(),
+				corev1.EventTypeWarning, gang.ReasonConfigConflict, ghostErr.Error(),
+				a.eventRefsForPod(statusCtx, pod, preCaptureSM)...)
+			if isGang {
+				a.reportGangRDMAFailed(statusCtx, pod, ghostErr.Error())
+			}
+			a.handleFailedCheckpointOrUploadWithSourceState(statusCtx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID, containerName, containerID, nil, false, start, intent, ghostErr, nil, nil)
+			return
+		}
+		if ghostClamped {
+			clampMsg := fmt.Sprintf("Ray CRIU ghost limit annotation %q exceeds uint32 cap (%d bytes); clamped to %d bytes",
+				strings.TrimSpace(pod.Annotations[gang.AnnGangGhostLimit]), gang.MaxRayGhostLimitBytes, gang.MaxRayGhostLimitBytes)
+			a.log.Info("WARNING: "+clampMsg, "pod", pod.Name)
+			events.Emit(statusCtx, a.clientset, "hibernaut-agent", a.effectiveNodeName(),
+				corev1.EventTypeWarning, gang.ReasonRayGhostLimitCapped, clampMsg,
+				a.eventRefsForPod(statusCtx, pod, preCaptureSM)...)
+		}
+		ghostLimit := uint32(gang.MinRayGhostLimitBytes)
+		if rayCfg != nil && rayCfg.CRIU.GhostLimit > 0 {
+			ghostLimit = rayCfg.CRIU.GhostLimit
+		}
+		ghostProcRoot := cmp.Or(strings.TrimRight(strings.TrimSpace(agentProcRootPath), "/"), snapshotruntime.HostProcPath)
+		ghostDeadline := time.Now().Add(defaultGhostFileScanTimeout)
+		var ghostPIDs []int
+		if preCaptureInitPID > 1 {
+			ghostPIDs = collectProcessTreePIDsAtWithDeadline(ghostProcRoot, preCaptureInitPID, ghostDeadline)
+		}
+		if a.gangMgr != nil {
+			ghostPIDs = append(ghostPIDs, a.gangMgr.containerHostPIDs(captureCtx, pod)...)
+		}
+		if viol, found, timedOut := scanDeletedGhostFilesAt(ghostProcRoot, ghostPIDs, ghostLimit, ghostDeadline, nil); found {
+			ghostMsg := fmt.Sprintf("Refusing pre-freeze capture for pod %s/%s: deleted open file %q (pid %d fd %s) is %d bytes, exceeding CRIU ghost limit %d bytes",
+				pod.Namespace, pod.Name, viol.target, viol.pid, viol.fd, viol.size, viol.limit)
+			a.log.Info("WARNING: "+ghostMsg, "pod", pod.Name, "pid", viol.pid, "fd", viol.fd, "size", viol.size, "ghostLimit", viol.limit)
+			events.Emit(statusCtx, a.clientset, "hibernaut-agent", a.effectiveNodeName(),
+				corev1.EventTypeWarning, gang.ReasonGhostFileTooLarge, ghostMsg,
+				a.eventRefsForPod(statusCtx, pod, preCaptureSM)...)
+			if isGang {
+				a.reportGangRDMAFailed(statusCtx, pod, ghostMsg)
+			}
+			a.handleFailedCheckpointOrUploadWithSourceState(statusCtx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID, containerName, containerID, nil, false, start, intent, fmt.Errorf("%s: %s", gang.ReasonGhostFileTooLarge, ghostMsg), nil, nil)
+			return
+		} else if timedOut {
+			a.log.Info("WARNING: pre-freeze deleted ghost-file scan reached deadline before completing",
+				"pod", pod.Name, "timeout", defaultGhostFileScanTimeout.String())
+		}
+	}
+
 	// Verify host MemAvailable, cgroup headroom, and staging
 	// filesystem headroom (allowing spillover strictly onto verified NVMe Local SSD) before
 	// touching GPU state or dispatching background "Snapshotting" status/disown updates.
 	captureStageRes, captureBasePath, preflightErr := a.reserveCapturePreflightHeadroomForCapture(captureCtx, pod, containerID, false)
 	if preflightErr != nil {
 		a.log.Error(preflightErr, "Checkpoint pre-flight headroom check rejected capture", "pod", pod.Name, "contentUID", contentUID)
+		a.reportOrderedGangCaptureFailed(statusCtx, pod, fmt.Sprintf("checkpoint preflight headroom check failed: %v", preflightErr))
 		a.handleFailedCheckpointOrUploadWithSourceState(statusCtx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID, containerName, containerID, nil, false, start, intent, fmt.Errorf("checkpoint preflight headroom check failed: %w", preflightErr), nil, nil)
 		return
 	}
@@ -1410,11 +1856,73 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		snapFields["kueueEvicted"] = true
 	}
 	metrics.Default().RecordPreemption(intent.reasonLabel)
+	captureCommitted := false
+	gangCut := a.gangBeginCutWithEstimate(captureCtx, pod, intent, preCaptureSM)
+	abortUnstartedGangCapture := func(fitErr error) {
+		captured = false
+		if reason == reasonFlexStartPlannedHandoff && a.gangMgr != nil {
+			dedupKey := string(pod.UID)
+			if target, ok := resolvePodMigrationTarget(pod); ok && target.HibernautName != "" {
+				dedupKey = pod.Namespace + "/" + target.HibernautName
+			}
+			a.mu.Lock()
+			delete(a.plannedTermTriggered, dedupKey)
+			a.mu.Unlock()
+		}
+		a.log.Error(fitErr, "Gang cut deadline no longer fits before checkpoint start; aborting capture without status write or disown", "pod", pod.Name)
+		fCtx, fCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer fCancel()
+		gangCut.FinishFailed(fCtx, fitErr.Error())
+	}
+	if gangCut != nil {
+		defer gangCut.Close()
+		if gangErr := gangCut.Wait(captureCtx); gangErr != nil {
+			captured = false
+			if reason == reasonFlexStartPlannedHandoff && a.gangMgr != nil {
+				dedupKey := string(pod.UID)
+				if target, ok := resolvePodMigrationTarget(pod); ok && target.HibernautName != "" {
+					dedupKey = pod.Namespace + "/" + target.HibernautName
+				}
+				a.mu.Lock()
+				delete(a.plannedTermTriggered, dedupKey)
+				a.mu.Unlock()
+			}
+			a.log.Error(gangErr, "Gang cut coordination failed before freeze; aborting capture without status write or disown", "pod", pod.Name)
+			return
+		}
+		var cancelGangDeadline context.CancelFunc
+		captureCtx, cancelGangDeadline = gangCut.withDeadlineContext(captureCtx)
+		defer cancelGangDeadline()
+		defer func() {
+			if !captureCommitted {
+				fCtx, fCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer fCancel()
+				gangCut.FinishFailed(fCtx, "capture or upload failed after gang cut entered")
+			}
+		}()
+		if fitErr := gangCut.checkDeadlineFit(time.Now()); fitErr != nil {
+			abortUnstartedGangCapture(fitErr)
+			return
+		}
+	}
 	var earlyStatusPersisted atomic.Bool
 	earlyStatusDone := make(chan struct{})
-	waitPreDump := a.startPreDumpMetadataTasksWithStatus(ctx, pod, snapFields, detectMsg, intent.disownPod, &earlyStatusPersisted, earlyStatusDone)
+	var earlyStatusCloseOnce sync.Once
+	var waitPreDump func(context.Context) error
+	startPreDump := func() {
+		waitPreDump = a.startPreDumpMetadataTasksWithStatus(ctx, pod, snapFields, detectMsg, intent.disownPod, &earlyStatusPersisted, earlyStatusDone)
+	}
+	// For gang cuts, defer pre-dump status write and irreversible Pod disownment
+	// until after the final pre-executor checkDeadlineFit succeeds.
+	if gangCut == nil {
+		startPreDump()
+	}
 	joinPreDumpMetadata := func(joinCtx context.Context) {
-		_ = waitPreDump(joinCtx)
+		if waitPreDump != nil {
+			_ = waitPreDump(joinCtx)
+			return
+		}
+		earlyStatusCloseOnce.Do(func() { close(earlyStatusDone) })
 	}
 
 	var stagedTmpDirMu sync.Mutex
@@ -1488,7 +1996,17 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 			deferredKillTargets = identities
 			deferredKillMu.Unlock()
 		},
-		BeforeCRIUDump:       waitPreDump,
+		BeforeCRIUDump: func(hookCtx context.Context) error {
+			if err := gangCut.VerifyPlugged(hookCtx); err != nil {
+				return err
+			}
+			gangCut.RefreshSocketSnapshot()
+			gangCut.CaptureThreadAffinities(hookCtx)
+			if waitPreDump == nil {
+				return nil
+			}
+			return waitPreDump(hookCtx)
+		},
 		CuInterposeRequested: isCuInterposeEnabled(pod),
 		Clientset:            a.clientset,
 		OnPhaseTimings:       recordCheckpointPhaseMetrics,
@@ -1541,11 +2059,19 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		}
 	}
 
+	if gangCut != nil {
+		req.Gang = gangCut.Manifest()
+	}
+	req.SkipOrphanEpoll = a.shouldSkipOrphanEpollForPod(captureCtx, pod, req.Gang)
+
+	var preExecErr error
+	if gangCut != nil {
+		preExecErr = gangCut.checkDeadlineFit(time.Now())
+	}
 	// Elevate parent Pod slice + container scope cgroup v2 memory.max / memory.high during terminal GPU evacuation,
 	// with an unconditional defer restoring original memory.max limits on any aborted or panicking checkpoint path.
 	var elevatedMemcg []memcgElevationEntry
-	captureCommitted := false
-	if !req.LeaveRunning && a.shouldRelaxMemcgOnEvacuate(pod) {
+	if preExecErr == nil && !req.LeaveRunning && a.shouldRelaxMemcgOnEvacuate(pod) {
 		elevatedMemcg = a.elevateMemcgForEvacuation(captureCtx, pod, containerID)
 		// On committed terminal capture, the source container is SIGKILLed immediately after commit,
 		// so clear the on-disk memcg marker alongside releasing the in-memory reservation.
@@ -1592,11 +2118,28 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		cfgCopy.Storage.BasePath = captureBasePath
 		captureCfg = &cfgCopy
 	}
+	captureCfg = applyRayGhostLimitOverride(captureCfg, pod, a.multiNodeRayActive())
 	execCtx := captureCtx
 	if uploaderReserveMiB := resolveCaptureUploaderReserveMiB(uploadClient, pipeSession); uploaderReserveMiB > 0 {
 		execCtx = cuda.WithUploaderReserveMiB(execCtx, uploaderReserveMiB)
 	}
-	err := checkpointExecutorFn(execCtx, a.rt, a.log.WithValues("pod", pod.Name, "contentUID", contentUID), req, captureCfg)
+	if gangCut != nil {
+		if ghOpts, ok := gangCut.GateHeldQuiesceOptions(); ok {
+			execCtx = cuda.WithGateHeldQuiesce(execCtx, ghOpts)
+		}
+	}
+	err := preExecErr
+	if err == nil && gangCut != nil {
+		err = gangCut.checkDeadlineFit(time.Now())
+	}
+	executorStarted := false
+	if err == nil {
+		if gangCut != nil {
+			startPreDump()
+		}
+		executorStarted = true
+		err = checkpointExecutorFn(execCtx, a.rt, a.log.WithValues("pod", pod.Name, "contentUID", contentUID), req, captureCfg)
+	}
 	closePageServerClientFile()
 	localDuration := time.Since(start).Round(time.Millisecond)
 	if err != nil {
@@ -1632,7 +2175,7 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		if wasStopped {
 			a.terminateStoppedCheckpointedContainer(postFailCtx, pod, containerID, extraTargets, "checkpoint_error")
 			sourceKilled = true
-		} else if len(elevatedMemcg) > 0 || executor.CheckpointNeedsSourceKill(err) || (survivingNode && timedOutOrCanceled) {
+		} else if executorStarted && (len(elevatedMemcg) > 0 || executor.CheckpointNeedsSourceKill(err) || (survivingNode && timedOutOrCanceled)) {
 			a.forceKillUnsafeCheckpointedContainer(postFailCtx, pod, containerID, err)
 			for _, entry := range extraTargets {
 				if sigkillHostPIDFn != nil && matchesCapturedHostPID(entry, "") {
@@ -1666,6 +2209,13 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 		failErr := fmt.Errorf("checkpoint failed after %s: %w", localDuration.String(), err)
 		if pipeQuotaErr != nil {
 			failErr = fmt.Errorf("checkpoint failed after %s (%w; checkpoint error: %v)", localDuration.String(), pipeQuotaErr, err)
+		}
+		if gangCut != nil && !executorStarted {
+			if !sourceKilled {
+				abortUnstartedGangCapture(err)
+				return
+			}
+			gangCut.FinishFailed(postFailCtx, err.Error())
 		}
 		a.handleFailedCheckpointOrUploadWithSourceState(postFailCtx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID, containerName, containerID, extraTargets, sourceKilled, start, intent, failErr, &earlyStatusPersisted, earlyStatusDone)
 		return
@@ -1844,7 +2394,9 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 			ensureDeferredSourceTerminated("gcs_upload_failed")
 			failStatusCtx, cancelFail := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer cancelFail()
-			a.handleFailedCheckpointOrUploadWithSourceState(failStatusCtx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID, containerName, containerID, nil, true, start, intent, fmt.Errorf("%s upload failed: %w", storageLabelForClient(uploadClient), upErr), &earlyStatusPersisted, earlyStatusDone)
+			if a.handleFailedCheckpointOrUploadWithGang(withPostPersistOuterContext(failStatusCtx, ctx), pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID, containerName, containerID, nil, true, start, intent, fmt.Errorf("%s upload failed: %w", storageLabelForClient(uploadClient), upErr), &earlyStatusPersisted, earlyStatusDone, gangCut) {
+				captureCommitted = true
+			}
 			return
 		}
 		if stats.TailDuration > 0 {
@@ -1857,7 +2409,9 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 			ensureDeferredSourceTerminated("gcs_verify_failed")
 			failStatusCtx, cancelFail := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			defer cancelFail()
-			a.handleFailedCheckpointOrUploadWithSourceState(failStatusCtx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID, containerName, containerID, nil, true, start, intent, fmt.Errorf("%s commit verification failed: %w", storageLabelForClient(uploadClient), verifyErr), &earlyStatusPersisted, earlyStatusDone)
+			if a.handleFailedCheckpointOrUploadWithGang(withPostPersistOuterContext(failStatusCtx, ctx), pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, prevExhaustedID, containerName, containerID, nil, true, start, intent, fmt.Errorf("%s commit verification failed: %w", storageLabelForClient(uploadClient), verifyErr), &earlyStatusPersisted, earlyStatusDone, gangCut) {
+				captureCommitted = true
+			}
 			return
 		}
 		totalBytes = stats.TotalBytes
@@ -1866,16 +2420,152 @@ func (a *HibernautAgent) capturePodOnce(ctx context.Context, pod *corev1.Pod, re
 	}
 
 	captureCommitted = true
-	if strings.TrimSpace(intent.preemptedNode) == "" {
-		// On surviving nodes (Kueue eviction, manual trigger-preemption, or fixed-identity
-		// pods), terminate the TASK_STOPPED container before publishing Migrating/Suspended
+	isFixedIdentity := false
+	if t, ok := resolvePodMigrationTarget(pod); ok && t.FixedPodIdentity {
+		isFixedIdentity = true
+	}
+	deferKillForFixedDelete := isFixedIdentity && intent.disownPod
+	if strings.TrimSpace(intent.preemptedNode) == "" && !deferKillForFixedDelete {
+		// On surviving nodes (Kueue eviction or non-fixed-identity manual preemption),
+		// terminate the TASK_STOPPED container before publishing Migrating/Suspended
 		// status so node GPUs and container resources are released before replacement scheduling.
+		// FixedPodIdentity Pods being deleted stay TASK_STOPPED until Pod deletion runs first
+		// so kubelet does not transiently respawn a restartPolicy=Always container.
 		ensureDeferredSourceTerminated("post_commit_surviving_node")
 	}
 	commitCtx, cancelCommit := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 	defer cancelCommit()
-	a.promoteCommittedCaptureWithEarlyStatus(commitCtx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, containerName, start, localDuration, totalBytes, throughputMBps, uploadSummary, intent, &earlyStatusPersisted, earlyStatusDone)
-	ensureDeferredSourceTerminated("post_commit_preempted_node")
+	promoteCtx := withPostPersistOuterContext(commitCtx, ctx)
+	var podDeleted bool
+	if gangCut != nil {
+		deleteSkipped, outcome := a.promoteCommittedCaptureDetailed(promoteCtx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, containerName, start, localDuration, totalBytes, throughputMBps, uploadSummary, intent, &earlyStatusPersisted, earlyStatusDone, gangBeforeDeleteHook(gangCut, contentUID), &podDeleted)
+		_, _, retryDeleted := a.finishGangAfterPromotion(ctx, pod, gangCut, contentUID, deleteSkipped, outcome)
+		if deleteSkipped {
+			podDeleted = retryDeleted
+		}
+	} else {
+		_, _ = a.promoteCommittedCaptureDetailed(promoteCtx, pod, contentUID, uploadBucket, prevCommittedID, prevCommittedBucket, evictedPrevID, evictedPrevBucket, containerName, start, localDuration, totalBytes, throughputMBps, uploadSummary, intent, &earlyStatusPersisted, earlyStatusDone, nil, &podDeleted)
+	}
+	if deferKillForFixedDelete && podDeleted {
+		waitCtx, cancelWait := context.WithTimeout(context.WithoutCancel(ctx), fixedIdentityDeleteObserveTimeout)
+		if !a.waitForPodDeletionObserved(waitCtx, pod) {
+			a.log.Info("Timed out waiting for FixedPodIdentity Pod DeletionTimestamp before terminating stopped container",
+				"pod", pod.Name, "podUID", string(pod.UID))
+		}
+		cancelWait()
+		ensureDeferredSourceTerminated("post_commit_fixed_identity_deleted")
+	} else if deferKillForFixedDelete {
+		ensureDeferredSourceTerminated("post_commit_delete_failed")
+	} else {
+		ensureDeferredSourceTerminated("post_commit_preempted_node")
+	}
+}
+
+func (a *HibernautAgent) finishGangAfterPromotion(ctx context.Context, pod *corev1.Pod, gangCut *gangCutSession, contentUID string, deleteSkipped bool, outcome promoteOutcome) (bool, bool, bool) {
+	if gangCut == nil {
+		return false, false, false
+	}
+	switch outcome {
+	case promoteSucceeded, promoteNotFound:
+		return a.finishGangPostPersistCommit(ctx, pod, gangCut, contentUID, deleteSkipped)
+	case promoteAbortedByWatchdog:
+		outerCtx := postPersistOuterContext(ctx)
+		failCtx, cancelFail := a.boundedPostPersistContext(ctx, outerCtx, pod, 15*time.Second)
+		gangCut.FinishFailed(failCtx, fmt.Sprintf("snapshot %s promotion aborted by watchdog", contentUID))
+		cancelFail()
+		return false, true, false
+	case promoteSuperseded, promoteFailedTransient:
+		// Never report MemberFailed here: on transient status errors the controller
+		// can still promote and adopt the uploaded snapshot, and on superseded
+		// promotions the cut deadline or succeeding owner governs the generation.
+		return false, false, false
+	default:
+		return false, false, false
+	}
+}
+
+func (a *HibernautAgent) finishGangPostPersistCommit(ctx context.Context, pod *corev1.Pod, gangCut *gangCutSession, contentUID string, deleteSkipped bool) (bool, bool, bool) {
+	// Not clamped to the cut deadline: a late report is counted if it lands
+	// before the controller's next tick and is a no-op after an abort.
+	outerCtx := postPersistOuterContext(ctx)
+	gangCommitCtx, cancelGangCommit := a.boundedPostPersistContext(ctx, outerCtx, pod, 15*time.Second)
+	defer cancelGangCommit()
+	return a.finishGangCommittedCaptureDetailed(outerCtx, gangCommitCtx, gangCut, pod, contentUID, deleteSkipped)
+}
+
+func (a *HibernautAgent) finishGangCommittedCapture(ctx, commitCtx context.Context, gangCut *gangCutSession, pod *corev1.Pod, contentUID string, deleteSkipped bool) (bool, bool) {
+	committed, terminal, _ := a.finishGangCommittedCaptureDetailed(ctx, commitCtx, gangCut, pod, contentUID, deleteSkipped)
+	return committed, terminal
+}
+
+func (a *HibernautAgent) finishGangCommittedCaptureDetailed(ctx, commitCtx context.Context, gangCut *gangCutSession, pod *corev1.Pod, contentUID string, deleteSkipped bool) (bool, bool, bool) {
+	committed, terminal := gangCut.FinishCommitted(commitCtx, contentUID)
+	deleted := false
+	if deleteSkipped {
+		delCtx, cancelDel := a.boundedPostPersistContext(ctx, postPersistOuterContext(ctx), pod, 10*time.Second)
+		deleted = a.disownAndDeletePod(delCtx, pod)
+		cancelDel()
+	}
+	return committed, terminal, deleted
+}
+
+func gangBeforeDeleteHook(gangCut *gangCutSession, contentUID string) func(context.Context) bool {
+	if gangCut == nil {
+		return nil
+	}
+	return func(delCtx context.Context) bool {
+		gBase, cancelBase := context.WithTimeout(delCtx, gangFinishCommittedBeforeDeleteTimeout)
+		defer cancelBase()
+		gCtx, gCancel := gangCut.withDeadlineContext(gBase)
+		defer gCancel()
+		committed, terminal := gangCut.FinishCommitted(gCtx, contentUID)
+		return committed || terminal
+	}
+}
+
+func (a *HibernautAgent) isLiveLWSWorkerGangCut(ctx context.Context, livePod *corev1.Pod, sm *unstructured.Unstructured, stsName string) bool {
+	if a == nil || a.gangMgr == nil || a.clientset == nil || livePod == nil || sm == nil || !isGangPod(livePod) {
+		return false
+	}
+	if sm.GetDeletionTimestamp() != nil {
+		return false
+	}
+	lwsName := strings.TrimSpace(livePod.Labels[workload.LabelLWSName])
+	groupRaw := strings.TrimSpace(livePod.Labels[workload.LabelLWSGroupIndex])
+	groupIdx, gErr := strconv.Atoi(groupRaw)
+	if lwsName == "" || gErr != nil || groupIdx < 0 || stsName == lwsName || stsName != lwsName+"-"+groupRaw {
+		return false
+	}
+	lwsRef, hasLWS := findControllerOwnerRefInList(sm.GetOwnerReferences(), workload.KindLWS)
+	if !hasLWS || lwsRef.UID == "" || !strings.HasPrefix(lwsRef.APIVersion, "leaderworkerset.x-k8s.io/") || lwsRef.Name != lwsName {
+		return false
+	}
+	dir := a.gangMgr.directiveForPod(livePod)
+	if dir == nil {
+		return false
+	}
+	switch dir.Phase {
+	case gang.PhaseQuiescing, gang.PhaseCutting, gang.PhaseEscalating, gang.PhaseHoldM1:
+	default:
+		return false
+	}
+	// Agent RBAC grants get on apps/statefulsets (not leaderworkersets), so verify liveness
+	// via the leader StatefulSet anchored to the same controller LeaderWorkerSet UID as sm.
+	leaderSTS, err := a.clientset.AppsV1().StatefulSets(livePod.Namespace).Get(ctx, lwsName, metav1.GetOptions{})
+	if err != nil || leaderSTS == nil || leaderSTS.DeletionTimestamp != nil {
+		return false
+	}
+	if leaderSTS.Annotations[workload.AnnotationPurgeOnDelete] == "true" {
+		return false
+	}
+	if ptr.Deref(leaderSTS.Spec.Replicas, 1) > 0 && !workload.StatefulSetOrdinalInRange(leaderSTS, groupIdx) {
+		return false
+	}
+	leaderLWSRef, hasLeaderLWS := findControllerOwnerRefInList(leaderSTS.OwnerReferences, workload.KindLWS)
+	return hasLeaderLWS &&
+		strings.HasPrefix(leaderLWSRef.APIVersion, "leaderworkerset.x-k8s.io/") &&
+		leaderLWSRef.Name == lwsName &&
+		leaderLWSRef.UID == lwsRef.UID
 }
 
 func formatSnapshotUploadSummary(uploadClient *gcsstore.Client, contentUID string, stats gcsstore.TransferStats) string {
@@ -2374,6 +3064,7 @@ func parseWritableExternalizedMountsInRoot(mountinfoContent, containerRoot strin
 			mp == "/sys" || strings.HasPrefix(mp, "/sys/") ||
 			mp == "/dev" || strings.HasPrefix(mp, "/dev/") ||
 			mp == "/etc/hosts" || mp == "/etc/hostname" || mp == "/etc/resolv.conf" ||
+			mp == "/hibernaut-gang" || strings.HasPrefix(mp, "/hibernaut-gang/") ||
 			mp == "/snapshot-control" || strings.HasPrefix(mp, "/snapshot-control/") ||
 			mp == "/tmp/snapshot-cuda" || strings.HasPrefix(mp, "/tmp/snapshot-cuda/") ||
 			mp == "/var/criu-work" || strings.HasPrefix(mp, "/var/criu-work/") ||

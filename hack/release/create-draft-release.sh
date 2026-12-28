@@ -16,9 +16,8 @@
 # Creates a draft source-only GitHub Release for a semantic version tag
 # (vX.Y.Z). Verifies VERSION matches the tag, checks 0-byte runtime-pathspec
 # diff against build/<TAG> when that tag exists, extracts the matching
-# CHANGELOG.md section, and states clearly that prebuilt container images and
-# image-only release assets are published separately via the release promotion
-# workflow after image review completes.
+# CHANGELOG.md section, and rewrites relative ./docs/ links in the generated
+# release notes to tag-pinned GitHub blob URLs (keeping CHANGELOG.md intact).
 
 set -euo pipefail
 
@@ -128,25 +127,139 @@ source_commit = sys.argv[4]
 notes_path = pathlib.Path(sys.argv[5])
 repo = sys.argv[6]
 
+fence_open_re = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+list_item_re = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+inline_code_re = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", flags=re.DOTALL)
+rel_docs_link_re = re.compile(
+    r"\]\(\./docs/((?:\([^()\s]*\)|[^()\s])+)(?=\)|\s+[\"'])"
+)
+
+def rewrite_relative_docs_links(markdown: str, docs_base: str) -> str:
+    """Rewrites relative ](./docs/...) links outside code blocks and inline code."""
+    def replace_link(match: re.Match[str]) -> str:
+        target = match.group(1)
+        path_part = target.split("#", 1)[0].split("?", 1)[0]
+        if any(seg == ".." for seg in path_part.split("/")):
+            return match.group(0)
+        return f"]({docs_base}{target}"
+
+    def rewrite_prose_block(block_lines: list[str]) -> list[str]:
+        text = "\n".join(block_lines)
+        out: list[str] = []
+        pos = 0
+        for cm in inline_code_re.finditer(text):
+            out.append(rel_docs_link_re.sub(replace_link, text[pos:cm.start()]))
+            out.append(cm.group(0))
+            pos = cm.end()
+        out.append(rel_docs_link_re.sub(replace_link, text[pos:]))
+        return "".join(out).split("\n")
+
+    result: list[str] = []
+    prose_buf: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    in_list = False
+    in_indented_code = False
+    prev_blank = True
+
+    def flush_prose() -> None:
+        if prose_buf:
+            result.extend(rewrite_prose_block(prose_buf))
+            prose_buf.clear()
+
+    for line in markdown.split("\n"):
+        if fence_char:
+            result.append(line)
+            if re.match(rf"^\s*{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
+                fence_char = ""
+                fence_len = 0
+                prev_blank = False
+            continue
+
+        if not line.strip():
+            flush_prose()
+            result.append(line)
+            prev_blank = True
+            continue
+
+        is_indented = line.startswith("    ") or line.startswith("\t")
+        if not in_list and (prev_blank or in_indented_code) and is_indented:
+            flush_prose()
+            result.append(line)
+            in_indented_code = True
+            prev_blank = False
+            continue
+        in_indented_code = False
+
+        fm = fence_open_re.match(line)
+        if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+            flush_prose()
+            fence_char = fm.group(1)[0]
+            fence_len = len(fm.group(1))
+            result.append(line)
+            prev_blank = False
+            continue
+
+        if list_item_re.match(line):
+            in_list = True
+        elif not line.startswith((" ", "\t")) and (prev_blank or line.startswith("#")):
+            in_list = False
+
+        prose_buf.append(line)
+        prev_blank = False
+
+    flush_prose()
+    return "\n".join(result)
+
 section = ""
 if changelog_path.is_file():
     lines = changelog_path.read_text(encoding="utf-8").splitlines()
     start_re = re.compile(rf"^##\s+\[?v?{re.escape(version)}\]?(?:\s|$)")
     start_idx = None
+    scan_fence_char = ""
+    scan_fence_len = 0
     for idx, line in enumerate(lines):
+        if scan_fence_char:
+            if re.match(rf"^\s*{re.escape(scan_fence_char)}{{{scan_fence_len},}}\s*$", line):
+                scan_fence_char = ""
+                scan_fence_len = 0
+            continue
+        fm = fence_open_re.match(line)
+        if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+            scan_fence_char = fm.group(1)[0]
+            scan_fence_len = len(fm.group(1))
+            continue
         if start_re.match(line):
             start_idx = idx + 1
             break
     if start_idx is not None:
         end_idx = len(lines)
         for idx in range(start_idx, len(lines)):
-            if lines[idx].startswith("## "):
+            line = lines[idx]
+            if scan_fence_char:
+                if re.match(rf"^\s*{re.escape(scan_fence_char)}{{{scan_fence_len},}}\s*$", line):
+                    scan_fence_char = ""
+                    scan_fence_len = 0
+                continue
+            fm = fence_open_re.match(line)
+            if fm and not (fm.group(1)[0] == "`" and "`" in fm.group(2)):
+                scan_fence_char = fm.group(1)[0]
+                scan_fence_len = len(fm.group(1))
+                continue
+            if line.startswith("## "):
                 end_idx = idx
                 break
         section = "\n".join(lines[start_idx:end_idx]).strip()
 
-quickstart_url = f"https://github.com/{repo}/blob/{tag}/docs/quickstart.md"
+docs_base = f"https://github.com/{repo}/blob/{tag}/docs/"
+quickstart_url = f"{docs_base}quickstart.md"
 changelog_url = f"https://github.com/{repo}/blob/{tag}/CHANGELOG.md"
+experimental_notice = (
+    "> Hibernaut is experimental open-source software and is not an officially supported Google product."
+)
+
+if section:
+    section = rewrite_relative_docs_links(section, docs_base)
 
 parts = [
     f"## Hibernaut {tag}",
@@ -154,12 +267,11 @@ parts = [
     f"Provenance: `SOURCE_COMMIT={source_commit}`",
     "",
     f"This is the source release of Hibernaut `{tag}`. To build and install the "
-    f"container image from source, follow [`docs/quickstart.md`]({quickstart_url}). "
-    "Prebuilt signed container images are not included in this source release; "
-    "they and their associated image verification and license artifacts will be "
-    "published separately via the release promotion workflow once image review completes.",
+    f"container image from source, follow [`docs/quickstart.md`]({quickstart_url}).",
     "",
 ]
+if "experimental open-source software" not in section.lower():
+    parts.extend([experimental_notice, ""])
 if section:
     parts.extend([section, ""])
 else:

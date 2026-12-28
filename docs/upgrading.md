@@ -7,8 +7,8 @@ This runbook upgrades an existing Hibernaut installation in place with Helm, ver
 - Read the upgrade notes for the target version in [`CHANGELOG.md`](../CHANGELOG.md) and in [Version-specific notes](#version-specific-notes).
 - Keep your Helm values in a file, such as `my-values.yaml`, under version control. Every upgrade starts from that file.
 - Build the image from source for the new version and note its digest. See [quickstart section 2](./quickstart.md#2-build-the-runtime-image-in-your-gcp-project).
-- Check out the new release in your local clone of the repository (`git clone --branch v0.2.2 https://github.com/gke-labs/hibernaut.git`), so that the chart and the CRD match the image.
-- Plan `v0.2.1 -> v0.2.2` upgrades between restore waves, when no Pod is actively `Restoring`. Running GPU workloads keep training while Hibernaut upgrades. Starting with `v0.2.2 -> v0.2.3+` upgrades (once the terminating agent runs `v0.2.2` or newer), a healthy `hibernaut-agent` `SIGTERM` rollout preserves `restoreAttempts` by counting `status.restoreInterruptions` (cap 6, clearing `status.preemptedNode`), keeps pre-CRIU Pods in place (`Migrating`, `failureReason: AgentShutdownRestoreInterrupted`) for the replacement agent, and deletes post-CRIU Pods (unless controllerless). Upgrading from `v0.2.1` still terminates the `v0.2.1` agent, which counts a canceled in-flight restore toward `agent.maxRestoreAttemptsPerSnapshot` (2 by default).
+- Check out the new release in your local clone of the repository (`git clone --branch v0.3.0 https://github.com/gke-labs/hibernaut.git`), so that the chart and the CRD match the image.
+- Plan `v0.2.1 -> v0.2.2` upgrades between restore waves, when no Pod is actively `Restoring`. Running GPU workloads keep training while Hibernaut upgrades. Starting with `v0.2.2 -> v0.3.0+` upgrades (once the terminating agent runs `v0.2.2` or newer), a healthy `hibernaut-agent` `SIGTERM` rollout preserves `restoreAttempts` by counting `status.restoreInterruptions` (cap 6, clearing `status.preemptedNode`), keeps pre-CRIU Pods in place (`Migrating`, `failureReason: AgentShutdownRestoreInterrupted`) for the replacement agent, and deletes post-CRIU Pods (unless controllerless). Upgrading from `v0.2.1` still terminates the `v0.2.1` agent, which counts a canceled in-flight restore toward `agent.maxRestoreAttemptsPerSnapshot` (2 by default).
 
 ## Upgrade Hibernaut
 
@@ -25,7 +25,7 @@ This runbook upgrades an existing Hibernaut installation in place with Helm, ver
    ```yaml
    image:
      repository: "<YOUR_IMAGE_REPO>"
-     tag: "v0.2.2"
+     tag: "v0.3.0"
      digest: "sha256:<YOUR_BUILT_IMAGE_DIGEST>"
    ```
 
@@ -49,7 +49,7 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
   --namespace hibernaut-system \
   --reset-then-reuse-values \
   --set image.repository="<YOUR_IMAGE_REPO>" \
-  --set image.tag=v0.2.2 \
+  --set image.tag=v0.3.0 \
   --set image.digest="sha256:<YOUR_BUILT_IMAGE_DIGEST>"
 ```
 
@@ -85,6 +85,16 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
 
 ## Version-specific notes
 
+### From v0.2.2 to v0.3.0
+
+- **Unchanged CRD and default single-node Helm render**: `deploy/charts/gke-hibernaut/crds/hibernauts.yaml` is byte-identical to `v0.2.2`, and default Helm-rendered manifests (with `multiNode` omitted or `multiNode.enabled: false`) are byte-identical to `v0.2.2` modulo the version string. Still run `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml` before `helm upgrade` as standard practice.
+- **One-time `CuInterposeVersionSkew` cold restart for already-running GPU Pods**: `CuInterpose` Rust source (`libcuinterpose_core.so`) is unchanged, but the C frontend `libcuinterpose.so` adds `dlsym` chaining for `nccl*` with `libhibernaut_nccl_gate.so`. Because Hibernaut hashes both `libcuinterpose.so` and `libcuinterpose_core.so`, already-running GPU Pods keep training uninterrupted across the upgrade, emit `Warning CuInterposeVersionSkew`, and perform a one-time cold restart on their next preemption before warm-restoring normally.
+- **Healthy-agent `SIGTERM` rollout protection**: Because the terminating agent runs `v0.2.2`, healthy `hibernaut-agent` `SIGTERM` rollouts preserve `restoreAttempts` (recording `status.restoreInterruptions`, capped at `6`).
+- **Two-step staged enable for `multiNode.enabled` (and `multiNode.ray.enabled`)**: Keep `multiNode` unset during the initial upgrade to `v0.3.0` so mixed-version nodes never receive gang-mutated Pods. Once every controller and agent Pod runs `v0.3.0`, enable `multiNode.enabled: true` (and optionally `multiNode.ray.enabled: true`) in a second `helm upgrade`. See [`multi-node.md`](./multi-node.md#1-explicit-opt-in-and-upgrade-flow).
+- **Drain before disabling `multiNode.enabled` or rolling back**: When `multiNode.enabled` is `false` (or on `v0.2.2`), gang GC pin scans are skipped. Drain, complete, or delete all active and suspended multi-node and opted-in KubeRay workloads with `--wait=true` before setting `multiNode.enabled: false` or rolling back to `v0.2.2`; otherwise garbage collection may delete their `Hibernaut` resources and checkpoints.
+- **`WorkloadState` v2 (`hmacV2`) rolling upgrade on MultiKueue**: `v0.3.0` keeps v1 `WorkloadState` fields and `hmacSha256` byte-identical and adds optional `ext` + `hmacV2`. Upgrade all MultiKueue worker clusters together to `v0.3.0` before relying on cross-cluster single-replica `Deployment` warm restore or persisted cross-cluster restore-attempt caps, because `v0.2.2` writers omit `ext` and `hmacV2`.
+- **Reserved `hibernaut-gang` volume name**: `hibernaut-gang` is now a reserved Hibernaut internal volume name for all opted-in Pods, including single-node Pods when `multiNode.enabled` is `false` or omitted. Pods that declare or reference a volume named `hibernaut-gang` are bypassed fail-open (admitted unmutated with `hibernaut.gke.io/bypassed: "true"` and `Warning PrivilegedUnsupported`); rename that volume before upgrading if you want those Pods checkpointed. (A user-defined `hibernaut-gang-init` init container is left untouched on single-node Pods and declined fail-open with `Warning GangOptInDeclined` on opted-in multi-node gang Pods.)
+
 ### From v0.2.1 to v0.2.2
 
 - **CRD update (`kubectl apply` required before `helm upgrade`)**: `status.uploadBucketOverride` `maxLength` is widened from `63` to `222` characters to support domain-named dotted Cloud Storage buckets (each dot-separated label remains 1 to 63 characters; `status.templateHash` stays at `63`). Apply `kubectl apply -f deploy/charts/gke-hibernaut/crds/hibernauts.yaml` before running `helm upgrade`.
@@ -95,7 +105,7 @@ helm upgrade gke-hibernaut ./deploy/charts/gke-hibernaut \
   kubectl label node <NODE> hibernaut.gke.io/preempting- && kubectl annotate node <NODE> hibernaut.gke.io/preempted-at- hibernaut.gke.io/preempted-boot-id- && kubectl uncordon <NODE>
   ```
 
-- **Agent `SIGTERM` rollout protection timing and legacy snapshots**: Because the `v0.2.1 -> v0.2.2` rollout terminates the older `v0.2.1` agent binary, in-flight restore preservation during `SIGTERM` protects subsequent `v0.2.2 -> v0.2.3+` upgrades (not `v0.2.1 -> v0.2.2` itself). Existing `v0.2.1` snapshots created before `securityFingerprint` recording remain restorable and emit a one-time `LegacySnapshotSecurityFingerprint` warning.
+- **Agent `SIGTERM` rollout protection timing and legacy snapshots**: Because the `v0.2.1 -> v0.2.2` rollout terminates the older `v0.2.1` agent binary, in-flight restore preservation during `SIGTERM` protects subsequent `v0.2.2 -> v0.3.0+` upgrades (not `v0.2.1 -> v0.2.2` itself). Existing `v0.2.1` snapshots created before `securityFingerprint` recording remain restorable and emit a one-time `LegacySnapshotSecurityFingerprint` warning.
 - **Two-step staged enable for `gcs.bucketsByQueue`**: Keep `gcs.bucketsByQueue` unset while first upgrading to `v0.2.2` so mixed-version nodes never see unknown queue upload buckets. After all controller and agent Pods finish rolling out to `v0.2.2`, enable `gcs.bucketsByQueue` in a second `helm upgrade`. If you stage new queue buckets in `gcs.allowedBuckets` first for zero-disruption live restores across a rolling update, move those buckets back out of `gcs.allowedBuckets` when adding them to `gcs.bucketsByQueue` (Helm enforces disjointness between `gcs.bucketsByQueue` and `gcs.allowedBuckets`, matching `gcs.bucketsByZone` below).
 
 ### From v0.2.0 to v0.2.1

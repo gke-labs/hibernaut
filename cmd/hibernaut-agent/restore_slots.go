@@ -247,6 +247,11 @@ func (a *HibernautAgent) resolvePendingRestoreInfo(ctx context.Context, pod *cor
 		}
 	}
 
+	if strings.TrimSpace(phase) == "Failed" {
+		abortExpectedPending()
+		return "", "", "", "", true, true
+	}
+
 	effectiveSnap := lastSnap
 	effectiveBkt := lastBkt
 	if restoreTarget != "" && restoreTarget != exhaustedSnap && !slices.Contains(incompatSnapIDs, restoreTarget) {
@@ -1007,6 +1012,26 @@ func (a *HibernautAgent) computeRestoreHeartbeatCeilingSeconds() int64 {
 	return int64(ceiling / time.Second)
 }
 
+func (a *HibernautAgent) computeRestoreHeartbeatCeilingSecondsForPod(pod *corev1.Pod) int64 {
+	baseSec := a.computeRestoreHeartbeatCeilingSeconds()
+	if !isGangPod(pod) {
+		return baseSec
+	}
+	maxSec := int64(restoreproxy.MaxHardRestoreWaitCeiling / time.Second)
+	barrier := a.effectiveGangRestoreBarrierTimeout(pod)
+	if barrier <= 0 {
+		return baseSec
+	}
+	barrierSec := int64(barrier / time.Second)
+	if barrier%time.Second != 0 {
+		barrierSec++
+	}
+	if barrierSec >= maxSec || baseSec >= maxSec || maxSec-baseSec <= 2*barrierSec {
+		return maxSec
+	}
+	return baseSec + 2*barrierSec
+}
+
 func resolvePlaceholderContainerIDForControl(ctx context.Context, rt snapshotruntime.Runtime, pod *corev1.Pod, containerName string) string {
 	if pod == nil {
 		return ""
@@ -1032,7 +1057,7 @@ func (a *HibernautAgent) writePodRestoreHeartbeat(ctx context.Context, pod *core
 	if a == nil || pod == nil {
 		return
 	}
-	ceilingSec := a.computeRestoreHeartbeatCeilingSeconds()
+	ceilingSec := a.computeRestoreHeartbeatCeilingSecondsForPod(pod)
 	payload := []byte(fmt.Sprintf("ts=%d\nstage=%s\nceiling_seconds=%d\n", time.Now().UnixNano(), stage, ceilingSec))
 	wrote := false
 	if uid := strings.TrimSpace(string(pod.UID)); uid != "" && !strings.Contains(uid, "/") && uid != "." && uid != ".." {

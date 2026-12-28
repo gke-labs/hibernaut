@@ -39,6 +39,8 @@ type CheckpointManifest struct {
 	// credentials at checkpoint time (including "" when a process had no label) so
 	// restore can validate LSM compatibility in O(1) without decoding core-*.img.
 	LSMLabels []string `yaml:"lsmLabels,omitempty" json:"lsmLabels,omitempty"`
+	// Gang pins multi-node coordinated checkpoint metadata when present.
+	Gang *GangManifest `yaml:"gang,omitempty" json:"gang,omitempty"`
 	// SecurityFingerprint records a deterministic digest of enforced Pod and
 	// primary-container security context fields captured with the checkpoint.
 	// Omitted on legacy manifests and ignored by older readers via plain yaml.Unmarshal.
@@ -195,7 +197,7 @@ type OverlayManifest struct {
 
 func isPodLocalEmptyDirSpecMount(m specs.Mount) bool {
 	dest := filepath.Clean(strings.TrimSpace(m.Destination))
-	if dest == "" || dest == "/" || dest == "/dev/shm" || dest == "/snapshot-control" || dest == "/spot-bin" || dest == "/tmp/snapshot-cuda" || dest == "/var/criu-work" {
+	if dest == "" || dest == "/" || dest == "/dev/shm" || dest == "/hibernaut-gang" || dest == "/snapshot-control" || dest == "/spot-bin" || dest == "/tmp/snapshot-cuda" || dest == "/var/criu-work" {
 		return false
 	}
 	if slices.Contains(m.Options, "ro") {

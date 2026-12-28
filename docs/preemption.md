@@ -30,7 +30,7 @@ Every scenario in this guide needs the following:
 - A local clone of the repository. Run all commands from its root directory:
 
   ```bash
-  git clone --branch v0.2.2 https://github.com/gke-labs/hibernaut.git
+  git clone --branch v0.3.0 https://github.com/gke-labs/hibernaut.git
   cd hibernaut
   ```
 
@@ -271,7 +271,7 @@ GKE Dynamic Workload Scheduler (DWS) Flex-Start VMs terminate when their `maxRun
 - **Planned handoff on termination annotation:** When a Flex-Start Node carries a valid RFC3339 `node.gke.io/machine-termination-datetime` annotation, `hibernaut-agent` schedules a one-shot planned handoff at `T_term - (estimatedCapture + 60 s)` using `FlexStartPlannedHandoff`, cordoning the expiring node with a non-preempting cordon (`preempting: false`, including on the controller fallback cordon, so sibling co-packed Pods on the same node continue running until their own planned handoff instead of being clamped into a 13 s shutdown capture). Handoffs are deduplicated per workload and deadline, skip Pods started or restored after the window opens, preserve the planned-handoff status prefix across anti-affinity relaxation while `Snapshotting`, and cap capture at `max(5 s, until(T_term) - 10 s)` within the configured checkpoint timeout and `terminationGracePeriodSeconds - 10 s`.
 - **Raw `maxRunDuration` fallback (best effort):** Under default GKE graceful node shutdown (GNS, 30 s total / 15 s critical), non-critical Pods receive 15 s, so Hibernaut preserves its kubelet-grace computation (13 s capture budget). Heavy checkpoints that exceed 13 s on raw expiry are best effort: Hibernaut aborts cleanly, leaves any prior committed snapshot intact via N-1 rollback, and falls back to cold restart if none remains. When GNS is disabled or unreadable on a Flex-Start node (roughly 90 s ACPI shutdown window), `hibernaut-agent` caps capture timeout (and WorkloadState persistence timeout) at `HIBERNAUT_FLEX_ACPI_CAPTURE_TIMEOUT_SECONDS` (set via `agent.extraEnv`, default `78`, clamped to `[10, 88]`).
 
-DWS Flex-Start `maxRunDuration` stays `Experimental` in `v0.2.2`: the 51/51 `g2-standard-12` soak captures, the `v0.2.1` 38/38 `g2-standard-4` soak captures, and the 2-Pod `g2-standard-24` planned-handoff checks are all NVIDIA L4 `g2` shapes, and the 12 h `a2-ultragpu-8g` Flex-Start soak did not run `maxRunDuration` expiry (no non-L4 `maxRunDuration` soak has run yet).
+DWS Flex-Start `maxRunDuration` stays `Experimental` in `v0.3.0`: the 51/51 `g2-standard-12` soak captures, the `v0.2.1` 38/38 `g2-standard-4` soak captures, and the 2-Pod `g2-standard-24` planned-handoff checks are all NVIDIA L4 `g2` shapes, and the 12 h `a2-ultragpu-8g` Flex-Start soak did not run `maxRunDuration` expiry (no non-L4 `maxRunDuration` soak has run yet).
 
 ## Kueue priority preemption
 

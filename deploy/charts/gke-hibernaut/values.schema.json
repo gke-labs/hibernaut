@@ -37,6 +37,29 @@
         "driverVersion": { "$ref": "#/definitions/chartString" },
         "flexStartFallback": { "$ref": "#/definitions/chartBool" }
       }
+    },
+    "multiNodeHoldClass": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "type": ["string", "null"],
+          "enum": ["auto", "survivor-hold", "full-gang", "", null]
+        },
+        "bindTimeout": {
+          "type": ["string", "null"],
+          "pattern": "^$|^([0-9]+(h|m|s))+$"
+        },
+        "holdTimeout": {
+          "type": ["string", "null"],
+          "pattern": "^$|^([0-9]+(h|m|s))+$"
+        },
+        "maxHoldNodes": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 254
+        }
+      }
     }
   },
   "properties": {
@@ -403,6 +426,53 @@
         "overrides": {
           "type": ["object", "null"],
           "additionalProperties": { "$ref": "#/definitions/computeClassOverride" }
+        }
+      }
+    },
+    "multiNode": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "$ref": "#/definitions/chartBool" },
+        "vipCIDR": {
+          "type": ["string", "null"],
+          "pattern": "^$|^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/([89]|[12][0-9]|30)$"
+        },
+        "conntrackPrimer": {
+          "type": ["string", "null"],
+          "enum": ["auto", "off", "", null]
+        },
+        "restoreMssFix": {
+          "type": ["string", "null"],
+          "enum": ["criu", "route", "both", "", null]
+        },
+        "restoreBarrierTimeout": {
+          "type": ["string", "null"],
+          "pattern": "^$|^([0-9]+(h|m|s))+$"
+        },
+        "holdPolicy": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "spotGPU": { "$ref": "#/definitions/multiNodeHoldClass" },
+            "nonSpotGPU": { "$ref": "#/definitions/multiNodeHoldClass" },
+            "spotCPU": { "$ref": "#/definitions/multiNodeHoldClass" },
+            "nonSpotCPU": { "$ref": "#/definitions/multiNodeHoldClass" },
+            "idleBudgetGPUHours": {
+              "anyOf": [
+                { "type": "number", "minimum": 0 },
+                { "type": "string", "pattern": "^$|^[0-9]+(\\.[0-9]+)?$" },
+                { "type": "null" }
+              ]
+            }
+          }
+        },
+        "ray": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "properties": {
+            "enabled": { "$ref": "#/definitions/chartBool" }
+          }
         }
       }
     }
