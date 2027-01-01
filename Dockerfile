@@ -288,7 +288,7 @@ RUN set -eu; \
 # =============================================================================
 # Stage: CuInterpose Builder & Optional Test/Export Targets
 # =============================================================================
-FROM rust:1.100.0-slim-bookworm@sha256:bb875b0f8ce726053e259034848c471840e96bfe591fd52556178ae9a05e6126 AS cuinterpose-builder
+FROM rust:1.100.1-slim-bookworm@sha256:47145dcd375f5f2a29b245a79009b5a341c6001cf42e9bff5f5e5ab9f4abf16a AS cuinterpose-builder
 
 COPY --from=cuda-headers /usr/local/cuda/include/cuda.h /opt/cuda/include/cuda.h
 COPY --from=gcc-15 /usr/local/bin/ /opt/gcc-15/bin/
